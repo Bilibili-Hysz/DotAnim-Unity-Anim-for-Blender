@@ -10,13 +10,12 @@
 
 ## インストールとクイックスタート
 
-1. 以下の公式配布ページから `dotanim-1.4.0.zip` をダウンロードします（**解凍不要**）：
-   - **BOOTH**：[hysz001.booth.pm/items/9267860](https://hysz001.booth.pm/items/9267860)
-   - **Gumroad**：[shijester.gumroad.com/l/dotanim](https://shijester.gumroad.com/l/dotanim)
-   - **GitHub Releases**：[最新リリース](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest)
-2. Blender 4.2 以降で **編集 → プリファレンス → エクステンションを入手** → 右上メニュー → **ディスクからインストール** を選び、`dotanim-1.4.0.zip` を選択します。
-3. アーマチュアを選択し、3D ビューのサイドバー（`N` キー）にある **DotAnim** タブを開きます。
-4. アドオン設定から、Blender の言語設定に追従させるか、**日本語**・**English**・**简体中文**・**繁體中文** を即座に切り替えられます。
+1. **Blender 4.2+ リモートリポジトリ**（推奨）または **GitHub Releases** からインストールします：
+   - **リモートリポジトリ URL（Blender 内から自動更新可能）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`
+     Blender 4.2 以降で **編集 → プリファレンス → エクステンションを入手** → **リポジトリ** → **+** → **リモートリポジトリを追加** に上記 URL を貼り付け、**DotAnim** をインストールします。
+   - **オフライン ZIP**：[GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) から `dotanim-1.4.0.zip` をダウンロードし（**解凍不要**）、**ディスクからインストール** で選択します。
+2. アーマチュアを選択し、3D ビューのサイドバー（`N` キー）にある **DotAnim** タブを開きます。
+3. アドオン設定から、Blender の言語設定に追従させるか、**日本語**・**English**・**简体中文**・**繁體中文** を即座に切り替えられます。
 
 ---
 
@@ -44,7 +43,7 @@ DotAnim は、単体で完結する無料オープンソースの Blender ⇔ Un
 - **2D/3D リアルタイム診断＆独立ソースリグ**：Vulkan 2D/3D ビューポート診断オーバーレイ、制御リグ向け 55 ボーン独立 Source Rig 自動生成。
 - **VRChat ＆ バッチパイプライン**：ワンクリック **VRChat AV3** Action（身体）＋ FX（表情）自動分離出力、`M × N` 一括リターゲット、マルチプロセス CLI、外部モーションコンパイラ（**SMPL-X** / **BVH** / **MMD VMD** / **ARKit・Audio2Face**）、**ComfyUI** ノード。
 
-*DotAnim Pro は **BOOTH** および **Gumroad** にて買い切り型で提供しています（購入バージョンの永続利用、`v1.x` サイクル全体の無料アップデート、および GPL-3.0-or-later の Python ソースコード一式を含みます）。*
+*DotAnim Pro のストア販売は、スパースベジェカーブエンジンと Standard / Pro アーキテクチャ完全分離のリファクタリング完了まで一時休止しています。*
 
 ---
 
@@ -69,7 +68,7 @@ DotAnim は、単体で完結する無料オープンソースの Blender ⇔ Un
 **Hysz Studio**（Blender・Unity・VRChat 向けのアニメーションおよび 3D アセットパイプラインに特化した個人ツール開発スタジオ）が開発・保守しています。
 
 - **不具合報告・動作検証**：[GitHub Issues](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/issues) までお寄せください。アドオン設定の「診断情報をコピー」の結果を貼り付けていただくと迅速に確認できます。
-- **購入・ダウンロードのお問い合わせ**：BOOTH / Gumroad のメッセージ、または `shij8878@gmail.com`（EN / JA）・`9395885979@qq.com`（ZH）。
+- **その他のお問い合わせ**：`shij8878@gmail.com`（EN / JA）・`9395885979@qq.com`（ZH）。
 - **返信目安**：個人保守のため、通常 **72 時間以内** または **週末にまとめて** 返信いたします。
 
 ---

@@ -10,13 +10,12 @@ Import and export Unity `.anim` clips directly between **Blender 4.2 LTS–5.3+*
 
 ## Install & Quick Start
 
-1. Download `dotanim-1.4.0.zip` (keep it zipped) from:
-   - **GitHub Releases**: [Latest Release](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest)
-   - **Gumroad**: [shijester.gumroad.com/l/dotanim](https://shijester.gumroad.com/l/dotanim)
-   - **BOOTH**: [hysz001.booth.pm/items/9267860](https://hysz001.booth.pm/items/9267860)
-2. In Blender 4.2+, open **Edit → Preferences → Get Extensions** → top-right menu → **Install from Disk**, and select `dotanim-1.4.0.zip`.
-3. Select an armature and open the **DotAnim** tab in the 3D View sidebar (`N`).
-4. In Add-on Preferences, follow Blender's language or switch live between **English**, **简体中文**, **繁體中文**, and **日本語**.
+1. Install via **Blender 4.2+ Remote Repository** (recommended) or **GitHub Releases**:
+   - **Remote Repository URL** (auto-updates inside Blender): `https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`
+     In Blender 4.2+, open **Edit → Preferences → Get Extensions** → **Repositories** → **+** → **Add Remote Repository**, paste the URL above, and install **DotAnim**.
+   - **Offline ZIP**: Download `dotanim-1.4.0.zip` (keep it zipped) from [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest), then choose **Install from Disk** in **Get Extensions**.
+2. Select an armature and open the **DotAnim** tab in the 3D View sidebar (`N`).
+3. In Add-on Preferences, follow Blender's language or switch live between **English**, **简体中文**, **繁體中文**, and **日本語**.
 
 ---
 
@@ -44,7 +43,7 @@ For animators, VRChat creators, and studios who need advanced curve editing, cle
 - **Visual Diagnostics & Source Rig**: Vulkan 2D/3D viewport diagnostic overlays and 55-bone independent Source Rig generation for locked control rigs.
 - **VRChat & Batch Pipelines**: One-click **VRChat AV3** Action + FX dual-track `.anim` splitting, M × N batch retargeting, multi-process headless CLI, external motion compilers (**SMPL-X**, **BVH**, **MMD VMD**, **ARKit / Audio2Face**), and **ComfyUI** nodes.
 
-*DotAnim Pro is available on **BOOTH** and **Gumroad** as a one-time purchase with permanent ownership, free updates across the entire `v1.x` cycle (Blender 4.2 LTS–5.x), and full GPL-3.0-or-later Python source included.*
+*DotAnim Pro storefronts are temporarily paused while we complete the sparse Bezier curve engine and a clean Standard / Pro architecture separation.*
 
 ---
 
@@ -69,7 +68,7 @@ For animators, VRChat creators, and studios who need advanced curve editing, cle
 Developed and maintained by **Hysz Studio** — an independent tool studio focused on Blender, Unity, and VRChat animation and 3D asset pipelines.
 
 - **Bug reports & compatibility**: [GitHub Issues](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/issues) — please click **Copy Diagnostic Info** in Add-on Preferences and paste the sanitized summary.
-- **Store / order inquiries**: BOOTH or Gumroad messages, or `shij8878@gmail.com` (EN / JA) · `9395885979@qq.com` (ZH).
+- **General inquiries**: `shij8878@gmail.com` (EN / JA) · `9395885979@qq.com` (ZH).
 - **Response schedule**: Indie hobbyist maintenance — typically replied within **72 hours** or batched on **weekends**.
 
 ---

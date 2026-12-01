@@ -10,13 +10,12 @@
 
 ## 安装与快速上手
 
-1. 从以下任意官方渠道下载 `dotanim-1.4.0.zip`（**无需解压**）：
-   - **GitHub Releases**：[最新版本下载](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest)
-   - **Gumroad**：[shijester.gumroad.com/l/dotanim](https://shijester.gumroad.com/l/dotanim)
-   - **BOOTH**：[hysz001.booth.pm/items/9267860](https://hysz001.booth.pm/items/9267860)
-2. 在 Blender 4.2+ 中打开 **编辑 → 偏好设置 → 获取扩展** → 右上角菜单 → **从磁盘安装**，选中 `dotanim-1.4.0.zip`。
-3. 选中任意骨架，打开 3D 视图侧边栏（`N` 键）中的 **DotAnim** 标签页即可使用。
-4. 在扩展偏好设置中可跟随 Blender 语言，或实时切换 **简体中文**、**繁體中文**、**English** 与 **日本語**。
+1. 推荐通过 **Blender 4.2+ 远程扩展源** 或 **GitHub Releases** 安装：
+   - **远程扩展源（支持 Blender 内在线更新）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`
+     在 Blender 4.2+ 中打开 **编辑 → 偏好设置 → 获取扩展** → **仓库** → **+** → **添加远程仓库**，粘贴上述地址后直接搜索安装 **DotAnim**。
+   - **离线安装包**：从 [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) 下载 `dotanim-1.4.0.zip`（**无需解压**），在 **获取扩展** 右上角菜单选择 **从磁盘安装**。
+2. 选中任意骨架，打开 3D 视图侧边栏（`N` 键）中的 **DotAnim** 标签页即可使用。
+3. 在扩展偏好设置中可跟随 Blender 语言，或实时切换 **简体中文**、**繁體中文**、**English** 与 **日本語**。
 
 ---
 
@@ -44,7 +43,7 @@ DotAnim 本身即为完整、独立、免费开源的 Blender ↔ Unity `.anim` 
 - **2D/3D 实时诊断与独立源骨架**：Vulkan 2D/3D 视口诊断叠加层，以及面向锁定控制骨架的 55 骨独立 Source Rig 生成。
 - **VRChat 与批量管线**：一键 **VRChat AV3** Action 身体 + FX 表情双轨拆分、`M × N` 批量重定向、多进程无头 CLI、外部动捕编译器（**SMPL-X** / **BVH** / **MMD VMD** / **ARKit & Audio2Face**）及 **ComfyUI** 节点包。
 
-*DotAnim Pro 上架于 **BOOTH** 与 **Gumroad**，采用一次买断制：永久拥有已购版本，免费包含全部 `v1.x` 周期更新（覆盖 Blender 4.2 LTS–5.x），随包交付完整可读的 GPL-3.0-or-later Python 源码。*
+*DotAnim Pro 商店页面目前暂停上架，待稀疏贝塞尔曲线引擎与标准版 / Pro 架构彻底解耦重构完成后重新开放。*
 
 ---
 
@@ -69,7 +68,7 @@ DotAnim 本身即为完整、独立、免费开源的 Blender ↔ Unity `.anim` 
 由 **Hysz Studio** 独立开发维护（专注 Blender / Unity / VRChat 动画与 3D 资产管线的独立工具工作室）。
 
 - **Bug 反馈与兼容问题**：请统一提交至 [GitHub Issues](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/issues)，并附带扩展偏好设置中「复制诊断信息」生成的脱敏文本。
-- **订单与下载咨询**：BOOTH / Gumroad 站内信，或邮件联系 `9395885979@qq.com`（中文）· `shij8878@gmail.com`（EN / JA）。
+- **其他咨询**：邮件联系 `9395885979@qq.com`（中文）· `shij8878@gmail.com`（EN / JA）。
 - **响应节奏**：独立业余维护，通常在 **72 小时内** 或 **周末集中回复**。
 
 ---
