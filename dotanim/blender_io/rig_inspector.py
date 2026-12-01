@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Inspect Blender armatures and resolve Unity animation bindings."""
+
+from __future__ import annotations
+
+from array import array
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import cast
+
+import bpy
+
+from ..core.math_utils import Mat4
+
+
+_RestGeometry = tuple[bytes, tuple[tuple[str, str | None], ...]]
+
+
+def _rest_geometry(armature: bpy.types.Object) -> _RestGeometry:
+    bones = armature.data.bones
+    matrices = array('f', [0.]) * (16 * len(bones))
+    bones.foreach_get('matrix_local', matrices)
+    return matrices.tobytes(), tuple((bone.name, parent.name if (parent := bone.parent) else None) for bone in bones)
+
+
+def save_pose_matrices(rows: bpy.types.bpy_prop_collection, bones: Iterable[bpy.types.PoseBone], attribute: str) -> None:
+    """Copy pose matrices into an RNA snapshot collection."""
+    rows.clear()
+    for bone in bones:
+        item = rows.add()
+        item.name = bone.name
+        item.matrix = tuple(value for row in getattr(bone, attribute) for value in row)
+
+
+@dataclass(slots=True)
+class BoneInfo:
+    """A bone's hierarchy path, armature-space rest matrix, and deform flag."""
+
+    name: str
+    parent_name: str | None
+    path: str
+    rest_local: Mat4
+    use_deform: bool = True
+
+
+@dataclass(slots=True)
+class RigInfo:
+    """Binding lookup tables for an armature and its associated meshes."""
+
+    armature_name: str
+    bones: dict[str, BoneInfo]
+    path_to_bone: dict[str, str]
+    meshes: dict[str, bpy.types.Object]
+
+
+def inspect_armature(armature_obj: bpy.types.Object) -> RigInfo:
+    """Collect bone rest matrices, hierarchy paths, and linked meshes."""
+    if armature_obj.type != 'ARMATURE':
+        raise ValueError("Expected an armature object")
+
+    bones = {}
+    for bone in armature_obj.data.bones:
+        if bone.length <= 0.:
+            continue
+        parent = next((parent for parent in bone.parent_recursive if parent.length > 0.), None)
+        path = "/".join([*(parent.name for parent in reversed(bone.parent_recursive)), bone.name])
+        rest = cast(Mat4, tuple(tuple(row) for row in bone.matrix_local))
+        bones[bone.name] = BoneInfo(bone.name, parent.name if parent else None, path, rest, use_deform=bone.use_deform)
+
+    descendants = set(armature_obj.children_recursive)
+    meshes = {
+        obj.name: obj for obj in bpy.data.objects if obj.type == 'MESH' and (
+            obj in descendants or any(mod.type == 'ARMATURE' and mod.object == armature_obj for mod in obj.modifiers)
+        )
+    }
+    return RigInfo(armature_obj.name, bones, {bone.path: bone.name for bone in bones.values()}, meshes)
+
+
+def estimate_rig_ground_y_unity(rig_info: RigInfo, armature_obj: bpy.types.Object) -> float | None:
+    """Find the lowest rest vertex in armature coordinates (Blender Z is Unity Y)."""
+    inverse = armature_obj.matrix_world.inverted_safe()
+    lowest = None
+    for mesh in rig_info.meshes.values():
+        if mesh.data.vertices:
+            to_armature = inverse @ mesh.matrix_world
+            height = min((to_armature @ vertex.co).z for vertex in mesh.data.vertices)
+            lowest = height if lowest is None else min(lowest, height)
+    return lowest
+
+
+def resolve_bone_name(rig_info: RigInfo, unity_path: str) -> str | None:
+    """Resolve an exact, armature-prefixed, or unambiguous leaf bone path."""
+    if exact := rig_info.path_to_bone.get(unity_path):
+        return exact
+    prefix, separator, relative = unity_path.partition("/")
+    if separator and prefix in {rig_info.armature_name, "Armature"}:
+        if exact := rig_info.path_to_bone.get(relative):
+            return exact
+    leaf = unity_path.rsplit("/", 1)[-1]
+    matches = [bone.name for bone in rig_info.bones.values() if bone.path.rsplit("/", 1)[-1] == leaf]
+    return matches[0] if len(matches) == 1 else None
+
+
+def resolve_mesh_object(
+    rig_info: RigInfo, unity_path: str, *, shape_key: str | None = None
+) -> bpy.types.Object | None:
+    """Prefer the bound mesh, then an unambiguous ShapeKey owner or matching leaf."""
+    leaf = unity_path.rsplit('/', 1)[-1]
+    if unity_path:
+        exact = rig_info.meshes.get(unity_path) or rig_info.meshes.get(leaf)
+        if exact is not None or shape_key is None:
+            return exact
+    matches = [obj for obj in rig_info.meshes.values() if obj.data.shape_keys is not None
+               and (shape_key is None or shape_key in obj.data.shape_keys.key_blocks)]
+    if len(matches) > 1 and leaf:
+        folded = leaf.casefold()
+        matches = ([obj for obj in matches if obj.name.casefold() == folded] or
+                   [obj for obj in matches if folded in obj.name.casefold()])
+    return matches[0] if len(matches) == 1 else None

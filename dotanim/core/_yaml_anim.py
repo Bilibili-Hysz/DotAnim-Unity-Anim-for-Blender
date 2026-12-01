@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: MIT OR GPL-3.0-or-later
+"""Shared field names and scalar helpers for Unity's YAML subset."""
+
+import re
+from collections.abc import Iterable, Iterator
+from math import inf, nan
+
+TRANSFORM_SECTIONS = {
+    "m_RotationCurves": ("rotation", "xyzw"),
+    "m_EulerCurves": ("euler", "xyz"),
+    "m_PositionCurves": ("position", "xyz"),
+    "m_ScaleCurves": ("scale", "xyz"),
+}
+CLIP_FIELDS = {
+    "m_Name": "name",
+    "m_Compressed": "compressed",
+    "m_UseHighQualityCurve": "use_high_quality_curve",
+    "m_SampleRate": "sample_rate",
+    "m_WrapMode": "wrap_mode",
+    "m_HasGenericRootTransform": "has_generic_root_transform",
+    "m_HasMotionFloatCurves": "has_motion_float_curves",
+}
+CURVE_FIELDS = {
+    "m_PreInfinity": "pre_infinity",
+    "m_PostInfinity": "post_infinity",
+    "m_RotationOrder": "rotation_order",
+}
+SETTINGS_FIELDS = {
+    "m_AdditiveReferencePoseClip": "additive_reference_pose_clip",
+    "m_AdditiveReferencePoseTime": "additive_reference_pose_time",
+    "m_StartTime": "start_time",
+    "m_StopTime": "stop_time",
+    "m_OrientationOffsetY": "orientation_offset_y",
+    "m_Level": "level",
+    "m_CycleOffset": "cycle_offset",
+    "m_HasAdditiveReferencePose": "has_additive_reference_pose",
+    "m_LoopTime": "loop_time",
+    "m_LoopBlend": "loop_blend",
+    "m_LoopBlendOrientation": "loop_blend_orientation",
+    "m_LoopBlendPositionY": "loop_blend_position_y",
+    "m_LoopBlendPositionXZ": "loop_blend_position_xz",
+    "m_KeepOriginalOrientation": "keep_original_orientation",
+    "m_KeepOriginalPositionY": "keep_original_position_y",
+    "m_KeepOriginalPositionXZ": "keep_original_position_xz",
+    "m_HeightFromFeet": "height_from_feet",
+    "m_Mirror": "mirror",
+}
+EVENT_FIELDS = {
+    "time": "time",
+    "functionName": "function_name",
+    "data": "data",
+    "objectReferenceParameter": "object_reference_parameter",
+    "floatParameter": "float_parameter",
+    "intParameter": "int_parameter",
+    "messageOptions": "message_options",
+}
+
+RAW_REFERENCE_FIELDS = {"additive_reference_pose_clip", "object_reference_parameter", "script"}
+
+_COMMENT = re.compile(r"(?<!\S)#")
+_DOUBLE_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"\s*(?:#.*)?\Z')
+_SINGLE_QUOTED = re.compile(r"'((?:[^']|'')*)'\s*(?:#.*)?\Z")
+_ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)")
+_ESCAPES = {
+    "0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v",
+    "f": "\f", "r": "\r", "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\",
+    "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029",
+}
+_SPECIAL_FLOATS = {".inf": inf, "+.inf": inf, "-.inf": -inf, ".nan": nan}
+_KEYWORDS = frozenset(("y", "n", "yes", "no", "true", "false", "on", "off", "null", "~",
+                       "inf", "infinity", "nan", ".inf", ".nan", "+.inf"))
+_NUMBER_OR_DATE = re.compile(
+    r"[+]?(?:0(?:x[\da-fA-F_]+|b[01_]+|o[0-7_]+)|"
+    r"(?:[0-9][0-9_]*(?::[0-5]?[0-9])*(?:\.[0-9_]*)?|\.[0-9_]+)(?:[eE][+-]?[0-9]+)?)\Z"
+    r"|\d{4}-\d{1,2}-\d{1,2}(?:\Z|[Tt \t])"
+)
+_STRING_ESCAPES = {'"': '\\"', "\\": "\\\\", "\0": "\\0", "\t": "\\t", "\r": "\\r", "\n": "\\n"}
+
+
+def _decode_escape(match: re.Match[str]) -> str:
+    escape = match[1]
+    if len(escape) > 1:
+        return chr(int(escape[1:], 16))
+    if escape not in _ESCAPES:
+        raise ValueError(f"Invalid YAML escape: {match[0]!r}")
+    return _ESCAPES[escape]
+
+
+def plain_scalar(text: str) -> str:
+    """Trim a plain scalar and its optional whitespace-separated comment."""
+    if "#" in text:
+        text = _COMMENT.split(text, maxsplit=1)[0]
+    return text.strip()
+
+
+def parse_string(text: str) -> str:
+    """Read a single-line Unity YAML string scalar."""
+    if text.startswith('"'):
+        match = _DOUBLE_QUOTED.fullmatch(text)
+        if match:
+            return _ESCAPE.sub(_decode_escape, match[1])
+    elif text.startswith("'"):
+        match = _SINGLE_QUOTED.fullmatch(text)
+        if match:
+            return match[1].replace("''", "'")
+    else:
+        return plain_scalar(text)
+    raise ValueError(f"Invalid quoted YAML string: {text!r}")
+
+
+def parse_float(text: str) -> float:
+    """Read decimal floats and Unity/YAML spellings for infinity and NaN."""
+    text = plain_scalar(text)
+    if "." in text:
+        special = _SPECIAL_FLOATS.get(text.lower())
+        if special is not None:
+            return special
+    return float(text)
+
+
+class Lines:
+    """One line of lookahead for Unity's block mappings and sequences."""
+
+    def __init__(self, lines: Iterable[str]) -> None:
+        self._lines = iter(lines)
+        self.current: tuple[int, str] | None = None
+        self.advance()
+
+    def advance(self) -> None:
+        """Read the next non-comment, non-blank line."""
+        for raw in self._lines:
+            content = raw.lstrip(" ")
+            if content and content[0] not in "#\r\n":
+                self.current = (len(raw) - len(content), content.rstrip())
+                return
+        self.current = None
+
+
+def mapping(lines: Lines, indent: int, first: str = "") -> Iterator[tuple[str, str]]:
+    """Yield fields at this depth; callers may consume nested blocks."""
+    while first or (lines.current is not None and lines.current[0] >= indent):
+        if first:
+            content, first = first, ""
+        else:
+            depth, content = lines.current
+            lines.advance()
+            if depth != indent or content.startswith("-"):
+                continue
+        key, _, value = content.partition(":")
+        value = value.lstrip()
+        if value.startswith("{") and "}" not in value:
+            while lines.current and lines.current[0] > indent:
+                value += " " + lines.current[1]
+                lines.advance()
+                if "}" in value:
+                    break
+        yield key, value
+
+
+def sequence(lines: Lines, parent_indent: int) -> Iterator[tuple[int, str]]:
+    """Yield the mapping depth and first field for each sequence item."""
+    if lines.current is None:
+        return
+    indent = lines.current[0]
+    while lines.current is not None and lines.current[0] == indent and indent >= parent_indent:
+        content = lines.current[1]
+        if not (content == "-" or content.startswith("- ")):
+            break
+        first = content[1:].lstrip()
+        lines.advance()
+        if first and not first.startswith("#"):
+            yield indent + len(content) - len(first), first
+        elif lines.current is not None and lines.current[0] > indent:
+            yield lines.current[0], ""
+        else:
+            yield indent + 2, ""
+
+
+def parse_bool(text: str) -> bool:
+    """Read Unity's numeric or YAML boolean."""
+    return plain_scalar(text).lower() in ("1", "true", "yes", "y", "on")
+
+
+def parse_vector(text: str, axes: str) -> tuple[float, ...]:
+    """Read a Unity inline vector in requested component order."""
+    scalar = plain_scalar(text)
+    if not (scalar.startswith("{") and scalar.endswith("}")):
+        raise ValueError(f"Expected a Unity vector mapping, got {text!r}")
+    components = {}
+    for entry in scalar[1:-1].split(","):
+        axis, _, value = entry.partition(":")
+        components[axis.strip()] = parse_float(value)
+    try:
+        return tuple(components[axis] for axis in axes)
+    except KeyError as error:
+        raise ValueError(f"Missing {error.args[0]!r} in Unity vector: {text!r}") from error
+
+
+def format_scalar(value: str | float | int | bool) -> str:
+    """Write an unambiguous YAML scalar with lossless float precision."""
+    if isinstance(value, str):
+        if (value and value == value.strip() and value.isascii() and value.isprintable()
+            and value[0] not in "-?:,[]{}#&*!|>'\"%@`" and value[-1] != ":"
+            and not any(token in value for token in ("#", "'", '"', "\\", ": "))
+            and value.lower() not in _KEYWORDS and not _NUMBER_OR_DATE.match(value)):
+            return value
+        escaped = []
+        for char in value:
+            codepoint = ord(char)
+            if char in _STRING_ESCAPES:
+                escaped.append(_STRING_ESCAPES[char])
+            elif 32 <= codepoint < 127:
+                escaped.append(char)
+            elif codepoint <= 0xFFFF:
+                escaped.append(f"\\u{codepoint:04X}")
+            else:
+                escaped.append(f"\\U{codepoint:08X}")
+        return '"' + "".join(escaped) + '"'
+    if isinstance(value, int):
+        return str(int(value))
+    if value == 0:
+        return "0"
+    if value == inf:
+        return "Infinity"
+    if value == -inf:
+        return "-Infinity"
+    if value != value:
+        return "NaN"
+    return repr(value).removesuffix(".0")
