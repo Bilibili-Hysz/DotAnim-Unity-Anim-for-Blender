@@ -1,0 +1,24 @@
+schema_version = "1.0.0"
+
+id = "dotanim"
+version = "1.4.0"
+name = "DotAnim"
+tagline = "Direct Unity .anim import and export without FBX round-trips"
+website = "https://github.com/Bilibili-Hysz/dotanim"
+maintainer = "Hysz Studio"
+type = "add-on"
+
+tags = ["Animation", "Import-Export", "Rigging"]
+
+blender_version_min = "4.2.0"
+
+license = [
+    "SPDX:GPL-3.0-or-later",
+]
+copyright = ["2026 Hysz Studio"]
+
+[permissions]
+files = "Read and write Unity .anim files and bone mapping presets"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", "/.git/", "/tests/", "/docs/", "/resources/", "/*.zip", "/.pytest_cache/", ".gitignore", "/dist/", "/scripts/", "/.codex-runs/"]

@@ -1,0 +1,60 @@
+name: Bug report
+description: Report a Unity AnimationClip Sync issue with a reproducible example.
+body:
+  - type: input
+    id: blender
+    attributes:
+      label: Blender version
+      placeholder: "5.3.0 Official"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and GPU
+      placeholder: "Windows 11, NVIDIA RTX 4070"
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Blender GPU backend
+      options:
+        - OpenGL
+        - Vulkan
+        - Metal
+        - Unknown or headless
+    validations:
+      required: true
+  - type: input
+    id: unity
+    attributes:
+      label: Unity version
+      placeholder: "2022.3.22f1"
+    validations:
+      required: true
+  - type: input
+    id: rig
+    attributes:
+      label: Rig and clip type
+      placeholder: "Auto-Rig Pro, Humanoid"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the extension version, import or export settings, expected behavior, and actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: Minimal .anim sample
+      description: Paste a minimal text .anim or attach it in a ZIP. Use an asset you can share publicly.
+  - type: textarea
+    id: traceback
+    attributes:
+      label: Blender console traceback
+      description: Paste the full traceback or relevant console output, if present.
+      render: text
