@@ -114,9 +114,20 @@ def iter_slot_fcurves(
         yield from channelbag_fcurves(bag)
 
 
-def action_has_keyframes(action: bpy.types.Action) -> bool:
-    """Check for authored keys across all native or flat Action slots."""
-    return any(curve.keyframe_points for slot in iter_action_slots(action) for curve in iter_slot_fcurves(action, slot))
+def action_frame_range(action: bpy.types.Action) -> tuple[float, float] | None:
+    """Return the frame bounds of populated curves across all the Action's bindings."""
+    targets = [action]
+    if SUPPORTS_SLOTTED_ACTIONS:
+        # Upgraded files can retain separate companion Actions with native slots.
+        targets.extend(target for target in action.get(_LEGACY_KEY_ACTIONS, {}).values() if target is not None)
+    bounds = None
+    for target in targets:
+        for slot in iter_action_slots(target):
+            for curve in iter_slot_fcurves(target, slot):
+                if curve.keyframe_points or curve.sampled_points:
+                    start, end = curve.range()
+                    bounds = (start, end) if bounds is None else (min(bounds[0], start), max(bounds[1], end))
+    return bounds
 
 
 def active_action_slot(datablock: bpy.types.ID) -> ActionSlot | None:
@@ -383,10 +394,22 @@ def staged_import_action(
                     previous.use_fake_user = True
             if slot is not None:
                 assign_action_slot(owner, action, slot)
-            elif animation is not None:
+            elif animation is not None and animation.action is not None:
                 animation.action = None
                 if animation.action is not None:
                     raise ValueError(Message('The Action could not be cleared from its target'))
+                if isinstance(owner, bpy.types.Key):
+                    for block in owner.key_blocks:
+                        if block == owner.reference_key or block.value == 0.0:
+                            continue
+                        rollback.callback(setattr, block, 'value', block.value)
+                        # Blender clamps assignments to the slider range.
+                        for prop, excludes_zero in (('slider_min', block.slider_min > 0),
+                                                    ('slider_max', block.slider_max < 0)):
+                            if excludes_zero:
+                                rollback.callback(setattr, block, prop, getattr(block, prop))
+                                setattr(block, prop, 0.0)
+                        block.value = 0.0
         rollback.pop_all()
 
 

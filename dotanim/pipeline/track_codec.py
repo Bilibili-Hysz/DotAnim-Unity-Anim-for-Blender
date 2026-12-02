@@ -16,7 +16,7 @@ from mathutils import Euler, Matrix, Quaternion
 
 from ..core.codec.yaml_bindings import is_blendshape_float_track
 from ..core.diagnostics import Message
-from ..core.evaluator import evaluate_curve
+from ..core.evaluator import curve_value_range, evaluate_curve
 from ..core.ir import AnimClipIR, FloatTrack, TransformTrack
 from ..core.math_utils import (
     Mat4,
@@ -32,7 +32,9 @@ from ..core.math_utils import (
     local_transform_to_pose_basis,
     mat4_mul,
     pose_basis_to_local_transform,
+    quat_conjugate,
     quat_dot,
+    quat_mul,
     quat_normalize,
     quat_to_unity_euler,
     unity_euler_to_quat,
@@ -84,6 +86,11 @@ def has_visual_animation(
             return True
     # Blender applies neither delta rotation channel in Axis Angle mode.
     elif armature.rotation_mode != 'AXIS_ANGLE' and any(abs(value) > 1e-6 for value in armature.delta_rotation_euler):
+        return True
+    if any(
+        bone.parent is not None and (not bone.use_inherit_rotation or bone.inherit_scale != 'FULL')
+        for bone in armature.data.bones
+    ):
         return True
     driver_channels = active_driver_channels(armature.animation_data)
     if action is None and armature.animation_data is not None:
@@ -296,6 +303,14 @@ def _object_quat_blender(obj: bpy.types.Object) -> Quat:
     return quat_normalize(cast(Quat, quat))
 
 
+def _object_delta_rotation(obj: bpy.types.Object, mode: str) -> Quat:
+    if mode == 'QUATERNION':
+        return quat_normalize(cast(Quat, tuple(obj.delta_rotation_quaternion)))
+    if mode == 'AXIS_ANGLE':
+        return 1.0, 0.0, 0.0, 0.0
+    return cast(Quat, tuple(obj.delta_rotation_euler.to_quaternion()))
+
+
 def _import_object_transform(
     track: TransformTrack,
     obj: bpy.types.Object,
@@ -314,7 +329,11 @@ def _import_object_transform(
         return
     euler = track.euler if has_rot and rotation is None else None
     euler_order = _resolve_euler_order(track) if euler is not None else 4
-    mode = 'QUATERNION' if assign else obj.rotation_mode
+    mode = obj.rotation_mode
+    delta_rotation = _object_delta_rotation(obj, mode)
+    # Keep the current mode when switching would change which static delta Blender applies.
+    if assign and not any(delta_rotation[1:]) and not any(_object_delta_rotation(obj, 'QUATERNION')[1:]):
+        mode = 'QUATERNION'
     rot_channel, blender_euler = target_rotation_channel(mode)
     has_parent_inv = obj.parent is not None and _is_non_identity(
         mat4_from_bpy(obj.matrix_parent_inverse)
@@ -325,11 +344,17 @@ def _import_object_transform(
         mat4_from_bpy(obj.matrix_parent_inverse.inverted()) if has_parent_inv else IDENTITY_MAT4
     )
 
-    basis_default = compose_trs(
-        cast(Vec3, tuple(obj.location)), _object_quat_blender(obj), cast(Vec3, tuple(obj.scale))
-    )
-    local_default = mat4_mul(parent_inv, basis_default) if has_parent_inv else basis_default
-    loc_def_b, rot_def_b, scl_def_b = decompose_trs(local_default)
+    # Blender builds the basis as T(location + delta) @ R(delta * rotation) @ S(scale * delta).
+    delta_location, delta_scale = tuple(obj.delta_location), tuple(obj.delta_scale)
+    base_scale = tuple(obj.scale)
+    inverse_delta_rotation = quat_conjugate(delta_rotation)
+    loc_def_b = cast(Vec3, tuple(obj.location + obj.delta_location))
+    rot_def_b = quat_mul(delta_rotation, _object_quat_blender(obj))
+    scl_def_b = cast(Vec3, tuple(scale * delta for scale, delta in zip(base_scale, delta_scale, strict=True)))
+    if has_parent_inv:
+        loc_def_b, rot_def_b, scl_def_b = decompose_trs(
+            mat4_mul(parent_inv, compose_trs(loc_def_b, rot_def_b, scl_def_b))
+        )
     default_pos = blender_pos_to_unity(loc_def_b)
     default_rot = blender_quat_to_unity(rot_def_b)
     default_euler = (
@@ -359,11 +384,16 @@ def _import_object_transform(
             )
         channels: PoseChannels = {}
         if has_linear_inverse or has_pos:
-            channels["location"] = b_pos
+            channels["location"] = tuple(value - delta for value, delta in zip(b_pos, delta_location, strict=True))
         if has_rot:
-            channels[rot_channel] = rotation_from_quat(b_rot, rot_channel, blender_euler)
+            channels[rot_channel] = rotation_from_quat(
+                quat_mul(inverse_delta_rotation, b_rot), rot_channel, blender_euler
+            )
         if has_linear_inverse or has_scale:
-            channels["scale"] = b_scl
+            channels["scale"] = tuple(
+                value / delta if delta else original
+                for value, delta, original in zip(b_scl, delta_scale, base_scale, strict=True)
+            )
         return channels
 
     if assign and has_rot:
@@ -533,8 +563,9 @@ def import_blendshapes(
         keys = mesh.data.shape_keys if mesh is not None else None
         block = keys.key_blocks.get(name) if keys is not None else None
         if block is not None:
-            weights = [key.value / 100.0 for key in track.keyframes]
-            lo, hi = max(-10.0, min(weights)), min(10.0, max(weights))
+            minimum, maximum = curve_value_range(track.keyframes)
+            lo = max(-10.0, minimum * BLENDSHAPE_FROM_UNITY)
+            hi = min(10.0, maximum * BLENDSHAPE_FROM_UNITY)
             if lo < block.slider_min:
                 rollback.callback(setattr, block, 'slider_min', block.slider_min)
                 block.slider_min = lo

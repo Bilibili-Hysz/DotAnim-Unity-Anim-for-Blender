@@ -51,6 +51,7 @@ from .track_codec import (
     import_blendshapes,
     import_extra_transforms,
     parent_rest,
+    rotation_channel,
     shape_key_binding,
 )
 from .visual_binding import FCurves, active_driver_channels, slot_fcurves, visual_channels, visual_evaluation
@@ -309,9 +310,10 @@ def _visual_transforms(
     armature: bpy.types.Object, rig: RigInfo, curves: FCurves,
     *, include_transforms: bool, exclude: set[str], hybrid: bool, preserve_cycles: bool,
 ) -> _VisualTransforms:
-    def cycles(owner: bpy.types.Object | bpy.types.PoseBone, fields: set[str]):
+    def cycles(owner: bpy.types.Object | bpy.types.PoseBone, fields: set[str], properties: Iterable[str]):
         grouped: dict[str, list[bpy.types.FCurve]] = {}
-        for prop, field in _TRANSFORM_FIELD.items():
+        for prop in properties:
+            field = _TRANSFORM_FIELD[prop]
             if field in fields:
                 path = owner.path_from_id(prop)
                 grouped.setdefault(field, []).extend(
@@ -329,19 +331,20 @@ def _visual_transforms(
         if not include_transforms or bone.name in exclude:
             continue
         pb = armature.pose.bones[bone.name]
-        if hybrid and not _transform_fields(pb, keyed_paths, BONE_CHANNELS):
+        properties = ('location', rotation_channel(pb), 'scale')
+        if hybrid and not _transform_fields(pb, keyed_paths, properties):
             continue  # Hybrid clips own only extra transforms authored alongside the muscles.
-        fields = _transform_fields(pb, paths, BONE_CHANNELS) | _constraint_fields(pb)
+        fields = _transform_fields(pb, paths, properties) | _constraint_fields(pb)
         rest = Matrix(pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest(rig, bone)))
-        cyclic = cycles(pb, fields) if preserve_cycles and pb.bone.use_inherit_rotation and pb.bone.inherit_scale == 'FULL' else {}
+        cyclic = cycles(pb, fields, properties) if preserve_cycles else {}
         bones[bone.name] = _VisualTrack(_visual_trs(rest), {field: [] for field in fields}, cyclic)
     fields = _transform_fields(armature, paths, BONE_CHANNELS.keys() | OBJECT_DELTA_CHANNELS) | _constraint_fields(armature)
     cyclic = {}
     if include_transforms and preserve_cycles and not hybrid:
         if armature.parent is None:
-            cyclic = cycles(armature, fields)
+            cyclic = cycles(armature, fields, BONE_CHANNELS)
         elif armature.parent_type == 'OBJECT':
-            cyclic = cycles(armature, fields & {'position'})
+            cyclic = cycles(armature, fields & {'position'}, ('location',))
     return _VisualTransforms(bones, _VisualTrack(None, {field: [] for field in fields}, cyclic))
 
 
@@ -422,7 +425,7 @@ def sample_visual_export(
     grid = visual_grid(
         [*curves.values(), *shape_curves], scene, fps, clip.sample_rate, cycle_bounds=cycle_bounds,
     )
-    with visual_evaluation(scene, bindings):
+    with visual_evaluation(scene, armature, bindings):
         for index, frame in enumerate(grid.probes):
             whole = floor(frame)
             scene.frame_set(whole, subframe=frame - whole)

@@ -14,7 +14,7 @@ from ..core.codec import parse_clip, write_anim_file
 from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR, ClipType, iter_keyframe_channels
-from ..platform.action_io import action_has_keyframes
+from ..platform.action_io import action_frame_range
 from ..platform.namespace import rig_options
 from ..state import rig_profile
 from .clip_metadata import IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, export_clip_type
@@ -88,8 +88,8 @@ def import_anim_file(
                 action.use_fake_user = True
             if options.set_frame_range:
                 frame_range = (clip_start, clip_end)
-                if action_has_keyframes(action):
-                    start, end = action.frame_range
+                if (bounds := action_frame_range(action)) is not None:
+                    start, end = bounds
                     frame_range = (min(floor(start), clip_start), max(ceil(end), clip_end))
         except (OSError, ValueError, OverflowError, RuntimeError) as error:
             # Keep the exception type and text used by Blender's diagnostic reporting.

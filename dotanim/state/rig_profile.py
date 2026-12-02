@@ -202,7 +202,7 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
                 {
                     human: bone
                     for human, bone in mapping.items()
-                    if human in HUMAN_BONES and isinstance(bone, str)
+                    if human in HUMAN_BONES and _is_utf8_string(bone)
                 },
             )
         mode = profile.get('calibration_source')
@@ -278,14 +278,19 @@ def _replace_mapping(armature_obj: bpy.types.Object, bone_map: dict[str, str]) -
     settings.bone_mapping_index = 0
 
 
-def _validate_utf8_string(value: str) -> None:
-    message = Message('Bone mapping names must be valid UTF-8 strings')
+def _is_utf8_string(value: object) -> bool:
     if not isinstance(value, str):
-        raise ValueError(message)
+        return False
     try:
         value.encode('utf-8')
-    except UnicodeEncodeError as error:
-        raise ValueError(message) from error
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _validate_utf8_string(value: str) -> None:
+    if not _is_utf8_string(value):
+        raise ValueError(Message('Bone mapping names must be valid UTF-8 strings'))
 
 
 def validate_utf8_strings(mapping: Mapping[str, str]) -> None:

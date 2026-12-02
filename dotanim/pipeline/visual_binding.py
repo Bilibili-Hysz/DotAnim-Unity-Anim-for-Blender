@@ -129,8 +129,36 @@ def _visual_binding(
 
 
 @contextmanager
+def _object_mode_for_sampling(armature: bpy.types.Object) -> Iterator[None]:
+    if armature.mode != 'EDIT':
+        yield
+        return
+
+    context = bpy.context
+    objects = context.view_layer.objects
+    previous = objects.active
+
+    def set_mode(mode: str) -> None:
+        try:
+            objects.active = armature
+            with context.temp_override(active_object=armature, object=armature):
+                bpy.ops.object.mode_set(mode=mode)
+        finally:
+            objects.active = previous
+
+    armature.update_from_editmode()
+    try:
+        set_mode('OBJECT')
+        yield
+    finally:
+        if armature.mode != 'EDIT':
+            set_mode('EDIT')
+
+
+@contextmanager
 def visual_evaluation(
     scene: bpy.types.Scene,
+    armature: bpy.types.Object,
     bindings: dict[bpy.types.ID, tuple[bpy.types.Action | None, bpy.types.ActionSlot | None]],
 ) -> Iterator[None]:
     current, subframe = scene.frame_current, scene.frame_subframe
@@ -138,21 +166,20 @@ def visual_evaluation(
         owner.animation_data and owner.animation_data.use_tweak_mode for owner in bindings
     ):
         raise ValueError(Message('Exit NLA Tweak Mode before visual export.'))
-    try:
-        with ExitStack() as stack:
-            for owner, (action, slot) in bindings.items():
-                # Disable NLA on unbound ShapeKeys during single-action export.
-                ad = owner.animation_data
-                if slot is None and ad and ad.use_nla and ad.nla_tracks:
-                    stack.callback(setattr, ad, 'use_nla', True)
-                    ad.use_nla = False
-                if supports_slotted_actions():
-                    # Layered evaluation does not honor ActionGroup.mute.
-                    for curve in iter_slot_fcurves(action, slot):
-                        if not curve.mute and is_curve_muted(curve):
-                            stack.callback(setattr, curve, 'mute', False)
-                            curve.mute = True
-                stack.enter_context(_visual_binding(owner, action, slot))
-            yield
-    finally:
-        scene.frame_set(current, subframe=subframe)
+    with ExitStack() as stack:
+        stack.enter_context(_object_mode_for_sampling(armature))
+        stack.callback(scene.frame_set, current, subframe=subframe)
+        for owner, (action, slot) in bindings.items():
+            # Disable NLA on unbound ShapeKeys during single-action export.
+            ad = owner.animation_data
+            if slot is None and ad and ad.use_nla and ad.nla_tracks:
+                stack.callback(setattr, ad, 'use_nla', True)
+                ad.use_nla = False
+            if supports_slotted_actions():
+                # Layered evaluation does not honor ActionGroup.mute.
+                for curve in iter_slot_fcurves(action, slot):
+                    if not curve.mute and is_curve_muted(curve):
+                        stack.callback(setattr, curve, 'mute', False)
+                        curve.mute = True
+            stack.enter_context(_visual_binding(owner, action, slot))
+        yield

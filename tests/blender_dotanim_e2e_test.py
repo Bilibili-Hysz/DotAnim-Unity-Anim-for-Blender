@@ -3,7 +3,7 @@
 
 import importlib
 import json
-from math import cos, sin
+from math import cos, pi, sin
 from os import utime
 from pathlib import Path
 import sys
@@ -552,7 +552,7 @@ class ClipOperators(unittest.TestCase):
         from dotanim.pipeline.clip_metadata import BLENDSHAPE_PATHS
         from dotanim.pipeline.curve_import import write_shape
         from dotanim.platform.action_io import (
-            LEGACY_SLOT_NAME, _LEGACY_KEY_ACTIONS, assign_action_slot, ensure_slot_channelbag,
+            LEGACY_SLOT_NAME, _LEGACY_KEY_ACTIONS, action_frame_range, assign_action_slot, ensure_slot_channelbag,
             supports_slotted_actions,
         )
 
@@ -574,6 +574,7 @@ class ClipOperators(unittest.TestCase):
             companion = slot.target
             self.addCleanup(bpy.data.actions.remove, companion, do_unlink=True)
         write_shape(bag, path, shape, 24, 1)
+        self.assertEqual(action_frame_range(action), (1., 13.))
         companion[BLENDSHAPE_PATHS] = json.dumps({'': {path: unity_path}})
         for active in (True, False):
             if active:
@@ -651,8 +652,9 @@ class ClipOperators(unittest.TestCase):
             self.spine.rotation_quaternion = (cos(angle / 2), sin(angle / 2), 0, 0)
             self.spine.keyframe_insert(data_path='rotation_quaternion', frame=frame)
         self.key_location(self.spine)
-        for mode in ('AUTO', 'FCURVE'):
-            with self.subTest(evaluation=mode):
+        for mode, delta in (('AUTO', 0.), ('FCURVE', 0.), ('AUTO', 2.), ('DEPSGRAPH', 2.)):
+            with self.subTest(evaluation=mode, delta=delta):
+                self.arm.delta_location.x = delta
                 self.spine.rotation_mode = 'QUATERNION'
                 active, = self.export(mode).transform_tracks
                 self.assert_fields(active, 'position', 'rotation')
@@ -661,11 +663,93 @@ class ClipOperators(unittest.TestCase):
                 inactive, = self.export(mode).transform_tracks
                 self.assert_fields(inactive, 'position')
 
+    def test_visual_root_round_trip_strips_static_delta_location(self):
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+
+        self.arm.delta_location.x = 2.
+        self.key_location(self.arm, end=1.)
+        clip = self.export('AUTO')
+        root, = clip.transform_tracks
+        self.assert_fields(root, 'position')
+        self.assertAlmostEqual(root.position[0][0].value, -2.)
+        self.assertAlmostEqual(root.position[0][-1].value, -3.)
+
+        self.import_clip(clip)
+        action = self.arm.animation_data.action
+        slot = active_action_slot(self.arm)
+        self.assertEqual({curve.data_path for curve in iter_slot_fcurves(action, slot)}, {'location'})
+        for frame, expected in ((1, 2.), (5, 3.)):
+            self.scene.frame_set(frame)
+            self.assertAlmostEqual(self.arm.matrix_local.translation.x, expected)
+        self.assertEqual(self.arm.delta_location.x, 2.)
+
+    def test_visual_root_round_trip_strips_parent_inverse_and_deltas(self):
+        from mathutils import Euler, Matrix, Quaternion
+
+        parent = self.object('Parent')
+        parent.rotation_euler = (.3, .5, -.2)
+        self.arm.parent = parent
+        self.arm.matrix_parent_inverse = Matrix.LocRotScale((1, -2, 3), Euler((.2, -.5, .4)), (2, 2, 2))
+        self.arm.delta_location = (2, -1, 3)
+        self.arm.delta_rotation_euler = (.3, -.2, .5)
+        self.arm.delta_rotation_quaternion = Euler((.4, .5, -.6)).to_quaternion()
+        self.arm.delta_scale = (2, .75, .5)
+        for mode, channel in (('QUATERNION', 'rotation_quaternion'), ('ZYX', 'rotation_euler'),
+                              ('AXIS_ANGLE', 'rotation_axis_angle')):
+            with self.subTest(mode=mode):
+                self.arm.animation_data_clear()
+                self.arm.rotation_mode = mode
+                before = []
+                for frame, angle in ((1, .2), (5, .8)):
+                    self.arm.location = (angle, 1, -2)
+                    self.arm.scale = (1.1, angle + .5, 1.3)
+                    self.arm.rotation_quaternion = Quaternion((0, 1, 0), angle)
+                    self.arm.rotation_euler = (angle, .6, -.35)
+                    self.arm.rotation_axis_angle = (angle, 0, 1, 0)
+                    for path in ('location', channel, 'scale'):
+                        self.arm.keyframe_insert(data_path=path, frame=frame)
+                for frame in (1, 3, 5):
+                    self.scene.frame_set(frame)
+                    before.append(self.arm.matrix_local.copy())
+
+                self.import_clip(self.export('DEPSGRAPH'))
+
+                self.assertEqual(self.arm.rotation_mode, mode)
+                for frame, expected in zip((1, 3, 5), before, strict=True):
+                    self.scene.frame_set(frame)
+                    for row, expected_row in zip(self.arm.matrix_local, expected, strict=True):
+                        for value, expected_value in zip(row, expected_row, strict=True):
+                            self.assertAlmostEqual(value, expected_value, places=5)
+
+    def test_auto_exports_child_inheritance_compensation(self):
+        hips = self.arm.pose.bones['Hips']
+        hips.rotation_mode = 'QUATERNION'
+        for frame, half_angle, scale in ((1, 0., 1.), (5, pi / 4, 2.)):
+            hips.rotation_quaternion = (cos(half_angle), 0, 0, sin(half_angle))
+            hips.scale = (scale,) * 3
+            hips.keyframe_insert(data_path='rotation_quaternion', frame=frame)
+            hips.keyframe_insert(data_path='scale', frame=frame)
+        self.assertEqual({track.path for track in self.export('AUTO').transform_tracks}, {'Hips'})
+
+        self.spine.bone.use_inherit_rotation = False
+        child = next(track for track in self.export('AUTO').transform_tracks if track.path == 'Hips/Spine')
+        rotation_dot = sum(axis[0].value * axis[-1].value for axis in child.rotation)
+        self.assertAlmostEqual(abs(rotation_dot), cos(pi / 4), places=5)
+
+        self.spine.bone.use_inherit_rotation = True
+        self.spine.bone.inherit_scale = 'NONE'
+        child = next(track for track in self.export('AUTO').transform_tracks if track.path == 'Hips/Spine')
+        for axis in child.scale:
+            self.assertAlmostEqual(axis[0].value, 1., places=5)
+            self.assertAlmostEqual(axis[-1].value, .5, places=5)
+
     def test_bone_only_clips_detach_previous_shape_key_action(self):
         from dotanim.platform.action_io import active_action_slot
 
-        face, _ = self.make_face()
+        face, smile = self.make_face()
         keys = face.data.shape_keys
+        _, manual_smile = self.make_face()
+        manual_smile.value = .5
         shape = FloatTrack(face.name, 'blendShape.Smile', 137, [Keyframe(0, 0), Keyframe(1, 100)])
         position = tuple([Keyframe(0, 0), Keyframe(1, value)] for value in (1, 0, 0))
         clips = (
@@ -675,13 +759,20 @@ class ClipOperators(unittest.TestCase):
         )
         for clip in clips:
             with self.subTest(clip=clip.name):
-                self.import_clip(AnimClipIR('Face', float_tracks=[shape]))
+                self.import_clip(AnimClipIR('Face', sample_rate=24, float_tracks=[shape]))
                 previous = keys.animation_data.action
                 self.assertIsNotNone(previous)
+                self.scene.frame_set(25)
+                self.assertAlmostEqual(smile.value, 1.)
                 self.import_clip(clip)
                 self.assertIsNone(keys.animation_data.action)
                 self.assertIsNone(active_action_slot(keys))
                 self.assertIn(previous.name, bpy.data.actions)
+                self.assertEqual(smile.value, 0.)
+                self.assertEqual(manual_smile.value, .5)
+                self.scene.frame_set(1)
+                evaluated = face.evaluated_get(context.evaluated_depsgraph_get())
+                self.assertEqual(evaluated.data.shape_keys.key_blocks['Smile'].value, 0.)
 
     def test_import_blendshapes_widens_slider_bounds_for_evaluated_weights(self):
         face, block = self.make_face()
@@ -694,6 +785,34 @@ class ClipOperators(unittest.TestCase):
                     self.scene.frame_set(frame)
                     evaluated = face.evaluated_get(context.evaluated_depsgraph_get())
                     self.assertAlmostEqual(evaluated.data.shape_keys.key_blocks['Smile'].value, value)
+
+    def test_import_blendshapes_accounts_for_tangent_overshoot(self):
+        face, block = self.make_face()
+        for slope, weighted, expected in ((800, False, 2.), (-800, False, -2.), (800, True, 3.)):
+            with self.subTest(slope=slope, weighted=weighted):
+                block.slider_min, block.slider_max = 0., 1.
+                keys = [Keyframe(0, 0, out_slope=slope, weighted_mode=2 if weighted else 0, out_weight=.5),
+                        Keyframe(1, 0, in_slope=-slope, weighted_mode=1 if weighted else 0, in_weight=.5)]
+                track = FloatTrack(face.name, 'blendShape.Smile', 137, keys)
+                self.import_clip(AnimClipIR('Overshoot', sample_rate=24, float_tracks=[track]))
+                self.assertAlmostEqual(block.slider_max if slope > 0 else block.slider_min, expected)
+                self.scene.frame_set(13)
+                evaluated = face.evaluated_get(context.evaluated_depsgraph_get())
+                self.assertAlmostEqual(evaluated.data.shape_keys.key_blocks['Smile'].value, expected, places=5)
+
+    def test_shape_only_import_uses_shape_action_frame_range(self):
+        from dotanim.platform.action_io import action_frame_range
+
+        face, _ = self.make_face()
+        track = FloatTrack(face.name, 'blendShape.Smile', 137, [Keyframe(0, 0), Keyframe(1, 100)])
+        source = self.directory / 'shape_only.anim'
+        write_anim_file(AnimClipIR('Shape Only', sample_rate=24, float_tracks=[track]), source)
+
+        result = import_anim_file(source, self.arm, scene_fps=24,
+                                  options=ImportOptions(frame_start=100, set_frame_range=True))
+
+        self.assertEqual(action_frame_range(result.action), (100., 124.))
+        self.assertEqual(result.frame_range, (100, 124))
 
     def test_pick_bone_mirror_uses_current_event_or_explicit_property(self):
         from dotanim.ui.ops_mapping import DOTANIM_OT_pick_active_bone_for_slot
@@ -948,7 +1067,7 @@ class ClipOperators(unittest.TestCase):
     def test_failed_avatar_import_restores_unhydrated_profile(self):
         from dotanim.pipeline.humanoid_calibration import ARM_STRETCH_KEY, AVATAR_DESCRIPTION_KEY
         from dotanim.state.rig_profile import PROFILE_KEY
-        from dotanim.ui.ops_mapping import load_avatar_mapping
+        from dotanim.ui import ops_mapping
 
         profile = json.dumps({'bone_map': {'Hips': '\ud800'}, 'calibration_source': 'MANUAL_SNAPSHOT'})
         self.arm[PROFILE_KEY] = profile
@@ -956,8 +1075,9 @@ class ClipOperators(unittest.TestCase):
         path.write_text('humanDescription:\n  human:\n  - boneName: Hips\n    humanName: Hips\n'
                         '  armStretch: 0.75\n', encoding='utf-8')
 
-        with self.assertRaises(ValueError):
-            load_avatar_mapping(SimpleNamespace(), self.arm, path, fill_missing=False)
+        with patch.object(ops_mapping, 'find_suspicious_bindings', side_effect=RuntimeError('Injected failure')):
+            with self.assertRaisesRegex(ValueError, 'Injected failure'):
+                ops_mapping.load_avatar_mapping(SimpleNamespace(), self.arm, path, fill_missing=False)
         self.assertEqual(self.arm[PROFILE_KEY], profile)
         self.assertFalse(self.arm.dotanim_rig.bone_mappings)
         self.assertEqual(self.arm.dotanim_rig.calibration_source, 'AUTO_VIRTUAL')
@@ -1014,6 +1134,21 @@ class ClipOperators(unittest.TestCase):
         self.assertTrue(settings.has_translation_dof)
         self.assertEqual(list(settings.tpose_snapshot['Other Spine'].matrix), identity)
 
+    def test_profile_restore_skips_invalid_utf8_bone_bindings(self):
+        from dotanim.core.humanoid import HUMAN_BONES
+        from dotanim.state.rig_profile import PROFILE_KEY, restore_rig_profiles
+
+        self.arm[PROFILE_KEY] = json.dumps({'bone_map': {
+            'Hips': 'Hips', 'Spine': '\ud800', 'Head': 'Head', 'Neck': 42, '\udfff': 'Unknown',
+        }})
+
+        restore_rig_profiles([self.arm])
+
+        rows = self.arm.dotanim_rig.bone_mappings
+        self.assertEqual(tuple(rows.keys()), tuple(HUMAN_BONES))
+        self.assertEqual({row.human_bone: row.rig_bone for row in rows if row.rig_bone},
+                         {'Hips': 'Hips', 'Head': 'Head'})
+
     def test_focus_mapped_bone_unhides_pose_bone(self):
         from dotanim.state.rig_profile import set_stored_bone_map
 
@@ -1053,6 +1188,52 @@ class ClipOperators(unittest.TestCase):
         bpy.ops.object.mode_set(mode='OBJECT')
         after, = self.export('AUTO').transform_tracks
         self.assertEqual(in_edit.position, after.position)
+
+    def test_visual_export_evaluates_edit_mode_pose_animation(self):
+        from dotanim.pipeline.generic_pipeline import export_generic_clip
+        from dotanim.pipeline.humanoid_pipeline import export_humanoid_clip
+
+        self.key_location(self.arm.pose.bones['Hips'], end=1.)
+        self.arm.delta_location.x = 2.
+        action = self.arm.animation_data.action
+        stage = self.object('Active Stage')
+        objects = context.view_layer.objects
+        options = dict(include_armature_prefix=False, include_blendshapes=False)
+        modes = ('AUTO', 'DEPSGRAPH')
+        self.scene.frame_set(3, subframe=.25)
+
+        def export(mode):
+            generic = export_generic_clip(action, self.arm, evaluation_mode=mode, **options)
+            humanoid = export_humanoid_clip(action, self.arm, evaluation_mode=mode,
+                                           bone_map={'Hips': 'Hips'}, auto_tpose=False,
+                                           include_ik_goals=False, **options)
+            return generic.transform_tracks, humanoid.float_tracks
+
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            edit_hips = self.arm.data.edit_bones['Hips']
+            edit_hips.head.x += 2.
+            edit_hips.tail.x += 2.
+            objects.active = stage
+            in_edit = {}
+            for mode in modes:
+                in_edit[mode] = export(mode)
+                self.assertEqual(self.arm.mode, 'EDIT')
+                self.assertEqual(objects.active, stage)
+                self.assertEqual((self.scene.frame_current, self.scene.frame_subframe), (3, .25))
+        finally:
+            objects.active = self.arm
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        for mode in modes:
+            with self.subTest(mode=mode):
+                generic, humanoid = in_edit[mode]
+                hips = next(track for track in generic if track.path == 'Hips')
+                self.assertAlmostEqual(hips.position[0][0].value, -2.)
+                self.assertAlmostEqual(hips.position[0][-1].value, -3.)
+                root = next(track for track in humanoid if track.attribute == 'RootT.x')
+                self.assertNotAlmostEqual(root.keyframes[0].value, root.keyframes[-1].value)
+                self.assertEqual(in_edit[mode], export(mode))
 
     def test_freeze_snapshot_captures_new_edit_mode_bone(self):
         bpy.ops.object.mode_set(mode='EDIT')

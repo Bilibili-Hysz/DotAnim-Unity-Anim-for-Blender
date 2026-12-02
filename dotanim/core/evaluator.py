@@ -2,7 +2,9 @@
 """Evaluate Unity scalar animation curves without Blender."""
 
 from bisect import bisect_right
-from math import isinf
+from collections.abc import Iterator
+from itertools import pairwise
+from math import copysign, isfinite, isinf, sqrt
 from operator import attrgetter
 
 from .ir import Keyframe
@@ -23,6 +25,46 @@ def _bezier(first: float, second: float, third: float, fourth: float, parameter:
     other = 1 - parameter
     return (other**3 * first + 3 * other**2 * parameter * second
             + 3 * other * parameter**2 * third + parameter**3 * fourth)
+
+
+def _bezier_extrema(controls: tuple[float, float, float, float]) -> Iterator[float]:
+    # Divide the derivative by three and solve it in the unit interval.
+    steps = tuple(right - left for left, right in pairwise(controls))
+    scale = max(map(abs, steps))
+    if not scale or not all(map(isfinite, steps)):
+        return
+    first, middle, last = (step / scale for step in steps)
+    a, b, c = first - 2 * middle + last, 2 * (middle - first), first
+    if a == 0:
+        roots = (-c / b,) if b else ()
+    else:
+        discriminant = b * b - 4 * a * c
+        if discriminant < 0:
+            return
+        # Compute the second root from the product to avoid cancellation.
+        q = -0.5 * (b + copysign(sqrt(discriminant), b))
+        roots = (q / a, c / q) if q else (0.0,)
+    for parameter in roots:
+        if 0 < parameter < 1:
+            yield _bezier(*controls, parameter)
+
+
+def curve_value_range(keyframes: list[Keyframe]) -> tuple[float, float]:
+    """Return the extrema of a nonempty Unity curve, including tangent overshoot."""
+    low = high = keyframes[0].value
+    for left, right in pairwise(keyframes):
+        low, high = min(low, right.value), max(high, right.value)
+        span = right.time - left.time
+        if span <= 0 or not all(map(isfinite, (span, left.out_slope, right.in_slope))):
+            continue
+        # Unweighted Hermite is the Bezier segment with one-third handle widths.
+        controls = (
+            left.value, left.value + span * key_weight(left, 2) * left.out_slope,
+            right.value - span * key_weight(right, 1) * right.in_slope, right.value,
+        )
+        for value in _bezier_extrema(controls):
+            low, high = min(low, value), max(high, value)
+    return low, high
 
 
 def _bezier_parameter(time: float, outgoing: float, incoming: float) -> float:
