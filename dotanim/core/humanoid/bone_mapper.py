@@ -403,10 +403,14 @@ def save_bone_map_preset(bone_map: dict[str, str], path: str | PathLike[str], *,
 
 def load_bone_map_preset(path: str | PathLike[str]) -> dict[str, str]:
     """Read and validate the mapping in a JSON preset."""
-    with open(path, encoding="utf-8-sig") as source:
-        preset = json.load(source)
+    invalid = 'Expected a JSON preset with a bone_map of human names to rig bone names'
+    try:
+        with open(path, encoding='utf-8-sig') as source:
+            preset = json.load(source)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise ValueError(Message(invalid)) from error
     mapping = preset.get("bone_map") if isinstance(preset, dict) else None
     if not isinstance(mapping, dict) or any(human not in HUMAN_BONES or not isinstance(bone, str) or not bone
                                             for human, bone in mapping.items()):
-        raise ValueError("Expected a JSON preset with a bone_map of human names to rig bone names")
+        raise ValueError(Message(invalid))
     return mapping

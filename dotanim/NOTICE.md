@@ -6,9 +6,8 @@ See `LICENSE` and `LICENSE-MIT` for the full license texts.
 
 Bundled documentation and release notes are licensed under GPL-3.0-or-later.
 
-Hysz Studio reserves the DotAnim trademarks, the DotAnim logo, and
-external store assets. The licenses grant no trademark rights or permission
-to imply endorsement by Hysz Studio.
+Hysz Studio reserves the DotAnim trademarks and logo. The licenses grant no
+trademark rights or permission to imply endorsement by Hysz Studio.
 
 Unity is a trademark of Unity Technologies or its affiliates. DotAnim is an
 independent project and is not affiliated with, sponsored by, or endorsed by

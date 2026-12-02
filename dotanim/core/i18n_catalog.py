@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
-"""Standard UI translations and Blender-independent localization helpers."""
+"""UI translations and Blender-independent localization helpers."""
 
 from __future__ import annotations
 
@@ -12,6 +12,16 @@ TranslationCatalog = Mapping[str, Mapping[tuple[str, str], str]]
 
 # English | Simplified Chinese | Traditional Chinese | Japanese
 _ROWS = """\
+Animation keyframe values must be finite|动画关键帧的值必须为有限值|動畫關鍵影格的值必須為有限值|アニメーションのキーフレーム値は有限値である必要があります
+Animation export exceeds the sampling limit ({count} samples)|动画导出超出采样上限（{count} 个采样点）|動畫匯出超出取樣上限（{count} 個取樣點）|アニメーションのエクスポートがサンプリング上限（{count} サンプル）を超えました
+The Action has no compatible OBJECT slot for the armature|该动作没有与骨架兼容的对象槽|此動作沒有與骨架相容的物件槽|アーマチュアに対応するオブジェクトスロットがアクションにありません
+Only files in the {name} user presets folder can be deleted|只能删除 {name} 用户预设文件夹中的文件|只能刪除 {name} 使用者預設資料夾中的檔案|{name} のユーザープリセットフォルダー内のファイルのみ削除できます
+Delete the preset file {name}?|删除预设文件 {name}？|刪除預設檔案 {name}？|プリセットファイル {name} を削除しますか？
+No usable animation after skipping unsupported sections: {sections}|跳过不支持的段落后没有可用动画：{sections}|略過不支援的區段後沒有可用動畫：{sections}|未対応のセクションをスキップすると使用できるアニメーションがありません：{sections}
+The clip has no usable curves, events or passthrough tracks|片段没有可用的曲线、事件或可保留的轨道|片段沒有可用的曲線、事件或可保留的軌道|クリップに使用できるカーブ、イベント、または保持できるトラックがありません
+The clip has no animation tracks or events. The existing .anim was kept.|片段没有动画轨道或事件，已保留现有的 .anim 文件。|片段沒有動畫軌道或事件，已保留現有的 .anim 檔案。|クリップにアニメーショントラックやイベントがないため、既存の .anim を保持しました。
+Exported clip contains no animation tracks or events.|导出的片段没有动画轨道或事件。|匯出的片段沒有動畫軌道或事件。|エクスポートしたクリップにアニメーショントラックやイベントはありません。
+Preserved {count} IK goal tracks; no skeletal pose curves were authored|已保留 {count} 条 IK 目标轨道，未生成骨骼姿态曲线|已保留 {count} 條 IK 目標軌道，未建立骨架姿勢曲線|IK ゴールトラックを {count} 本保持しました。骨格ポーズカーブは作成されていません
 Animation timing must be finite ({field})|动画时间参数必须为有限值（{field}）|動畫時間參數必須為有限值（{field}）|アニメーションの時間情報は有限値である必要があります（{field}）
 Animation timing is outside the supported Blender frame range|动画时间超出 Blender 支持的帧范围|動畫時間超出 Blender 支援的影格範圍|アニメーションの時間が Blender の対応フレーム範囲外です
 Animation import exceeds the sampling limit ({count} samples)|动画导入超出采样上限（{count} 个采样点）|動畫匯入超出取樣上限（{count} 個取樣點）|アニメーションのインポートがサンプリング上限（{count} サンプル）を超えました
@@ -29,7 +39,7 @@ Could not access the user presets folder.|无法访问用户预设文件夹。|�
 Delete Mapping Preset|删除映射预设|刪除對應預設|マッピングプリセットを削除
 Delete the selected JSON Humanoid mapping preset.|删除所选的 JSON 人形骨骼映射预设。|刪除所選的 JSON 人形骨架對應預設。|選択した JSON Humanoid マッピングプリセットを削除します。
 Select a JSON mapping preset|请选择 JSON 映射预设|請選擇 JSON 對應預設|JSON マッピングプリセットを選択してください
-{standard} Diagnostics|{standard} 诊断信息|{standard} 診斷資訊|{standard} 診断情報
+{name} Diagnostics|{name} 诊断信息|{name} 診斷資訊|{name} 診断情報
 OS|操作系统|作業系統|OS
 Blender Version|Blender 版本|Blender 版本|Blender バージョン
 GPU Backend|GPU 后端|GPU 後端|GPU バックエンド
@@ -88,7 +98,6 @@ Start Frame|起始帧|起始影格|開始フレーム
 Set Scene Frame Range|设置场景帧范围|設定場景影格範圍|シーンのフレーム範囲を設定
 Include Extra Transforms|包含额外变换|包含額外變換|追加のトランスフォームを含める
 Include Transform Animation|包含变换动画|包含變換動畫|トランスフォームアニメーションを含める
-Exported clip contains 0 animation tracks.|导出的片段包含 0 条动画轨道。|匯出的片段包含 0 條動畫軌道。|エクスポートしたクリップのアニメーショントラックは 0 本です。
 Include BlendShapes|包含混合形状|包含混合形狀|ブレンドシェイプを含める
 Include Armature Prefix|包含骨架前缀|包含骨架前綴|アーマチュアの接頭辞を含める
 Include Humanoid IK Goals|包含人形 IK 目标|包含人形 IK 目標|ヒューマノイド IK ターゲットを含める

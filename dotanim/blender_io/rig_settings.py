@@ -18,7 +18,7 @@ from .rig_profile import (
     set_stored_bone_map as set_stored_bone_map,
 )
 
-_STANDARD_EVALUATION_MODES = (
+EXPORT_EVALUATION_MODES = (
     (
         'AUTO',
         'Auto',
@@ -31,7 +31,6 @@ _STANDARD_EVALUATION_MODES = (
         'Sample the evaluated Action, including constraints, IK and drivers',
     ),
 )
-EXPORT_EVALUATION_MODES = _STANDARD_EVALUATION_MODES
 EXPORT_YAML_VERSIONS = (
     (
         'V7',

@@ -10,10 +10,9 @@ Import and export Unity `.anim` clips directly between **Blender 4.2 LTS–5.3+*
 
 ## Install & Quick Start
 
-1. Install via **Blender 4.2+ Remote Repository** (recommended) or **GitHub Releases**:
-   - **Remote Repository URL** (auto-updates inside Blender): `https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`
-     In Blender 4.2+, open **Edit → Preferences → Get Extensions** → **Repositories** → **+** → **Add Remote Repository**, paste the URL above, and install **DotAnim**.
-   - **Offline ZIP**: Download `dotanim-1.5.0.zip` (keep it zipped) from [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest), then choose **Install from Disk** in **Get Extensions**.
+1. Install via **GitHub Releases (Offline ZIP)** or **Blender 4.2+ Remote Repository**:
+   - **Offline ZIP**: Download `dotanim-1.5.1.zip` (keep it zipped) from [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest). In Blender 4.2+, open **Edit → Preferences → Get Extensions** → top-right menu → **Install from Disk** and select `dotanim-1.5.1.zip`.
+   - **Remote Repository URL** (optional auto-updates inside Blender): `https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json` (add under **Get Extensions → Repositories → + → Add Remote Repository**).
 2. Select an armature and open the **DotAnim** tab in the 3D View sidebar (`N`).
 3. In Add-on Preferences, follow Blender's language or switch live between **English**, **简体中文**, **繁體中文**, and **日本語** without altering Blender's global UI language settings.
 
@@ -23,7 +22,7 @@ Import and export Unity `.anim` clips directly between **Blender 4.2 LTS–5.3+*
 
 DotAnim is a standalone, free & open-source extension for direct Blender ↔ Unity `.anim` workflows:
 
-- **Bidirectional `.anim` I/O**: Import and export **Legacy**, **Generic**, and **Humanoid** YAML `.anim` clips without FBX re-imports, preserving clip metadata (`m_WrapMode`, `m_Bounds`, `m_HasMotionFloatCurves`, events, and passthrough tracks).
+- **Bidirectional `.anim` I/O**: Import and export **Legacy**, **Generic**, and **Humanoid** YAML `.anim` clips without FBX re-imports, preserving supported clip metadata (`m_WrapMode`, `m_Bounds`, `m_HasMotionFloatCurves`, events, integer binding flags, and passthrough tracks) while keeping previously bound Actions safe across save/reopen.
 - **Unity YAML `v7` / `v8` / `v6` Export**: Defaults to Unity 2022.3 (`serializedVersion: 7`), with selectable Unity 6 (`v8`) and legacy (`v6`) formats verified against real Unity Editor output.
 - **BlendShapes Included**: Automatic facial & ShapeKey sync (`KEY` Action slot on Blender 4.4+, companion ShapeKey Action on Blender 4.2–4.3, plus independently animated ShapeKey Actions).
 - **Multi-Rig Humanoid Auto-Map & Calibration**: One-click **Auto-Map** supporting Unity FBX, VRChat / BOOTH / VRoid, PMX / MMD (Japanese, `mmd_tools`, Chinese), UE4 / UE5 / MetaHuman, Rigify, Character Creator, Daz Genesis, Mixamo, and Auto-Rig Pro deform-bone filtering, plus manual 55-bone editing, `.ht` HumanTemplate & `.fbx.meta` import/export, and reusable JSON presets.
@@ -35,7 +34,7 @@ DotAnim is a standalone, free & open-source extension for direct Blender ↔ Uni
 ## Quick Troubleshooting
 
 - **Yellow `(Missing!)` tracks in Unity's Animation window**: The relative hierarchy path or capitalization under the `Animator` root does not match the target object (e.g., `Body` vs `Avatar/Body`). Verify **Include Armature Prefix** and target mesh paths before exporting.
-- **Compressed rotation curves warning**: Unity text `.anim` clips containing populated `m_CompressedRotationCurves` sections are currently reported with an unsupported-section warning during import.
+- **Unsupported curve sections & IK-goal passthrough**: Populated `m_PPtrCurves` (object/sprite references) and `m_CompressedRotationCurves` are skipped and named in the import warning (clips containing *only* unsupported sections are cancelled without replacing your active Action). Authored Humanoid IK-goal curves are preserved for round-trip export as passthrough data; an IK-goal-only clip does not synthesize playable skeletal pose curves in Blender.
 - **VRChat FX / Gesture states stuck or resetting**: Match your controller's Write Defaults (WD On / WD Off) convention across interacting layers and verify final Avatar Masks on a test avatar.
 - **macOS on Apple Silicon**: The pure-Python core and `.anim` I/O run cross-platform. If you encounter any macOS-specific UI behavior, please open an issue with your diagnostic info attached.
 

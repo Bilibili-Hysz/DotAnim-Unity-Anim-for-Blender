@@ -10,10 +10,9 @@
 
 ## インストールとクイックスタート
 
-1. **Blender 4.2+ リモートリポジトリ**（推奨）または **GitHub Releases** からインストールします：
-   - **リモートリポジトリ URL（Blender 内から自動更新可能）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`
-     Blender 4.2 以降で **編集 → プリファレンス → エクステンションを入手** → **リポジトリ** → **+** → **リモートリポジトリを追加** に上記 URL を貼り付け、**DotAnim** をインストールします。
-   - **オフライン ZIP**：[GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) から `dotanim-1.5.0.zip` をダウンロードし（**解凍不要**）、**ディスクからインストール** で選択します。
+1. **GitHub Releases（オフライン ZIP）** または **Blender 4.2+ リモートリポジトリ** からインストールします：
+   - **オフライン ZIP**：[GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) から `dotanim-1.5.1.zip` をダウンロードし（**解凍不要**）、Blender 4.2 以降で **編集 → プリファレンス → エクステンションを入手** → 右上メニュー → **ディスクからインストール** で選択します。
+   - **リモートリポジトリ URL（任意・Blender 内自動更新対応）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`（**エクステンションを入手 → リポジトリ → + → リモートリポジトリを追加** から登録）。
 2. アーマチュアを選択し、3D ビューのサイドバー（`N` キー）にある **DotAnim** タブを開きます。
 3. アドオン設定から、Blender の言語設定に追従させるか、**日本語**・**English**・**简体中文**・**繁體中文** を即座に切り替えられます（Blender 全体の言語設定は変更しません）。
 
@@ -23,7 +22,7 @@
 
 DotAnim は、単体で完結する無料オープンソースの Blender ⇔ Unity `.anim` 双方向同期拡張です：
 
-- **双方向 `.anim` 入出力**：**Legacy**・**Generic**・**Humanoid** のテキスト `.anim` を FBX 経由なしで直接インポート＆エクスポート。クリップメタデータ（`m_WrapMode`・`m_Bounds`・`m_HasMotionFloatCurves`・イベント・未割当トラック）も保持します。
+- **双方向 `.anim` 入出力**：**Legacy**・**Generic**・**Humanoid** のテキスト `.anim` を FBX 経由なしで直接インポート＆エクスポート。対応メタデータ（`m_WrapMode`・`m_Bounds`・`m_HasMotionFloatCurves`・イベント・整数バインディング・未割当トラック）を保持し、連続インポート時も既存アクションを保護します。
 - **Unity YAML `v7` / `v8` / `v6` 対応**：Unity 2022.3（`serializedVersion: 7`）をデフォルトとし、Unity 6（`v8`）や旧形式（`v6`）も実機検証済みスキーマで出力可能。
 - **BlendShape（シェイプキー）対応**：表情アニメーションを自動同期（Blender 4.4+ のネイティブ `KEY` スロット、4.2–4.3 コンパニオンアクション、メッシュ側に独立設定されたシェイプキーアクションに対応）。
 - **多リグ対応 Humanoid 自動マッピング＆キャリブレーション**：ワンクリック **自動マッピング** が Unity FBX・VRChat / BOOTH / VRoid・PMX / MMD（日本語 / `mmd_tools` / 中国語）・UE4 / UE5 / MetaHuman・Rigify・Character Creator・Daz Genesis・Mixamo・Auto-Rig Pro デフォームボーン優先に対応。55 ボーン手動編集、`.ht` / `.fbx.meta` 入出力、JSON プリセット保存も利用可能です。
@@ -35,7 +34,7 @@ DotAnim は、単体で完結する無料オープンソースの Blender ⇔ Un
 ## よくあるトラブルシューティング
 
 - **Unity の Animation ウィンドウで黄色い `(Missing!)` が出る**：`Animator` ルート配下の階層パスまたは大文字・小文字が対象と一致していません（例：`Body` と `Avatar/Body`）。エクスポート設定の階層プレフィックスとメッシュパスを確認してください。
-- **圧縮回転カーブの警告**：`m_CompressedRotationCurves` が含まれるテキスト `.anim` は、インポート時に未対応セクションの警告を表示します。
+- **未対応セクションと IK ゴール保持の仕様**：値を含む `m_PPtrCurves`（Sprite 等のオブジェクト参照）や `m_CompressedRotationCurves` はスキップされ、インポート時に警告表示されます（未対応セクションのみのクリップは既存アクションを置き換えずにキャンセルされます）。Humanoid IK ゴールカーブは再エクスポート用にそのまま保持されますが、IK ゴールのみのクリップでは Blender 側のボーンポーズカーブは生成されません。
 - **VRChat の FX / Gesture で表情が戻らない・上書きされる**：コントローラー内の Write Defaults（WD On / WD Off）方針を統一し、テストアバター上で最終的な Avatar Mask を確認してください。
 - **macOS（Apple Silicon）**：純 Python コアと `.anim` 入出力はクロスプラットフォーム動作します。macOS 特有の UI 差異があれば、診断情報を添えて Issue でご報告ください。
 

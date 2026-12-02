@@ -30,7 +30,7 @@ from ..core.math_utils import (
     quat_mul,
     quat_normalize,
 )
-from ._curve_export import _ExportGrid, _ExportOptions, _STANDARD_EXPORT
+from ._curve_export import _ExportGrid, _ExportOptions, _DEFAULT_EXPORT
 from ._generic_tracks import (
     _ROTATION_CHANNELS,
     _basis_rotation,
@@ -197,7 +197,7 @@ def _encode_humanoid_curves(
     rate: float,
     start: float,
     *,
-    options: _ExportOptions = _STANDARD_EXPORT,
+    options: _ExportOptions = _DEFAULT_EXPORT,
 ) -> list[FloatTrack]:
     if not grid.frames:
         return []

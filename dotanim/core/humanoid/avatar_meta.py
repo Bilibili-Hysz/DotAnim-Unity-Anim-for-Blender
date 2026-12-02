@@ -198,10 +198,12 @@ def write_fbx_meta_file(
         block = block[:human_description.start()] + payload + block[human_description.end():]
     else:
         block += payload
-    for key, value in (('animationType', 3), ('avatarSetup', 1)):
-        block, count = re.subn(rf'^  {key}:[^\n]*\n', f'  {key}: {value}\n', block, count=1, flags=re.MULTILINE)
-        if not count:
-            block += f'  {key}: {value}\n'
+    block, count = re.subn(r'^  animationType:[^\n]*\n', '  animationType: 3\n', block,
+                           count=1, flags=re.MULTILINE)
+    if not count:
+        block += '  animationType: 3\n'
+    if not re.search(r'^  avatarSetup:', block, re.MULTILINE):
+        block += '  avatarSetup: 1\n'
 
     temporary = None
     try:

@@ -15,12 +15,13 @@ from .action_io import (
     iter_slot_fcurves,
     set_action_slot,
     supports_slotted_actions,
+    suspended_action,
 )
 
 _FCurves = dict[tuple[str, int], bpy.types.FCurve]
 
 
-def _slot_fcurves(action: bpy.types.Action, slot: bpy.types.ActionSlot | None) -> _FCurves:
+def _slot_fcurves(action: bpy.types.Action | None, slot: bpy.types.ActionSlot | None) -> _FCurves:
     return {
         (curve.data_path, curve.array_index): curve
         for curve in iter_slot_fcurves(action, slot)
@@ -31,11 +32,15 @@ def _slot_fcurves(action: bpy.types.Action, slot: bpy.types.ActionSlot | None) -
 @contextmanager
 def _visual_binding(
     owner: bpy.types.ID,
-    action: bpy.types.Action,
+    action: bpy.types.Action | None,
     slot: bpy.types.ActionSlot | None,
     *,
     single_action: bool,
 ) -> Iterator[None]:
+    if action is None:
+        with suspended_action(owner):
+            yield
+        return
     if slot is None:
         yield
         return
@@ -109,7 +114,7 @@ def _visual_binding(
 @contextmanager
 def _visual_evaluation(
     scene: bpy.types.Scene,
-    bindings: dict[bpy.types.ID, tuple[bpy.types.Action, bpy.types.ActionSlot | None]],
+    bindings: dict[bpy.types.ID, tuple[bpy.types.Action | None, bpy.types.ActionSlot | None]],
     *,
     frame_range: tuple[float, float] | None,
     single_action: bool,

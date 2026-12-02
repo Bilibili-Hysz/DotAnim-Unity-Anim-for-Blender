@@ -10,10 +10,9 @@
 
 ## 安装与快速上手
 
-1. 推荐通过 **Blender 4.2+ 远程扩展源** 或 **GitHub Releases** 安装：
-   - **远程扩展源（支持 Blender 内在线更新）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`
-     在 Blender 4.2+ 中打开 **编辑 → 偏好设置 → 获取扩展** → **仓库** → **+** → **添加远程仓库**，粘贴上述地址后直接搜索安装 **DotAnim**。
-   - **离线安装包**：从 [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) 下载 `dotanim-1.5.0.zip`（**无需解压**），在 **获取扩展** 右上角菜单选择 **从磁盘安装**。
+1. 通过 **GitHub Releases 离线包** 或 **Blender 4.2+ 远程扩展源** 安装：
+   - **离线安装包**：从 [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) 下载 `dotanim-1.5.1.zip`（**无需解压**），在 Blender 4.2+ 中打开 **编辑 → 偏好设置 → 获取扩展** → 右上角菜单 → **从磁盘安装**。
+   - **远程扩展源（可选，支持 Blender 内在线更新）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`（在 **获取扩展 → 仓库 → + → 添加远程仓库** 中添加）。
 2. 选中任意骨架，打开 3D 视图侧边栏（`N` 键）中的 **DotAnim** 标签页即可使用。
 3. 在扩展偏好设置中可跟随 Blender 语言，或实时切换 **简体中文**、**繁體中文**、**English** 与 **日本語**（仅作用于本扩展界面，不改动 Blender 全局语言设置）。
 
@@ -23,7 +22,7 @@
 
 DotAnim 是一款完全独立、免费开源的 Blender ↔ Unity `.anim` 双向同步扩展：
 
-- **全类型 `.anim` 双向读写**：支持 **Legacy**、**Generic** 与 **Humanoid** 文本 `.anim` 双向导入导出，无需经由 FBX 中转，完整保留剪辑元数据（`m_WrapMode`、`m_Bounds`、`m_HasMotionFloatCurves`、事件与透传轨道）。
+- **全类型 `.anim` 双向读写**：支持 **Legacy**、**Generic** 与 **Humanoid** 文本 `.anim` 双向导入导出，无需经由 FBX 中转，保留受支持的剪辑元数据（`m_WrapMode`、`m_Bounds`、`m_HasMotionFloatCurves`、事件、整数绑定标志与透传轨道），并在顺序导入时自动保护原有 Action 不被清理。
 - **Unity YAML `v7` / `v8` / `v6` 协议兼容**：默认导出 Unity 2022.3（`serializedVersion: 7`），并可切换 Unity 6（`v8`）或旧版（`v6`），均经真实 Unity 编辑器样本校验。
 - **表情与 BlendShape 同步**：自动同步形态键（支持 Blender 4.4+ 原生 `KEY` 槽位、4.2–4.3 伴生动作，以及网格上独立动画化的形态键动作）。
 - **多生态人形骨骼自动映射与校准**：一键 **自动映射** 支持 Unity FBX、VRChat / BOOTH / VRoid、PMX / MMD（日文 / `mmd_tools` / 简体中文）、UE4 / UE5 / MetaHuman、Rigify、Character Creator、Daz Genesis、Mixamo 与 Auto-Rig Pro 变形骨过滤；支持 55 骨手动编辑、`.ht` 模板与 `.fbx.meta` 导入导出及 JSON 映射预设。
@@ -35,7 +34,7 @@ DotAnim 是一款完全独立、免费开源的 Blender ↔ Unity `.anim` 双向
 ## 常见排错速查
 
 - **Unity 动画窗出现黄色 `(Missing!)`**：导出曲线的相对层级路径或大小写与 `Animator` 根节点下的物体不一致（例如 `Body` 与 `Avatar/Body`）。请核对「包含骨架前缀」选项与网格路径后重新导出。
-- **压缩旋转轨道提示**：若文本 `.anim` 中包含非空的 `m_CompressedRotationCurves` 压缩旋转段，导入时会给出明确的不支持提示。
+- **不支持的曲线段与纯 IK 目标边界**：非空的 `m_PPtrCurves`（对象/Sprite 引用）与 `m_CompressedRotationCurves`（压缩旋转）会被跳过并在导入报告中点名提示（若文件**仅含**上述不支持段，导入会自动取消而不替换当前动作）。Humanoid IK 目标曲线会作为透传数据保留以便导出往返，但仅含 IK 目标的片段不会在 Blender 中生成骨骼姿态曲线。
 - **VRChat FX / Gesture 表情卡住或被重置**：请确保交互状态机遵守统一的 Write Defaults（WD On / WD Off）规范，并在测试 Avatar 上检查最终合并后的 Avatar Mask。
 - **macOS Apple Silicon**：纯 Python 核心与 `.anim` 读写可跨平台运行；如遇到 macOS 专属界面差异，欢迎附带诊断信息提交 Issue。
 

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Intermediate representation for Unity AnimationClips."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import chain
 
-ADDON_VERSION = "1.5.0"
+ADDON_VERSION = "1.5.1"
 
 
 class ClipType(str, Enum):
@@ -43,6 +44,7 @@ class FloatTrack:
     rotation_order: int = 4
     script: str = "{fileID: 0}"
     flags: int = 16
+    is_int_curve: bool = False
 
 
 @dataclass(slots=True, eq=False)
@@ -145,12 +147,19 @@ class AnimClipIR:
     yaml_version: int = 7
 
 
-def _clip_stop_time(clip: AnimClipIR) -> float:
-    curves = chain(
+def iter_keyframe_channels(clip: AnimClipIR) -> Iterator[list[Keyframe]]:
+    """Yield the scalar keyframe channels of all tracks in the clip."""
+    return chain(
         (track.keyframes for track in clip.float_tracks),
         (keys for track in clip.transform_tracks
          for channels in (track.position, track.rotation, track.euler, track.scale) if channels is not None
          for keys in channels),
     )
-    return max(clip.settings.stop_time, max((key.time for keys in curves for key in keys),
-                                           default=clip.settings.stop_time))
+
+
+def _clip_stop_time(clip: AnimClipIR) -> float:
+    last_key = max(
+        (key.time for keys in iter_keyframe_channels(clip) for key in keys),
+        default=clip.settings.stop_time,
+    )
+    return max(clip.settings.stop_time, last_key)

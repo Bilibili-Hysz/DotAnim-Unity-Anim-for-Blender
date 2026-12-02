@@ -7,7 +7,7 @@ import logging
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-from math import ceil, floor
+from math import ceil, floor, isfinite
 
 import bpy
 
@@ -20,15 +20,27 @@ from ..core.math_utils import (
     ensure_quat_continuity,
     quat_dot,
 )
-from ._clip_metadata import _START
 from ._curve_import import _Channels
 from .action_io import action_has_multiple_layers
+
+_MAX_EXPORT_SAMPLES = 100_000
+
+
+def _check_sample_count(count: float) -> None:
+    if not isfinite(count) or count > _MAX_EXPORT_SAMPLES:
+        raise ValueError(Message('Animation export exceeds the sampling limit ({count} samples)',
+                                 count=_MAX_EXPORT_SAMPLES))
 
 
 def _sample_frames(key_frames: set[float]) -> list[float]:
     if not key_frames:
         return []
-    grid = range(ceil(min(key_frames)), floor(max(key_frames)) + 1)
+    if not all(isfinite(frame) for frame in key_frames):
+        raise ValueError(Message('Animation timing must be finite ({field})', field='frame'))
+    first, last = ceil(min(key_frames)), floor(max(key_frames))
+    subframes = sum(frame % 1 != 0 for frame in key_frames)
+    _check_sample_count(max(0, last - first + 1) + subframes)
+    grid = range(first, last + 1)
     return sorted(key_frames.union(grid))
 
 
@@ -142,6 +154,7 @@ def _refine_cubic_frames(
             visit(a, mid, depth + 1)
             visit(mid, b, depth + 1)
         else:
+            _check_sample_count(len(refined) + 1)
             refined.append(b)
 
     for a, b in pairwise(frames):
@@ -185,6 +198,7 @@ class _ExportGrid:
         if len(frames) >= 2 and (cubic or jumps):
             if cubic:
                 frames = _refine_cubic_frames(curves, frames, jumps, eval_quat)
+            _check_sample_count(3 * (len(frames) - 1) + 1 + len(jumps))
             for a, b in pairwise(frames):
                 probes.extend((a, a + (b - a) / 3.0, b - (b - a) / 3.0))
             probes.extend(frames[-1:])
@@ -332,20 +346,9 @@ class _ExportOptions:
     def visual_range(
         self,
         action: bpy.types.Action,
-        curves: list[bpy.types.FCurve],
-        scene: bpy.types.Scene,
-    ) -> tuple[tuple[float, float] | None, float]:
-        """Use authored bounds when available and the scene range for driver-only Actions."""
-        sample_range = None
-        bounds = [curve.range() for curve in curves if curve.keyframe_points or curve.sampled_points]
-        if action.use_frame_range:
-            sample_range = tuple(action.frame_range)
-            start = sample_range[0]
-        elif bounds:
-            start = min(first for first, _ in bounds)
-        else:
-            start = scene.frame_start
-        return sample_range, float(action.get(_START, start))
+    ) -> tuple[float, float] | None:
+        """Use a manual Action range if one was set."""
+        return tuple(action.frame_range) if action.use_frame_range else None
 
     def visual_channels(
         self,
@@ -426,7 +429,7 @@ class _ExportOptions:
         if action_has_multiple_layers(action):
             emit_warning(Message('Action has multiple layers. F-Curve export reads the primary layer.'))
 
-_STANDARD_EXPORT = _ExportOptions()
+_DEFAULT_EXPORT = _ExportOptions()
 
 
 def _visual_grid(
@@ -445,7 +448,9 @@ def _visual_grid(
             else (scene.frame_start, scene.frame_end)
         )
     first, last = frame_range
-    count = ceil((last - first) * rate / fps)
+    intervals = (last - first) * rate / fps
+    _check_sample_count(3 * intervals + 1)
+    count = ceil(intervals)
     ticks = (first + i * fps / rate for i in range(count))
     jumps = {
         b.co.x
@@ -453,7 +458,10 @@ def _visual_grid(
         for a, b in pairwise(fc.keyframe_points)
         if first < b.co.x <= last and a.interpolation == 'CONSTANT' and a.co.y != b.co.y
     }
-    frames = sorted({first, last, *jumps, *(t for t in ticks if t < last - 1e-8)})
+    _check_sample_count(len(jumps))
+    frames = {first, last, *jumps, *(t for t in ticks if t < last - 1e-8)}
+    _check_sample_count(3 * (len(frames) - 1) + 1 + len(jumps))
+    frames = sorted(frames)
     probes = [frame for a, b in pairwise(frames) for frame in (a, a + (b - a) / 3.0, b - (b - a) / 3.0)]
     probes.append(last)
     main_len = len(probes)

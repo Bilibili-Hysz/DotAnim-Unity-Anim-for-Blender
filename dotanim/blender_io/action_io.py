@@ -106,7 +106,9 @@ def channelbag_fcurves(bag: Channelbag):
     return bag.fcurves
 
 
-def iter_slot_fcurves(action: bpy.types.Action, slot: ActionSlot | None) -> Iterator[bpy.types.FCurve]:
+def iter_slot_fcurves(
+    action: bpy.types.Action | None, slot: ActionSlot | None,
+) -> Iterator[bpy.types.FCurve]:
     """Yield all curves for a binding in strip order."""
     for bag in iter_slot_channelbags(action, slot):
         yield from channelbag_fcurves(bag)
@@ -349,6 +351,20 @@ def _restore_rotation_mode(target: bpy.types.Object | bpy.types.PoseBone, mode: 
 
 
 @contextmanager
+def suspended_action(owner: bpy.types.ID) -> Iterator[None]:
+    """Temporarily detach the active Action while retaining drivers and NLA settings."""
+    animation = owner.animation_data
+    previous = animation.action
+    slot = active_action_slot(owner)
+    identifier = getattr(animation, 'last_slot_identifier', None)
+    try:
+        animation.action = None
+        yield
+    finally:
+        _restore_action_binding(owner, previous, slot, identifier)
+
+
+@contextmanager
 def staged_import_action(
     name: str, armature: bpy.types.Object,
 ) -> Iterator[tuple[bpy.types.Action, dict[bpy.types.ID, ActionSlot], ExitStack]]:
@@ -368,6 +384,10 @@ def staged_import_action(
                     _restore_action_binding, owner, animation.action, active_action_slot(owner),
                     getattr(animation, 'last_slot_identifier', None),
                 )
+                previous = animation.action
+                if previous is not None and previous.users <= 1 and not previous.use_fake_user:
+                    rollback.callback(setattr, previous, 'use_fake_user', False)
+                    previous.use_fake_user = True
             assign_action_slot(owner, action, slot)
         rollback.pop_all()
 
@@ -381,10 +401,11 @@ def _remove_import_action(action: bpy.types.Action) -> None:
 
 
 def find_action_slot(action: bpy.types.Action, owner: bpy.types.ID, id_type: str) -> ActionSlot | None:
-    """Resolve a slot by existing binding, owner name, or a sole OBJECT slot."""
+    """Resolve a slot from an existing binding, owner name or compatible unbound channels."""
     animation = owner.animation_data
     active = active_action_slot(owner)
-    if SUPPORTS_SLOTTED_ACTIONS and active is not None and animation.action == action:
+    if (SUPPORTS_SLOTTED_ACTIONS and active is not None and animation.action == action
+            and active.target_id_type == id_type):
         return active
     slots = [slot for slot in iter_action_slots(action) if slot.target_id_type == id_type]
     if not SUPPORTS_SLOTTED_ACTIONS and active is not None:
@@ -394,11 +415,41 @@ def find_action_slot(action: bpy.types.Action, owner: bpy.types.ID, id_type: str
     if animation is not None:
         if SUPPORTS_SLOTTED_ACTIONS:
             bound = {slot for track in animation.nla_tracks for strip in track.strips
-                     if strip.action == action and (slot := nla_strip_slot(strip)) is not None}
+                     if strip.action == action and (slot := nla_strip_slot(strip)) in slots}
         else:
             targets = {strip.action for track in animation.nla_tracks for strip in track.strips}
             bound = {slot for slot in slots if slot.target in targets}
         if len(bound) == 1:
             return next(iter(bound))
-    return next((slot for slot in slots if slot.name_display == owner.name),
-                slots[0] if id_type == 'OBJECT' and len(slots) == 1 else None)
+    if SUPPORTS_SLOTTED_ACTIONS and id_type == 'OBJECT':
+        slots = [slot for slot in slots if _slot_available_to(slot, owner)]
+    named = next((slot for slot in slots if slot.name_display == owner.name), None)
+    if named is not None or id_type != 'OBJECT' or len(slots) != 1:
+        return named
+    slot = slots[0]
+    return slot if _slot_paths_resolve(action, slot, owner) else None
+
+
+def _slot_available_to(slot: ActionSlot, owner: bpy.types.ID) -> bool:
+    users = getattr(slot, 'users', None)
+    if users is None:
+        return True
+    bound = users()
+    return not bound or owner in bound
+
+
+def _slot_paths_resolve(action: bpy.types.Action, slot: ActionSlot, owner: bpy.types.ID) -> bool:
+    for curve in iter_slot_fcurves(action, slot):
+        try:
+            owner.path_resolve(curve.data_path)
+        except ValueError:
+            return False
+    return True
+
+
+def object_slot_for_export(action: bpy.types.Action, owner: bpy.types.Object) -> ActionSlot | None:
+    """Reject an Action whose OBJECT slots belong to other targets."""
+    slot = find_action_slot(action, owner, 'OBJECT')
+    if slot is None and any(binding.target_id_type == 'OBJECT' for binding in iter_action_slots(action)):
+        raise ValueError(Message('The Action has no compatible OBJECT slot for the armature'))
+    return slot

@@ -197,7 +197,8 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
 def restore_rig_profiles(objects: Iterable[bpy.types.Object]) -> None:
     """Restore saved armatures, including legacy RNA storage in Blender 5.x files."""
     # Blender 5.x separates RNA storage from custom IDProperties. Expose the old
-    # RNA name only for the read, leaving any running legacy extension in control.
+    # RNA name while reading the previous armature property format. Reuse any
+    # existing RNA definition of that property.
     temporary_rna = not hasattr(bpy.types.Object, _LEGACY_PROPERTY)
     if temporary_rna:
         from .rig_settings import RegisteredRigSettings
@@ -259,7 +260,7 @@ def set_bone_binding(armature_obj: bpy.types.Object, human: str, name: str) -> N
 
 
 def restore_mapping_names(armature_obj: bpy.types.Object) -> None:
-    """Populate collection keys for mappings saved before WO-017."""
+    """Populate collection keys for mappings saved in the previous format."""
     for item in rig_options(armature_obj).bone_mappings:
         if item.name != item.human_bone:
             item.name = item.human_bone

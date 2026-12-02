@@ -29,7 +29,7 @@ from ._ui_common import active_armature as _active_armature
 from ._ui_common import active_bone, selection_bone
 from .humanoid_io import _AVATAR_DESCRIPTION, _FOOT_LENGTHS, _stored_avatar_description
 from .i18n import CONTEXT, t, tr
-from .namespace import OPERATOR_PREFIX, rig_options
+from .namespace import DISPLAY_NAME, OPERATOR_PREFIX, rig_options
 from .presets import preset_directory
 from .rig_inspector import save_pose_matrices
 from ..core.humanoid.bone_mapper import BoneHierarchyIssue
@@ -458,6 +458,18 @@ class DOTANIM_OT_load_meta_mapping(_MappingFileOperator, bpy.types.Operator):
         _load_avatar_mapping(self, armature, path, fill_missing=self.fill_missing)
 
 
+def _managed_preset_path(path: Path) -> Path:
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(preset_directory().resolve()):
+        raise ValueError(Message(
+            'Only files in the {name} user presets folder can be deleted', name=DISPLAY_NAME,
+        ))
+    if not resolved.is_file() or resolved.suffix.casefold() != '.json':
+        raise ValueError(Message('Select a JSON mapping preset'))
+    load_bone_map_preset(resolved)
+    return resolved
+
+
 class DOTANIM_OT_delete_mapping_preset(_PresetFileOperator, bpy.types.Operator):
     """Delete the selected JSON Humanoid mapping preset."""
 
@@ -468,12 +480,39 @@ class DOTANIM_OT_delete_mapping_preset(_PresetFileOperator, bpy.types.Operator):
 
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
     filter_glob: bpy.props.StringProperty(default='*.json', options={'HIDDEN'})
+    _selecting = False
+
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
+        if self.filepath:
+            return self._confirm(context)
+        self._selecting = True
+        return super().invoke(context, event)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        if self._selecting:
+            self._selecting = False
+            return self._confirm(context)
+        return super().execute(context)
+
+    def draw(self, context: bpy.types.Context) -> None:
+        """Show the exact file selected for deletion."""
+        self.layout.label(text=tr('Delete the preset file {name}?', name=Path(self.filepath).name),
+                          translate=False)
+
+    def _confirm(self, context: bpy.types.Context) -> set[str]:
+        try:
+            path = _managed_preset_path(Path(bpy.path.abspath(self.filepath)))
+        except (OSError, ValueError) as error:
+            record_error('Mapping', error)
+            self.report({'ERROR'}, tr(error))
+            return {'CANCELLED'}
+        self.filepath = str(path)
+        return context.window_manager.invoke_props_dialog(
+            self, title=t('Delete Mapping Preset'), cancel_default=True, translate=False,
+        )
 
     def _process(self, armature: bpy.types.Object, path: Path) -> None:
-        if path.suffix.casefold() != '.json':
-            raise ValueError('Select a JSON mapping preset')
-        load_bone_map_preset(path)
-        path.unlink()
+        _managed_preset_path(path).unlink()
 
 
 class DOTANIM_OT_freeze_tpose_snapshot(_MappingCommand, bpy.types.Operator):

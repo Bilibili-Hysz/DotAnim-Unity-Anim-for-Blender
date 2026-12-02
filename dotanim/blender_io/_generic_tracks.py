@@ -38,12 +38,14 @@ from ..core.math_utils import (
     unity_scale_to_blender,
 )
 from ._clip_metadata import _BLENDSHAPE_PATHS, _MOTION_PATHS, _TRANSFORM_FLOAT_ATTRS
-from ._curve_export import _ExportGrid, _ExportOptions, _STANDARD_EXPORT, _xyzw
+from ._curve_export import _ExportGrid, _ExportOptions, _DEFAULT_EXPORT, _xyzw
 from ._curve_import import (
     _Channels, _ImportCurves, _PoseChannels, _TransformRotation, _target_rotation_channel,
 )
 from ._visual_binding import _FCurves, _slot_fcurves
-from .action_io import ensure_slot_channelbag, find_action_slot, read_fcurve_bezier, slot_metadata_owner
+from .action_io import (
+    ensure_slot_channelbag, find_action_slot, iter_slot_fcurves, read_fcurve_bezier, slot_metadata_owner,
+)
 from .rig_inspector import BoneInfo, RigInfo, resolve_bone_name, resolve_mesh_object
 
 _UNIT_SCALE: Vec3 = (1.0, 1.0, 1.0)
@@ -70,12 +72,27 @@ def _active_driver_channels(animation: bpy.types.AnimData | None) -> set[tuple[s
     }
 
 
-def _has_visual_animation(armature: bpy.types.Object, rig: RigInfo) -> bool:
+def _has_visual_animation(
+    armature: bpy.types.Object, rig: RigInfo, action: bpy.types.Action | None = None,
+) -> bool:
+    driver_channels = _active_driver_channels(armature.animation_data)
+    if action is None and armature.animation_data is not None:
+        action = armature.animation_data.action
+    influence_paths = {path for path, _ in driver_channels if path.endswith('.influence')}
+    if action is not None:
+        slot = find_action_slot(action, armature, 'OBJECT')
+        influence_paths.update(
+            curve.data_path for curve in iter_slot_fcurves(action, slot)
+            if not curve.mute and not curve.is_empty and curve.data_path.endswith('.influence')
+        )
     for owner in chain((armature,), armature.pose.bones):
-        if any(not constraint.mute and constraint.influence > 0.0 and constraint.is_valid
-               for constraint in owner.constraints):
-            return True
-    for path, _ in _active_driver_channels(armature.animation_data):
+        for constraint in owner.constraints:
+            if not constraint.mute and constraint.is_valid and (
+                constraint.influence > 0.0
+                or (influence_paths and constraint.path_from_id('influence') in influence_paths)
+            ):
+                return True
+    for path, _ in driver_channels:
         if (
             path in _BONE_CHANNELS
             or path in _OBJECT_DELTA_CHANNELS
@@ -169,6 +186,9 @@ def _import_transform(
     """Bake on the frame grid and at every source key, preserving signed local scale."""
     rotation = _align_rotation_keys(track.rotation)
     euler = track.euler if track.euler and any(track.euler) and rotation is None else None
+    has_rotation = rotation is not None or euler is not None
+    has_position = bool(track.position and any(track.position))
+    has_scale = bool(track.scale and any(track.scale))
     euler_order = _resolve_euler_order(track) if euler is not None else 4
     mode = options.target_mode(pose_bone, assign)
     rot_channel, blender_euler = _target_rotation_channel(mode)
@@ -183,6 +203,7 @@ def _import_transform(
     location_path, rotation_path, scale_path = (
         pose_bone.path_from_id(prop) for prop in ('location', rot_channel, 'scale')
     )
+
     def sample(time: float) -> _PoseChannels:
         pos = cast(Vec3, _sample_channels(track.position, time, default_pos, track, "position"))
         scale = cast(Vec3, _sample_channels(track.scale, time, default_scale, track, "scale"))
@@ -198,13 +219,16 @@ def _import_transform(
             quat = default_rot
         local = compose_trs(unity_pos_to_blender(pos), unity_quat_to_blender(quat), _UNIT_SCALE)
         location, orientation, _ = decompose_trs(mat4_mul(inverse_rest, local))
-        return {
-            location_path: location,
-            rotation_path: options.rotation_values(orientation, rot_channel, blender_euler),
-            scale_path: unity_scale_to_blender(scale),
-        }
+        channels: _PoseChannels = {}
+        if has_position:
+            channels[location_path] = location
+        if has_rotation:
+            channels[rotation_path] = options.rotation_values(orientation, rot_channel, blender_euler)
+        if has_scale:
+            channels[scale_path] = unity_scale_to_blender(scale)
+        return channels
 
-    if assign:
+    if assign and has_rotation:
         pose_bone.rotation_mode = mode
     channels = [
         keys for group in (track.position, rotation, euler, track.scale) if group for keys in group
@@ -277,7 +301,6 @@ def _import_object_transform(
         quat_to_unity_euler(default_rot, euler_order) if euler is not None else (0.0, 0.0, 0.0)
     )
     default_scale = blender_scale_to_unity(scl_def_b)
-    write_all = has_parent_inv
 
     def sample(time: float) -> _PoseChannels:
         pos = cast(Vec3, _sample_channels(track.position, time, default_pos, track, "position"))
@@ -295,27 +318,27 @@ def _import_object_transform(
         b_pos = unity_pos_to_blender(pos)
         b_rot = unity_quat_to_blender(quat)
         b_scl = unity_scale_to_blender(scale)
-        if write_all:
+        if has_parent_inv:
             b_pos, b_rot, b_scl = decompose_trs(
                 mat4_mul(inv_parent_inv, compose_trs(b_pos, b_rot, b_scl))
             )
         channels: _PoseChannels = {}
-        if write_all or has_pos:
+        if has_parent_inv or has_pos:
             channels["location"] = b_pos
-        if write_all or has_rot:
+        if has_rot:
             channels[rot_channel] = options.rotation_values(b_rot, rot_channel, blender_euler)
-        if write_all or has_scale:
+        if has_parent_inv or has_scale:
             channels["scale"] = b_scl
         return channels
 
-    if assign and (write_all or has_rot):
+    if assign and has_rot:
         obj.rotation_mode = mode
     channels = [
         keys for group in (track.position, rotation, euler, track.scale) if group for keys in group
     ]
     blender_euler_order = (
         blender_euler
-        if rot_channel == 'rotation_euler' and (write_all or has_rot)
+        if rot_channel == 'rotation_euler' and has_rot
         else None
     )
     options.write_transform(
@@ -540,7 +563,7 @@ def _export_transform(
     start: float,
     path: str,
     *,
-    options: _ExportOptions = _STANDARD_EXPORT,
+    options: _ExportOptions = _DEFAULT_EXPORT,
 ) -> TransformTrack | None:
     groups = {
         name: _bone_channels(pose_bone, name, count, fcurves) for name, count in _BONE_CHANNELS.items()
@@ -602,7 +625,7 @@ def _export_object_transform(
     rate: float,
     start: float,
     *,
-    options: _ExportOptions = _STANDARD_EXPORT,
+    options: _ExportOptions = _DEFAULT_EXPORT,
 ) -> TransformTrack | None:
     rot_channel = _active_object_rotation_channel(obj)
     active_names = ("location", rot_channel, "scale")
@@ -687,7 +710,7 @@ def _export_extra_transforms(
     include_armature_prefix: bool,
     *,
     exclude: set[str] | None = None,
-    options: _ExportOptions = _STANDARD_EXPORT,
+    options: _ExportOptions = _DEFAULT_EXPORT,
 ) -> list[TransformTrack]:
     tracks = []
     for bone in rig.bones.values():
@@ -715,8 +738,7 @@ def _export_blendshapes(
     rate: float,
     frame_start: float,
     *,
-    armature_action: bpy.types.Action | None,
-    options: _ExportOptions = _STANDARD_EXPORT,
+    options: _ExportOptions = _DEFAULT_EXPORT,
     sampled_shapes: dict[bpy.types.Object, dict[str, list[float]]] | None = None,
 ) -> list[FloatTrack]:
     tracks = []
@@ -724,7 +746,7 @@ def _export_blendshapes(
         keys = mesh.data.shape_keys
         if keys is None:
             continue
-        bound_action, slot = _shape_key_binding(action, keys, armature_action)
+        bound_action, slot = _shape_key_binding(action, keys)
         fcurves = _slot_fcurves(bound_action, slot)
         unity_paths = _blendshape_paths(bound_action, slot)
         sampled = sampled_shapes.get(mesh, {}) if sampled_shapes else {}
@@ -750,7 +772,7 @@ def _has_curve_modifiers(curve: bpy.types.FCurve) -> bool:
     return any(not modifier.mute and modifier.is_valid for modifier in curve.modifiers)
 
 
-def _blendshape_paths(action: bpy.types.Action, slot: bpy.types.ActionSlot | None) -> dict[str, str]:
+def _blendshape_paths(action: bpy.types.Action | None, slot: bpy.types.ActionSlot | None) -> dict[str, str]:
     if slot is None:
         return {}
     owner, slot_key = slot_metadata_owner(action, slot)
@@ -759,16 +781,17 @@ def _blendshape_paths(action: bpy.types.Action, slot: bpy.types.ActionSlot | Non
 
 
 def _shape_key_binding(
-    action: bpy.types.Action, keys: bpy.types.Key, armature_action: bpy.types.Action | None,
-) -> tuple[bpy.types.Action, bpy.types.ActionSlot | None]:
+    action: bpy.types.Action, keys: bpy.types.Key,
+) -> tuple[bpy.types.Action | None, bpy.types.ActionSlot | None]:
+    clip_slot = find_action_slot(action, keys, 'KEY')
+    if clip_slot is not None:
+        return action, clip_slot
     animation = keys.animation_data
     if animation is not None and animation.action is not None:
         active = animation.action
+        # Imported shared slots and flat companions both store source paths on their Action.
+        if active != action and _BLENDSHAPE_PATHS in active:
+            return None, None
         if (slot := find_action_slot(active, keys, 'KEY')) is not None:
-            # Exporting a different Action keeps that clip's shared slot (or flat
-            # companion) while still including independently animated ShapeKeys.
-            if armature_action is None or armature_action == action:
-                return active, slot
-            if slot != find_action_slot(armature_action, keys, 'KEY'):
-                return active, slot
-    return action, find_action_slot(action, keys, 'KEY')
+            return active, slot
+    return action, None

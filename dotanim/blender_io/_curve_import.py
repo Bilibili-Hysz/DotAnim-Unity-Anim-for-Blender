@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from itertools import chain, pairwise
+from itertools import pairwise
 from math import ceil, floor, isfinite, nextafter
 from struct import pack, unpack
 
@@ -14,7 +14,7 @@ from mathutils import Euler, Quaternion
 
 from ..core.evaluator import stepped_interval
 from ..core.i18n_catalog import Message
-from ..core.ir import AnimClipIR, FloatTrack, Keyframe
+from ..core.ir import AnimClipIR, FloatTrack, Keyframe, iter_keyframe_channels
 from ..core.math_utils import (
     BezierPoint,
     Mat4,
@@ -45,15 +45,12 @@ def _validate_import_timing(clip: AnimClipIR, rate: float, start: float) -> None
             raise ValueError(Message('Animation timing must be finite ({field})', field=field))
     _validate_frame(start + clip.settings.start_time * rate)
     _validate_frame(start + clip.settings.stop_time * rate)
-    channels = (
-        keys for track in clip.transform_tracks
-        for group in (track.position, track.rotation, track.euler, track.scale) if group
-        for keys in group
-    )
-    for keys in chain(channels, (track.keyframes for track in clip.float_tracks)):
+    for keys in iter_keyframe_channels(clip):
         for key in keys:
             if not isfinite(key.time):
                 raise ValueError(Message('Animation timing must be finite ({field})', field='time'))
+            if not isfinite(key.value):
+                raise ValueError(Message('Animation keyframe values must be finite'))
             _validate_frame(start + key.time * rate)
 
 
@@ -283,9 +280,8 @@ class _ImportCurves:
         *,
         euler_orders: dict[str, str],
         dense_rate: float | None = None,
-        bake: Callable[..., None] = _write_import_curves,
     ) -> None:
-        bake(
+        _write_import_curves(
             bag,
             channels,
             rate,

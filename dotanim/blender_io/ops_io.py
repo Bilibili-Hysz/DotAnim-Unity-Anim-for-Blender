@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Import and export Unity AnimationClips through Blender's file browser."""
 
+import json
 from collections.abc import Callable
 from math import ceil, floor, isfinite
 from pathlib import Path
 
 import bpy
 
-from ..core.ir import AnimClipIR, ClipType
+from ..core._yaml_bindings import is_humanoid_float_track
+from ..core.i18n_catalog import Message
+from ..core.ir import AnimClipIR, ClipType, iter_keyframe_channels
 from ..core.parsers import parse_clip
 from ..core.writers import write_anim_file
-from ._clip_metadata import _START
+from ._clip_metadata import _IK_GOAL_ATTRS, _PASSTHROUGH_FLOATS
 from ._file_browser import _ImportFilePicker, _SaveFilePicker, selected_paths
 from . import rig_profile
 from ._ui_common import (
@@ -23,6 +26,31 @@ from .namespace import CLASS_PREFIX, OPERATOR_PREFIX, rig_options
 from .ops_mapping import _MappingOperator, _load_avatar_mapping
 from .rig_settings import EXPORT_EVALUATION_MODES, EXPORT_YAML_VERSIONS
 from .support import record_error
+
+
+def _check_unsupported_import(operator: bpy.types.Operator, clip: AnimClipIR, path: Path) -> None:
+    if not clip.unsupported_sections:
+        return
+    sections = ', '.join(clip.unsupported_sections)
+    if not (any(iter_keyframe_channels(clip)) or clip.events):
+        raise ValueError(Message('No usable animation after skipping unsupported sections: {sections}',
+                                 sections=sections))
+    operator.report({'WARNING'}, tr('{name}: Unsupported sections skipped: {sections}',
+                                    name=path.name, sections=sections))
+
+
+def _report_passthrough_goals(
+    operator: bpy.types.Operator, clip: AnimClipIR, action: bpy.types.Action,
+) -> None:
+    tracks = [track for track in clip.float_tracks if track.keyframes]
+    if clip.transform_tracks or not tracks or not all(
+        is_humanoid_float_track(track) and track.attribute in _IK_GOAL_ATTRS for track in tracks
+    ):
+        return
+    preserved = [entry for entry in json.loads(action.get(_PASSTHROUGH_FLOATS, '[]')) if entry['keyframes']]
+    if len(preserved) == len(tracks):
+        operator.report({'INFO'}, tr('Preserved {count} IK goal tracks; no skeletal pose curves were authored',
+                                      count=len(preserved)))
 
 
 def _import_paths(
@@ -52,15 +80,7 @@ def _import_paths(
     for path in paths:
         try:
             clip = parse_clip(path)
-            if clip.unsupported_sections:
-                operator.report(
-                    {'WARNING'},
-                    tr(
-                        '{name}: Unsupported sections skipped: {sections}',
-                        name=path.name,
-                        sections=', '.join(clip.unsupported_sections),
-                    ),
-                )
+            _check_unsupported_import(operator, clip, path)
             rate = clip.sample_rate if use_clip_fps else scene_fps
             if set_frame_range:
                 clip_start = floor(frame_start + clip.settings.start_time * rate)
@@ -74,6 +94,7 @@ def _import_paths(
                     auto_tpose=settings.auto_tpose,
                     has_translation_dof=settings.has_translation_dof,
                 )
+                _report_passthrough_goals(operator, clip, action)
             else:
                 action = import_generic_clip(clip, armature, fps=rate, frame_start=frame_start)
             if multiple:
@@ -215,7 +236,6 @@ def _export_action(
     settings = rig_options(armature)
     clip_type = export_clip_type(action, settings)
     options = dict(
-        frame_start=float(action.get(_START, 1.0)),
         include_extra_transforms=include_extra_transforms,
         include_blendshapes=include_blendshapes,
         include_armature_prefix=include_armature_prefix,
@@ -249,14 +269,20 @@ def _write_export(
         warn=lambda message: operator.report({'WARNING'}, tr(message)),
         **options,
     )
+    _check_export_content(operator, clip, target)
     write_anim_file(clip, target, yaml_version=yaml_version)
-    has_transforms = any(
-        any(channels or ())
-        for track in clip.transform_tracks
-        for channels in (track.position, track.rotation, track.euler, track.scale)
-    )
-    if not has_transforms and not any(track.keyframes for track in clip.float_tracks):
-        operator.report({'WARNING'}, t('Exported clip contains 0 animation tracks.'))
+
+
+def _check_export_content(operator: bpy.types.Operator, clip: AnimClipIR, target: Path) -> None:
+    if clip.events or any(iter_keyframe_channels(clip)):
+        return
+    try:
+        has_content = target.stat().st_size > 0
+    except FileNotFoundError:
+        has_content = False
+    if has_content:
+        raise ValueError(Message('The clip has no animation tracks or events. The existing .anim was kept.'))
+    operator.report({'WARNING'}, t('Exported clip contains no animation tracks or events.'))
 
 
 def _poll_export(operator: type[bpy.types.Operator], context: bpy.types.Context) -> bool:

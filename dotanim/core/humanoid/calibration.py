@@ -211,6 +211,190 @@ def _ground_height(positions: dict[str, Vec3], bone_map: Mapping[str, str], desc
     return 0.
 
 
+class _RigFit:
+    """Fit mapped bones in parent order and retain the frames needed by their children."""
+
+    def __init__(
+        self, rest_world_mats_unity: Mapping[str, Mat4], bone_map: Mapping[str, str],
+        parents: dict[str, str | None], human_description: HumanDescription | None, auto_tpose: bool,
+        aim_tolerance_deg: float, ground_y_unity: float | None, end_sites_unity: Mapping[str, Vec3] | None,
+    ) -> None:
+        self.rest_world_mats_unity = rest_world_mats_unity
+        self.bone_map = bone_map
+        self.parents = parents
+        self.human_description = human_description
+        self.auto_tpose = auto_tpose
+        self.aim_tolerance_deg = aim_tolerance_deg
+        self.end_sites_unity = end_sites_unity
+        self.inverse_map = {rig: human for human, rig in bone_map.items()}
+        if 'Hips' not in bone_map or len(self.inverse_map) != len(bone_map):
+            raise ValueError('Calibration needs mapped Hips and unique rig bone names')
+        self.positions = {
+            rig: cast(Vec3, tuple(row[3] for row in matrix[:3]))
+            for rig, matrix in rest_world_mats_unity.items()
+        }
+        self.ground = _ground_height(self.positions, bone_map, human_description, ground_y_unity)
+        self.bones: dict[str, BoneCalibration] = {}
+        self.rest_world: dict[str, Quat] = {}
+        self.alignment: dict[str, Quat] = {}
+        self.nearest_human: dict[str, str | None] = {}
+        self.visiting: set[str] = set()
+        self.avatar_deltas: dict[str, Quat] = {}
+        self.skeleton = human_description.skeleton if human_description and auto_tpose else {}
+        self.aligned_meta_positions: dict[str, Vec3] | None = None
+
+    def _meta_positions(self) -> dict[str, Vec3]:
+        if self.aligned_meta_positions is None:
+            self.aligned_meta_positions = _aligned_meta_positions(self.skeleton, self.bone_map, self.positions)
+        return self.aligned_meta_positions
+
+    def _child_directions(
+        self, human: str, meta: Mapping[str, Vec3] | None = None,
+    ) -> tuple[Vec3 | None, Vec3 | None]:
+        first = None
+        for child in _AIM_CHILDREN.get(human, ()):
+            if child in self.bone_map:
+                start, end = self.bone_map[human], self.bone_map[child]
+                rest_dir = _joint_direction(self.positions, start, end)
+                if rest_dir:
+                    meta_dir = _joint_direction(meta, start, end) if meta else None
+                    if not meta or meta_dir:
+                        return rest_dir, meta_dir
+                    first = first or rest_dir
+        return first, None
+
+    def fit(self, rig: str) -> None:
+        if rig in self.rest_world:
+            return
+        if rig in self.visiting:
+            raise ValueError(f"Cycle in rig parent map at {rig!r}")
+        self.visiting.add(rig)
+        matrix = self.rest_world_mats_unity[rig]
+        parent = self.parents.get(rig)
+        parent_rest = parent_delta = _IDENTITY
+        ancestor = None
+        if parent is None:
+            local = matrix
+        else:
+            self.fit(parent)
+            local = mat4_mul(mat4_inv_trs(self.rest_world_mats_unity[parent]), matrix)
+            parent_rest, parent_delta = self.rest_world[parent], self.alignment[parent]
+            ancestor = self.nearest_human[parent]
+        local_pos, rest_local, _ = decompose_trs(local)
+        world = quat_normalize(quat_mul(parent_rest, rest_local))
+        human = self.inverse_map.get(rig)
+        delta = parent_delta
+        pose = self.skeleton.get(rig)
+        avatar_delta = self.avatar_deltas.get(parent, _IDENTITY)
+        compatible_pose = (
+            pose is not None and parent == pose.parent_name and parent in self.skeleton
+            and _dot(pose.position, local_pos) > .9999 * hypot(*pose.position) * hypot(*local_pos)
+        )
+        if compatible_pose:
+            avatar_world = quat_mul(quat_mul(avatar_delta, parent_rest), pose.rotation)
+            avatar_delta = quat_mul(avatar_world, quat_conjugate(world))
+        self.avatar_deltas[rig] = quat_normalize(avatar_delta)
+        if human is not None:
+            delta, canonical, muscle_frame, meta_aim = self._orientation(
+                human, rig, parent, parent_delta, compatible_pose,
+            )
+            self._calibrate_bone(
+                human, rig, ancestor, local_pos, rest_local, world, parent_rest,
+                parent_delta, delta, canonical, muscle_frame, compatible_pose, meta_aim,
+            )
+        self.rest_world[rig], self.alignment[rig] = world, delta
+        self.nearest_human[rig] = human if human is not None else ancestor
+        self.visiting.remove(rig)
+
+    def _orientation(
+        self, human: str, rig: str, parent: str | None, parent_delta: Quat, compatible_pose: bool,
+    ) -> tuple[Quat, Quat, Quat, Vec3 | None]:
+        delta = parent_delta
+        direction, normal = CANONICAL_TPOSE_AXES[human]
+        virtual_aim = self.auto_tpose and not compatible_pose and human in _TPOSE_AIM_BONES
+        meta = self._meta_positions() if virtual_aim and self.skeleton else None
+        aim, meta_aim = self._child_directions(human, meta)
+        tip_aim = None
+        if aim is None and self.end_sites_unity is not None and rig in self.end_sites_unity:
+            offset = cast(Vec3, tuple(
+                tip - origin for tip, origin in zip(self.end_sites_unity[rig], self.positions[rig], strict=True)
+            ))
+            if (length := hypot(*offset)) > 1e-10:
+                aim = tip_aim = _divide(offset, length)
+        if human in FINGER_BONES and compatible_pose:
+            avatar_local = _relative(self.avatar_deltas.get(parent, _IDENTITY), self.avatar_deltas[rig])
+            delta = quat_mul(parent_delta, avatar_local)
+        if compatible_pose and human in _TPOSE_LIMB_BONES and aim:
+            aligned = _rotate(parent_delta, aim)
+            if _dot(aligned, direction) < cos(radians(self.aim_tolerance_deg)):
+                delta = quat_mul(_aim(aligned, direction, normal), parent_delta)
+        elif virtual_aim and aim and not (tip_aim and human in FINGER_BONES):
+            aligned = _rotate(parent_delta, aim)
+            target_dir = meta_aim or direction
+            tolerance = 10. if human in FINGER_BONES else self.aim_tolerance_deg
+            threshold = cos(radians(.5 if meta_aim else tolerance))
+            # An A-pose forearm can still need a small residual swing after the upper arm is leveled.
+            bent_limb = meta_aim is None and human in _TPOSE_LIMB_BONES and _dot(aim, direction) < threshold
+            if bent_limb or _dot(aligned, target_dir) < threshold:
+                delta = quat_mul(_aim(aligned, target_dir, normal), parent_delta)
+        canonical = _frame(direction, normal)
+        anchor = human
+        if human.endswith(('Hand', 'Distal')) and tip_aim is None:
+            anchor = HUMAN_BONE_PARENTS[human]
+            aim = self._child_directions(anchor)[0] if anchor in self.bone_map else None
+        elif human.endswith('Foot'):
+            aim = None
+        if aim:
+            aligned = _rotate(self.alignment.get(self.bone_map.get(anchor), delta), aim)
+            muscle_frame = _aligned_frame(aligned, canonical, human in FINGER_BONES)
+        else:
+            muscle_frame = canonical
+        return delta, canonical, muscle_frame, meta_aim
+
+    def _calibrate_bone(
+        self, human: str, rig: str, ancestor: str | None, local_pos: Vec3, rest_local: Quat,
+        world: Quat, parent_rest: Quat, parent_delta: Quat, delta: Quat, canonical: Quat,
+        muscle_frame: Quat, compatible_pose: bool, meta_aim: Vec3 | None,
+    ) -> None:
+        target = quat_mul(delta, world)
+        target_parent = quat_mul(parent_delta, parent_rest)
+        axes = BONE_MUSCLES[human]
+        minimum = cast(Vec3, tuple(spec.default_min if spec else 0. for spec in axes))
+        maximum = cast(Vec3, tuple(spec.default_max if spec else 0. for spec in axes))
+        center = cast(Vec3, tuple(spec.default_center if spec else 0. for spec in axes))
+        signs = cast(Vec3, tuple(spec.sign if spec else 1. for spec in axes))
+        limit = self.human_description.limits.get(human) if self.human_description else None
+        if limit and limit.modified:
+            minimum, maximum, center = limit.min, limit.max, limit.value
+        parent_offset = _IDENTITY
+        ancestor_offset = (0., 0., 0.)
+        if ancestor is not None:
+            ancestor_rig = self.bone_map[ancestor]
+            ancestor_world = self.rest_world[ancestor_rig]
+            parent_offset = _relative(ancestor_world, parent_rest)
+            offset = cast(Vec3, tuple(
+                value - origin for value, origin in zip(self.positions[rig], self.positions[ancestor_rig], strict=True)
+            ))
+            ancestor_offset = _rotate(quat_conjugate(ancestor_world), offset)
+        if 'Thumb' in human and human.endswith('Proximal'):
+            canonical = _frame((-1. if human.startswith('Left') else 1., 0., 0.), (0., 0., 1.))
+        if human in ('Chest', 'Spine', 'Neck', 'UpperChest'):
+            canonical = muscle_frame
+        if human in FINGER_BONES and not compatible_pose and meta_aim is None:
+            canonical = muscle_frame
+        axis_length = 0.
+        if human.endswith('Foot'):
+            axis_length = limit.length if limit and limit.length > 0 else max(0., self.positions[rig][1] - self.ground)
+        post_q = _relative(target, muscle_frame)
+        ik_post_q = quat_mul(post_q, (0., 1., 0., 0.)) if human == 'LeftHand' else post_q
+        self.bones[human] = BoneCalibration(
+            human, rig, ancestor, _relative(target_parent, canonical),
+            post_q, rest_local,
+            _relative(target_parent, target), minimum, maximum, signs, center,
+            _relative(target, canonical), parent_offset, ancestor_offset, local_pos, axis_length, ik_post_q,
+        )
+
+
 def _fit_rig(
     rest_world_mats_unity: Mapping[str, Mat4], bone_map: Mapping[str, str], *,
     parents: dict[str, str | None], human_description: HumanDescription | None,
@@ -222,139 +406,14 @@ def _fit_rig(
     parent_map uses rig names and may include unmapped intermediate bones. Those
     bones remain at rest locally. Without a map, use the closest mapped human ancestor.
     """
-    inverse_map = {rig: human for human, rig in bone_map.items()}
-    if "Hips" not in bone_map or len(inverse_map) != len(bone_map):
-        raise ValueError("Calibration needs mapped Hips and unique rig bone names")
-    bones: dict[str, BoneCalibration] = {}
-    rest_world: dict[str, Quat] = {}
-    alignment: dict[str, Quat] = {}
-    nearest_human: dict[str, str | None] = {}
-    visiting: set[str] = set()
-    positions = {rig: cast(Vec3, tuple(row[3] for row in matrix[:3])) for rig, matrix in rest_world_mats_unity.items()}
-    ground = _ground_height(positions, bone_map, human_description, ground_y_unity)
-    avatar_deltas: dict[str, Quat] = {}
-    skeleton = human_description.skeleton if human_description and auto_tpose else {}
-
-    @cache
-    def aligned_meta_positions() -> dict[str, Vec3]:
-        return _aligned_meta_positions(skeleton, bone_map, positions)
-
-    def child_directions(human: str, meta: Mapping[str, Vec3] | None = None) -> tuple[Vec3 | None, Vec3 | None]:
-        first = None
-        for child in _AIM_CHILDREN.get(human, ()):
-            if child in bone_map:
-                start, end = bone_map[human], bone_map[child]
-                rest_dir = _joint_direction(positions, start, end)
-                if rest_dir:
-                    meta_dir = _joint_direction(meta, start, end) if meta else None
-                    if not meta or meta_dir:
-                        return rest_dir, meta_dir
-                    first = first or rest_dir
-        return first, None
-
-    def fit(rig: str) -> None:
-        if rig in rest_world:
-            return
-        if rig in visiting:
-            raise ValueError(f"Cycle in rig parent map at {rig!r}")
-        visiting.add(rig)
-        matrix = rest_world_mats_unity[rig]
-        parent = parents.get(rig)
-        parent_rest = parent_delta = _IDENTITY
-        ancestor = None
-        if parent is None:
-            local = matrix
-        else:
-            fit(parent)
-            local = mat4_mul(mat4_inv_trs(rest_world_mats_unity[parent]), matrix)
-            parent_rest, parent_delta = rest_world[parent], alignment[parent]
-            ancestor = nearest_human[parent]
-        local_pos, rest_local, _ = decompose_trs(local)
-        world = quat_normalize(quat_mul(parent_rest, rest_local))
-        human = inverse_map.get(rig)
-        delta = parent_delta
-        pose = skeleton.get(rig)
-        avatar_delta = avatar_deltas.get(parent, _IDENTITY)
-        compatible_pose = (pose is not None and parent == pose.parent_name and parent in skeleton and
-                           _dot(pose.position, local_pos) > .9999 * hypot(*pose.position) * hypot(*local_pos))
-        if compatible_pose:
-            avatar_delta = quat_mul(quat_mul(quat_mul(avatar_delta, parent_rest), pose.rotation), quat_conjugate(world))
-        avatar_deltas[rig] = quat_normalize(avatar_delta)
-        if human is not None:
-            direction, normal = CANONICAL_TPOSE_AXES[human]
-            virtual_aim = auto_tpose and not compatible_pose and human in _TPOSE_AIM_BONES
-            meta = aligned_meta_positions() if virtual_aim and skeleton else None
-            aim, meta_aim = child_directions(human, meta)
-            tip_aim = None
-            if aim is None and end_sites_unity is not None and rig in end_sites_unity:
-                offset = cast(Vec3, tuple(tip - origin for tip, origin in zip(end_sites_unity[rig], positions[rig], strict=True)))
-                if (length := hypot(*offset)) > 1e-10:
-                    aim = tip_aim = _divide(offset, length)
-            if human in FINGER_BONES and compatible_pose:
-                delta = quat_mul(parent_delta, _relative(avatar_deltas.get(parent, _IDENTITY), avatar_deltas[rig]))
-            if compatible_pose and human in _TPOSE_LIMB_BONES and aim:
-                aligned = _rotate(parent_delta, aim)
-                if _dot(aligned, direction) < cos(radians(aim_tolerance_deg)):
-                    delta = quat_mul(_aim(aligned, direction, normal), parent_delta)
-            elif virtual_aim and aim and not (tip_aim and human in FINGER_BONES):
-                aligned = _rotate(parent_delta, aim)
-                target_dir = meta_aim or direction
-                tolerance = 10. if human in FINGER_BONES else aim_tolerance_deg
-                threshold = cos(radians(.5 if meta_aim else tolerance))
-                # An A-pose forearm can still need a small residual swing after the upper arm is leveled.
-                bent_limb = meta_aim is None and human in _TPOSE_LIMB_BONES and _dot(aim, direction) < threshold
-                if bent_limb or _dot(aligned, target_dir) < threshold:
-                    delta = quat_mul(_aim(aligned, target_dir, normal), parent_delta)
-            canonical = _frame(direction, normal)
-            anchor = human
-            if human.endswith(('Hand', 'Distal')) and tip_aim is None:
-                anchor = HUMAN_BONE_PARENTS[human]
-                aim = child_directions(anchor)[0] if anchor in bone_map else None
-            elif human.endswith('Foot'):
-                aim = None
-            if aim:
-                aligned = _rotate(alignment.get(bone_map.get(anchor), delta), aim)
-                muscle_frame = _aligned_frame(aligned, canonical, human in FINGER_BONES)
-            else:
-                muscle_frame = canonical
-            target = quat_mul(delta, world)
-            target_parent = quat_mul(parent_delta, parent_rest)
-            axes = BONE_MUSCLES[human]
-            minimum = cast(Vec3, tuple(spec.default_min if spec else 0. for spec in axes))
-            maximum = cast(Vec3, tuple(spec.default_max if spec else 0. for spec in axes))
-            center = cast(Vec3, tuple(spec.default_center if spec else 0. for spec in axes))
-            signs = cast(Vec3, tuple(spec.sign if spec else 1. for spec in axes))
-            limit = human_description.limits.get(human) if human_description else None
-            if limit and limit.modified:
-                minimum, maximum, center = limit.min, limit.max, limit.value
-            parent_offset = (_relative(rest_world[bone_map[ancestor]], parent_rest)
-                             if ancestor is not None else _IDENTITY)
-            ancestor_offset = (_rotate(quat_conjugate(rest_world[bone_map[ancestor]]), cast(Vec3, tuple(
-                value - origin for value, origin in zip(positions[rig], positions[bone_map[ancestor]], strict=True))))
-                if ancestor else (0., 0., 0.))
-            if 'Thumb' in human and human.endswith('Proximal'):
-                canonical = _frame((-1. if human.startswith('Left') else 1., 0., 0.), (0., 0., 1.))
-            if human in ('Chest', 'Spine', 'Neck', 'UpperChest'):
-                canonical = muscle_frame
-            if human in FINGER_BONES and not compatible_pose and meta_aim is None:
-                canonical = muscle_frame
-            axis_length = 0.
-            if human.endswith('Foot'):
-                axis_length = limit.length if limit and limit.length > 0 else max(0., positions[rig][1] - ground)
-            post_q = _relative(target, muscle_frame)
-            ik_post_q = quat_mul(post_q, (0., 1., 0., 0.)) if human == 'LeftHand' else post_q
-            bones[human] = BoneCalibration(
-                human, rig, ancestor, _relative(target_parent, canonical),
-                post_q, rest_local,
-                _relative(target_parent, target), minimum, maximum, signs, center,
-                _relative(target, canonical), parent_offset, ancestor_offset, local_pos, axis_length, ik_post_q,
-            )
-        rest_world[rig], alignment[rig] = world, delta
-        nearest_human[rig] = human if human is not None else ancestor
-        visiting.remove(rig)
-
-    for rig in inverse_map:
-        fit(rig)
+    fit = _RigFit(
+        rest_world_mats_unity, bone_map, parents, human_description, auto_tpose,
+        aim_tolerance_deg, ground_y_unity, end_sites_unity,
+    )
+    for rig in fit.inverse_map:
+        fit.fit(rig)
+    positions, ground, bones = fit.positions, fit.ground, fit.bones
+    inverse_map, rest_world = fit.inverse_map, fit.rest_world
     hips = bone_map["Hips"]
     position = positions[hips]
     center, body_rotation = body_frame({human: positions[rig] for human, rig in bone_map.items()})

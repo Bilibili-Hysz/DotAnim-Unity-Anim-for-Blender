@@ -61,3 +61,10 @@ def float_binding(track: FloatTrack) -> tuple[int, int, int]:
         return binding_hash(track.attribute.removeprefix("blendShape.")), 137 if track.class_id == 0 else track.class_id, 20
     custom_type = 24 if track.class_id == 114 else 0
     return binding_hash(track.attribute), track.class_id, custom_type
+
+
+def script_binding_key(script: str) -> tuple[str, ...]:
+    """Compare script references independently of YAML field spacing and order."""
+    if is_empty_script_ref(script):
+        return ()
+    return tuple(sorted(''.join(field.split()) for field in script.strip().strip('{}').split(',')))

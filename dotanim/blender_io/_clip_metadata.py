@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-from itertools import chain
 
 import bpy
 
 from ..core._yaml_bindings import is_blendshape_float_track, is_empty_script_ref, is_humanoid_float_track
 from ..core.ir import (
     AnimClipIR, AnimEvent, ClipBounds, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack,
+    iter_keyframe_channels,
 )
+from ..core.i18n_catalog import Message
+from .action_io import iter_action_slots, iter_slot_fcurves
 
 _IK_GOAL_ATTRS: frozenset[str] = frozenset(
     f"{goal}{kind}.{axis}"
@@ -53,6 +55,10 @@ _TRANSFORM_FLOAT_ATTRS: dict[str, tuple[str, int]] = {
 }
 
 
+def _export_origin(action: bpy.types.Action, frame_start: float) -> float:
+    return float(action.get(_START, frame_start))
+
+
 def _store_clip_metadata(
     action: bpy.types.Action,
     clip: AnimClipIR,
@@ -74,7 +80,7 @@ def _store_clip_metadata(
     action[_SETTINGS] = asdict(clip.settings)
     action[_EVENTS] = json.dumps([asdict(event) for event in clip.events])
     passthrough = [
-        asdict(track)
+        track
         for track in clip.float_tracks
         if (exclude_float_ids is None or id(track) not in exclude_float_ids)
         and (
@@ -87,8 +93,19 @@ def _store_clip_metadata(
         )
         and (exclude_float_ids is not None or not is_blendshape_float_track(track))
     ]
+    has_passthrough = any(track.keyframes for track in passthrough) or any(
+        keys for track in (passthrough_transforms or ())
+        for channels in (track.position, track.rotation, track.euler, track.scale)
+        for keys in (channels or ())
+    )
+    if not (clip.events or has_passthrough) and not any(
+        not curve.is_empty
+        for slot in iter_action_slots(action)
+        for curve in iter_slot_fcurves(action, slot)
+    ):
+        raise ValueError(Message('The clip has no usable curves, events or passthrough tracks'))
     if passthrough:
-        action[_PASSTHROUGH_FLOATS] = json.dumps(passthrough)
+        action[_PASSTHROUGH_FLOATS] = json.dumps([asdict(track) for track in passthrough])
     elif _PASSTHROUGH_FLOATS in action:
         del action[_PASSTHROUGH_FLOATS]
     if passthrough_transforms:
@@ -108,6 +125,7 @@ def _restore_clip_metadata(
     include_transforms: bool = True,
     include_blendshapes: bool = True,
     include_ik_goals: bool = True,
+    extend_stop_time: bool = True,
 ) -> None:
     metadata = action.get(_METADATA, {})
     clip.wrap_mode = int(metadata.get('wrap_mode', clip.wrap_mode))
@@ -180,15 +198,11 @@ def _restore_clip_metadata(
     defaults = asdict(ClipSettings())
     stored = action.get(_SETTINGS, {})
     values = {name: type(default)(stored.get(name, default)) for name, default in defaults.items()}
-    transform_keys = (
-        keys
-        for track in clip.transform_tracks
-        for field in ('position', 'rotation', 'euler', 'scale')
-        for keys in (getattr(track, field) or ())
-    )
-    float_keys = (track.keyframes for track in clip.float_tracks)
-    if 'stop_time' not in stored:
-        values['stop_time'] = max(
-            (keys[-1].time for keys in chain(transform_keys, float_keys) if keys), default=0.0
+    if extend_stop_time or 'stop_time' not in stored:
+        latest = max(
+            (key.time for keys in iter_keyframe_channels(clip) for key in keys),
+            default=values['stop_time'],
         )
+        if 'stop_time' not in stored or latest > values['stop_time']:
+            values['stop_time'] = latest
     clip.settings = ClipSettings(**values)

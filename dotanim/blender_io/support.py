@@ -60,7 +60,7 @@ def _diagnostic_fields(context: bpy.types.Context) -> dict[str, str | int]:
 def _format_diagnostics(name: str, fields: dict[str, str | int]) -> str:
     from .i18n import t, tf
 
-    title = tf('{standard} Diagnostics', standard=name)
+    title = tf('{name} Diagnostics', name=name)
     return f'## {title}\n\n' + ''.join(f'- **{t(label)}**: {value}\n' for label, value in fields.items())
 
 

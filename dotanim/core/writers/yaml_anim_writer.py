@@ -77,13 +77,13 @@ def _normalized_script(script: str) -> str:
     return script.strip() or "{fileID: 0}"
 
 
-def _bindings(clip: AnimClipIR) -> Iterator[tuple[int, int, int, int, str]]:
+def _bindings(clip: AnimClipIR) -> Iterator[tuple[int, int, int, int, str, bool]]:
     for track in clip.transform_tracks:
         for field, attribute_id in TRANSFORM_BINDINGS.items():
             if getattr(track, field) is not None:
-                yield binding_hash(track.path), attribute_id, 4, (4 if field == "euler" else 0), "{fileID: 0}"
+                yield binding_hash(track.path), attribute_id, 4, (4 if field == "euler" else 0), "{fileID: 0}", False
     for track in clip.float_tracks:
-        yield binding_hash(track.path), *float_binding(track), _normalized_script(track.script)
+        yield binding_hash(track.path), *float_binding(track), _normalized_script(track.script), track.is_int_curve
 
 
 def _emit_bindings(target: TextIO, clip: AnimClipIR, version: int) -> None:
@@ -94,10 +94,7 @@ def _emit_bindings(target: TextIO, clip: AnimClipIR, version: int) -> None:
         target.write("    genericBindings: []\n")
     else:
         target.write("    genericBindings:\n")
-        extra = "      isIntCurve: 0\n      isSerializeReferenceCurve: 0\n" if version >= 7 else ""
-        if version == 8:
-            extra += "      metaData: 0\n"
-        for path, attribute, class_id, custom_type, script in chain((first,), bindings):
+        for path, attribute, class_id, custom_type, script, is_int in chain((first,), bindings):
             target.write(
                 f"    - serializedVersion: 2\n"
                 f"      path: {path}\n"
@@ -106,8 +103,11 @@ def _emit_bindings(target: TextIO, clip: AnimClipIR, version: int) -> None:
                 f"      typeID: {class_id}\n"
                 f"      customType: {custom_type}\n"
                 f"      isPPtrCurve: 0\n"
-                f"{extra}"
             )
+            if version >= 7:
+                target.write(f"      isIntCurve: {int(is_int)}\n      isSerializeReferenceCurve: 0\n")
+            if version == 8:
+                target.write("      metaData: 0\n")
     target.write("    pptrCurveMapping: []\n")
 
 

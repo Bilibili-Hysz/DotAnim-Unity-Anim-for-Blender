@@ -28,7 +28,7 @@ from .._yaml_anim import (
 )
 from ..i18n_catalog import Message
 from ..ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
-from .._yaml_bindings import is_humanoid_float_track
+from .._yaml_bindings import binding_hash, float_binding, is_humanoid_float_track, script_binding_key
 
 _TRACK_FIELDS = {"attribute": "attribute", "classID": "class_id", "flags": "flags"}
 _KEY_NUMBERS = ("value", "inSlope", "outSlope", "inWeight", "outWeight")
@@ -44,6 +44,12 @@ def _timing_float(text: str, field: str) -> float:
 
 def _int(text: str) -> int:
     return int(plain_scalar(text))
+
+
+def _finite_key_value(value: float) -> float:
+    if not isfinite(value):
+        raise ValueError(Message('Animation keyframe values must be finite'))
+    return value
 
 
 def _assign(target: AnimClipIR | AnimEvent | ClipSettings | FloatTrack | TransformTrack,
@@ -74,7 +80,9 @@ def _read_keys(lines: _Lines, curve_indent: int, axes: str, components: tuple[li
             value, in_slope, out_slope = (parse_float(fields.get(key, "0")) for key in _KEY_NUMBERS[:3])
             in_weight = parse_float(fields["inWeight"]) if "inWeight" in fields else 1.0 / 3.0
             out_weight = parse_float(fields["outWeight"]) if "outWeight" in fields else 1.0 / 3.0
-            components[0].append(Keyframe(time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight))
+            components[0].append(Keyframe(
+                time, _finite_key_value(value), in_slope, out_slope, tangent, weighted, in_weight, out_weight,
+            ))
         else:
             numbers = []
             for index, key in enumerate(_KEY_NUMBERS):
@@ -87,7 +95,9 @@ def _read_keys(lines: _Lines, curve_indent: int, axes: str, components: tuple[li
                 numbers.append(values)
             for channel, values in zip(components, zip(*numbers, strict=True), strict=True):
                 value, in_slope, out_slope, in_weight, out_weight = values
-                channel.append(Keyframe(time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight))
+                channel.append(Keyframe(
+                    time, _finite_key_value(value), in_slope, out_slope, tangent, weighted, in_weight, out_weight,
+                ))
 
 
 def _read_tracks(lines: _Lines, indent: int, section: str, clip: AnimClipIR,
@@ -139,10 +149,40 @@ def _read_tracks(lines: _Lines, indent: int, section: str, clip: AnimClipIR,
             setattr(merged, attribute, components)
 
 
+_BindingKey = tuple[int, int, int, tuple[str, ...]]
+
+
+def _read_integer_bindings(lines: _Lines, indent: int) -> set[_BindingKey]:
+    bindings = set()
+    for name, value in _mapping(lines, indent):
+        if name != 'genericBindings' or plain_scalar(value):
+            continue
+        for depth, first in _sequence(lines, indent):
+            fields = {}
+            for field, scalar in _mapping(lines, depth, first):
+                if field == 'script' and not plain_scalar(scalar):
+                    if lines.current is not None and lines.current[0] > depth:
+                        entries = _mapping(lines, lines.current[0])
+                        scalar = '{' + ', '.join(f'{key}: {val}' for key, val in entries) + '}'
+                fields[field] = scalar
+            if not _bool(fields.get('isIntCurve', '0')) or _bool(fields.get('isPPtrCurve', '0')):
+                continue
+            if not {'path', 'attribute', 'typeID'}.issubset(fields):
+                continue
+            bindings.add((
+                _int(fields['path']) & 0xFFFFFFFF,
+                _int(fields['attribute']) & 0xFFFFFFFF,
+                _int(fields['typeID']),
+                script_binding_key(fields.get('script', '')),
+            ))
+    return bindings
+
+
 def _read_clip(lines: _Lines, indent: int) -> AnimClipIR:
     clip = AnimClipIR("")
     transforms: dict[str, TransformTrack] = {}
     unsupported = []
+    integer_bindings: set[_BindingKey] = set()
     legacy = False
     for key, value in _mapping(lines, indent):
         if key in CLIP_FIELDS:
@@ -159,6 +199,8 @@ def _read_clip(lines: _Lines, indent: int) -> AnimClipIR:
         elif key in TRANSFORM_SECTIONS or key == "m_FloatCurves":
             if not plain_scalar(value):
                 _read_tracks(lines, indent, key, clip, transforms)
+        elif key == 'm_ClipBindingConstant' and lines.current and lines.current[0] > indent:
+            integer_bindings = _read_integer_bindings(lines, lines.current[0])
         elif key in ("m_PPtrCurves", "m_CompressedRotationCurves"):
             section = plain_scalar(value)
             populated = bool(section and ''.join(section.split()) not in ("[]", "{}"))
@@ -186,6 +228,10 @@ def _read_clip(lines: _Lines, indent: int) -> AnimClipIR:
                         _assign(event, EVENT_FIELDS[field], scalar)
                 clip.events.append(event)
     clip.transform_tracks.extend(transforms.values())
+    for track in clip.float_tracks:
+        attribute, class_id, _ = float_binding(track)
+        binding = (binding_hash(track.path), attribute, class_id, script_binding_key(track.script))
+        track.is_int_curve = binding in integer_bindings
     clip.unsupported_sections = tuple(unsupported)
     if legacy:
         clip.clip_type = ClipType.LEGACY
