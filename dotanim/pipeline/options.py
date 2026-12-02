@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Options and results for Unity animation file operations."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import bpy
+
+from ..core.codec import DEFAULT_MAX_ANIM_BYTES
+from ..core.diagnostics import Message
+from ..core.ir import AnimClipIR
+
+
+@dataclass(frozen=True, slots=True)
+class ImportOptions:
+    use_clip_fps: bool = False
+    frame_start: float = 1.0
+    set_frame_range: bool = False
+    keep_actions: bool = False
+    max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES
+
+
+@dataclass(frozen=True, slots=True)
+class ExportOptions:
+    include_extra_transforms: bool = True
+    include_blendshapes: bool = True
+    include_armature_prefix: bool = True
+    include_ik_goals: bool = True
+    evaluation_mode: str = 'AUTO'
+    yaml_version: int = 7
+
+
+@dataclass(frozen=True, slots=True)
+class ImportResult:
+    action: bpy.types.Action
+    clip: AnimClipIR
+    frame_range: tuple[int, int] | None
+    warnings: tuple[Message, ...] = ()
+    info: tuple[Message, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ExportResult:
+    clip: AnimClipIR
+    path: Path
+    warnings: tuple[Message, ...] = ()

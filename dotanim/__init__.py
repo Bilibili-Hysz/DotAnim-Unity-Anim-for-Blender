@@ -4,7 +4,7 @@
 import sys
 from importlib import import_module, reload
 
-_ADAPTER_MODULE = f'{__name__}.blender_io'
+_ADAPTER_MODULE = f'{__name__}.addon'
 
 # Reload only an already imported Blender adapter. Core stays importable outside Blender.
 if (adapter := sys.modules.get(_ADAPTER_MODULE)) is not None:

@@ -60,6 +60,25 @@ TRANSFORM_FLOAT_ATTRS: dict[str, tuple[str, int]] = {
 }
 
 
+def export_clip_type(
+    action: bpy.types.Action | None, settings: bpy.types.PropertyGroup | None,
+) -> ClipType:
+    """Resolve the rig's clip type override or use the Action's saved type."""
+    selection = settings.export_clip_type if settings is not None else 'AUTO'
+    if selection == 'AUTO':
+        raw_type = (
+            action.get(CLIP_TYPE_KEY, ClipType.GENERIC.value)
+            if action is not None
+            else ClipType.GENERIC.value
+        )
+    else:
+        raw_type = selection.lower()
+    try:
+        return ClipType(raw_type)
+    except ValueError:
+        return ClipType.GENERIC
+
+
 def export_origin(action: bpy.types.Action, frame_start: float) -> float:
     return float(action.get(CLIP_FRAME_START_KEY, frame_start))
 

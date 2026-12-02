@@ -54,7 +54,7 @@ from ..platform.action_io import (
     read_fcurve_bezier,
     write_fcurve_bezier_bulk,
 )
-from ._clip_metadata import (
+from .clip_metadata import (
     CLIP_FRAME_START_KEY,
     CLIP_SAMPLE_RATE_KEY,
     CLIP_TYPE_KEY,
@@ -63,17 +63,17 @@ from ._clip_metadata import (
     restore_clip_metadata,
     store_clip_metadata,
 )
-from ._curve_export import ExportGrid, encode_scalar, warn_fcurve
-from ._curve_import import (
+from .curve_export import ExportGrid, encode_scalar, warn_fcurve
+from .curve_import import (
     PoseChannels, rotation_from_quat, target_rotation_channel, validate_import_timing, write_pose,
 )
-from ._generic_tracks import (
+from .track_codec import (
     BONE_CHANNELS, OBJECT_DELTA_CHANNELS,
     align_rotation_keys, export_blendshapes, export_extra_transforms, mat4_from_bpy,
     import_blendshapes, import_extra_transforms,
 )
-from ._humanoid_calibration import calibrate_rig, transform_position
-from ._humanoid_samples import (
+from .humanoid_calibration import calibrate_rig, transform_position
+from .humanoid_samples import (
     HumanoidSamples,
     BoneMotion,
     LocalPose,
@@ -83,8 +83,8 @@ from ._humanoid_samples import (
     human_motion,
     sample_local_pose,
 )
-from ._visual_binding import FCurves, active_driver_channels, slot_fcurves
-from .generic_io import (
+from .visual_binding import FCurves, active_driver_channels, slot_fcurves
+from .generic_pipeline import (
     action_rate,
     orthogonal_quaternion,
     sample_visual_export,
@@ -484,7 +484,7 @@ def export_humanoid_clip(
     include_armature_prefix: bool = True,
     include_ik_goals: bool = True,
     has_translation_dof: bool = False,
-    warn: Callable[[str], None] | None = None,
+    warn: Callable[[Message], None] | None = None,
     evaluation_mode: str = 'AUTO',
     fold_limb_twist: bool = True,
 ) -> AnimClipIR:

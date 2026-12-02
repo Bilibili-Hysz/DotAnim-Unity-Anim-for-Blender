@@ -5,7 +5,7 @@ import bpy
 
 from ..platform.i18n import CONTEXT, on_language_updated, t
 from ..platform.namespace import EXTENSION_MODULE
-from ..blender_io._ui_common import draw_support_links
+from .common import draw_support_links
 
 
 class DOTANIM_AP_preferences(bpy.types.AddonPreferences):

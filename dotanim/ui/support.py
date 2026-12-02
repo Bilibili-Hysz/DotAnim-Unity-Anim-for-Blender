@@ -8,7 +8,7 @@ from ..platform.diagnostics_env import detect_gpu_backend, detect_os_name, get_l
 from ..platform.i18n import t, tf
 from ..platform.namespace import DISPLAY_NAME, EXTENSION_ID, VERSION
 from ..state.rig_profile import get_stored_bone_map
-from ._ui_common import active_armature
+from .common import active_armature
 
 __all__ = ['diagnostic_markdown', 'record_error']
 

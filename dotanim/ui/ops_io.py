@@ -1,55 +1,32 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Import and export Unity AnimationClips through Blender's file browser."""
 
-import json
-from collections.abc import Callable
-from math import ceil, floor, isfinite
+from math import isfinite
 from pathlib import Path
 
 import bpy
 
-from ..core.codec import parse_clip, write_anim_file
-from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.diagnostics import Message
-from ..core.ir import AnimClipIR, ClipType, iter_keyframe_channels
-from ._clip_metadata import IK_GOAL_ATTRS, PASSTHROUGH_FLOATS
-from ._file_browser import ImportFilePicker, SaveFilePicker, selected_paths
-from ..state import rig_profile
-from ._ui_common import (
-    accepts_rig_drop, active_armature, draw_properties, export_clip_type, transform_export_label,
-)
-from .generic_io import export_generic_clip, import_generic_clip
-from .humanoid_io import export_humanoid_clip, import_humanoid_clip
+from ..core.ir import ClipType
+from ..pipeline import service
+from ..pipeline.clip_metadata import export_clip_type
+from ..pipeline.options import ExportOptions, ImportOptions
 from ..platform.i18n import CONTEXT, localized_enum, t, tr
 from ..platform.namespace import CLASS_PREFIX, rig_options
-from .ops_mapping import MappingOperator, load_avatar_mapping
 from ..state.rig_settings import EXPORT_EVALUATION_MODES, EXPORT_YAML_VERSIONS
+from .common import accepts_rig_drop, active_armature, draw_properties, transform_export_label
+from .file_browser import ImportFilePicker, SaveFilePicker, selected_paths
+from .ops_mapping import MappingOperator, load_avatar_mapping
 from .support import record_error
 
 
-def _check_unsupported_import(operator: bpy.types.Operator, clip: AnimClipIR, path: Path) -> None:
-    if not clip.unsupported_sections:
-        return
-    sections = ', '.join(clip.unsupported_sections)
-    if not (any(iter_keyframe_channels(clip)) or clip.events):
-        raise ValueError(Message('No usable animation after skipping unsupported sections: {sections}',
-                                 sections=sections))
-    operator.report({'WARNING'}, tr('{name}: Unsupported sections skipped: {sections}',
-                                    name=path.name, sections=sections))
-
-
-def _report_passthrough_goals(
-    operator: bpy.types.Operator, clip: AnimClipIR, action: bpy.types.Action,
+def _report_messages(
+    operator: bpy.types.Operator, warnings: tuple[Message, ...], info: tuple[Message, ...] = (),
 ) -> None:
-    tracks = [track for track in clip.float_tracks if track.keyframes]
-    if clip.transform_tracks or not tracks or not all(
-        is_humanoid_float_track(track) and track.attribute in IK_GOAL_ATTRS for track in tracks
-    ):
-        return
-    preserved = [entry for entry in json.loads(action.get(PASSTHROUGH_FLOATS, '[]')) if entry['keyframes']]
-    if len(preserved) == len(tracks):
-        operator.report({'INFO'}, tr('Preserved {count} IK goal tracks; no skeletal pose curves were authored',
-                                      count=len(preserved)))
+    for warning in warnings:
+        operator.report({'WARNING'}, tr(warning))
+    for message in info:
+        operator.report({'INFO'}, tr(message))
 
 
 def _import_paths(
@@ -70,44 +47,23 @@ def _import_paths(
         operator.report({'WARNING'}, tr('Select an armature'))
         return {'CANCELLED'}
 
-    settings = rig_options(armature)
     render = context.scene.render
     scene_fps = render.fps / render.fps_base
     multiple = keep_actions or len(paths) > 1
+    options = ImportOptions(
+        use_clip_fps=use_clip_fps, frame_start=frame_start, set_frame_range=set_frame_range, keep_actions=multiple,
+    )
     imported = 0
     ranges = []
     for path in paths:
         try:
-            clip = parse_clip(path)
-            _check_unsupported_import(operator, clip, path)
-            rate = clip.sample_rate if use_clip_fps else scene_fps
-            if set_frame_range:
-                clip_start = floor(frame_start + clip.settings.start_time * rate)
-                clip_end = ceil(frame_start + clip.settings.stop_time * rate)
-            if clip.clip_type is ClipType.HUMANOID:
-                action = import_humanoid_clip(
-                    clip,
-                    armature,
-                    fps=rate,
-                    frame_start=frame_start,
-                    auto_tpose=settings.auto_tpose,
-                    has_translation_dof=settings.has_translation_dof,
-                )
-                _report_passthrough_goals(operator, clip, action)
-            else:
-                action = import_generic_clip(clip, armature, fps=rate, frame_start=frame_start)
-            if multiple:
-                action.use_fake_user = True
-            if set_frame_range:
-                start, end = action.frame_range
-                ranges.append(
-                    (
-                        min(floor(start), clip_start),
-                        max(ceil(end), clip_end),
-                    )
-                )
+            result = service.import_anim_file(path, armature, scene_fps=scene_fps, options=options)
+            _report_messages(operator, result.warnings, result.info)
+            if result.frame_range is not None:
+                ranges.append(result.frame_range)
             imported += 1
         except (OSError, ValueError, OverflowError, RuntimeError) as error:
+            _report_messages(operator, getattr(error, 'warnings', ()), getattr(error, 'info', ()))
             record_error('Import', error)
             level = {'WARNING'} if multiple else {'ERROR'}
             operator.report(level, tr('{name}: {error}', name=path.name, error=tr(error)))
@@ -220,70 +176,6 @@ def _export_options(
     }
 
 
-def _export_action(
-    action: bpy.types.Action,
-    armature: bpy.types.Object,
-    *,
-    include_extra_transforms: bool,
-    include_blendshapes: bool,
-    include_armature_prefix: bool,
-    include_ik_goals: bool,
-    evaluation_mode: str,
-    warn: Callable[[str], None],
-) -> AnimClipIR:
-    rig_profile.hydrate_rig_profile(armature)
-    settings = rig_options(armature)
-    clip_type = export_clip_type(action, settings)
-    options = dict(
-        include_extra_transforms=include_extra_transforms,
-        include_blendshapes=include_blendshapes,
-        include_armature_prefix=include_armature_prefix,
-        evaluation_mode=evaluation_mode,
-        warn=warn,
-    )
-    if clip_type is ClipType.HUMANOID:
-        return export_humanoid_clip(
-            action,
-            armature,
-            auto_tpose=settings.auto_tpose,
-            include_ik_goals=include_ik_goals,
-            has_translation_dof=settings.has_translation_dof,
-            **options,
-        )
-    return export_generic_clip(action, armature, clip_type=clip_type, **options)
-
-
-def _write_export(
-    operator: bpy.types.Operator,
-    armature: bpy.types.Object,
-    action: bpy.types.Action,
-    target: Path,
-    options: _ExportSettings,
-) -> None:
-    options = dict(options)
-    yaml_version = int(str(options.pop('yaml_version'))[1:])
-    clip = _export_action(
-        action,
-        armature,
-        warn=lambda message: operator.report({'WARNING'}, tr(message)),
-        **options,
-    )
-    _check_export_content(operator, clip, target)
-    write_anim_file(clip, target, yaml_version=yaml_version)
-
-
-def _check_export_content(operator: bpy.types.Operator, clip: AnimClipIR, target: Path) -> None:
-    if clip.events or any(iter_keyframe_channels(clip)):
-        return
-    try:
-        has_content = target.stat().st_size > 0
-    except FileNotFoundError:
-        has_content = False
-    if has_content:
-        raise ValueError(Message('The clip has no animation tracks or events. The existing .anim was kept.'))
-    operator.report({'WARNING'}, t('Exported clip contains no animation tracks or events.'))
-
-
 def _poll_export(operator: type[bpy.types.Operator], context: bpy.types.Context) -> bool:
     armature = active_armature(context)
     if armature is None:
@@ -373,11 +265,14 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         if not self.filepath or armature is None:
             self.report({'WARNING'}, tr('Select an armature and a Unity .anim export path'))
             return {'CANCELLED'}
-        options = _export_options(rig_options(armature), self)
+        values = _export_options(rig_options(armature), self)
         target = Path(self._save_filepath(bpy.path.abspath(self.filepath))).absolute()
         try:
-            _write_export(self, armature, armature.animation_data.action, target, options)
+            options = ExportOptions(**{**values, 'yaml_version': int(str(values['yaml_version'])[1:])})
+            result = service.export_anim_file(armature.animation_data.action, armature, target, options=options)
+            _report_messages(self, result.warnings)
         except (OSError, ValueError, RuntimeError) as error:
+            _report_messages(self, getattr(error, 'warnings', ()))
             record_error('Export', error)
             self.report({'ERROR'}, tr(error))
             return {'CANCELLED'}

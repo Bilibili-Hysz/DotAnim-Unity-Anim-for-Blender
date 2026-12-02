@@ -11,7 +11,6 @@ import bpy
 
 from ..core.humanoid.bone_mapper import BoneHierarchyIssue, validate_bone_map
 from ..core.ir import ClipType
-from ._clip_metadata import CLIP_TYPE_KEY
 from ..platform.i18n import t, tr
 from ..platform.namespace import WEBSITE
 
@@ -35,25 +34,6 @@ def active_bone(rig: bpy.types.Object) -> bpy.types.EditBone | bpy.types.PoseBon
 def selection_bone(bone: bpy.types.EditBone | bpy.types.PoseBone) -> bpy.types.Bone:
     """Return the RNA owner of the bone's selection state."""
     return bone if hasattr(bone, 'select') else bone.bone
-
-
-def export_clip_type(
-    action: bpy.types.Action | None, settings: bpy.types.PropertyGroup
-) -> ClipType:
-    """Resolve the rig's clip type override or use the Action's saved type."""
-    selection = settings.export_clip_type
-    if selection == 'AUTO':
-        raw_type = (
-            action.get(CLIP_TYPE_KEY, ClipType.GENERIC.value)
-            if action is not None
-            else ClipType.GENERIC.value
-        )
-    else:
-        raw_type = selection.lower()
-    try:
-        return ClipType(raw_type)
-    except ValueError:
-        return ClipType.GENERIC
 
 
 def transform_export_label(clip_type: ClipType) -> str:

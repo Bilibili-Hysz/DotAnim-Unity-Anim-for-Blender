@@ -25,7 +25,7 @@ from ..core.math_utils import (
     quat_dot,
     quat_normalize,
 )
-from ._clip_metadata import (
+from .clip_metadata import (
     BLENDSHAPE_TO_UNITY,
     CLIP_FRAME_START_KEY,
     CLIP_SAMPLE_RATE_KEY,
@@ -34,10 +34,10 @@ from ._clip_metadata import (
     restore_clip_metadata,
     store_clip_metadata,
 )
-from ._curve_export import ExportGrid, encode_curve, encode_scalar, visual_grid, warn_fcurve
-from ._curve_import import validate_import_timing
-from ._curve_infinity import CLAMPED, Infinity, shared_curve_infinity
-from ._generic_tracks import (
+from .curve_export import ExportGrid, encode_curve, encode_scalar, visual_grid, warn_fcurve
+from .curve_import import validate_import_timing
+from .curve_infinity import CLAMPED, Infinity, shared_curve_infinity
+from .track_codec import (
     BONE_CHANNELS,
     IDENTITY_MAT4,
     OBJECT_DELTA_CHANNELS,
@@ -53,7 +53,7 @@ from ._generic_tracks import (
     parent_rest,
     shape_key_binding,
 )
-from ._visual_binding import FCurves, active_driver_channels, slot_fcurves, visual_channels, visual_evaluation
+from .visual_binding import FCurves, active_driver_channels, slot_fcurves, visual_channels, visual_evaluation
 from ..platform.action_io import (
     action_has_multiple_layers,
     ensure_armature_pose,
@@ -460,7 +460,7 @@ def export_generic_clip(
     include_extra_transforms: bool = True,
     include_blendshapes: bool = True,
     evaluation_mode: str = 'AUTO',
-    warn: Callable[[str], None] | None = None,
+    warn: Callable[[Message], None] | None = None,
 ) -> AnimClipIR:
     """Export a single Action's bone transforms and linked ShapeKeys to a Unity clip."""
     rate = action_rate(action, sample_rate)

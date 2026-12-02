@@ -31,16 +31,16 @@ from ..core.math_utils import (
     quat_mul,
     quat_normalize,
 )
-from ._curve_export import ExportGrid, encode_scalar, encode_vector
-from ._generic_tracks import (
+from .curve_export import ExportGrid, encode_scalar, encode_vector
+from .track_codec import (
     ROTATION_CHANNELS,
     basis_rotation,
     bone_channels,
     evaluate_channels,
     rotation_channel,
 )
-from ._humanoid_calibration import transform_position
-from ._visual_binding import FCurves
+from .humanoid_calibration import transform_position
+from .visual_binding import FCurves
 
 
 ROOT_T = tuple(f"RootT.{axis}" for axis in "xyz")

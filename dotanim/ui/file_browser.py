@@ -11,7 +11,7 @@ from pathlib import Path
 import bpy
 
 from ..core.codec import inspect_anim_header
-from ._ui_common import label_multiline
+from .common import label_multiline
 from ..platform.i18n import current_locale, t, tf
 
 

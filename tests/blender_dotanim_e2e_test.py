@@ -19,8 +19,11 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dotanim
 from dotanim.core.codec import parse_anim_file, write_anim_file
+from dotanim.core.diagnostics import Message
 from dotanim.core.evaluator import evaluate_curve
 from dotanim.core.ir import AnimClipIR, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
+from dotanim.pipeline.options import ExportOptions, ImportOptions
+from dotanim.pipeline.service import export_anim_file, import_anim_file
 from dotanim.platform import lifecycle
 from dotanim.ui import preferences  # Load preferences before registering the adapter.
 
@@ -96,7 +99,7 @@ class Registration(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'Timer failed'):
                 dotanim.register()
         self.assertFalse(hasattr(bpy.types.Object, 'dotanim_rig'))
-        self.assertFalse(any(cls.is_registered for cls in dotanim.blender_io.CLASSES))
+        self.assertFalse(any(cls.is_registered for cls in dotanim.addon.CLASSES))
         self.assertEqual(bpy.app.handlers.load_post, previous_handlers)
         self.assertIsNone(lifecycle.active_startup_timer())
 
@@ -125,7 +128,7 @@ class Registration(unittest.TestCase):
         self.assertIsNotNone(timer)
         self.assertIsNot(old_timer, timer)
         self.assertTrue(bpy.app.timers.is_registered(timer))
-        classes = dotanim.blender_io.CLASSES
+        classes = dotanim.addon.CLASSES
         self.assertTrue(all(cls.is_registered for cls in classes))
         self.assertTrue(bpy.ops.dotanim.export_clip.get_rna_type())
         dotanim.unregister()
@@ -136,9 +139,94 @@ class Registration(unittest.TestCase):
         self.assertEqual(handlers(), [])
         dotanim.unregister()
         importlib.reload(dotanim)
+        self.assertTrue(dotanim.addon.CLASSES)
+        self.assertTrue(all(new is not old for new, old in zip(dotanim.addon.CLASSES, classes, strict=True)))
+        self.assertFalse(any(cls.is_registered for cls in dotanim.addon.CLASSES))
         self.assertFalse(hasattr(bpy.types.Object, 'dotanim_rig'))
         self.assertIsNone(lifecycle.active_startup_timer())
         self.assertEqual(handlers(), [])
+
+
+class HeadlessPipeline(unittest.TestCase):
+    def setUp(self):
+        self.assertFalse(hasattr(bpy.types.Object, 'dotanim_rig'))
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.source = Path(directory.name) / 'input.anim'
+        self.target = Path(directory.name) / 'output.anim'
+        data = bpy.data.armatures.new('Headless Armature')
+        self.addCleanup(bpy.data.armatures.remove, data)
+        self.armature = bpy.data.objects.new('Headless Rig', data)
+        self.addCleanup(bpy.data.objects.remove, self.armature, do_unlink=True)
+        context.scene.collection.objects.link(self.armature)
+
+    def write_source_with_unsupported_section(self, clip):
+        write_anim_file(clip, self.source)
+        text = self.source.read_text(encoding='utf-8')
+        self.source.write_text(text.replace('m_PPtrCurves: []', 'm_PPtrCurves: [unsupported]'), encoding='utf-8')
+
+    def test_service_round_trip_without_operator_registration(self):
+        position = tuple([Keyframe(0, 0), Keyframe(0.5, value)] for value in (1, 0, 0))
+        clip = AnimClipIR(
+            'Headless Motion', ClipType.LEGACY, 30, [TransformTrack('', position=position)],
+            settings=ClipSettings(start_time=-0.25, stop_time=1),
+        )
+        self.write_source_with_unsupported_section(clip)
+        result = import_anim_file(
+            self.source, self.armature, scene_fps=24,
+            options=ImportOptions(use_clip_fps=True, frame_start=10, set_frame_range=True, keep_actions=True),
+        )
+        self.addCleanup(bpy.data.actions.remove, result.action)
+        self.assertEqual(result.action, self.armature.animation_data.action)
+        self.assertTrue(result.action.use_fake_user)
+        self.assertEqual(tuple(result.action.frame_range), (10, 25))
+        self.assertEqual(result.frame_range, (2, 40))
+        self.assertEqual(result.clip.clip_type, ClipType.LEGACY)
+        warning, = result.warnings
+        self.assertIsInstance(warning, Message)
+        self.assertEqual(warning, 'input.anim: Unsupported sections skipped: m_PPtrCurves')
+        self.assertEqual(result.info, ())
+
+        exported = export_anim_file(
+            result.action, self.armature, self.target,
+            options=ExportOptions(include_armature_prefix=False, evaluation_mode='FCURVE', yaml_version=6),
+        )
+        self.assertEqual(exported.path, self.target)
+        self.assertEqual(exported.warnings, ())
+        written = parse_anim_file(self.target)
+        self.assertEqual(written.clip_type, ClipType.LEGACY)
+        self.assertEqual(written.yaml_version, 6)
+        track, = written.transform_tracks
+        self.assertEqual(track.path, '')
+        self.assertAlmostEqual(track.position[0][-1].time, 0.5)
+        self.assertAlmostEqual(track.position[0][-1].value, 1)
+
+    def test_service_rejects_unsupported_only_clip(self):
+        self.write_source_with_unsupported_section(AnimClipIR('Unsupported'))
+        with self.assertRaisesRegex(ValueError, 'No usable animation after skipping unsupported sections') as raised:
+            import_anim_file(self.source, self.armature, scene_fps=24, options=ImportOptions())
+        self.assertIsInstance(raised.exception.args[0], Message)
+        self.assertIsNone(self.armature.animation_data)
+
+    def test_service_preserves_existing_file_on_empty_export(self):
+        from dotanim.platform.action_io import ensure_slot_channelbag
+
+        action = bpy.data.actions.new('Empty Action')
+        self.addCleanup(bpy.data.actions.remove, action)
+        ensure_slot_channelbag(action, 'OBJECT', self.armature.name)
+        options = ExportOptions(evaluation_mode='FCURVE')
+        exported = export_anim_file(action, self.armature, self.target, options=options)
+        warning, = exported.warnings
+        self.assertIsInstance(warning, Message)
+        self.assertEqual(warning, 'Exported clip contains no animation tracks or events.')
+        before = self.target.read_bytes()
+        with self.assertRaisesRegex(ValueError, r'The existing \.anim was kept\.'):
+            export_anim_file(action, self.armature, self.target, options=options)
+        self.assertEqual(self.target.read_bytes(), before)
+
+        with self.assertRaises(FileNotFoundError) as raised:
+            export_anim_file(action, self.armature, self.target.parent / 'missing' / 'output.anim', options=options)
+        self.assertEqual(raised.exception.warnings, (warning,))
 
 
 class ClipOperators(unittest.TestCase):
@@ -207,8 +295,8 @@ class ClipOperators(unittest.TestCase):
         return face, face.shape_key_add(name='Smile')
 
     def test_file_browser_draw_uses_operator_properties_rna(self):
-        from dotanim.blender_io.ops_io import DOTANIM_OT_export_anim, DOTANIM_OT_import_anim
-        from dotanim.blender_io.ops_mapping import DOTANIM_OT_delete_mapping_preset
+        from dotanim.ui.ops_io import DOTANIM_OT_export_anim, DOTANIM_OT_import_anim
+        from dotanim.ui.ops_mapping import DOTANIM_OT_delete_mapping_preset
         from dotanim.platform.i18n import t
 
         self.key_location(self.spine)
@@ -248,7 +336,7 @@ class ClipOperators(unittest.TestCase):
                     self.assertIn(label, ' '.join(layout.labels))
 
     def test_panels_list_and_preferences_draw(self):
-        from dotanim.blender_io.ui_panels import DOTANIM_PT_main, DOTANIM_PT_rig_setup, DOTANIM_UL_humanoid_bones
+        from dotanim.ui.panels import DOTANIM_PT_main, DOTANIM_PT_rig_setup, DOTANIM_UL_humanoid_bones
         from dotanim.platform.i18n import t
         from dotanim.platform.namespace import EXTENSION_MODULE
 
@@ -343,8 +431,8 @@ class ClipOperators(unittest.TestCase):
                 self.assertAlmostEqual(shape.keyframes[-1].value, 75.)
 
     def test_legacy_companion_shape_key_upgrade(self):
-        from dotanim.blender_io._clip_metadata import BLENDSHAPE_PATHS
-        from dotanim.blender_io._curve_import import write_shape
+        from dotanim.pipeline.clip_metadata import BLENDSHAPE_PATHS
+        from dotanim.pipeline.curve_import import write_shape
         from dotanim.platform.action_io import (
             LEGACY_SLOT_NAME, _LEGACY_KEY_ACTIONS, assign_action_slot, ensure_slot_channelbag,
             supports_slotted_actions,
@@ -408,7 +496,7 @@ class ClipOperators(unittest.TestCase):
                 self.assertAlmostEqual(x[-1].value - x[0].value, -2.)
 
     def test_pick_bone_mirror_uses_current_event_or_explicit_property(self):
-        from dotanim.blender_io.ops_mapping import DOTANIM_OT_pick_active_bone_for_slot
+        from dotanim.ui.ops_mapping import DOTANIM_OT_pick_active_bone_for_slot
 
         operator = DOTANIM_OT_pick_active_bone_for_slot
         self.assertTrue(bpy.ops.dotanim.pick_active_bone_for_slot.get_rna_type().properties['mirror'].is_skip_save)
@@ -533,7 +621,7 @@ class ClipOperators(unittest.TestCase):
 ''', encoding='utf-8')
         self.assertEqual(bpy.ops.dotanim.load_meta_mapping(filepath=str(path)), {'FINISHED'})
         self.assertEqual(self.arm.dotanim_rig.calibration_source, 'EXTERNAL_AVATAR')
-        from dotanim.blender_io._humanoid_calibration import stored_avatar_description
+        from dotanim.pipeline.humanoid_calibration import stored_avatar_description
         description = stored_avatar_description(self.arm)
         self.assertEqual(description.limits['Spine'].min, (-15., -25., -35.))
         self.assertIs(description.limits['Spine'].modified, True)

@@ -23,9 +23,9 @@ from ..core.humanoid import (
 )
 from ..core.diagnostics import Message
 from . import support
-from ._file_browser import FilePicker, SaveFilePicker
-from ._ui_common import active_armature, active_bone, selection_bone
-from ._humanoid_calibration import (
+from .file_browser import FilePicker, SaveFilePicker
+from .common import active_armature, active_bone, selection_bone
+from ..pipeline.humanoid_calibration import (
     ARM_STRETCH_KEY,
     LEG_STRETCH_KEY,
     AVATAR_DESCRIPTION_KEY,

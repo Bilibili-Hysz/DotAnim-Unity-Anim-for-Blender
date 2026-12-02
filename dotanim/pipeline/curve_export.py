@@ -21,8 +21,8 @@ from ..core.math_utils import (
     ensure_quat_continuity,
     quat_dot,
 )
-from ._clip_metadata import BLENDSHAPE_TO_UNITY
-from ._curve_import import KeyframeChannels
+from .clip_metadata import BLENDSHAPE_TO_UNITY
+from .curve_import import KeyframeChannels
 from ..platform.action_io import action_has_multiple_layers
 
 _MAX_EXPORT_SAMPLES = 100_000
@@ -369,7 +369,7 @@ def encode_shape(curve: bpy.types.FCurve, rate: float, start: float) -> list[Key
 def warn_fcurve(
     armature: bpy.types.Object,
     action: bpy.types.Action,
-    warn: Callable[[str], None] | None,
+    warn: Callable[[Message], None] | None,
 ) -> None:
     """Report limitations of the direct F-Curve export path."""
     emit_warning = warn or logging.getLogger(__name__).warning

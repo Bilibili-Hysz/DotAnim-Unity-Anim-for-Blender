@@ -23,8 +23,8 @@ from ..core.math_utils import (
     quat_dot,
     unity_keyframes_to_blender_bezier,
 )
-from ._clip_metadata import BLENDSHAPE_FROM_UNITY
-from ._curve_infinity import CLAMPED, Infinity, apply_curve_infinity
+from .clip_metadata import BLENDSHAPE_FROM_UNITY
+from .curve_infinity import CLAMPED, Infinity, apply_curve_infinity
 from ..platform.action_io import write_fcurve_bezier_bulk
 
 KeyframeChannels = tuple[list[Keyframe], ...]

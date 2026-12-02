@@ -7,9 +7,10 @@ import bpy
 
 from ..core.humanoid import REQUIRED_HUMAN_BONES
 from ..core.ir import ClipType
-from ._ui_common import mapping_states, active_armature, draw_properties, export_clip_type, transform_export_label
+from ..pipeline.clip_metadata import export_clip_type
 from ..platform.i18n import CONTEXT, t
 from ..platform.namespace import CLASS_PREFIX, rig_options
+from .common import active_armature, draw_properties, mapping_states, transform_export_label
 
 _BONE_STATES = {
     'MAPPED': (1, 'CHECKMARK'),

@@ -2,10 +2,12 @@
 """Check the standalone extension's source and manifest without importing Blender."""
 
 import ast
+from graphlib import TopologicalSorter
 from importlib.util import resolve_name
 from pathlib import Path
 import re
 from string import Formatter
+from sys import stdlib_module_names
 import tomllib
 import unittest
 
@@ -13,6 +15,7 @@ from dotanim.platform.i18n_catalog import TRANSLATIONS
 
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'dotanim'
+LAYERS = ('core', 'platform', 'state', 'pipeline', 'ui', 'addon')
 
 
 def _imported_modules(tree):
@@ -23,11 +26,34 @@ def _imported_modules(tree):
             yield node.module.split('.')[0]
 
 
+def _package_imports(path, tree, modules):
+    package = '.'.join(('dotanim', *path.parts[:-1]))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = resolve_name('.' * node.level + (node.module or ''), package)
+            names = []
+            for alias in node.names:
+                candidate = f'{base}.{alias.name}'
+                names.append(candidate if candidate in modules or node.module is None else base)
+        else:
+            continue
+        for name in names:
+            if name == 'dotanim' or name.startswith('dotanim.'):
+                yield node.lineno, name
+
+
 class StaticGuards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.sources = {path.relative_to(PACKAGE): path.read_bytes() for path in PACKAGE.rglob('*.py')}
         cls.trees = {path: ast.parse(source, filename=str(path)) for path, source in cls.sources.items()}
+        cls.modules = {
+            '.'.join(('dotanim', *parts)): path
+            for path in cls.trees
+            for parts in (path.parts[:-1] if path.name == '__init__.py' else path.with_suffix('').parts,)
+        }
 
     def test_core_has_no_blender_imports(self):
         blender_modules = {'bpy', 'bmesh', 'mathutils', 'gpu'}
@@ -56,29 +82,42 @@ class StaticGuards(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertNotIn('tomllib', _imported_modules(tree))
 
-    def test_platform_and_state_do_not_import_higher_layers(self):
-        forbidden_by_layer = {
-            'platform': {'state', 'pipeline', 'ui', 'blender_io'},
-            'state': {'pipeline', 'ui', 'blender_io'},
+    def test_dependency_layers(self):
+        blender_imports = {
+            'core': set(),
+            'platform': {'bpy', 'gpu'},
+            'state': {'bpy'},
+            'pipeline': {'bpy', 'mathutils'},
+            'ui': {'bpy'},
+            'addon': {'bpy'},
+            '__init__': set(),
         }
         for path, tree in self.trees.items():
-            forbidden = forbidden_by_layer.get(path.parts[0])
-            if forbidden is None:
-                continue
-            package = '.'.join(('dotanim', *path.parts[:-1]))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    modules = [alias.name for alias in node.names]
-                elif isinstance(node, ast.ImportFrom):
-                    module = resolve_name('.' * node.level + (node.module or ''), package)
-                    modules = [f'{module}.{alias.name}' for alias in node.names]
-                else:
-                    continue
-                for module in modules:
-                    root, _, layer = module.partition('.')
-                    if root == 'dotanim':
-                        with self.subTest(path=path, line=node.lineno, module=module):
-                            self.assertNotIn(layer.split('.')[0], forbidden)
+            layer = path.parts[0] if len(path.parts) > 1 else path.stem
+            allowed = LAYERS[:LAYERS.index(layer) + 1] if layer in LAYERS else ()
+            with self.subTest(path=path):
+                self.assertIn(layer, blender_imports)
+                external = set(_imported_modules(tree)) - {'dotanim'}
+                self.assertLessEqual(external, stdlib_module_names | blender_imports[layer])
+            for line, name in _package_imports(path, tree, self.modules):
+                with self.subTest(path=path, line=line, module=name):
+                    self.assertIn(name, self.modules)
+                    target_layer = name.removeprefix('dotanim.').split('.')[0]
+                    self.assertIn(target_layer, allowed)
+
+    def test_module_imports_are_acyclic(self):
+        graph = {
+            name: {dependency for _, dependency in _package_imports(path, self.trees[path], self.modules)}
+            for name, path in self.modules.items()
+        }
+        TopologicalSorter(graph).prepare()
+
+    def test_legacy_package_is_removed_and_module_names_are_public(self):
+        self.assertFalse((PACKAGE / 'blender_io').exists())
+        for path, source in self.sources.items():
+            with self.subTest(path=path):
+                self.assertTrue(path.name == '__init__.py' or not path.name.startswith('_'))
+                self.assertNotIn(b'blender_io', source)
 
     def test_relative_imports_are_at_module_scope(self):
         for path, tree in self.trees.items():

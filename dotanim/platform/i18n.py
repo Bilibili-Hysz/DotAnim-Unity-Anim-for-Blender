@@ -16,7 +16,7 @@ from .i18n_catalog import (
 )
 from .namespace import DISPLAY_NAME, EXTENSION_MODULE
 
-DOMAIN = f'{EXTENSION_MODULE}.blender_io'
+DOMAIN = f'{EXTENSION_MODULE}.addon'
 CONTEXT = DISPLAY_NAME
 _owner = object()
 

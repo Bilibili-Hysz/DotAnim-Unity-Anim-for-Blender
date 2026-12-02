@@ -38,10 +38,10 @@ from ..core.math_utils import (
     unity_quat_to_blender,
     unity_scale_to_blender,
 )
-from ._clip_metadata import BLENDSHAPE_FROM_UNITY, BLENDSHAPE_PATHS, MOTION_PATHS, TRANSFORM_FLOAT_ATTRS
-from ._curve_export import ExportGrid, encode_curve, encode_shape, quat_to_xyzw
-from ._curve_infinity import CLAMPED, Infinity, curve_infinity, shared_curve_infinity
-from ._curve_import import (
+from .clip_metadata import BLENDSHAPE_FROM_UNITY, BLENDSHAPE_PATHS, MOTION_PATHS, TRANSFORM_FLOAT_ATTRS
+from .curve_export import ExportGrid, encode_curve, encode_shape, quat_to_xyzw
+from .curve_infinity import CLAMPED, Infinity, curve_infinity, shared_curve_infinity
+from .curve_import import (
     KeyframeChannels,
     PoseChannels,
     TransformRotation,
@@ -50,7 +50,7 @@ from ._curve_import import (
     write_shape,
     write_transform,
 )
-from ._visual_binding import FCurves, active_driver_channels, is_curve_muted, slot_fcurves
+from .visual_binding import FCurves, active_driver_channels, is_curve_muted, slot_fcurves
 from ..platform.action_io import (
     LEGACY_SLOT_NAME, ensure_slot_channelbag, find_action_slot, find_legacy_companion_key_action,
     iter_slot_fcurves, read_fcurve_bezier, slot_metadata_owner,
