@@ -8,7 +8,7 @@
       "id": "dotanim",
       "name": "DotAnim",
       "tagline": "Direct Unity .anim import and export without FBX round-trips",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "type": "add-on",
       "maintainer": "Hysz Studio",
       "license": [
@@ -20,16 +20,17 @@
         "2026 Hysz Studio"
       ],
       "permissions": {
-        "files": "Read and write Unity .anim files and bone mapping presets"
+        "files": "Read and write .anim, .ht, .fbx.meta and JSON presets",
+        "clipboard": "Copy diagnostic summary on user request"
       },
       "tags": [
         "Animation",
         "Import-Export",
         "Rigging"
       ],
-      "archive_url": "./dotanim-1.4.0.zip",
-      "archive_size": 186748,
-      "archive_hash": "sha256:6c268c3afd5e3da0ae710ff67a6dd75531f171044d5ba785a13a711515ddfd1f"
+      "archive_url": "./dotanim-1.5.0.zip",
+      "archive_size": 148396,
+      "archive_hash": "sha256:5d5bd6e633e5ee109d46990161d50302f1286ae66041601fcc656171ca56db69"
     }
   ]
 }
