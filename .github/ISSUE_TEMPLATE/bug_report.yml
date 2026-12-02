@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a Unity AnimationClip Sync issue with a reproducible example.
+description: Report a DotAnim issue with a reproducible example.
 body:
   - type: input
     id: blender
