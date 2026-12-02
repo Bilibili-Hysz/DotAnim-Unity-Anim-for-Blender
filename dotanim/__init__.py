@@ -1,22 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Blender extension entry points with a Blender-independent core."""
+"""DotAnim extension entry points."""
 
 import sys
 from importlib import reload
 
-if (adapter := sys.modules.get(f"{__name__}.blender_io")) is not None:
-    reload(adapter)
+if 'bpy' in sys.modules:
+    if (adapter := sys.modules.get(f'{__name__}.blender_io')) is not None:
+        reload(adapter)
 
 
 def register() -> None:
-    """Register the Blender UI and operators."""
+    """Register the current Blender adapter."""
     from . import blender_io
 
     blender_io.register()
 
 
 def unregister() -> None:
-    """Unregister the Blender UI and operators."""
+    """Unregister the current Blender adapter."""
     from . import blender_io
 
     blender_io.unregister()

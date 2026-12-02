@@ -2,12 +2,11 @@
 """Read Unity ModelImporter humanDescription fields without a general YAML loader."""
 
 import re
-import tarfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from io import StringIO
 from os import PathLike
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import cast
 from uuid import uuid4
@@ -213,39 +212,3 @@ def write_fbx_meta_file(
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-
-
-def parse_human_description_from_unitypackage(
-    path: str | PathLike[str], fbx_name: str | None = None,
-) -> HumanDescription:
-    """Select a humanoid FBX by basename or asset path, without extracting files."""
-    paths: dict[str, PurePosixPath] = {}
-    metas: dict[str, bytes] = {}
-    with tarfile.open(path, "r|*") as archive:
-        for member in archive:
-            guid, _, field_name = member.name.rpartition("/")
-            if not member.isfile() or field_name not in ("pathname", "asset.meta"):
-                continue
-            stream = archive.extractfile(member)
-            assert stream is not None
-            with stream:
-                data = stream.read()
-            if field_name == "pathname":
-                paths[guid] = PurePosixPath(data.decode("utf-8-sig").strip())
-            elif b"humanDescription:" in data:
-                metas[guid] = data
-    wanted = fbx_name.replace("\\", "/").casefold() if fbx_name else None
-    matches = []
-    for guid, asset in paths.items():
-        if guid not in metas or asset.suffix.lower() != ".fbx":
-            continue
-        if wanted and wanted not in (asset.name.casefold(), asset.as_posix().casefold()):
-            continue
-        description = parse_human_description_text(metas[guid].decode("utf-8-sig"))
-        if description.bone_map or wanted:
-            matches.append(description)
-    if not matches:
-        raise ValueError(f"No matching humanoid FBX in package: {fbx_name or path}")
-    if len(matches) > 1:
-        raise ValueError("Multiple matching humanoid FBXs; specify a unique FBX asset path")
-    return matches[0]

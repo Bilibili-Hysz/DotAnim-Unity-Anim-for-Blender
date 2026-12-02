@@ -4,7 +4,7 @@
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from os import PathLike
 from unicodedata import normalize
 
@@ -12,71 +12,136 @@ from .avatar_meta import HumanDescription
 from .human_trait import HUMAN_BONE_PARENTS, HUMAN_BONES, REQUIRED_HUMAN_BONES
 from ..i18n_catalog import Message
 
-_PREFIX = re.compile(r"^(?:mixamorig\d*:|bip\d+[_ .:-]+|valvebiped[.:]|j_bip_[clr]_|def[_.-])")
+_PREFIX = re.compile(
+    r"^(?:mixamorig\d*:|bip\d+[_ .:-]+|valvebiped[.:]|j_(?:bip|adj)_([clr])_|def[_.-]|"
+    r"cc_base_|rl_|b_|bn_|bone_|jnt_|sk_)"
+)
 _ORG_PREFIXES = ("org-", "org_")
 _CONTROL_PREFIXES = ("c_", "cc_", "mch-", "mch_", "wgt-", "wgt_", "ctrl_", "ctrl-", "ctl_", "ctl-",
-                     "ik_", "fk_", "tgt_", "trg_", *_ORG_PREFIXES)
-_HELPER_SEGMENTS = frozenset(("ik", "fk", "pole", "target", "ctrl", "ctl", "wgt", "widget", "mch", "twist",
-                              "roll", "offset", "ref", "pin", "aim", "snap", "helper", "driver", "mech"))
+                     "ik_", "fk_", "tgt_", "trg_", "j_sec_", *_ORG_PREFIXES)
+_HELPER_SEGMENTS = frozenset((
+    "ik", "fk", "pole", "target", "ctrl", "ctl", "wgt", "widget", "mch", "twist", "roll", "offset",
+    "ref", "pin", "aim", "snap", "helper", "driver", "mech", "pec", "scap", "weapon", "prop", "attach",
+    "socket", "palm", "breast", "boob", "skirt", "hair", "tail", "ear", "wing", "dummy",
+))
+_COMPOUND_HELPER = re.compile(r"twist|metacarpal|corrective|eyelid|eyebrow|eyelash|^facial_.*(?:teeth|tongue)")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_NAME_BOUNDARIES = re.compile(r'[\W_]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
+_ACCESSORY_TOKENS = {
+    'hair', 'bang', 'bangs', 'ahoge', 'ribbon', 'skirt', 'coat', 'cloak', 'cape', 'dress', 'apron', 'tail',
+    'wing', 'wings', 'cloth', 'sleeve', 'frill', 'scarf', 'hairpin', 'ponytail', 'twintail', 'ear', 'ears', 'bow', 'hat',
+}
+_JAPANESE_ACCESSORY_TERMS = ('髪', 'スカート', 'リボン', '尻尾', 'しっぽ', 'ケモミミ', '羽根', 'マント')
+_SEGMENT_SEPARATOR = re.compile(r"[\W_\d]+")
+_MMD_HELPER = re.compile(r"捩|肩[pc]|足d|(?:ひざ|膝)d|足首d|足先ex|[^\W\d_a-z]ik|ダミー|全ての親|操作中心|両目|グルーブ")
+_MMD_TIP = re.compile(r"先(?:[lr])?\d*$")
+_MMD_TOE = re.compile(r"つま先(?:[lr])?\d*$")
+_RIGIFY_SPLIT = re.compile(r"(def[_.-](?:upper_arm|forearm|thigh|shin)\.[lr])\.00[12]")
+_RIGIFY_SPINE = {"def-spine": "Hips", "def-spine.001": "Spine", "def-spine.002": "Chest", "def-spine.003": "UpperChest",
+                 "def-spine.004": "Neck", "def-spine.006": "Head"}
+_RIGIFY_SPINE_CHAIN = {"def-spine.005", *_RIGIFY_SPINE}
+_CC_SPINE = {"waist": "Spine", "spine01": "Chest", "spine02": "UpperChest"}
+_NECK_TWIST = re.compile(r"(?:(?:cc_base|rl)_)?neck[_. -]?twist[_. -]?01")
 _SIDES = (("Left", "L", "左"), ("Right", "R", "右"))
 _DIGITS = (("Thumb", "親指"), ("Index", "人指"), ("Middle", "中指"), ("Ring", "薬指"), ("Little", "小指"))
 _JOINTS = ("Proximal", "Intermediate", "Distal")
+_DIGIT_ALIASES = {"Index": ("Fore",), "Middle": ("Mid",), "Ring": ("Third",), "Little": ("Pinky", "Small")}
+_LOCAL_DIGIT_ALIASES = {"Thumb": ("拇指", "大拇指"), "Index": ("人差指", "食指"), "Ring": ("无名指",)}
 
 
 def _bone_leaf(name: str) -> str:
-    return normalize("NFKC", name).rsplit(":", 1)[-1].strip().casefold()
+    return normalize("NFKC", name).rsplit(":", 1)[-1].strip()
+
+
+def _strip_prefixes(name: str) -> str:
+    sides = []
+    while match := _PREFIX.match(name):
+        name = name[match.end():]
+        if match[1] in ("l", "r"):
+            sides.append(match[1])
+    return name + "".join(f"_{side}" for side in reversed(sides))
+
+
+def _compact(name: str) -> str:
+    return "".join(char for char in name if char.isalnum())
+
+
+def _is_helper_leaf(leaf: str) -> bool:
+    folded = leaf.casefold()
+    stripped = _strip_prefixes(folded)
+    segments = _SEGMENT_SEPARATOR.split(_CAMEL_BOUNDARY.sub("_", leaf).casefold())
+    compact = _compact(stripped)
+    return (stripped.startswith(_CONTROL_PREFIXES) or not _HELPER_SEGMENTS.isdisjoint(segments)
+            or _COMPOUND_HELPER.search(stripped) is not None or _RIGIFY_SPLIT.fullmatch(folded) is not None
+            or ("clavicle" in segments and "out" in segments) or _MMD_HELPER.search(compact) is not None
+            or (_MMD_TIP.search(compact) is not None and _MMD_TOE.search(compact) is None))
 
 
 def is_control_or_helper_bone(name: str) -> bool:
     """Recognize control and helper markers in the bone's unqualified name."""
-    leaf = _bone_leaf(name)
-    return leaf.startswith(_CONTROL_PREFIXES) or not _HELPER_SEGMENTS.isdisjoint(re.split(r"[\W_]+", leaf))
+    return _is_helper_leaf(_bone_leaf(name))
 
 
 def _alias_key(name: str) -> str:
     name = normalize("NFKC", name).strip().casefold()
     if name == "root.x":  # Only the literal ARP root is a Hips fallback.
         return name
-    while match := _PREFIX.match(name):
-        prefix = match[0]
-        name = name[match.end():]
-        if prefix.startswith("j_bip_") and prefix[-2] != 'c':
-            name += prefix[-2]
+    name = _strip_prefixes(name)
     if name.startswith(_ORG_PREFIXES):
         name = name[4:]
-    return "".join(char for char in name if char.isalnum())
+    return _compact(name)
+
+
+def _sided(stem: str, side: str, short: str) -> tuple[str, ...]:
+    return side + stem, stem + short, short + stem, stem + side
+
+
+def _localized(stem: str, short: str, east_asian_side: str) -> tuple[str, ...]:
+    return east_asian_side + stem, stem + short, short + stem
+
+
+def _numbered_fingers(digit: str, index: int, side: str, short: str, east_asian_side: str) -> list[str]:
+    aliases = []
+    for stem in (digit, *_DIGIT_ALIASES.get(digit, ())):
+        for number in (str(index), f"{index:02d}"):
+            for label in (stem, stem + "Finger", "Hand" + stem, "Finger" + stem, "f" + stem):
+                aliases.extend(_sided(label + number, side, short))
+    for stem in _LOCAL_DIGIT_ALIASES.get(digit, ()):
+        aliases.extend(_localized(stem + str(index), short, east_asian_side))
+    return aliases
 
 
 def _aliases() -> dict[str, tuple[str, ...]]:
     names = {human: [human] for human in HUMAN_BONES}
-    names["Hips"] += ["Pelvis", "下半身", "Lower Body", "腰", "Waist", "センター", "Center", "Centre", "root.x"]
-    names["Spine"] += ["上半身", "Upper Body"]
-    names["Chest"] += ["Spine1", "上半身2", "Upper Body 2"]
-    names["UpperChest"] += ["Spine2", "上半身3", "Upper Body 3"]
-    names["Neck"] += ["Neck1", "首"]
-    names["Head"] += ["頭"]
-    names["Jaw"] += ["あご", "顎"]
-    names["Spine"].append("Spine_01")
-    names["Chest"].append("Spine_02")
+    names["Hips"] += ["Pelvis", "下半身", "Lower Body", "Hip", "腰", "Waist", "センター", "Center", "Centre", "root.x"]
+    names["Spine"] += ["上半身", "Upper Body", "Spine0", "Spine01", "AbdomenLower"]
+    names["Chest"] += ["Spine1", "上半身2", "Upper Body 2", "Spine02", "Torso", "UpperTorso", "ChestLower", "AbdomenUpper"]
     # UE5 branches to the clavicles and neck at spine_05; UE4 does so at spine_03.
-    names["UpperChest"] += ["Spine_05", "Spine_03"]
-    names["Neck"].append("Neck_01")
-    names["Jaw"].append("LowerJaw")
+    names["UpperChest"] += ["Spine2", "上半身3", "Upper Body 3", "Spine05", "Spine04", "Spine03", "Chest1", "Chest2",
+                            "Chest02", "ChestUpper"]
+    names["Neck"] += ["Neck1", "首", "Neck01", "Neck0", "NeckLower", "脖子", "颈", "颈部", "Neck02", "NeckTwist01"]
+    names["Head"] += ["頭", "Head01", "头", "头部"]
+    names["Jaw"] += ["あご", "顎", "LowerJaw", "Chin", "下顎", "下あご", "下巴", "下颌", "FACIAL_C_Jaw", "JawRoot"]
     for human, alias in (("Spine", "spine_01.x"), ("Chest", "spine_02.x"), ("UpperChest", "spine_03.x"),
                          ("Neck", "neck.x"), ("Head", "head.x"), ("Jaw", "jaw.x"), ("Jaw", "jawbone.x")):
         names[human].append(alias)
-    for side, short, jp in _SIDES:
-        for joint, japanese, *alternates in (
-            ("Shoulder", "肩", "Clavicle", "Collar"), ("UpperArm", "腕", "Arm"),
-            ("LowerArm", "ひじ", "ForeArm", "Elbow", "肘"), ("Hand", "手首", "Wrist"),
-            ("UpperLeg", "足", "UpLeg", "Thigh"), ("LowerLeg", "ひざ", "Leg", "Shin", "Knee", "膝"),
-            ("Foot", "足首", "Ankle"), ("Toes", "つま先", "Toe", "ToeBase", "Toe0"), ("Eye", "目"),
+    for side, short, east_asian_side in _SIDES:
+        for joint, latin, localized in (
+            ("Shoulder", ("Clavicle", "Collar", "Collarbone"), ("肩",)),
+            ("UpperArm", ("Arm", "ArmUpper", "Humerus", "ShldrBend"), ("腕", "臂", "上臂", "大臂")),
+            ("LowerArm", ("ForeArm", "Elbow", "ArmLower", "Radius", "ForearmBend"), ("ひじ", "肘", "前臂", "小臂")),
+            ("Hand", ("Wrist", "Palm"), ("手首", "手", "手腕")),
+            ("UpperLeg", ("UpLeg", "Thigh", "LegUpper", "Femur", "ThighBend"), ("足", "腿", "大腿")),
+            ("LowerLeg", ("Leg", "Shin", "Knee", "Calf", "LegLower", "Tibia"), ("ひざ", "膝", "小腿")),
+            ("Foot", ("Ankle",), ("足首", "脚", "脚踝")),
+            ("Toes", ("Toe", "ToeBase", "Toe0", "Ball", "FootToe", "ForeFoot"), ("つま先", "脚趾", "脚尖")),
+            ("Eye", ("FaceEye", "Eyes", "Eyeball"), ("目", "眼", "眼球")),
         ):
-            for alias in (joint, *alternates):
-                names[side + joint] += [side + alias, alias + short, short + alias, alias + side]
-            names[side + joint] += [jp + japanese, *(jp + alias for alias in alternates if not alias.isascii())]
-        for joint, alias in (("LowerLeg", "Calf"), ("Toes", "Ball")):
-            names[side + joint] += [side + alias, alias + short, short + alias, alias + side]
+            for alias in (joint, *latin):
+                names[side + joint].extend(_sided(alias, side, short))
+            for alias in localized:
+                names[side + joint].extend(_localized(alias, short, east_asian_side))
+        names[side + "Eye"].append(f"FACIAL_{short}_Eye")
         for joint, alias in (("UpperArm", "arm_stretch"), ("LowerArm", "forearm_stretch"),
                              ("UpperLeg", "thigh_stretch"), ("LowerLeg", "leg_stretch"), ("Toes", "toes_01")):
             names[side + joint].append(f"{alias}.{short}")
@@ -85,19 +150,63 @@ def _aliases() -> dict[str, tuple[str, ...]]:
                 stem = digit + joint
                 number_jp = index - 1 if digit == "Thumb" else index
                 aliases = names[side + stem]
-                aliases += [stem + short, short + stem, stem + side, f"{side}Hand{digit}{index}",
-                            f"{side}{digit}{index}", f"{digit}{index}{short}", f"{short}{digit}{index}",
-                            f"{digit}{index:02d}{short}", f"f{digit}{index:02d}{short}", f"{jp}{japanese}{number_jp}"]
-                if digit == "Index":
-                    aliases.append(f"{jp}人差指{number_jp}")
-                if digit == "Little":
-                    aliases += [f"{side}HandPinky{index}", f"{side}Pinky{index}", f"Pinky{index}{short}"]
-                    aliases += [f"{side}HandPinky{index:02d}", f"{side}Pinky{index:02d}",
-                                f"Pinky{index:02d}{short}", f"{short}Pinky{index:02d}"]
+                aliases.extend(_sided(stem, side, short))
+                aliases += [f"{side}Hand{digit}{index}", f"{side}{digit}{index}", f"{digit}{index}{short}",
+                            f"{short}{digit}{index}", f"{digit}{index:02d}{short}", f"f{digit}{index:02d}{short}"]
+                aliases.extend(_localized(japanese + str(number_jp), short, east_asian_side))
+                aliases.extend(_numbered_fingers(digit, index, side, short, east_asian_side))
+                letter = "abc"[index - 1]
+                for label in (digit, digit + "Finger", *_DIGIT_ALIASES.get(digit, ())):
+                    aliases.extend(_sided(label + letter, side, short))
+                    aliases.extend(_sided(label + joint, side, short))
     return {human: tuple(dict.fromkeys(map(_alias_key, aliases))) for human, aliases in names.items()}
 
 
 _ALIASES = _aliases()
+_PALM_KEYS = {_alias_key(name) for side, short, _ in _SIDES for name in _sided("Palm", side, short)}
+_THUMB_KEYS = {
+    side: tuple(frozenset(map(_alias_key, _numbered_fingers("Thumb", i, side, short, east_asian_side)
+                              + list(_localized(f"親指{i}", short, east_asian_side)))) for i in range(4))
+    for side, short, east_asian_side in _SIDES
+}
+
+
+def _candidate_key(bone: str, leaf: str, rigify_spine: bool) -> tuple[str, bool, bool] | None:
+    # Return the alias key, whether it is a last resort, and whether it is an ORG bone.
+    key = _alias_key(bone)
+    folded = leaf.casefold()
+    if rigify_spine and (human := _RIGIFY_SPINE.get(folded)):
+        return _alias_key(human), False, False
+    if folded.startswith(("cc_base_", "rl_")) and (human := _CC_SPINE.get(key)):
+        return _alias_key(human), False, False
+    if split := _RIGIFY_SPLIT.fullmatch(folded):
+        return _alias_key(split[1]), True, False
+    if _NECK_TWIST.fullmatch(folded):
+        return key, True, False
+    # Generic rigs can name their hand Palm. Rigify's DEF-palm bones are metacarpals.
+    if key in _PALM_KEYS and not folded.startswith((*_CONTROL_PREFIXES, "def-", "def_", "def.")):
+        return key, True, False
+    if folded.startswith(_ORG_PREFIXES) and not _is_helper_leaf(leaf[4:]):
+        return key, False, True
+    if not _is_helper_leaf(leaf):
+        return key, key == "root.x", False
+    return None
+
+
+def _disambiguate_aliases(keys: set[str]) -> dict[str, str]:
+    overrides = {}
+    for side, short, _ in _SIDES:
+        upper_leg = side + "UpperLeg"
+        leg_keys = set(map(_alias_key, _sided("Leg", side, short)))
+        knee_keys = set(map(_alias_key, _sided("Knee", side, short)))
+        if not keys.intersection(_ALIASES[upper_leg]) and keys & knee_keys:
+            overrides.update(dict.fromkeys(keys & leg_keys, _alias_key(upper_leg)))
+
+        *zero_based, fourth = _THUMB_KEYS[side]
+        if all(keys & forms for forms in zero_based) and not keys & fourth:
+            for joint, forms in zip(_JOINTS, zero_based, strict=True):
+                overrides.update(dict.fromkeys(forms, _alias_key(side + "Thumb" + joint)))
+    return overrides
 
 
 def _infer_joints(
@@ -178,22 +287,24 @@ def auto_map_humanoid_bones(
             return mapping
 
     deform_set = set(deform_bones or ())
-    candidates: dict[str, list[tuple[bool, int, str]]] = defaultdict(list)
-    for bone in existing:
-        non_deform = bool(deform_set) and bone not in deform_set
-        helper = is_control_or_helper_bone(bone)
-        if non_deform and helper:
+    leaves = {bone: _bone_leaf(bone) for bone in existing}
+    rigify_spine = _RIGIFY_SPINE_CHAIN.issubset(leaf.casefold() for leaf in leaves.values())
+    candidates: dict[str, list[tuple[bool, bool, bool, str]]] = defaultdict(list)
+    for bone, leaf in leaves.items():
+        candidate = _candidate_key(bone, leaf, rigify_spine)
+        if candidate is None:
             continue
-        helper_rank = 0
-        if helper:
-            helper_rank = 1 if _bone_leaf(bone).startswith(_ORG_PREFIXES) else 2
-        candidates[_alias_key(bone)].append((non_deform, helper_rank, bone))
+        key, fallback, org = candidate
+        non_deform = bool(deform_set) and bone not in deform_set
+        if not (non_deform and org):
+            candidates[key].append((fallback, non_deform, org, bone))
+    for key, target in _disambiguate_aliases(set(candidates)).items():
+        candidates[target].extend(candidates.pop(key, ()))
     for human, aliases in _ALIASES.items():
         if human in mapping:
             continue
-        options = [(alias == "root.x", non_deform, helper_rank, index, bone.casefold() != human.casefold(),
-                    bone.casefold(), bone)
-                   for index, alias in enumerate(aliases) for non_deform, helper_rank, bone in candidates.get(alias, ())
+        options = [(fallback, non_deform, org, index, bone.casefold() != human.casefold(), bone.casefold(), bone)
+                   for index, alias in enumerate(aliases) for fallback, non_deform, org, bone in candidates.get(alias, ())
                    if bone not in used]
         if options:
             bone = min(options)[-1]
@@ -239,6 +350,25 @@ def resolve_template_bones(template: dict[str, str], rig_bones: Iterable[str],
     return resolved, [(human, name) for human, name in template.items() if human not in resolved]
 
 
+def find_suspicious_bindings(bone_map: Mapping[str, str]) -> list[tuple[str, str]]:
+    """Return bindings to accessory-named bones in human-bone order."""
+    suspicious = []
+    for human, bone in sorted(bone_map.items()):
+        name = normalize('NFKC', bone)
+        tokens = (token.lower() for token in _NAME_BOUNDARIES.split(name))
+        if _ACCESSORY_TOKENS.intersection(tokens) or any(term in name for term in _JAPANESE_ACCESSORY_TERMS):
+            suspicious.append((human, bone))
+    return suspicious
+
+
+class BoneHierarchyIssue(Message):
+    """An invalid ancestry diagnostic carrying the affected Humanoid bone."""
+
+    @property
+    def human_bone(self) -> str:
+        return self.values['human']
+
+
 def validate_bone_map(bone_map: dict[str, str], rig_bones: Iterable[str], *,
                       parent_map: dict[str, str | None] | None = None) -> tuple[list[str], list[str]]:
     """Return missing required names and invalid bindings (including optional ancestry checks)."""
@@ -257,8 +387,10 @@ def validate_bone_map(bone_map: dict[str, str], rig_bones: Iterable[str], *,
                     visited.add(parent)
                     parent = parent_map.get(parent)
                 if parent != bone_map[ancestor] or parent in visited:
-                    invalid.append(Message('{human} ({bone}) must descend from {ancestor} ({parent})',
-                                           human=human, bone=bone, ancestor=ancestor, parent=bone_map[ancestor]))
+                    invalid.append(BoneHierarchyIssue(
+                        '{human} ({bone}) must descend from {ancestor} ({parent})',
+                        human=human, bone=bone, ancestor=ancestor, parent=bone_map[ancestor],
+                    ))
     return missing, invalid
 
 

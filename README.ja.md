@@ -13,59 +13,37 @@
 1. **Blender 4.2+ リモートリポジトリ**（推奨）または **GitHub Releases** からインストールします：
    - **リモートリポジトリ URL（Blender 内から自動更新可能）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`
      Blender 4.2 以降で **編集 → プリファレンス → エクステンションを入手** → **リポジトリ** → **+** → **リモートリポジトリを追加** に上記 URL を貼り付け、**DotAnim** をインストールします。
-   - **オフライン ZIP**：[GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) から `dotanim-1.4.0.zip` をダウンロードし（**解凍不要**）、**ディスクからインストール** で選択します。
+   - **オフライン ZIP**：[GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) から `dotanim-1.5.0.zip` をダウンロードし（**解凍不要**）、**ディスクからインストール** で選択します。
 2. アーマチュアを選択し、3D ビューのサイドバー（`N` キー）にある **DotAnim** タブを開きます。
-3. アドオン設定から、Blender の言語設定に追従させるか、**日本語**・**English**・**简体中文**・**繁體中文** を即座に切り替えられます。
+3. アドオン設定から、Blender の言語設定に追従させるか、**日本語**・**English**・**简体中文**・**繁體中文** を即座に切り替えられます（Blender 全体の言語設定は変更しません）。
 
 ---
 
-## DotAnim でできること
+## 主な機能
 
 DotAnim は、単体で完結する無料オープンソースの Blender ⇔ Unity `.anim` 双方向同期拡張です：
 
-- **双方向 `.anim` 入出力**：**Legacy**・**Generic**・**Humanoid** のテキスト `.anim` を FBX 経由なしで直接インポート＆エクスポート。
+- **双方向 `.anim` 入出力**：**Legacy**・**Generic**・**Humanoid** のテキスト `.anim` を FBX 経由なしで直接インポート＆エクスポート。クリップメタデータ（`m_WrapMode`・`m_Bounds`・`m_HasMotionFloatCurves`・イベント・未割当トラック）も保持します。
 - **Unity YAML `v7` / `v8` / `v6` 対応**：Unity 2022.3（`serializedVersion: 7`）をデフォルトとし、Unity 6（`v8`）や旧形式（`v6`）も実機検証済みスキーマで出力可能。
-- **BlendShape（シェイプキー）対応**：表情アニメーションも自動同期（Blender 4.4+ はネイティブ `KEY` スロット、4.2–4.3 はコンパニオンアクションで互換動作）。
-- **Humanoid マッピング＆キャリブレーション**：ワンクリック **自動マッピング**（Unity FBX・Auto-Rig Pro デフォームボーン優先・Mixamo・VRM・MMD・UE5 対応）、55 ボーン手動編集、`.ht` / `.fbx.meta` 入出力、プリセット保存。
-- **単一アクションのビジュアル依存グラフ出力（Visual Depsgraph）**：**自動**・**F カーブ**・**ビジュアル依存グラフ** を選択可能。Auto-Rig Pro や Rigify、コンストレイント／IK／ドライバーを含むリグでもそのまま正しく出力できます。
-- **外部依存ゼロ・4 言語ネイティブ UI**：Python 3.11–3.13 標準ライブラリのみで動作し、Blender 4.2 LTS–5.3+ に対応。
-
----
-
-## DotAnim Pro の拡張機能
-
-高度なカーブ編集、モーション修正、VRChat 向け自動化やバッチ処理が必要なクリエイター・スタジオ向けに、**DotAnim Pro** は DotAnim の全機能に加えて以下を提供します：
-
-- **編集しやすいカーブ＆モーション調整**：編集可能なスパースベジェ変換、ジンバルロック対策済み連続 `YXZ`/`XYZ` オイラー展開、密なモーションキャプチャのカーブフィッティング（`_RawExact` 自動バックアップ付き）、非破壊 NLA `COMBINE` 微調整レイヤー（`Unity_Base` + `_Tweak`）。
-- **フレーム範囲のゼロ起点トリミング**：2D De Casteljau によるシーン範囲／プレビュー範囲のロスレス切り出し。
-- **Auto-Rig Pro 並行ツイスト補正**：前腕のねじれ再配分により、大きな回転でも手首のボリューム崩れを防止。
-- **95 マッスルワークベンチ＆足滑り防止**：7 マクロ＋95 マッスルリアルタイムワークベンチ、解析的 Soft-IK フットロック／ピン留め、重心 Root Motion プレビュー、Loop Match / Loop Pose ループ閉じ処理。
-- **2D/3D リアルタイム診断＆独立ソースリグ**：Vulkan 2D/3D ビューポート診断オーバーレイ、制御リグ向け 55 ボーン独立 Source Rig 自動生成。
-- **VRChat ＆ バッチパイプライン**：ワンクリック **VRChat AV3** Action（身体）＋ FX（表情）自動分離出力、`M × N` 一括リターゲット、マルチプロセス CLI、外部モーションコンパイラ（**SMPL-X** / **BVH** / **MMD VMD** / **ARKit・Audio2Face**）、**ComfyUI** ノード。
-
-*DotAnim Pro のストア販売は、スパースベジェカーブエンジンと Standard / Pro アーキテクチャ完全分離のリファクタリング完了まで一時休止しています。*
-
----
-
-## DotAnim Pro へのスムーズな移行
-
-- **競合ゼロの共存設計**：DotAnim（`dotanim`）と DotAnim Pro（`dotanim_pro`）は拡張機能 ID と名前空間が完全に分離されています。両方有効でも DotAnim 側がサイドバーとメニューを静かに譲るため、衝突や重複表示は起きません。
-- **`.blend` データのそのまま引き継ぎ**：ボーンマッピングとキャリブレーションは共通カスタムプロパティ（`dotanim_rig_profile_v1`）に保存され、Pro 移行後も再設定不要です。
-- **ユーザープリセットの自動移行**：DotAnim Pro 初回起動時にローカルの DotAnim プリセットを読み取り専用で自動コピーします（元ファイルは変更・削除しません）。
+- **BlendShape（シェイプキー）対応**：表情アニメーションを自動同期（Blender 4.4+ のネイティブ `KEY` スロット、4.2–4.3 コンパニオンアクション、メッシュ側に独立設定されたシェイプキーアクションに対応）。
+- **多リグ対応 Humanoid 自動マッピング＆キャリブレーション**：ワンクリック **自動マッピング** が Unity FBX・VRChat / BOOTH / VRoid・PMX / MMD（日本語 / `mmd_tools` / 中国語）・UE4 / UE5 / MetaHuman・Rigify・Character Creator・Daz Genesis・Mixamo・Auto-Rig Pro デフォームボーン優先に対応。55 ボーン手動編集、`.ht` / `.fbx.meta` 入出力、JSON プリセット保存も利用可能です。
+- **ビジュアル依存グラフ出力（Visual Depsgraph）**：**自動**・**F カーブ**・**ビジュアル依存グラフ** を選択可能。コンストレイント／IK／ドライバーを含むリグでもそのまま正しく出力できます。
+- **完全オフライン・外部依存ゼロ・4 言語ネイティブ UI**：Python 3.11–3.13 標準ライブラリのみで動作し、Blender 4.2 LTS–5.3+ に対応。
 
 ---
 
 ## よくあるトラブルシューティング
 
 - **Unity の Animation ウィンドウで黄色い `(Missing!)` が出る**：`Animator` ルート配下の階層パスまたは大文字・小文字が対象と一致していません（例：`Body` と `Avatar/Body`）。エクスポート設定の階層プレフィックスとメッシュパスを確認してください。
+- **圧縮回転カーブの警告**：`m_CompressedRotationCurves` が含まれるテキスト `.anim` は、インポート時に未対応セクションの警告を表示します。
 - **VRChat の FX / Gesture で表情が戻らない・上書きされる**：コントローラー内の Write Defaults（WD On / WD Off）方針を統一し、テストアバター上で最終的な Avatar Mask を確認してください。
-- **macOS（Apple Silicon）**：純 Python コアと `.anim` 入出力はクロスプラットフォーム動作します。macOS 特有の UI や表示差異があれば、診断情報を添えて Issue でご報告ください。
+- **macOS（Apple Silicon）**：純 Python コアと `.anim` 入出力はクロスプラットフォーム動作します。macOS 特有の UI 差異があれば、診断情報を添えて Issue でご報告ください。
 
 ---
 
 ## 開発者・サポート
 
-**Hysz Studio**（Blender・Unity・VRChat 向けのアニメーションおよび 3D アセットパイプラインに特化した個人ツール開発スタジオ）が開発・保守しています。
+**Hysz Studio**（Blender・Unity 向けのアニメーションおよび 3D アセットパイプラインに特化した個人ツール開発スタジオ）が開発・保守しています。
 
 - **不具合報告・動作検証**：[GitHub Issues](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/issues) までお寄せください。アドオン設定の「診断情報をコピー」の結果を貼り付けていただくと迅速に確認できます。
 - **その他のお問い合わせ**：`shij8878@gmail.com`（EN / JA）・`9395885979@qq.com`（ZH）。
@@ -75,7 +53,7 @@ DotAnim は、単体で完結する無料オープンソースの Blender ⇔ Un
 
 ## ライセンスと商標について
 
-- 拡張エントリーポイントおよび Blender アダプター：`GPL-3.0-or-later`（[LICENSE](LICENSE)）
+- 拡張エントリーポイント、Blender アダプター、同梱ドキュメント：`GPL-3.0-or-later`（[LICENSE](LICENSE)）
 - 純 Python `dotanim/core/` モジュール：`MIT OR GPL-3.0-or-later`（[LICENSE-MIT](LICENSE-MIT)）
 - ブランド・商標および非提携表記：[NOTICE.md](NOTICE.md)
 

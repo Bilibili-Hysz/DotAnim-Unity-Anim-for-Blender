@@ -9,7 +9,7 @@ from .._yaml_anim import Lines, format_scalar, mapping, parse_string, plain_scal
 from .human_trait import HUMAN_BONES, unity_human_bone_name
 
 
-def parse_human_template_text(text: str) -> dict[str, str]:
+def parse_human_template_text(text: str, *, include_unknown: bool = False) -> dict[str, str]:
     """Read the first HumanTemplate and normalize Unity human names to HumanBodyBones keys."""
     lines = Lines(StringIO(text.removeprefix('\ufeff'), newline=None))
     while lines.current:
@@ -31,16 +31,16 @@ def parse_human_template_text(text: str) -> dict[str, str]:
             result = {}
             for human, rig in mapping(lines, lines.current[0]):
                 compact = parse_string(human).replace(' ', '')
-                if compact in HUMAN_BONES and (name := parse_string(rig)):
+                if (compact in HUMAN_BONES or include_unknown) and (name := parse_string(rig)):
                     result[compact] = name
             return result
         break
     raise ValueError('Missing HumanTemplate m_BoneTemplate dictionary')
 
 
-def parse_human_template_file(path: str | PathLike[str]) -> dict[str, str]:
+def parse_human_template_file(path: str | PathLike[str], *, include_unknown: bool = False) -> dict[str, str]:
     """Read a UTF-8 Unity .ht file, including files with a BOM."""
-    return parse_human_template_text(Path(path).read_text(encoding='utf-8-sig'))
+    return parse_human_template_text(Path(path).read_text(encoding='utf-8-sig'), include_unknown=include_unknown)
 
 
 def write_human_template_file(bone_map: dict[str, str], path: str | PathLike[str],

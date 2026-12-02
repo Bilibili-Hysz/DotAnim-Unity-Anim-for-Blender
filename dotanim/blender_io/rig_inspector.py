@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from array import array
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import cast
@@ -11,16 +10,6 @@ from typing import cast
 import bpy
 
 from ..core.math_utils import Mat4
-
-
-_RestGeometry = tuple[bytes, tuple[tuple[str, str | None], ...]]
-
-
-def _rest_geometry(armature: bpy.types.Object) -> _RestGeometry:
-    bones = armature.data.bones
-    matrices = array('f', [0.]) * (16 * len(bones))
-    bones.foreach_get('matrix_local', matrices)
-    return matrices.tobytes(), tuple((bone.name, parent.name if (parent := bone.parent) else None) for bone in bones)
 
 
 def save_pose_matrices(rows: bpy.types.bpy_prop_collection, bones: Iterable[bpy.types.PoseBone], attribute: str) -> None:

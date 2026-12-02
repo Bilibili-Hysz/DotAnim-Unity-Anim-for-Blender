@@ -7,6 +7,7 @@ transform curve encountered for that path.
 
 from collections.abc import Iterable
 from io import StringIO
+from math import isfinite
 from os import PathLike
 
 from .._yaml_anim import (
@@ -25,11 +26,20 @@ from .._yaml_anim import (
     plain_scalar,
     sequence as _sequence,
 )
+from ..i18n_catalog import Message
 from ..ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
 from .._yaml_bindings import is_humanoid_float_track
 
 _TRACK_FIELDS = {"attribute": "attribute", "classID": "class_id", "flags": "flags"}
 _KEY_NUMBERS = ("value", "inSlope", "outSlope", "inWeight", "outWeight")
+_TIMING_FIELDS = {"sample_rate", "start_time", "stop_time", "time"}
+
+
+def _timing_float(text: str, field: str) -> float:
+    value = parse_float(text)
+    if not isfinite(value):
+        raise ValueError(Message('Animation timing must be finite ({field})', field=field))
+    return value
 
 
 def _int(text: str) -> int:
@@ -46,7 +56,7 @@ def _assign(target: AnimClipIR | AnimEvent | ClipSettings | FloatTrack | Transfo
     elif isinstance(current, int):
         value = _int(text)
     elif isinstance(current, float):
-        value = parse_float(text)
+        value = _timing_float(text, attribute) if attribute in _TIMING_FIELDS else parse_float(text)
     else:
         value = parse_string(text)
     setattr(target, attribute, value)
@@ -57,7 +67,7 @@ def _read_keys(lines: _Lines, curve_indent: int, axes: str, components: tuple[li
         fields = dict(_mapping(lines, key_indent, first))
         if "time" not in fields or "value" not in fields:
             raise ValueError("Unity keyframes require time and value")
-        time = parse_float(fields["time"])
+        time = _timing_float(fields["time"], 'time')
         tangent = _int(fields.get("tangentMode", "0"))
         weighted = _int(fields.get("weightedMode", "0"))
         if not axes:
@@ -149,12 +159,14 @@ def _read_clip(lines: _Lines, indent: int) -> AnimClipIR:
         elif key in TRANSFORM_SECTIONS or key == "m_FloatCurves":
             if not plain_scalar(value):
                 _read_tracks(lines, indent, key, clip, transforms)
-        elif key == "m_PPtrCurves" and not plain_scalar(value):
-            for item_indent, first in _sequence(lines, indent):
-                if key not in unsupported:
-                    unsupported.append(key)
-                for _ in _mapping(lines, item_indent, first):
-                    pass
+        elif key in ("m_PPtrCurves", "m_CompressedRotationCurves"):
+            section = plain_scalar(value)
+            populated = bool(section and ''.join(section.split()) not in ("[]", "{}"))
+            if not section and lines.current is not None:
+                depth, content = lines.current
+                populated = depth >= indent and (content == '-' or content.startswith('- '))
+            if populated and key not in unsupported:
+                unsupported.append(key)
         elif key in ("m_Bounds", "m_AnimationClipSettings"):
             if lines.current is None or lines.current[0] <= indent:
                 continue

@@ -5,13 +5,11 @@ from platform import system
 
 import bpy
 
-from ..core._edition import IS_PRO
 from ..core.humanoid import auto_map_humanoid_bones
-from ..core.ir import ADDON_VERSION
-from .namespace import lite_enabled, pro_active
+from .namespace import DISPLAY_NAME, EXTENSION_ID, VERSION
 
 _last_error: tuple[str, str] | None = None
-_ERRORS = {'Import', 'Export', 'Mapping', 'Preset Migration', 'Retarget', 'Animation'}
+_ERRORS = {'Import', 'Export', 'Mapping'}
 
 
 def record_error(operation: str, error: Exception) -> None:
@@ -19,16 +17,19 @@ def record_error(operation: str, error: Exception) -> None:
     if operation not in _ERRORS:
         raise ValueError(operation)
     global _last_error
-    category = ('File access error' if isinstance(error, OSError) else
-                'Invalid input' if isinstance(error, (ValueError, KeyError)) else 'Operation failed')
+    if isinstance(error, OSError):
+        category = 'File access error'
+    elif isinstance(error, (ValueError, KeyError)):
+        category = 'Invalid input'
+    else:
+        category = 'Operation failed'
     _last_error = operation, category
 
 
-def diagnostic_markdown(context: bpy.types.Context) -> str:
-    """Describe the runtime and active armature with no paths or asset names."""
-    from .i18n import ADDON_ID, t, tf
+def _diagnostic_fields(context: bpy.types.Context) -> dict[str, str | int]:
+    from .i18n import t, tf
     from .rig_settings import get_stored_bone_map
-    from .ui_state import active_armature
+    from ._ui_common import active_armature
 
     os_name = {'Windows': 'Windows', 'Darwin': 'macOS', 'Linux': 'Linux'}.get(system(), t('Unknown'))
     backend = getattr(context.preferences.system, 'gpu_backend', '')
@@ -49,10 +50,24 @@ def diagnostic_markdown(context: bpy.types.Context) -> str:
         rig_type = t('Humanoid' if mapping.get('Hips') in parents else 'Generic')
     last_error = (tf('{operation}: {category}', operation=t(_last_error[0]), category=t(_last_error[1]))
                   if _last_error else t('None'))
-    fields = (
-        ('OS', os_name), ('Blender Version', '.'.join(map(str, bpy.app.version))), ('GPU Backend', backend),
-        ('Extension ID', ADDON_ID.rsplit('.', 1)[-1]), ('Edition', 'DotAnim Pro' if IS_PRO else 'DotAnim'),
-        ('Extension Version', ADDON_VERSION), ('DotAnim and Pro Active', t('Yes' if pro_active() and lite_enabled(context) else 'No')),
-        ('Armature Bone Count', len(bones)), ('Inferred Rig Type', rig_type), ('Last Error', last_error),
-    )
-    return f"## {t('DotAnim Diagnostics')}\n\n" + ''.join(f'- **{t(label)}**: {value}\n' for label, value in fields)
+    return {
+        'OS': os_name, 'Blender Version': '.'.join(map(str, bpy.app.version)), 'GPU Backend': backend,
+        'Extension ID': EXTENSION_ID, 'Extension Name': DISPLAY_NAME, 'Extension Version': VERSION,
+        'Armature Bone Count': len(bones), 'Inferred Rig Type': rig_type, 'Last Error': last_error,
+    }
+
+
+def _format_diagnostics(name: str, fields: dict[str, str | int]) -> str:
+    from .i18n import t, tf
+
+    title = tf('{standard} Diagnostics', standard=name)
+    return f'## {title}\n\n' + ''.join(f'- **{t(label)}**: {value}\n' for label, value in fields.items())
+
+
+def diagnostic_markdown(context: bpy.types.Context) -> str:
+    """Describe the runtime and active armature with no paths or asset names."""
+    from .i18n import t
+
+    fields = _diagnostic_fields(context)
+
+    return _format_diagnostics(DISPLAY_NAME, fields)

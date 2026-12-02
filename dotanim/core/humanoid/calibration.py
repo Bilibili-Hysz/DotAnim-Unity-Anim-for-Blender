@@ -152,7 +152,11 @@ def _aligned_meta_positions(skeleton: Mapping[str, SkeletonBonePose], bone_map: 
             worlds[name] = mat4_mul(parent, local)
         return worlds[name]
 
-    meta = {rig: (m[0][3], m[1][3], m[2][3]) for rig in bone_map.values() if (m := world(rig)) is not None}
+    meta = {}
+    for rig in bone_map.values():
+        matrix = world(rig)
+        if matrix is not None:
+            meta[rig] = (matrix[0][3], matrix[1][3], matrix[2][3])
     checked_vertical = False
     # The leg span also detects a heading change on a nearly vertical skeleton.
     for start, end in (('Hips', 'Head'), ('Hips', 'LeftFoot'), ('Hips', 'RightFoot'), ('LeftUpperLeg', 'RightUpperLeg')):
