@@ -17,7 +17,7 @@ from ..core.ir import (
     iter_keyframe_channels,
 )
 from ..core.diagnostics import Message
-from .action_io import iter_action_slots, iter_slot_fcurves
+from ..platform.action_io import iter_action_slots, iter_slot_fcurves
 
 IK_GOAL_ATTRS: frozenset[str] = frozenset(
     f"{goal}{kind}.{axis}"

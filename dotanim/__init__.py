@@ -2,22 +2,20 @@
 """DotAnim extension entry points."""
 
 import sys
-from importlib import reload
+from importlib import import_module, reload
+
+_ADAPTER_MODULE = f'{__name__}.blender_io'
 
 # Reload only an already imported Blender adapter. Core stays importable outside Blender.
-if (adapter := sys.modules.get(f'{__name__}.blender_io')) is not None:
+if (adapter := sys.modules.get(_ADAPTER_MODULE)) is not None:
     reload(adapter)
 
 
 def register() -> None:
     """Register the current Blender adapter."""
-    from . import blender_io
-
-    blender_io.register()
+    import_module(_ADAPTER_MODULE).register()
 
 
 def unregister() -> None:
     """Unregister the current Blender adapter."""
-    from . import blender_io
-
-    blender_io.unregister()
+    import_module(_ADAPTER_MODULE).unregister()

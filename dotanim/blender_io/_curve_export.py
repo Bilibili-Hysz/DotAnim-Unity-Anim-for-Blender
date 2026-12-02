@@ -23,7 +23,7 @@ from ..core.math_utils import (
 )
 from ._clip_metadata import BLENDSHAPE_TO_UNITY
 from ._curve_import import KeyframeChannels
-from .action_io import action_has_multiple_layers
+from ..platform.action_io import action_has_multiple_layers
 
 _MAX_EXPORT_SAMPLES = 100_000
 

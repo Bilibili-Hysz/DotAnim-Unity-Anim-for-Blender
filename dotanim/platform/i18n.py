@@ -8,7 +8,7 @@ from functools import cache
 import bpy
 
 from ..core.diagnostics import Message
-from ..ui.i18n_catalog import (
+from .i18n_catalog import (
     SUPPORTED_LOCALES,
     TRANSLATIONS,
     build_translations_dict,
@@ -16,7 +16,7 @@ from ..ui.i18n_catalog import (
 )
 from .namespace import DISPLAY_NAME, EXTENSION_MODULE
 
-DOMAIN = __package__
+DOMAIN = f'{EXTENSION_MODULE}.blender_io'
 CONTEXT = DISPLAY_NAME
 _owner = object()
 
@@ -66,7 +66,8 @@ def _language_changed() -> None:
                 area.tag_redraw()
 
 
-def _update_language(_preferences, _context) -> None:
+def on_language_updated(_preferences, _context) -> None:
+    """Refresh translations when DotAnim's language preference changes."""
     if _translations.enabled:
         _language_changed()
 
@@ -88,32 +89,6 @@ def localized_enum(
         return for_locale(current_locale())
 
     return choices
-
-
-class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
-    """Choose a language for the extension independently of Blender's interface."""
-
-    bl_idname = EXTENSION_MODULE
-
-    language_override: bpy.props.EnumProperty(
-        name='Language', translation_context=CONTEXT, default='AUTO', update=_update_language,
-        items=(
-            ('AUTO', 'Follow Blender Language', 'Use the language selected in Blender Preferences'),
-            ('en_US', 'English', 'Use English for this extension'),
-            ('zh_HANS', 'Simplified Chinese', 'Use Simplified Chinese for this extension'),
-            ('zh_HANT', 'Traditional Chinese', 'Use Traditional Chinese for this extension'),
-            ('ja_JP', 'Japanese', 'Use Japanese for this extension'),
-        ),
-    )
-
-    def draw(self, context) -> None:
-        self.layout.prop(self, 'language_override', text=t('Language'), translate=False)
-        self.layout.operator(
-            "dotanim.copy_diagnostic_info", text=t('Copy Diagnostic Info'), translate=False,
-        )
-        from ._ui_common import draw_support_links
-
-        draw_support_links(self.layout)
 
 
 def register_translations() -> None:

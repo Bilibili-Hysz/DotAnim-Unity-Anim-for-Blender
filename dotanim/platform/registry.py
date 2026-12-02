@@ -3,11 +3,18 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import dataclass
 
 import bpy
 
-from . import i18n, rig_settings
-from .namespace import RIG_PROPERTY
+
+@dataclass(frozen=True, slots=True)
+class PropertyBinding:
+    """An RNA property to construct and attach during registration."""
+
+    owner: type
+    attr_name: str
+    prop_factory: Callable[[], object]
 
 
 class Registration:
@@ -16,12 +23,14 @@ class Registration:
     def __init__(
         self,
         classes: tuple[type, ...],
+        property_bindings: tuple[PropertyBinding, ...],
         menus: tuple[tuple[type, Callable], ...],
-        install_lifecycle: Callable[[ExitStack], None],
+        hooks: tuple[Callable[[ExitStack], None], ...],
     ) -> None:
         self.classes = classes
+        self.property_bindings = property_bindings
         self.menus = menus
-        self.install_lifecycle = install_lifecycle
+        self.hooks = hooks
         self._teardown: ExitStack | None = None
 
     @property
@@ -37,19 +46,18 @@ class Registration:
             for cls in self.classes:
                 bpy.utils.register_class(cls)
                 teardown.callback(bpy.utils.unregister_class, cls)
-            pointer = bpy.props.PointerProperty(type=rig_settings.DOTANIM_PG_rig_settings)
-            setattr(bpy.types.Object, RIG_PROPERTY, pointer)
-            teardown.callback(delattr, bpy.types.Object, RIG_PROPERTY)
+            for binding in self.property_bindings:
+                setattr(binding.owner, binding.attr_name, binding.prop_factory())
+                teardown.callback(delattr, binding.owner, binding.attr_name)
             for menu, draw in self.menus:
                 menu.append(draw)
                 teardown.callback(menu.remove, draw)
-            teardown.callback(i18n.unregister_translations)
-            i18n.register_translations()
-            self.install_lifecycle(teardown)
+            for hook in self.hooks:
+                hook(teardown)
             self._teardown = teardown.pop_all()
 
     def unregister(self) -> None:
-        """Release listeners before removing menus, rig properties, and RNA classes."""
+        """Release hooks, menus, properties, and classes in reverse order."""
         teardown, self._teardown = self._teardown, None
         if teardown is not None:
             teardown.close()

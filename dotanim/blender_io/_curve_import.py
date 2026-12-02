@@ -25,7 +25,7 @@ from ..core.math_utils import (
 )
 from ._clip_metadata import BLENDSHAPE_FROM_UNITY
 from ._curve_infinity import CLAMPED, Infinity, apply_curve_infinity
-from .action_io import write_fcurve_bezier_bulk
+from ..platform.action_io import write_fcurve_bezier_bulk
 
 KeyframeChannels = tuple[list[Keyframe], ...]
 _MAX_IMPORT_SAMPLES = 100_000

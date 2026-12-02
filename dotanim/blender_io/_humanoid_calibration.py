@@ -18,9 +18,9 @@ from ..core.humanoid import (
 )
 from ..core.diagnostics import Message
 from ..core.math_utils import Mat4, Vec3, blender_mat4_to_unity, mat4_inv_trs, mat4_mul, quat_dot
-from . import rig_profile
-from .namespace import rig_options
-from .rig_inspector import RigInfo, estimate_rig_ground_y_unity
+from ..state import rig_profile
+from ..platform.namespace import rig_options
+from ..platform.rig_inspector import RigInfo, estimate_rig_ground_y_unity
 
 
 FOOT_LENGTHS_KEY = 'unity_anim_clip_foot_lengths'

@@ -9,7 +9,7 @@ from contextlib import ExitStack, contextmanager
 import bpy
 
 from ..core.diagnostics import Message
-from .action_io import (
+from ..platform.action_io import (
     active_action_slot,
     assign_action_slot,
     iter_slot_fcurves,

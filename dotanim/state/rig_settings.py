@@ -3,8 +3,8 @@
 
 import bpy
 
+from ..platform.i18n import CONTEXT, localized_enum
 from . import rig_profile
-from .i18n import CONTEXT, localized_enum
 
 EXPORT_EVALUATION_MODES = (
     (

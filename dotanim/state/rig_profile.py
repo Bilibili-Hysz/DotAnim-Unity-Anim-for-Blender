@@ -9,7 +9,7 @@ from math import isfinite
 import bpy
 
 from ..core.humanoid import HUMAN_BONES
-from .namespace import rig_options
+from ..platform.namespace import rig_options
 
 MANUAL_SNAPSHOT_MODE = 2
 PROFILE_KEY = 'dotanim_rig_profile_v1'
@@ -208,7 +208,9 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
     return True
 
 
-def restore_rig_profiles(objects: Iterable[bpy.types.Object]) -> None:
+def restore_rig_profiles(
+    objects: Iterable[bpy.types.Object], *, legacy_settings_type: type | None = None
+) -> None:
     """Restore saved armatures, including legacy RNA storage in Blender 5.x files."""
     armatures = [obj for obj in objects if obj.type == 'ARMATURE' and getattr(obj, 'is_editable', obj.library is None)]
     if not armatures:
@@ -216,14 +218,14 @@ def restore_rig_profiles(objects: Iterable[bpy.types.Object]) -> None:
     # Temporarily expose unity_anim_rig when loading pre-1.4 .blend files.
     # Blender 5.x separates RNA storage from IDProperties. A future major release
     # can remove this migration when it drops support for the old storage format.
-    temporary_rna = not hasattr(bpy.types.Object, _LEGACY_PROPERTY)
+    if legacy_settings_type is None:
+        legacy_settings_type = getattr(bpy.types, 'DOTANIM_PG_rig_settings', None)
+    temporary_rna = legacy_settings_type is not None and not hasattr(bpy.types.Object, _LEGACY_PROPERTY)
     if temporary_rna:
-        from .rig_settings import DOTANIM_PG_rig_settings
-
         setattr(
             bpy.types.Object,
             _LEGACY_PROPERTY,
-            bpy.props.PointerProperty(type=DOTANIM_PG_rig_settings),
+            bpy.props.PointerProperty(type=legacy_settings_type),
         )
     try:
         for armature in armatures:

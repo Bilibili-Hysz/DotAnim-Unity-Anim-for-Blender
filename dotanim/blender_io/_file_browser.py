@@ -12,7 +12,7 @@ import bpy
 
 from ..core.codec import inspect_anim_header
 from ._ui_common import label_multiline
-from .i18n import current_locale, t, tf
+from ..platform.i18n import current_locale, t, tf
 
 
 class FilePicker:

@@ -51,11 +51,11 @@ from ._curve_import import (
     write_transform,
 )
 from ._visual_binding import FCurves, active_driver_channels, is_curve_muted, slot_fcurves
-from .action_io import (
+from ..platform.action_io import (
     LEGACY_SLOT_NAME, ensure_slot_channelbag, find_action_slot, find_legacy_companion_key_action,
     iter_slot_fcurves, read_fcurve_bezier, slot_metadata_owner,
 )
-from .rig_inspector import BoneInfo, RigInfo, resolve_bone_name, resolve_mesh_object
+from ..platform.rig_inspector import BoneInfo, RigInfo, resolve_bone_name, resolve_mesh_object
 
 _UNIT_SCALE: Vec3 = (1.0, 1.0, 1.0)
 IDENTITY_MAT4: Mat4 = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))

@@ -14,16 +14,16 @@ from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR, ClipType, iter_keyframe_channels
 from ._clip_metadata import IK_GOAL_ATTRS, PASSTHROUGH_FLOATS
 from ._file_browser import ImportFilePicker, SaveFilePicker, selected_paths
-from . import rig_profile
+from ..state import rig_profile
 from ._ui_common import (
     accepts_rig_drop, active_armature, draw_properties, export_clip_type, transform_export_label,
 )
 from .generic_io import export_generic_clip, import_generic_clip
 from .humanoid_io import export_humanoid_clip, import_humanoid_clip
-from .i18n import CONTEXT, localized_enum, t, tr
-from .namespace import CLASS_PREFIX, rig_options
+from ..platform.i18n import CONTEXT, localized_enum, t, tr
+from ..platform.namespace import CLASS_PREFIX, rig_options
 from .ops_mapping import MappingOperator, load_avatar_mapping
-from .rig_settings import EXPORT_EVALUATION_MODES, EXPORT_YAML_VERSIONS
+from ..state.rig_settings import EXPORT_EVALUATION_MODES, EXPORT_YAML_VERSIONS
 from .support import record_error
 
 

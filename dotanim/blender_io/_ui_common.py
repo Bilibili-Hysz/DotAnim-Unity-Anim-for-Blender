@@ -12,8 +12,8 @@ import bpy
 from ..core.humanoid.bone_mapper import BoneHierarchyIssue, validate_bone_map
 from ..core.ir import ClipType
 from ._clip_metadata import CLIP_TYPE_KEY
-from .i18n import t, tr
-from .namespace import WEBSITE
+from ..platform.i18n import t, tr
+from ..platform.namespace import WEBSITE
 
 
 def active_armature(context: bpy.types.Context) -> bpy.types.Object | None:

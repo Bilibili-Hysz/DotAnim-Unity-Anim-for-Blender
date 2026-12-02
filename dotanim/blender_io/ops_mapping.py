@@ -32,11 +32,11 @@ from ._humanoid_calibration import (
     FOOT_LENGTHS_KEY,
     stored_avatar_description,
 )
-from .i18n import CONTEXT, t, tr
-from .namespace import DISPLAY_NAME, rig_options
-from .presets import preset_directory
-from .rig_inspector import save_pose_matrices
-from .rig_profile import get_stored_bone_map, set_bone_binding, set_stored_bone_map
+from ..platform.i18n import CONTEXT, t, tr
+from ..platform.namespace import DISPLAY_NAME, rig_options
+from ..platform.presets import preset_directory
+from ..platform.rig_inspector import save_pose_matrices
+from ..state.rig_profile import get_stored_bone_map, set_bone_binding, set_stored_bone_map
 from .support import record_error
 
 

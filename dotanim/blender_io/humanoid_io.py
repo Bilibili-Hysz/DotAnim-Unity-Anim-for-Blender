@@ -46,7 +46,7 @@ from ..core.math_utils import (
     unity_keyframes_to_blender_bezier,
     blender_bezier_to_unity_keyframes,
 )
-from .action_io import (
+from ..platform.action_io import (
     ensure_armature_pose,
     staged_import_action,
     ensure_slot_channelbag,
@@ -92,7 +92,7 @@ from .generic_io import (
     use_visual_export,
     validate_rate,
 )
-from .rig_inspector import RigInfo, inspect_armature
+from ..platform.rig_inspector import RigInfo, inspect_armature
 
 _EXTRA_MAPPED = "unity_anim_clip_extra_mapped"
 _TRANSLATED = "unity_anim_clip_translated_human_bones"

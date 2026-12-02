@@ -2,13 +2,14 @@
 """Check the standalone extension's source and manifest without importing Blender."""
 
 import ast
+from importlib.util import resolve_name
 from pathlib import Path
 import re
 from string import Formatter
 import tomllib
 import unittest
 
-from dotanim.ui.i18n_catalog import TRANSLATIONS
+from dotanim.platform.i18n_catalog import TRANSLATIONS
 
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'dotanim'
@@ -55,6 +56,45 @@ class StaticGuards(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertNotIn('tomllib', _imported_modules(tree))
 
+    def test_platform_and_state_do_not_import_higher_layers(self):
+        forbidden_by_layer = {
+            'platform': {'state', 'pipeline', 'ui', 'blender_io'},
+            'state': {'pipeline', 'ui', 'blender_io'},
+        }
+        for path, tree in self.trees.items():
+            forbidden = forbidden_by_layer.get(path.parts[0])
+            if forbidden is None:
+                continue
+            package = '.'.join(('dotanim', *path.parts[:-1]))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    module = resolve_name('.' * node.level + (node.module or ''), package)
+                    modules = [f'{module}.{alias.name}' for alias in node.names]
+                else:
+                    continue
+                for module in modules:
+                    root, _, layer = module.partition('.')
+                    if root == 'dotanim':
+                        with self.subTest(path=path, line=node.lineno, module=module):
+                            self.assertNotIn(layer.split('.')[0], forbidden)
+
+    def test_relative_imports_are_at_module_scope(self):
+        for path, tree in self.trees.items():
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    with self.subTest(path=path, function=node.name):
+                        self.assertFalse(any(
+                            isinstance(item, ast.ImportFrom) and item.level for item in ast.walk(node)
+                        ))
+
+    def test_gpu_is_imported_only_by_environment_diagnostics(self):
+        for path, tree in self.trees.items():
+            if path != Path('platform/diagnostics_env.py'):
+                with self.subTest(path=path):
+                    self.assertNotIn('gpu', _imported_modules(tree))
+
     def test_relative_imports_do_not_import_private_members_or_reexport(self):
         for path, tree in self.trees.items():
             for node in ast.walk(tree):
@@ -79,7 +119,7 @@ class StaticGuards(unittest.TestCase):
 
     def test_fcurves_are_accessed_through_action_io(self):
         for path, tree in self.trees.items():
-            if path != Path('blender_io/action_io.py'):
+            if path != Path('platform/action_io.py'):
                 with self.subTest(path=path):
                     self.assertFalse(any(
                         isinstance(node, ast.Attribute) and node.attr == 'fcurves'
@@ -90,7 +130,7 @@ class StaticGuards(unittest.TestCase):
         with (PACKAGE / 'blender_manifest.toml').open('rb') as source:
             manifest = tomllib.load(source)
         names = {'EXTENSION_ID': 'id', 'DISPLAY_NAME': 'name', 'VERSION': 'version', 'WEBSITE': 'website'}
-        namespace = self.trees[Path('blender_io/namespace.py')]
+        namespace = self.trees[Path('platform/namespace.py')]
         assignments = {
             target.id: node.value
             for node in namespace.body if isinstance(node, ast.Assign)

@@ -21,6 +21,8 @@ import dotanim
 from dotanim.core.codec import parse_anim_file, write_anim_file
 from dotanim.core.evaluator import evaluate_curve
 from dotanim.core.ir import AnimClipIR, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
+from dotanim.platform import lifecycle
+from dotanim.ui import preferences  # Load preferences before registering the adapter.
 
 
 class RecordingLayout:
@@ -80,12 +82,27 @@ def draw_with_layout(owner_type, layout):
 
 class Registration(unittest.TestCase):
     def test_non_armature_scene_skips_legacy_rna(self):
-        from dotanim.blender_io.rig_profile import restore_rig_profiles
+        from dotanim.state.rig_profile import restore_rig_profiles
 
         with patch.object(bpy.props, 'PointerProperty') as pointer_property:
             restore_rig_profiles(iter(()))
             restore_rig_profiles(obj for obj in bpy.data.objects if obj.type == 'MESH')
         pointer_property.assert_not_called()
+
+    def test_registration_rolls_back_when_timer_installation_fails(self):
+        self.addCleanup(dotanim.unregister)
+        previous_handlers = list(bpy.app.handlers.load_post)
+        with patch.object(bpy.app.timers, 'register', side_effect=RuntimeError('Timer failed')):
+            with self.assertRaisesRegex(RuntimeError, 'Timer failed'):
+                dotanim.register()
+        self.assertFalse(hasattr(bpy.types.Object, 'dotanim_rig'))
+        self.assertFalse(any(cls.is_registered for cls in dotanim.blender_io.CLASSES))
+        self.assertEqual(bpy.app.handlers.load_post, previous_handlers)
+        self.assertIsNone(lifecycle.active_startup_timer())
+
+        dotanim.register()
+        self.assertTrue(hasattr(bpy.types.Object, 'dotanim_rig'))
+        self.assertIsNotNone(lifecycle.active_startup_timer())
 
     def test_reload_and_unregister(self):
         def handlers():
@@ -97,13 +114,16 @@ class Registration(unittest.TestCase):
         original, = handlers()
         dotanim.register()
         self.assertEqual(handlers(), [original])
-        old_timer = dotanim.blender_io._lifecycle._restore_startup_profiles
+        old_timer = lifecycle.active_startup_timer()
+        self.assertIsNotNone(old_timer)
         importlib.reload(dotanim)
-        dotanim.register()
         current, = handlers()
         self.assertIsNot(original, current)
+        self.assertEqual(current.__module__, lifecycle.__name__)
         self.assertFalse(bpy.app.timers.is_registered(old_timer))
-        timer = dotanim.blender_io._lifecycle._restore_startup_profiles
+        timer = lifecycle.active_startup_timer()
+        self.assertIsNotNone(timer)
+        self.assertIsNot(old_timer, timer)
         self.assertTrue(bpy.app.timers.is_registered(timer))
         classes = dotanim.blender_io.CLASSES
         self.assertTrue(all(cls.is_registered for cls in classes))
@@ -112,10 +132,12 @@ class Registration(unittest.TestCase):
         self.assertFalse(hasattr(bpy.types.Object, 'dotanim_rig'))
         self.assertFalse(any(cls.is_registered for cls in classes))
         self.assertFalse(bpy.app.timers.is_registered(timer))
+        self.assertIsNone(lifecycle.active_startup_timer())
         self.assertEqual(handlers(), [])
         dotanim.unregister()
         importlib.reload(dotanim)
         self.assertFalse(hasattr(bpy.types.Object, 'dotanim_rig'))
+        self.assertIsNone(lifecycle.active_startup_timer())
         self.assertEqual(handlers(), [])
 
 
@@ -185,9 +207,9 @@ class ClipOperators(unittest.TestCase):
         return face, face.shape_key_add(name='Smile')
 
     def test_file_browser_draw_uses_operator_properties_rna(self):
-        from dotanim.blender_io.i18n import t
         from dotanim.blender_io.ops_io import DOTANIM_OT_export_anim, DOTANIM_OT_import_anim
         from dotanim.blender_io.ops_mapping import DOTANIM_OT_delete_mapping_preset
+        from dotanim.platform.i18n import t
 
         self.key_location(self.spine)
         self.arm.dotanim_rig.export_clip_type = 'HUMANOID'
@@ -226,9 +248,9 @@ class ClipOperators(unittest.TestCase):
                     self.assertIn(label, ' '.join(layout.labels))
 
     def test_panels_list_and_preferences_draw(self):
-        from dotanim.blender_io.i18n import DOTANIM_AP_preferences, t
-        from dotanim.blender_io.namespace import EXTENSION_MODULE
         from dotanim.blender_io.ui_panels import DOTANIM_PT_main, DOTANIM_PT_rig_setup, DOTANIM_UL_humanoid_bones
+        from dotanim.platform.i18n import t
+        from dotanim.platform.namespace import EXTENSION_MODULE
 
         settings = self.arm.dotanim_rig
         layout = RecordingLayout()
@@ -279,9 +301,9 @@ class ClipOperators(unittest.TestCase):
         addon = addons.new()
         self.addCleanup(addons.remove, addon)
         addon.module = EXTENSION_MODULE
-        self.assertIsInstance(addon.preferences, DOTANIM_AP_preferences)
+        self.assertIsInstance(addon.preferences, preferences.DOTANIM_AP_preferences)
         layout = RecordingLayout()
-        with draw_with_layout(DOTANIM_AP_preferences, layout):
+        with draw_with_layout(preferences.DOTANIM_AP_preferences, layout):
             addon.preferences.draw(context)
         self.assertEqual(layout.properties, [('language_override', {'text': t('Language'), 'translate': False})])
         self.assertEqual(layout.operators, ['dotanim.copy_diagnostic_info', 'wm.url_open', 'wm.url_open'])
@@ -323,7 +345,7 @@ class ClipOperators(unittest.TestCase):
     def test_legacy_companion_shape_key_upgrade(self):
         from dotanim.blender_io._clip_metadata import BLENDSHAPE_PATHS
         from dotanim.blender_io._curve_import import write_shape
-        from dotanim.blender_io.action_io import (
+        from dotanim.platform.action_io import (
             LEGACY_SLOT_NAME, _LEGACY_KEY_ACTIONS, assign_action_slot, ensure_slot_channelbag,
             supports_slotted_actions,
         )
@@ -404,7 +426,7 @@ class ClipOperators(unittest.TestCase):
                 self.assertIs(fake.mirror, expected)
 
     def test_muted_action_group_exports_no_motion(self):
-        from dotanim.blender_io.action_io import active_action_slot, iter_slot_fcurves
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
 
         hips = self.arm.pose.bones['Hips']
         for frame, value in ((1, 0.), (5, 2.)):
@@ -578,7 +600,7 @@ class ClipOperators(unittest.TestCase):
         self.assertNotIn('', tracks)
 
     def test_visual_export_preserves_subframe_jump_with_driven_motion(self):
-        from dotanim.blender_io.action_io import active_action_slot, iter_slot_fcurves
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
 
         jump_frame = 3.25
         for frame, position in ((1, (0., 0., 0.)), (jump_frame, (2., 3., 0.))):
@@ -644,8 +666,8 @@ class ClipOperators(unittest.TestCase):
                 self.assertEqual(self.scene.frame_current, 3)
 
     def test_rigify_humanoid_round_trip(self):
-        from dotanim.blender_io.action_io import active_action_slot, iter_slot_fcurves
-        from dotanim.blender_io.rig_profile import get_stored_bone_map
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+        from dotanim.state.rig_profile import get_stored_bone_map
         from dotanim.core.humanoid import REQUIRED_HUMAN_BONES
 
         bpy.ops.object.mode_set(mode='EDIT')

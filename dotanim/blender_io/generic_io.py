@@ -54,17 +54,17 @@ from ._generic_tracks import (
     shape_key_binding,
 )
 from ._visual_binding import FCurves, active_driver_channels, slot_fcurves, visual_channels, visual_evaluation
-from .action_io import (
+from ..platform.action_io import (
     action_has_multiple_layers,
     ensure_armature_pose,
     ensure_slot_channelbag,
     object_slot_for_export,
     staged_import_action,
 )
-from .rig_inspector import RigInfo, inspect_armature
+from ..platform.rig_inspector import RigInfo, inspect_armature
 
 if TYPE_CHECKING:
-    from .action_io import ActionSlot
+    from ..platform.action_io import ActionSlot
 
 
 def _validate_settings(clip_type: ClipType, rate: float) -> None:
