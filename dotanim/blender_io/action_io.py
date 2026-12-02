@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Iterator
 
 import bpy
 
-from ..core.i18n_catalog import Message
+from ..core.diagnostics import Message
 from ..core.math_utils import BezierPoint
 
 SUPPORTS_SLOTTED_ACTIONS = hasattr(bpy.types.Action, "slots")

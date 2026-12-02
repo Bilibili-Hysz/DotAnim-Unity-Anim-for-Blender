@@ -16,7 +16,7 @@ from ..core.humanoid import (
     auto_map_humanoid_bones,
     calibrate_humanoid_rig,
 )
-from ..core.i18n_catalog import Message
+from ..core.diagnostics import Message
 from ..core.math_utils import Mat4, Vec3, blender_mat4_to_unity, mat4_inv_trs, mat4_mul, quat_dot
 from . import rig_profile
 from .namespace import rig_options

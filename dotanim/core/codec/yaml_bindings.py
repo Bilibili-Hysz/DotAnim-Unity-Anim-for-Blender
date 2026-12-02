@@ -4,8 +4,9 @@
 import re
 from zlib import crc32
 
-from .humanoid.human_trait import IK_GOALS, MUSCLES, TDOF_BONES
-from .ir import FloatTrack
+from ..humanoid.human_trait import IK_GOALS, MUSCLES, TDOF_BONES
+from ..ir import FloatTrack
+
 _MOTION_NAMES = ("Motion", "Root", *IK_GOALS)
 _TDOF_START = dict(zip(TDOF_BONES, (140, 143, 146, 152, 164, 176, 188), strict=True))
 _BINDING_NAMES = (

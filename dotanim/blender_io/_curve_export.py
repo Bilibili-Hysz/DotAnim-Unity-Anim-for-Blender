@@ -12,7 +12,7 @@ from math import ceil, floor, isfinite
 
 import bpy
 
-from ..core.i18n_catalog import Message
+from ..core.diagnostics import Message
 from ..core.ir import Keyframe
 from ..core.math_utils import (
     Quat,

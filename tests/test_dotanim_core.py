@@ -5,6 +5,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from dotanim.core.codec import (
+    inspect_anim_header, parse_anim_file, parse_anim_text, parse_clip, write_anim_file, write_anim_text,
+)
+from dotanim.core.diagnostics import Message
 from dotanim.core.evaluator import evaluate_curve
 from dotanim.core.humanoid import (
     HumanLimit, SkeletonBonePose, calibrate_humanoid_rig, parse_human_description_text,
@@ -13,8 +17,6 @@ from dotanim.core.humanoid import (
 )
 from dotanim.core.ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
 from dotanim.core.math_utils import compose_trs, quat_dot
-from dotanim.core.parsers import inspect_anim_header, parse_anim_text
-from dotanim.core.writers import write_anim_file, write_anim_text
 
 
 class CoreRoundTrips(unittest.TestCase):
@@ -40,6 +42,36 @@ class CoreRoundTrips(unittest.TestCase):
     def test_invalid_yaml_version_raises_value_error(self):
         with self.assertRaisesRegex(ValueError, r'serializedVersion must be an integer.*oops'):
             parse_anim_text('AnimationClip:\n  serializedVersion: oops\n')
+
+    def test_parse_anim_file_size_limit(self):
+        text = b'AnimationClip:\n  m_Name: Sized Clip\n'
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'clip.anim')
+            path.write_bytes(text)
+
+            with self.assertRaises(ValueError) as raised:
+                parse_anim_file(path, max_bytes=16)
+            message = raised.exception.args[0]
+            self.assertIsInstance(message, Message)
+            self.assertEqual(message.template, 'AnimationClip file exceeds the size limit ({size} > {limit} bytes)')
+            self.assertEqual(message.values, {'size': len(text), 'limit': 16})
+            self.assertEqual(parse_anim_file(path, max_bytes=None).name, 'Sized Clip')
+            self.assertEqual(parse_anim_file(path, max_bytes=len(text)).name, 'Sized Clip')
+
+    def test_parse_anim_file_rejects_nonpositive_size_limits(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'clip.anim')
+            for limit in (0, -1):
+                with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, 'max_bytes must be positive'):
+                    parse_anim_file(path, max_bytes=limit)
+
+    def test_parse_clip_forwards_size_limit(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'clip.anim')
+            path.write_bytes(b'AnimationClip:\n  m_Name: Sized Clip\n')
+            with self.assertRaisesRegex(ValueError, r'AnimationClip file exceeds the size limit \(\d+ > 16 bytes\)'):
+                parse_clip(path, max_bytes=16)
+            self.assertEqual(parse_clip(path, max_bytes=None).name, 'Sized Clip')
 
     def test_inspect_anim_header(self):
         cases = [

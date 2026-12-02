@@ -10,7 +10,7 @@ from unicodedata import normalize
 
 from .avatar_meta import HumanDescription
 from .human_trait import HUMAN_BONE_PARENTS, HUMAN_BONES, REQUIRED_HUMAN_BONES
-from ..i18n_catalog import Message
+from ..diagnostics import Message
 
 _PREFIX = re.compile(
     r"^(?:mixamorig\d*:|bip\d+[_ .:-]+|valvebiped[.:]|j_(?:bip|adj)_([clr])_|def[_.-]|"

@@ -5,7 +5,7 @@ import re
 from collections.abc import Iterable, Iterator
 from math import inf, nan
 
-from .i18n_catalog import Message
+from ..diagnostics import Message
 
 TRANSFORM_SECTIONS = {
     "m_RotationCurves": ("rotation", "xyzw"),

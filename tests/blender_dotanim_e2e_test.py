@@ -18,10 +18,9 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dotanim
+from dotanim.core.codec import parse_anim_file, write_anim_file
 from dotanim.core.evaluator import evaluate_curve
 from dotanim.core.ir import AnimClipIR, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
-from dotanim.core.parsers import parse_anim_file
-from dotanim.core.writers import write_anim_file
 
 
 class RecordingLayout:

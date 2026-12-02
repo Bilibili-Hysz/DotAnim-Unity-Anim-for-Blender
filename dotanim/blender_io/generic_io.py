@@ -12,7 +12,7 @@ import bpy
 from mathutils import Matrix
 
 from ..core.humanoid.visual_pose import mat3_polar_rotation
-from ..core.i18n_catalog import Message
+from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, TransformTrack
 from ..core.math_utils import (
     Quat,

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
 
 SUPPORTED_LOCALES = ('en_US', 'zh_HANS', 'zh_HANT', 'ja_JP', 'zh_CN', 'zh_TW')
 _ALIASES = {'zh_CN': 'zh_HANS', 'zh_TW': 'zh_HANT'}
@@ -18,6 +17,7 @@ Unknown Unity AnimationClip serializedVersion {version}. Defaulting to 7.|未知
 Missing HumanTemplate m_BoneTemplate dictionary|HumanTemplate 缺少 m_BoneTemplate 字典|HumanTemplate 缺少 m_BoneTemplate 字典|HumanTemplate に m_BoneTemplate 辞書がありません
 Expected a block dictionary in m_BoneTemplate|m_BoneTemplate 必须使用块式字典|m_BoneTemplate 必須使用區塊格式的字典|m_BoneTemplate にはブロック形式の辞書が必要です
 Unsupported AnimationClip extension: {suffix!r}|不支持的 AnimationClip 文件扩展名：{suffix!r}|不支援的 AnimationClip 副檔名：{suffix!r}|未対応の AnimationClip ファイル拡張子です：{suffix!r}
+AnimationClip file exceeds the size limit ({size} > {limit} bytes)|AnimationClip 文件超出大小上限（{size} > {limit} 字节）|AnimationClip 檔案超出大小上限（{size} > {limit} 位元組）|AnimationClip ファイルがサイズ上限を超えています（{size} > {limit} バイト）
 Unsupported Unity YAML version: {version}|不支持的 Unity YAML 版本：{version}|不支援的 Unity YAML 版本：{version}|未対応の Unity YAML バージョンです：{version}
 Invalid YAML escape: {escape!r}|无效的 YAML 转义序列：{escape!r}|無效的 YAML 跳脫序列：{escape!r}|無効な YAML エスケープシーケンスです：{escape!r}
 Invalid quoted YAML string: {text!r}|无效的 YAML 引号字符串：{text!r}|無效的 YAML 引號字串：{text!r}|無効な YAML の引用符付き文字列です：{text!r}
@@ -80,8 +80,6 @@ Operation failed|操作失败|操作失敗|操作に失敗しました
 {operation}: {category}|{operation}：{category}|{operation}：{category}|{operation}：{category}
 Unknown|未知|未知|不明
 No Armature|无骨架|無骨架|アーマチュアなし
-Yes|是|是|はい
-No|否|否|いいえ
 Use F-Curves on clean rigs and evaluate visual motion for constraints and drivers|普通骨架使用 F 曲线，有约束或驱动器时采样求值后的动作|一般骨架使用 F 曲線，有約束或驅動器時取樣求值後的動作|通常のリグでは F カーブを使い、制約やドライバーがある場合は評価後の動きをサンプリングします
 Sample the evaluated Action, including constraints, IK and drivers|采样应用约束、IK 和驱动器后求值的动作|取樣套用約束、IK 和驅動器後求值的動作|制約、IK、ドライバーを含む評価済みのアクションをサンプリングします
 Exit NLA Tweak Mode before visual export.|请先退出 NLA 微调模式，再执行视觉导出。|請先退出 NLA 微調模式，再執行視覺匯出。|ビジュアルエクスポートの前に NLA 調整モードを終了してください。
@@ -184,10 +182,6 @@ Use English for this extension|此扩展使用英语|此擴充功能使用英語
 Use Simplified Chinese for this extension|此扩展使用简体中文|此擴充功能使用簡體中文|この拡張機能に簡体字中国語を使う
 Use Traditional Chinese for this extension|此扩展使用繁体中文|此擴充功能使用繁體中文|この拡張機能に繁体字中国語を使う
 Use Japanese for this extension|此扩展使用日语|此擴充功能使用日語|この拡張機能に日本語を使う
-{mapped}/{total}|{mapped}/{total}|{mapped}/{total}|{mapped}/{total}
-Missing required binding: {human}|缺少必需绑定：{human}|缺少必需繫結：{human}|必須の割り当てがありません：{human}
-{human} is bound to a missing rig bone: {name}|{human} 绑定的骨架骨骼不存在：{name}|{human} 繫結的骨架骨骼不存在：{name}|{human} の割り当て先ボーンが見つかりません：{name}
-Rig bone has multiple Humanoid bindings: {name}|骨架骨骼有人形多重绑定：{name}|骨架骨骼有人形多重繫結：{name}|リグのボーンに複数のヒューマノイド割り当てがあります：{name}
 {human} ({bone}) must descend from {ancestor} ({parent})|{human}（{bone}）必须是 {ancestor}（{parent}）的后代|{human}（{bone}）必須是 {ancestor}（{parent}）的後代|{human}（{bone}）は {ancestor}（{parent}）の子孫ボーンである必要があります
 Select Unity .anim files and a finite start frame|选择 Unity .anim 文件并设置有限的起始帧|選取 Unity .anim 檔案並設定有限的起始影格|Unity .anim ファイルと有限の開始フレームを指定してください
 {name}: Unsupported sections skipped: {sections}|{name}：已跳过不支持的段落：{sections}|{name}：已略過不支援的區段：{sections}|{name}：未対応のセクションをスキップ：{sections}
@@ -213,7 +207,6 @@ The active bone has no mirrored counterpart|活动骨骼没有对应的镜像骨
 Enter Pose or Edit Mode to select a mapped bone|进入姿势模式或编辑模式以选择已映射骨骼|進入姿勢模式或編輯模式以選取已對應骨骼|ポーズモードまたは編集モードで割り当て済みボーンを選択してください
 This slot has no existing rig bone|该槽位没有对应的现有骨骼|此插槽沒有對應的現有骨骼|このスロットに既存のリグボーンが割り当てられていません
 No AnimationClip mapping found in Unity YAML|Unity YAML 中未找到 AnimationClip 映射|Unity YAML 中找不到 AnimationClip 對應|Unity YAML に AnimationClip マッピングが見つかりません
-The Action has no matching OBJECT slot for the armature|动作中没有与骨架匹配的 OBJECT 槽位|動作中沒有與骨架相符的 OBJECT 插槽|アーマチュアに対応する OBJECT スロットがありません
 Only Legacy and Generic clips are supported|仅支持 Legacy 和 Generic 片段|僅支援 Legacy 與 Generic 片段|Legacy と Generic のクリップに対応しています
 The animation frame rate must be positive and finite|动画帧率必须为有限正数|動畫影格率必須為有限正數|アニメーションの FPS には有限の正の値が必要です
 Unknown export evaluation mode {mode!r}|未知的导出求值模式 {mode!r}|未知的匯出求值模式 {mode!r}|不明な出力評価モード {mode!r}
@@ -333,16 +326,3 @@ def lookup_translation(
     """Return a translated message ID, falling back to the original English text."""
     messages = catalog.get(locale, {})
     return messages.get((context, msgid), messages.get(('*', msgid), msgid))
-
-
-class Message(str):
-    """An English diagnostic carrying the template and arguments for UI translation."""
-
-    def __new__(cls, template: str, **values: Any) -> Message:
-        message = super().__new__(cls, template.format(**values))
-        message.template = template
-        message.values = values
-        return message
-
-    def __getnewargs_ex__(self) -> tuple[tuple[str], dict[str, Any]]:
-        return (self.template,), self.values

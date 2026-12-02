@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 
 import bpy
 
-from ..core.i18n_catalog import Message
+from ..core.diagnostics import Message
 from .action_io import (
     active_action_slot,
     assign_action_slot,

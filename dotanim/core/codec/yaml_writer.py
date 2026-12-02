@@ -10,10 +10,12 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TextIO
 
-from .._yaml_anim import CLIP_FIELDS, CURVE_FIELDS, EVENT_FIELDS, RAW_REFERENCE_FIELDS, SETTINGS_FIELDS, TRANSFORM_SECTIONS, format_scalar
-from .._yaml_bindings import TRANSFORM_BINDINGS, binding_hash, float_binding
-from ..i18n_catalog import Message
+from ..diagnostics import Message
 from ..ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
+from .yaml_bindings import TRANSFORM_BINDINGS, binding_hash, float_binding
+from .yaml_lexer import (
+    CLIP_FIELDS, CURVE_FIELDS, EVENT_FIELDS, RAW_REFERENCE_FIELDS, SETTINGS_FIELDS, TRANSFORM_SECTIONS, format_scalar,
+)
 
 _HEADER = (
     "%YAML 1.1\n"

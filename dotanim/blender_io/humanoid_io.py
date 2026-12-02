@@ -23,8 +23,8 @@ from ..core.humanoid import (
     is_humanoid_root,
     solve_humanoid_frame_forward,
 )
-from ..core._yaml_bindings import is_humanoid_float_track
-from ..core.i18n_catalog import Message
+from ..core.codec.yaml_bindings import is_humanoid_float_track
+from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, TransformTrack
 from ..core.humanoid.calibration import rotate_vector
 from ..core.humanoid.muscle_solver import twist_links

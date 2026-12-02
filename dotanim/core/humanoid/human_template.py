@@ -5,7 +5,7 @@ from io import StringIO
 from os import PathLike
 from pathlib import Path
 
-from .._yaml_anim import Lines, format_scalar, mapping, parse_string, plain_scalar
+from ..codec.yaml_lexer import Lines, format_scalar, mapping, parse_string, plain_scalar
 from .human_trait import HUMAN_BONES, unity_human_bone_name
 
 

@@ -11,12 +11,12 @@ from dataclasses import asdict
 
 import bpy
 
-from ..core._yaml_bindings import is_blendshape_float_track, is_empty_script_ref, is_humanoid_float_track
+from ..core.codec.yaml_bindings import is_blendshape_float_track, is_empty_script_ref, is_humanoid_float_track
 from ..core.ir import (
     AnimClipIR, AnimEvent, ClipBounds, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack,
     iter_keyframe_channels,
 )
-from ..core.i18n_catalog import Message
+from ..core.diagnostics import Message
 from .action_io import iter_action_slots, iter_slot_fcurves
 
 IK_GOAL_ATTRS: frozenset[str] = frozenset(

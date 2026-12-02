@@ -13,7 +13,7 @@ import bpy
 from mathutils import Euler, Quaternion
 
 from ..core.evaluator import CYCLE_INFINITY, PING_PONG_INFINITY, stepped_interval
-from ..core.i18n_catalog import Message
+from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR, FloatTrack, Keyframe, iter_keyframe_channels
 from ..core.math_utils import (
     BezierPoint,

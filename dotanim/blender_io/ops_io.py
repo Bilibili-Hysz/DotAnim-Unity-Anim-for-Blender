@@ -8,11 +8,10 @@ from pathlib import Path
 
 import bpy
 
-from ..core._yaml_bindings import is_humanoid_float_track
-from ..core.i18n_catalog import Message
+from ..core.codec import parse_clip, write_anim_file
+from ..core.codec.yaml_bindings import is_humanoid_float_track
+from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR, ClipType, iter_keyframe_channels
-from ..core.parsers import parse_clip
-from ..core.writers import write_anim_file
 from ._clip_metadata import IK_GOAL_ATTRS, PASSTHROUGH_FLOATS
 from ._file_browser import ImportFilePicker, SaveFilePicker, selected_paths
 from . import rig_profile

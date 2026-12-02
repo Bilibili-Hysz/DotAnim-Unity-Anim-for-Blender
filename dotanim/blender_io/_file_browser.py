@@ -10,7 +10,7 @@ from pathlib import Path
 
 import bpy
 
-from ..core.parsers import inspect_anim_header
+from ..core.codec import inspect_anim_header
 from ._ui_common import label_multiline
 from .i18n import current_locale, t, tf
 

@@ -7,9 +7,10 @@ from functools import cache
 
 import bpy
 
-from ..core.i18n_catalog import (
+from ..core.diagnostics import Message
+from ..ui.i18n_catalog import (
+    SUPPORTED_LOCALES,
     TRANSLATIONS,
-    Message,
     build_translations_dict,
     lookup_translation,
 )
@@ -45,7 +46,7 @@ def _sync_translations(binding: tuple[str, str]) -> None:
         _translations.registered = False
     if override != 'en_US':
         catalog = build_translations_dict(CONTEXT, catalog=TRANSLATIONS)
-        if override != 'AUTO':
+        if override in SUPPORTED_LOCALES:
             # Include every selectable Blender locale so native RNA text follows the
             # override even before Blender dispatches a language-change notification.
             messages = catalog[override]

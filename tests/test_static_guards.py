@@ -8,7 +8,7 @@ from string import Formatter
 import tomllib
 import unittest
 
-from dotanim.core.i18n_catalog import TRANSLATIONS
+from dotanim.ui.i18n_catalog import TRANSLATIONS
 
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'dotanim'
@@ -34,6 +34,21 @@ class StaticGuards(unittest.TestCase):
             if path.parts[0] == 'core':
                 with self.subTest(path=path):
                     self.assertFalse(blender_modules.intersection(_imported_modules(tree)))
+
+    def test_diagnostics_imports_only_stdlib(self):
+        tree = self.trees[Path('core/diagnostics.py')]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+        self.assertLessEqual(set(_imported_modules(tree)), {'__future__', 'typing'})
+
+    def test_core_has_no_catalog_or_private_yaml_modules(self):
+        for path in self.sources:
+            if path.parts[0] == 'core':
+                with self.subTest(path=path):
+                    for part in path.with_suffix('').parts:
+                        self.assertNotEqual(part, 'i18n_catalog')
+                        self.assertFalse(part.startswith('_yaml_'))
 
     def test_extension_has_no_tomllib_imports(self):
         for path, tree in self.trees.items():

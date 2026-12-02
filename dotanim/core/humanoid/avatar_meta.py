@@ -12,8 +12,8 @@ from tempfile import NamedTemporaryFile
 from typing import cast
 from uuid import uuid4
 
-from .._yaml_anim import Lines, format_scalar, mapping, parse_bool, parse_float, parse_string, parse_vector, plain_scalar, sequence
-from ..i18n_catalog import Message
+from ..codec.yaml_lexer import Lines, format_scalar, mapping, parse_bool, parse_float, parse_string, parse_vector, plain_scalar, sequence
+from ..diagnostics import Message
 from ..math_utils import Quat, Vec3
 from .human_trait import HUMAN_BONES, unity_human_bone_name
 

@@ -12,7 +12,10 @@ from os import PathLike
 from pathlib import Path
 from warnings import warn
 
-from .._yaml_anim import (
+from ..diagnostics import Message
+from ..ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
+from .yaml_bindings import binding_hash, float_binding, is_humanoid_float_track, script_binding_key
+from .yaml_lexer import (
     CLIP_FIELDS,
     CURVE_FIELDS,
     EVENT_FIELDS,
@@ -28,10 +31,8 @@ from .._yaml_anim import (
     plain_scalar,
     sequence,
 )
-from ..i18n_catalog import Message
-from ..ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
-from .._yaml_bindings import binding_hash, float_binding, is_humanoid_float_track, script_binding_key
 
+DEFAULT_MAX_ANIM_BYTES = 256 * 1024 * 1024
 _TRACK_FIELDS = {"attribute": "attribute", "classID": "class_id", "flags": "flags"}
 _KEY_NUMBERS = ("value", "inSlope", "outSlope", "inWeight", "outWeight")
 _HEADER_SCAN_LIMIT = 512 * 1024
@@ -267,9 +268,18 @@ def parse_anim_text(text: str) -> AnimClipIR:
     return _parse_lines(StringIO(text.removeprefix("\ufeff"), newline=None))
 
 
-def parse_anim_file(path: str | PathLike[str]) -> AnimClipIR:
-    """Stream a UTF-8 Unity .anim file into the clip IR."""
-    with open(path, encoding="utf-8-sig") as source:
+def parse_anim_file(path: str | PathLike[str], *, max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES) -> AnimClipIR:
+    """Stream a UTF-8 Unity .anim file, with no size check when max_bytes is None."""
+    path = Path(path)
+    if max_bytes is not None:
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        size = path.stat().st_size
+        if size > max_bytes:
+            raise ValueError(Message(
+                "AnimationClip file exceeds the size limit ({size} > {limit} bytes)", size=size, limit=max_bytes,
+            ))
+    with path.open(encoding="utf-8-sig") as source:
         return _parse_lines(source)
 
 

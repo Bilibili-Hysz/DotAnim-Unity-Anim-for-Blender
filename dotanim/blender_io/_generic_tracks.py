@@ -13,7 +13,7 @@ from typing import cast
 import bpy
 from mathutils import Euler, Matrix, Quaternion
 
-from ..core._yaml_bindings import is_blendshape_float_track
+from ..core.codec.yaml_bindings import is_blendshape_float_track
 from ..core.evaluator import evaluate_curve
 from ..core.ir import AnimClipIR, FloatTrack, TransformTrack
 from ..core.math_utils import (

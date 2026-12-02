@@ -6,7 +6,7 @@ from itertools import pairwise
 from math import atan2, cos, degrees, hypot, inf, isfinite, isinf, radians, sin, sqrt
 from typing import cast
 
-from .i18n_catalog import Message
+from .diagnostics import Message
 from .ir import Keyframe
 
 Vec3 = tuple[float, float, float]

@@ -7,7 +7,7 @@ from functools import cache
 from math import cos, hypot, isfinite, radians
 from typing import cast
 
-from ..i18n_catalog import Message
+from ..diagnostics import Message
 from ..math_utils import (
     Mat4, Quat, Vec3, cross, divide, dot, compose_trs, decompose_trs, mat3_to_quat, mat4_inv_trs,
     mat4_mul, quat_conjugate, quat_mul, quat_normalize,

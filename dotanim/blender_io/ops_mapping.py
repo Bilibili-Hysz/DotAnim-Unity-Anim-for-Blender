@@ -21,7 +21,7 @@ from ..core.humanoid import (
     write_fbx_meta_file,
     write_human_template_file,
 )
-from ..core.i18n_catalog import Message
+from ..core.diagnostics import Message
 from . import support
 from ._file_browser import FilePicker, SaveFilePicker
 from ._ui_common import active_armature, active_bone, selection_bone
