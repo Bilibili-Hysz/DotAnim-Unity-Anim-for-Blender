@@ -1,5 +1,10 @@
 # DotAnim changelog
 
+## 1.5.4
+
+- Fix RNA property lookup when drawing Import and Export file browser options.
+- Add Blender regression coverage for UI drawing and Rigify-style Humanoid round trips.
+
 ## 1.5.3
 
 - Preserve companion ShapeKey Actions and Unity mesh paths when exporting `.blend` files upgraded from Blender 4.2/4.3 in Blender 4.4–5.3+.

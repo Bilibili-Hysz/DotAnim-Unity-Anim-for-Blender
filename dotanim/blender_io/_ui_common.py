@@ -76,8 +76,9 @@ def draw_properties(
     layout: bpy.types.UILayout, owner: bpy.types.bpy_struct, names: Iterable[str]
 ) -> None:
     """Draw RNA properties with DotAnim's translations."""
+    props = owner.properties if isinstance(owner, bpy.types.Operator) else owner
     for name in names:
-        label = owner.bl_rna.properties[name].name
+        label = props.bl_rna.properties[name].name
         layout.prop(owner, name, text=t(label), translate=False)
 
 
