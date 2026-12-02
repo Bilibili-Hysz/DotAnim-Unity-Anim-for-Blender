@@ -347,8 +347,8 @@ class _ExportOptions:
         self,
         action: bpy.types.Action,
     ) -> tuple[float, float] | None:
-        """Use a manual Action range if one was set."""
-        return tuple(action.frame_range) if action.use_frame_range else None
+        """Keep visual export bounds consistent with F-Curve keyframe extents."""
+        return None
 
     def visual_channels(
         self,

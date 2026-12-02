@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from itertools import chain
 
-ADDON_VERSION = "1.5.1"
+ADDON_VERSION = "1.5.2"
 
 
 class ClipType(str, Enum):

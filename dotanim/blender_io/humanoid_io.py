@@ -718,7 +718,10 @@ def _sample_humanoid_export(
                 exclude=pose.mapped, options=options,
             )
         if include_blendshapes:
-            clip.float_tracks.extend(_export_blendshapes(rig, action, rate, frame_start, options=options))
+            is_active = bool(armature_obj.animation_data and armature_obj.animation_data.action == action)
+            clip.float_tracks.extend(_export_blendshapes(
+                rig, action, rate, frame_start, options=options, is_active=is_active,
+            ))
     human_tracks = _encode_humanoid_curves(
         samples, pose.names, pose.locations, grid, rate, frame_start, options=options,
     )

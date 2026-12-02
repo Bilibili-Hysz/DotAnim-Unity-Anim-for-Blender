@@ -66,7 +66,11 @@ def _store_clip_metadata(
     exclude_float_ids: set[int] | None = None,
     passthrough_transforms: list[TransformTrack] | None = None,
 ) -> None:
-    action[_METADATA] = {
+    source_max_time = max(
+        (key.time for keys in iter_keyframe_channels(clip) for key in keys),
+        default=None,
+    )
+    clip_metadata: dict[str, object] = {
         'wrap_mode': clip.wrap_mode,
         'use_high_quality_curve': clip.use_high_quality_curve,
         'bounds': asdict(clip.bounds),
@@ -77,6 +81,9 @@ def _store_clip_metadata(
             if _is_motion_track(track)
         },
     }
+    if source_max_time is not None:
+        clip_metadata['source_max_time'] = float(source_max_time)
+    action[_METADATA] = clip_metadata
     action[_SETTINGS] = asdict(clip.settings)
     action[_EVENTS] = json.dumps([asdict(event) for event in clip.events])
     passthrough = [
@@ -203,6 +210,7 @@ def _restore_clip_metadata(
             (key.time for keys in iter_keyframe_channels(clip) for key in keys),
             default=values['stop_time'],
         )
-        if 'stop_time' not in stored or latest > values['stop_time']:
+        baseline = max(values['stop_time'], float(metadata.get('source_max_time', values['stop_time'])))
+        if 'stop_time' not in stored or latest > baseline + 1e-6:
             values['stop_time'] = latest
     clip.settings = ClipSettings(**values)

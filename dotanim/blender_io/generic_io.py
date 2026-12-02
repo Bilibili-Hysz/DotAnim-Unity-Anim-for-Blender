@@ -253,7 +253,7 @@ _Bindings = dict[bpy.types.ID, tuple[bpy.types.Action | None, 'ActionSlot | None
 
 
 def _visual_shape_bindings(
-    action: bpy.types.Action, rig: RigInfo, include_shapes: bool, options: _ExportOptions,
+    action: bpy.types.Action, rig: RigInfo, include_shapes: bool, options: _ExportOptions, *, is_active: bool = True,
 ) -> tuple[_Bindings, list[bpy.types.FCurve], _ShapeSamples, dict[bpy.types.Object, dict[str, str]]]:
     bindings: _Bindings = {}
     curves: list[bpy.types.FCurve] = []
@@ -263,7 +263,7 @@ def _visual_shape_bindings(
         keys = mesh.data.shape_keys
         if not keys:
             continue
-        binding = _shape_key_binding(action, keys)
+        binding = _shape_key_binding(action, keys, is_active=is_active)
         bindings[keys] = binding
         if not include_shapes:
             continue
@@ -385,8 +385,9 @@ def _sample_visual_export(
     scene = bpy.context.scene
     slot = object_slot_for_export(action, armature)
     curves = _slot_fcurves(action, slot)
+    is_active = bool(armature.animation_data and armature.animation_data.action == action)
     bindings, shape_curves, shape_samples, shape_paths = _visual_shape_bindings(
-        action, rig, include_shapes, options,
+        action, rig, include_shapes, options, is_active=is_active,
     )
     bindings = {armature: (action, slot), **bindings}
     grid = _visual_grid(
@@ -420,7 +421,7 @@ def _sample_visual_export(
     ))
     if include_shapes:
         clip.float_tracks.extend(_export_blendshapes(
-            rig, action, fps, frame_start, options=options, sampled_shapes=shape_samples,
+            rig, action, fps, frame_start, options=options, sampled_shapes=shape_samples, is_active=is_active,
         ))
         clip.float_tracks.extend(_encode_visual_shapes(
             shape_samples, shape_paths, options, grid, fps, frame_start,
@@ -511,8 +512,9 @@ def _export_generic_clip(
         )
         clip.transform_tracks = [root_track, *bone_tracks] if root_track is not None else bone_tracks
     if include_blendshapes and not visual:
+        is_active = bool(armature_obj.animation_data and armature_obj.animation_data.action == action)
         clip.float_tracks = _export_blendshapes(
-            rig, action, rate, frame_start, options=options
+            rig, action, rate, frame_start, options=options, is_active=is_active
         )
     _restore_clip_metadata(
         action,

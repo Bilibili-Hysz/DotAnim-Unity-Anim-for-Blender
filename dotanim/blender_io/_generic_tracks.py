@@ -740,13 +740,14 @@ def _export_blendshapes(
     *,
     options: _ExportOptions = _DEFAULT_EXPORT,
     sampled_shapes: dict[bpy.types.Object, dict[str, list[float]]] | None = None,
+    is_active: bool = True,
 ) -> list[FloatTrack]:
     tracks = []
     for mesh in sorted(rig.meshes.values(), key=lambda obj: obj.name):
         keys = mesh.data.shape_keys
         if keys is None:
             continue
-        bound_action, slot = _shape_key_binding(action, keys)
+        bound_action, slot = _shape_key_binding(action, keys, is_active=is_active)
         fcurves = _slot_fcurves(bound_action, slot)
         unity_paths = _blendshape_paths(bound_action, slot)
         sampled = sampled_shapes.get(mesh, {}) if sampled_shapes else {}
@@ -781,17 +782,20 @@ def _blendshape_paths(action: bpy.types.Action | None, slot: bpy.types.ActionSlo
 
 
 def _shape_key_binding(
-    action: bpy.types.Action, keys: bpy.types.Key,
+    action: bpy.types.Action, keys: bpy.types.Key, *, is_active: bool = True,
 ) -> tuple[bpy.types.Action | None, bpy.types.ActionSlot | None]:
+    animation = keys.animation_data
+    live_action = animation.action if animation is not None else None
+    if is_active and live_action is not None and live_action != action and _BLENDSHAPE_PATHS not in live_action:
+        # Honor a user-assigned independent ShapeKey Action on the active clip
+        # over an imported clip's bundled KEY slot, while isolating ShapeKeys
+        # owned by a different imported clip.
+        if (slot := find_action_slot(live_action, keys, 'KEY')) is not None:
+            return live_action, slot
     clip_slot = find_action_slot(action, keys, 'KEY')
     if clip_slot is not None:
         return action, clip_slot
-    animation = keys.animation_data
-    if animation is not None and animation.action is not None:
-        active = animation.action
-        # Imported shared slots and flat companions both store source paths on their Action.
-        if active != action and _BLENDSHAPE_PATHS in active:
-            return None, None
-        if (slot := find_action_slot(active, keys, 'KEY')) is not None:
-            return active, slot
+    if live_action is not None and live_action != action and _BLENDSHAPE_PATHS not in live_action:
+        if (slot := find_action_slot(live_action, keys, 'KEY')) is not None:
+            return live_action, slot
     return action, None

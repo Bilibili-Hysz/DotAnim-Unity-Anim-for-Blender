@@ -1,4 +1,4 @@
-# DotAnim — FBX不要！Blender ⇔ Unity `.anim` 直接インポート＆エクスポート
+﻿# DotAnim — FBX不要！Blender ⇔ Unity `.anim` 直接インポート＆エクスポート
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **日本語**
 
@@ -11,7 +11,7 @@
 ## インストールとクイックスタート
 
 1. **GitHub Releases（オフライン ZIP）** または **Blender 4.2+ リモートリポジトリ** からインストールします：
-   - **オフライン ZIP**：[GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) から `dotanim-1.5.1.zip` をダウンロードし（**解凍不要**）、Blender 4.2 以降で **編集 → プリファレンス → エクステンションを入手** → 右上メニュー → **ディスクからインストール** で選択します。
+   - **オフライン ZIP**：[GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) から `dotanim-1.5.2.zip` をダウンロードし（**解凍不要**）、Blender 4.2 以降で **編集 → プリファレンス → エクステンションを入手** → 右上メニュー → **ディスクからインストール** で選択します。
    - **リモートリポジトリ URL（任意・Blender 内自動更新対応）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`（**エクステンションを入手 → リポジトリ → + → リモートリポジトリを追加** から登録）。
 2. アーマチュアを選択し、3D ビューのサイドバー（`N` キー）にある **DotAnim** タブを開きます。
 3. アドオン設定から、Blender の言語設定に追従させるか、**日本語**・**English**・**简体中文**・**繁體中文** を即座に切り替えられます（Blender 全体の言語設定は変更しません）。
