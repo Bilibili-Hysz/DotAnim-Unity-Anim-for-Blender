@@ -9,6 +9,8 @@ from collections.abc import Iterable
 from io import StringIO
 from math import isfinite
 from os import PathLike
+from pathlib import Path
+from warnings import warn
 
 from .._yaml_anim import (
     CLIP_FIELDS,
@@ -17,14 +19,14 @@ from .._yaml_anim import (
     RAW_REFERENCE_FIELDS,
     SETTINGS_FIELDS,
     TRANSFORM_SECTIONS,
-    Lines as _Lines,
-    mapping as _mapping,
-    parse_bool as _bool,
+    Lines,
+    mapping,
+    parse_bool,
     parse_float,
     parse_string,
-    parse_vector as _vector,
+    parse_vector,
     plain_scalar,
-    sequence as _sequence,
+    sequence,
 )
 from ..i18n_catalog import Message
 from ..ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
@@ -32,6 +34,7 @@ from .._yaml_bindings import binding_hash, float_binding, is_humanoid_float_trac
 
 _TRACK_FIELDS = {"attribute": "attribute", "classID": "class_id", "flags": "flags"}
 _KEY_NUMBERS = ("value", "inSlope", "outSlope", "inWeight", "outWeight")
+_HEADER_SCAN_LIMIT = 512 * 1024
 _TIMING_FIELDS = {"sample_rate", "start_time", "stop_time", "time"}
 
 
@@ -58,7 +61,7 @@ def _assign(target: AnimClipIR | AnimEvent | ClipSettings | FloatTrack | Transfo
     if attribute in RAW_REFERENCE_FIELDS:
         value = text
     elif isinstance(current, bool):
-        value = _bool(text)
+        value = parse_bool(text)
     elif isinstance(current, int):
         value = _int(text)
     elif isinstance(current, float):
@@ -68,9 +71,9 @@ def _assign(target: AnimClipIR | AnimEvent | ClipSettings | FloatTrack | Transfo
     setattr(target, attribute, value)
 
 
-def _read_keys(lines: _Lines, curve_indent: int, axes: str, components: tuple[list[Keyframe], ...]) -> None:
-    for key_indent, first in _sequence(lines, curve_indent):
-        fields = dict(_mapping(lines, key_indent, first))
+def _read_keys(lines: Lines, curve_indent: int, axes: str, components: tuple[list[Keyframe], ...]) -> None:
+    for key_indent, first in sequence(lines, curve_indent):
+        fields = dict(mapping(lines, key_indent, first))
         if "time" not in fields or "value" not in fields:
             raise ValueError("Unity keyframes require time and value")
         time = _timing_float(fields["time"], 'time')
@@ -89,7 +92,7 @@ def _read_keys(lines: _Lines, curve_indent: int, axes: str, components: tuple[li
                 if key not in fields:
                     values = ((0.0 if index < 3 else 1.0 / 3.0),) * len(axes)
                 elif fields[key].startswith("{"):
-                    values = _vector(fields[key], axes)
+                    values = parse_vector(fields[key], axes)
                 else:
                     values = (parse_float(fields[key]),) * len(axes)
                 numbers.append(values)
@@ -100,25 +103,25 @@ def _read_keys(lines: _Lines, curve_indent: int, axes: str, components: tuple[li
                 ))
 
 
-def _read_tracks(lines: _Lines, indent: int, section: str, clip: AnimClipIR,
+def _read_tracks(lines: Lines, indent: int, section: str, clip: AnimClipIR,
                  transforms: dict[str, TransformTrack]) -> None:
     attribute, axes = TRANSFORM_SECTIONS.get(section, ("", ""))
-    for item_indent, first in _sequence(lines, indent):
+    for item_indent, first in sequence(lines, indent):
         track = TransformTrack("") if axes else FloatTrack("", "")
         components: tuple[list[Keyframe], ...] = tuple([] for _ in range(len(axes) or 1))
-        for key, value in _mapping(lines, item_indent, first):
+        for key, value in mapping(lines, item_indent, first):
             if key == "curve" and not plain_scalar(value):
                 if lines.current is None or lines.current[0] <= item_indent:
                     continue
                 curve_indent = lines.current[0]
-                for curve_key, curve_value in _mapping(lines, curve_indent):
+                for curve_key, curve_value in mapping(lines, curve_indent):
                     if curve_key == "m_Curve" and not plain_scalar(curve_value):
                         _read_keys(lines, curve_indent, axes, components)
                     elif curve_key in CURVE_FIELDS:
                         _assign(track, CURVE_FIELDS[curve_key], curve_value)
             elif key == "script" and not plain_scalar(value):
                 if lines.current is not None and lines.current[0] > item_indent:
-                    entries = [f"{k}: {v}" for k, v in _mapping(lines, lines.current[0])]
+                    entries = [f"{k}: {v}" for k, v in mapping(lines, lines.current[0])]
                     track.script = "{" + ", ".join(entries) + "}" if entries else "{fileID: 0}"
                 else:
                     track.script = "{fileID: 0}"
@@ -152,20 +155,20 @@ def _read_tracks(lines: _Lines, indent: int, section: str, clip: AnimClipIR,
 _BindingKey = tuple[int, int, int, tuple[str, ...]]
 
 
-def _read_integer_bindings(lines: _Lines, indent: int) -> set[_BindingKey]:
+def _read_integer_bindings(lines: Lines, indent: int) -> set[_BindingKey]:
     bindings = set()
-    for name, value in _mapping(lines, indent):
+    for name, value in mapping(lines, indent):
         if name != 'genericBindings' or plain_scalar(value):
             continue
-        for depth, first in _sequence(lines, indent):
+        for depth, first in sequence(lines, indent):
             fields = {}
-            for field, scalar in _mapping(lines, depth, first):
+            for field, scalar in mapping(lines, depth, first):
                 if field == 'script' and not plain_scalar(scalar):
                     if lines.current is not None and lines.current[0] > depth:
-                        entries = _mapping(lines, lines.current[0])
+                        entries = mapping(lines, lines.current[0])
                         scalar = '{' + ', '.join(f'{key}: {val}' for key, val in entries) + '}'
                 fields[field] = scalar
-            if not _bool(fields.get('isIntCurve', '0')) or _bool(fields.get('isPPtrCurve', '0')):
+            if not parse_bool(fields.get('isIntCurve', '0')) or parse_bool(fields.get('isPPtrCurve', '0')):
                 continue
             if not {'path', 'attribute', 'typeID'}.issubset(fields):
                 continue
@@ -178,24 +181,31 @@ def _read_integer_bindings(lines: _Lines, indent: int) -> set[_BindingKey]:
     return bindings
 
 
-def _read_clip(lines: _Lines, indent: int) -> AnimClipIR:
+def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
     clip = AnimClipIR("")
     transforms: dict[str, TransformTrack] = {}
     unsupported = []
     integer_bindings: set[_BindingKey] = set()
     legacy = False
-    for key, value in _mapping(lines, indent):
+    for key, value in mapping(lines, indent):
         if key in CLIP_FIELDS:
             _assign(clip, CLIP_FIELDS[key], value)
         elif key == "serializedVersion":
             try:
                 version = _int(value)
-            except ValueError:
-                continue
+            except ValueError as error:
+                raise ValueError(Message('Unity AnimationClip serializedVersion must be an integer, got {value!r}',
+                                         value=plain_scalar(value))) from error
             if version in (6, 7, 8):
                 clip.yaml_version = version
+            else:
+                warn(
+                    Message('Unknown Unity AnimationClip serializedVersion {version}. Defaulting to 7.', version=version),
+                    stacklevel=4,
+                )
+                clip.yaml_version = 7
         elif key == "m_Legacy":
-            legacy = _bool(value)
+            legacy = parse_bool(value)
         elif key in TRANSFORM_SECTIONS or key == "m_FloatCurves":
             if not plain_scalar(value):
                 _read_tracks(lines, indent, key, clip, transforms)
@@ -212,18 +222,18 @@ def _read_clip(lines: _Lines, indent: int) -> AnimClipIR:
         elif key in ("m_Bounds", "m_AnimationClipSettings"):
             if lines.current is None or lines.current[0] <= indent:
                 continue
-            for field, scalar in _mapping(lines, lines.current[0]):
+            for field, scalar in mapping(lines, lines.current[0]):
                 if key == "m_Bounds" and field in ("m_Center", "m_Extent"):
-                    horizontal, vertical, depth = _vector(scalar, "xyz")
+                    horizontal, vertical, depth = parse_vector(scalar, "xyz")
                     setattr(clip.bounds, field[2:].lower(), (horizontal, vertical, depth))
                 elif key == "m_AnimationClipSettings" and field in SETTINGS_FIELDS:
                     _assign(clip.settings, SETTINGS_FIELDS[field], scalar)
                     if field == 'm_StopTime':
                         clip.settings._preserve_zero_stop = clip.settings.stop_time == 0.
         elif key == "m_Events" and not plain_scalar(value):
-            for event_indent, first in _sequence(lines, indent):
+            for event_indent, first in sequence(lines, indent):
                 event = AnimEvent()
-                for field, scalar in _mapping(lines, event_indent, first):
+                for field, scalar in mapping(lines, event_indent, first):
                     if field in EVENT_FIELDS:
                         _assign(event, EVENT_FIELDS[field], scalar)
                 clip.events.append(event)
@@ -241,7 +251,7 @@ def _read_clip(lines: _Lines, indent: int) -> AnimClipIR:
 
 
 def _parse_lines(source: Iterable[str]) -> AnimClipIR:
-    lines = _Lines(source)
+    lines = Lines(source)
     while lines.current is not None:
         indent, content = lines.current
         lines.advance()
@@ -261,3 +271,97 @@ def parse_anim_file(path: str | PathLike[str]) -> AnimClipIR:
     """Stream a UTF-8 Unity .anim file into the clip IR."""
     with open(path, encoding="utf-8-sig") as source:
         return _parse_lines(source)
+
+
+def inspect_anim_header(path: str | PathLike[str]) -> tuple[str, str, float | None]:
+    """Read a bounded AnimationClip metadata preview without parsing curve keys."""
+    path = Path(path)
+    with path.open('rb') as source:
+        data = source.read(_HEADER_SCAN_LIMIT + 1)
+    complete = len(data) <= _HEADER_SCAN_LIMIT
+    lines = data[: _HEADER_SCAN_LIMIT].decode('utf-8-sig', errors='replace').splitlines()
+    if not complete:
+        lines.pop()
+    name, rate, legacy, humanoid = path.stem, None, False, False
+    in_clip, in_floats = False, False
+    field_indent = float_item_indent = float_field_indent = None
+    float_entry: dict[str, str | int] | None = None
+
+    def flush_float_entry() -> None:
+        nonlocal humanoid, float_entry
+        if float_entry is not None:
+            track = FloatTrack(
+                path=str(float_entry.get('path', '')),
+                attribute=str(float_entry.get('attribute', '')),
+                class_id=int(float_entry.get('class_id', 0)),
+                script=str(float_entry.get('script', '{fileID: 0}')),
+            )
+            humanoid |= is_humanoid_float_track(track)
+            float_entry = None
+
+    for line in lines:
+        content = line.lstrip()
+        if not content or content.startswith('#'):
+            continue
+        indent = len(line) - len(content)
+        if indent == 0:
+            if in_clip:
+                complete = True
+                break
+            in_clip = content.startswith('AnimationClip:')
+            continue
+        if not in_clip:
+            continue
+        field_indent = indent if field_indent is None else field_indent
+        if indent == field_indent and not content.startswith('-'):
+            flush_float_entry()
+            key, _, value = content.partition(':')
+            value = value.strip()
+            in_floats = key == 'm_FloatCurves'
+            float_item_indent = float_field_indent = None
+            if key == 'm_Name':
+                name = parse_string(value)
+            elif key == 'm_SampleRate':
+                rate = parse_float(value)
+            elif key == 'm_Legacy':
+                legacy = parse_bool(value)
+        elif in_floats:
+            if (content == '-' or content.startswith('- ')) and (
+                float_item_indent is None or indent == float_item_indent
+            ):
+                flush_float_entry()
+                float_entry = {}
+                float_item_indent = indent
+                field = content[1:].lstrip()
+                float_field_indent = indent + len(content) - len(field) if field else None
+                content = field
+            elif float_entry is None or indent <= float_item_indent:
+                continue
+            else:
+                if float_field_indent is None:
+                    float_field_indent = indent
+                if indent != float_field_indent:
+                    continue
+            key, _, value = content.partition(':')
+            value = value.strip()
+            if key == 'attribute':
+                float_entry['attribute'] = parse_string(value)
+            elif key == 'path':
+                float_entry['path'] = parse_string(value)
+            elif key == 'classID':
+                try:
+                    float_entry['class_id'] = int(value)
+                except ValueError:
+                    pass
+            elif key == 'script' and value:
+                float_entry['script'] = value
+    flush_float_entry()
+    if not in_clip:
+        raise ValueError('No AnimationClip mapping found in Unity YAML')
+    if legacy:
+        kind = 'Legacy'
+    elif humanoid:
+        kind = 'Humanoid'
+    else:
+        kind = 'Generic' if complete else 'Type pending import'
+    return name, kind, rate

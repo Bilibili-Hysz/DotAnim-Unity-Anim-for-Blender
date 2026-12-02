@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
@@ -15,12 +16,13 @@ from ..core.i18n_catalog import Message
 from ..core.ir import Keyframe
 from ..core.math_utils import (
     Quat,
-    _split_bezier,
+    split_bezier,
     cubic_bezier_controls,
     ensure_quat_continuity,
     quat_dot,
 )
-from ._curve_import import _Channels
+from ._clip_metadata import BLENDSHAPE_TO_UNITY
+from ._curve_import import KeyframeChannels
 from .action_io import action_has_multiple_layers
 
 _MAX_EXPORT_SAMPLES = 100_000
@@ -44,7 +46,7 @@ def _sample_frames(key_frames: set[float]) -> list[float]:
     return sorted(key_frames.union(grid))
 
 
-def _xyzw(quat: Quat) -> Quat:
+def quat_to_xyzw(quat: Quat) -> Quat:
     return quat[1], quat[2], quat[3], quat[0]
 
 
@@ -163,12 +165,25 @@ def _refine_cubic_frames(
 
 
 @dataclass
-class _ExportGrid:
+class ExportGrid:
     frames: list[float]
     probes: list[float]
-    jumps: set[float]
     pre_jump_probe: dict[int, int]
     main_len: int
+
+    def visual_subrange(self, first: float, last: float) -> tuple['ExportGrid', list[int]]:
+        """Select the sampled probes for a visual track's own cycle interval."""
+        left = bisect_left(self.frames, first)
+        right = bisect_left(self.frames, last)
+        indices = list(range(3 * left, 3 * right + 1))
+        main_len = len(indices)
+        jumps = {}
+        for index, probe in self.pre_jump_probe.items():
+            if left <= index < right:
+                jumps[index - left] = len(indices)
+                indices.append(probe)
+        frames = self.frames[left:right + 1]
+        return ExportGrid(frames, [self.probes[index] for index in indices], jumps, main_len), indices
 
     @classmethod
     def from_curves(
@@ -177,7 +192,7 @@ class _ExportGrid:
         *,
         eval_quat: Callable[[float], Quat] | None = None,
         force_cubic: bool = False,
-    ) -> '_ExportGrid':
+    ) -> 'ExportGrid':
         curves = list(curves)
         frames = _sample_frames({f for c in curves for f in _curve_frames(c)})
         # Check segment-start keys rather than trailing endpoints so a single final
@@ -207,12 +222,12 @@ class _ExportGrid:
                 if b in jumps:
                     pre_jump_probe[i] = len(probes)
                     probes.append(_before_jump_frame(a, b))
-            return cls(frames, probes, jumps, pre_jump_probe, main_len)
-        return cls(frames, frames, jumps, pre_jump_probe, len(frames))
+            return cls(frames, probes, pre_jump_probe, main_len)
+        return cls(frames, frames, pre_jump_probe, len(frames))
 
     def keys_group(
         self,
-        series: Iterable[tuple[float, ...]],
+        series: Iterable[Sequence[float]],
         rate: float,
         start: float,
     ) -> tuple[list[Keyframe], ...]:
@@ -238,7 +253,8 @@ class _ExportGrid:
                     if abs(w - w_pre) > 1e-7 and max(abs(one - v), abs(two - v), abs(w_pre - v)) >= 1e-7:
                         need_guard = True
                         break
-            if need_guard:
+            if need_guard and p_idx is not None:
+                # Keep the approach to the jump curved, then step from the guard key.
                 guard_f = max(a_f + 0.5 * (b_f - a_f), b_f - min(1e-3, 0.05 * (b_f - a_f)))
                 tg = (guard_f - start) / rate
                 u = (guard_f - a_f) / (b_f - a_f)
@@ -247,40 +263,24 @@ class _ExportGrid:
                 fac_r = 3.0 / (tb - tg)
                 for c, values in enumerate(series_list):
                     v, one, two, w = values[i * 3 : i * 3 + 4]
-                    w_pre = values[p_idx]  # type: ignore[index]
-                    if abs(w - w_pre) > 1e-7:
-                        h1, h2 = cubic_bezier_controls(v, one, two, w_pre)
-                        left_seg, _ = _split_bezier(
-                            (
-                                (a_f, v),
-                                (a_f + (b_f - a_f) / 3.0, h1),
-                                (b_f - (b_f - a_f) / 3.0, h2),
-                                (b_f, w_pre),
-                            ),
-                            u,
-                        )
-                        val_g = left_seg[3][1]
-                        out_slopes[c][-1] = (left_seg[1][1] - v) * fac_l
-                        vals[c].extend((val_g, w))
-                        in_slopes[c].extend(((val_g - left_seg[2][1]) * fac_l, float('inf')))
+                    w_pre = values[p_idx]
+                    jumps_here = abs(w - w_pre) > 1e-7
+                    endpoint = w_pre if jumps_here else w
+                    h1, h2 = cubic_bezier_controls(v, one, two, endpoint)
+                    third = (b_f - a_f) / 3.0
+                    left_seg, right_seg = split_bezier(
+                        ((a_f, v), (a_f + third, h1), (b_f - third, h2), (b_f, endpoint)),
+                        u,
+                    )
+                    val_g = left_seg[3][1]
+                    out_slopes[c][-1] = (left_seg[1][1] - v) * fac_l
+                    vals[c].extend((val_g, w))
+                    in_slopes[c].append((val_g - left_seg[2][1]) * fac_l)
+                    if jumps_here:
+                        in_slopes[c].append(float('inf'))
                         out_slopes[c].extend((float('inf'), 0.0))
                     else:
-                        h1, h2 = cubic_bezier_controls(v, one, two, w)
-                        left_seg, right_seg = _split_bezier(
-                            (
-                                (a_f, v),
-                                (a_f + (b_f - a_f) / 3.0, h1),
-                                (b_f - (b_f - a_f) / 3.0, h2),
-                                (b_f, w),
-                            ),
-                            u,
-                        )
-                        val_g = left_seg[3][1]
-                        out_slopes[c][-1] = (left_seg[1][1] - v) * fac_l
-                        vals[c].extend((val_g, w))
-                        in_slopes[c].extend(
-                            ((val_g - left_seg[2][1]) * fac_l, (w - right_seg[2][1]) * fac_r)
-                        )
+                        in_slopes[c].append((w - right_seg[2][1]) * fac_r)
                         out_slopes[c].extend(((right_seg[1][1] - val_g) * fac_r, 0.0))
             else:
                 times.append(tb)
@@ -307,22 +307,6 @@ class _ExportGrid:
             for c in range(n_comp)
         )
 
-    def encode_samples(
-        self,
-        samples: Sequence[tuple[float, ...]],
-        rate: float,
-        start: float,
-        *,
-        quaternion: bool = False,
-    ) -> _Channels:
-        """Encode timed samples with synchronized component keys."""
-        if quaternion:
-            samples = [_xyzw(quat) for quat in self.align_quaternions(list(samples))]
-        return self.keys_group(zip(*samples, strict=True), rate, start)
-
-    def keys(self, values: Sequence[float], rate: float, start: float) -> list[Keyframe]:
-        return self.keys_group((values,), rate, start)[0]
-
     def align_quaternions(self, rotations: list[Quat]) -> list[Quat]:
         aligned = list(ensure_quat_continuity(rotations[: self.main_len]))
         if not self.pre_jump_probe:
@@ -337,117 +321,82 @@ class _ExportGrid:
         return out
 
 
-class _ExportOptions:
-    """Single-Action sampling and exact curve encoding shared by both clip types."""
+def encode_curve(
+    grid: ExportGrid,
+    samples: Sequence[tuple[float, ...]],
+    rate: float,
+    start: float,
+    *,
+    quaternion: bool = False,
+) -> KeyframeChannels:
+    """Convert sampled components into Unity keys."""
+    if quaternion:
+        samples = [quat_to_xyzw(quat) for quat in grid.align_quaternions(list(samples))]
+    return grid.keys_group(zip(*samples, strict=True), rate, start)
 
-    single_action = True
-    frame_range: tuple[float, float] | None = None
 
-    def visual_range(
-        self,
-        action: bpy.types.Action,
-    ) -> tuple[float, float] | None:
-        """Keep visual export bounds consistent with F-Curve keyframe extents."""
-        return None
+def encode_scalar(
+    grid: ExportGrid,
+    values: Sequence[float],
+    rate: float,
+    start: float,
+) -> list[Keyframe]:
+    """Convert one sampled component into Unity keys."""
+    return grid.keys_group((values,), rate, start)[0]
 
-    def visual_channels(
-        self,
-        animation: bpy.types.AnimData | None,
-        authored: Iterable[tuple[str, int]],
-        *,
-        include_action: bool,
-    ) -> set[tuple[str, int]]:
-        """Collect the channels that need evaluated samples."""
-        channels = set(authored) if include_action else set()
-        if animation is not None:
-            channels.update(
-                (curve.data_path, curve.array_index)
-                for curve in animation.drivers
-                if not curve.mute and curve.is_valid
+
+def encode_vector(
+    grid: ExportGrid,
+    channels: Sequence[Sequence[float]],
+    rate: float,
+    start: float,
+    *,
+    quaternion: bool = False,
+) -> KeyframeChannels:
+    """Encode component series, synchronizing rotations before export."""
+    if quaternion:
+        return encode_curve(grid, list(zip(*channels, strict=True)), rate, start, quaternion=True)
+    return tuple(encode_scalar(grid, values, rate, start) for values in channels)
+
+
+def encode_shape(curve: bpy.types.FCurve, rate: float, start: float) -> list[Keyframe]:
+    """Sample a ShapeKey curve with interpolation Unity cannot transfer directly."""
+    frames = _sample_frames(_curve_frames(curve))
+    values = tuple(curve.evaluate(frame) * BLENDSHAPE_TO_UNITY for frame in frames)
+    return _linear_keys(frames, values, rate, start)
+
+
+def warn_fcurve(
+    armature: bpy.types.Object,
+    action: bpy.types.Action,
+    warn: Callable[[str], None] | None,
+) -> None:
+    """Report limitations of the direct F-Curve export path."""
+    emit_warning = warn or logging.getLogger(__name__).warning
+    if any(bone.constraints for bone in armature.pose.bones):
+        emit_warning(
+            Message(
+                'This armature has bone constraints. F-Curve export reads direct bone keyframes only.'
             )
-        return channels
-
-    def encode(
-        self,
-        grid: _ExportGrid,
-        samples: Sequence[tuple[float, ...]],
-        rate: float,
-        start: float,
-        *,
-        quaternion: bool = False,
-    ) -> _Channels:
-        """Convert sampled components into Unity keys."""
-        return grid.encode_samples(samples, rate, start, quaternion=quaternion)
-
-    def encode_scalar(
-        self,
-        grid: _ExportGrid,
-        values: Sequence[float],
-        rate: float,
-        start: float,
-    ) -> list[Keyframe]:
-        """Convert one sampled component into Unity keys."""
-        return grid.keys(values, rate, start)
-
-    encode_muscle = encode_scalar
-    encode_driven_shape = encode_scalar
-
-    def encode_vector(
-        self,
-        grid: _ExportGrid,
-        channels: Sequence[Sequence[float]],
-        rate: float,
-        start: float,
-        *,
-        quaternion: bool = False,
-    ) -> _Channels:
-        """Encode component series, synchronizing rotations before export."""
-        if quaternion:
-            return self.encode(grid, list(zip(*channels, strict=True)), rate, start, quaternion=True)
-        return tuple(self.encode_scalar(grid, values, rate, start) for values in channels)
-
-    def encode_shape(self, curve: bpy.types.FCurve, rate: float, start: float) -> list[Keyframe]:
-        """Sample a ShapeKey curve with interpolation Unity cannot transfer directly."""
-        frames = _sample_frames(_curve_frames(curve))
-        values = tuple(curve.evaluate(frame) * 100 for frame in frames)
-        return _linear_keys(frames, values, rate, start)
-
-    def warn_fcurve(
-        self,
-        armature: bpy.types.Object,
-        action: bpy.types.Action,
-        warn: Callable[[str], None] | None,
-    ) -> None:
-        """Report limitations of the direct F-Curve export path."""
-        emit_warning = warn or logging.getLogger(__name__).warning
-        if any(bone.constraints for bone in armature.pose.bones):
-            emit_warning(
-                Message(
-                    'This armature has bone constraints. F-Curve export reads direct bone keyframes only.'
-                )
-            )
-        if action_has_multiple_layers(action):
-            emit_warning(Message('Action has multiple layers. F-Curve export reads the primary layer.'))
-
-_DEFAULT_EXPORT = _ExportOptions()
+        )
+    if action_has_multiple_layers(action):
+        emit_warning(Message('Action has multiple layers. F-Curve export reads the primary layer.'))
 
 
-def _visual_grid(
+def visual_grid(
     curves: list[bpy.types.FCurve],
     scene: bpy.types.Scene,
     fps: float,
     rate: float,
     *,
-    frame_range: tuple[float, float] | None = None,
-) -> _ExportGrid:
-    if frame_range is None:
-        ranges = [fc.range() for fc in curves if fc.keyframe_points or fc.sampled_points]
-        frame_range = (
-            (min(a for a, _ in ranges), max(b for _, b in ranges))
-            if ranges
-            else (scene.frame_start, scene.frame_end)
-        )
-    first, last = frame_range
+    cycle_bounds: Iterable[float] = (),
+) -> ExportGrid:
+    ranges = [curve.range() for curve in curves if curve.keyframe_points or curve.sampled_points]
+    if ranges:
+        first = min(start for start, _ in ranges)
+        last = max(end for _, end in ranges)
+    else:
+        first, last = scene.frame_start, scene.frame_end
     intervals = (last - first) * rate / fps
     _check_sample_count(3 * intervals + 1)
     count = ceil(intervals)
@@ -459,7 +408,7 @@ def _visual_grid(
         if first < b.co.x <= last and a.interpolation == 'CONSTANT' and a.co.y != b.co.y
     }
     _check_sample_count(len(jumps))
-    frames = {first, last, *jumps, *(t for t in ticks if t < last - 1e-8)}
+    frames = {first, last, *jumps, *cycle_bounds, *(t for t in ticks if t < last - 1e-8)}
     _check_sample_count(3 * (len(frames) - 1) + 1 + len(jumps))
     frames = sorted(frames)
     probes = [frame for a, b in pairwise(frames) for frame in (a, a + (b - a) / 3.0, b - (b - a) / 3.0)]
@@ -470,4 +419,4 @@ def _visual_grid(
         if b in jumps:
             pre_jump_probe[index] = len(probes)
             probes.append(_before_jump_frame(a, b))
-    return _ExportGrid(frames, probes, jumps, pre_jump_probe, main_len)
+    return ExportGrid(frames, probes, pre_jump_probe, main_len)

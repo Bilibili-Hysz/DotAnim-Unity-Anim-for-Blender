@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Deterministic Unity YAML serialization for the AnimationClip IR."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from io import StringIO
 from itertools import chain
 from math import isnan
 import os
 from pathlib import Path
-from shutil import copyfile
 from tempfile import NamedTemporaryFile
-from threading import Lock
 from typing import TextIO
 
 from .._yaml_anim import CLIP_FIELDS, CURVE_FIELDS, EVENT_FIELDS, RAW_REFERENCE_FIELDS, SETTINGS_FIELDS, TRANSFORM_SECTIONS, format_scalar
-from .._yaml_bindings import TRANSFORM_BINDINGS, binding_hash, float_binding, is_blendshape_float_track, is_humanoid_float_track
+from .._yaml_bindings import TRANSFORM_BINDINGS, binding_hash, float_binding
+from ..i18n_catalog import Message
 from ..ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
 
 _HEADER = (
@@ -26,7 +25,6 @@ _HEADER = (
     "  m_PrefabInstance: {fileID: 0}\n"
     "  m_PrefabAsset: {fileID: 0}\n"
 )
-_PUBLISH_LOCK = Lock()
 
 
 def _vector(axes: str, values: tuple[float, ...]) -> str:
@@ -42,7 +40,7 @@ def _curve_value(keys: tuple[Keyframe, ...], axes: str, field: str) -> str:
 def _emit_curve(target: TextIO, track: FloatTrack | TransformTrack,
                 channels: tuple[list[Keyframe], ...], axes: str, component: str = "") -> None:
     if any(len(channel) != len(channels[0]) for channel in channels):
-        raise ValueError(f"Unity vector curve at {track.path!r} requires equal component key counts")
+        raise ValueError(Message("Unity vector curve at {path!r} requires equal component key counts", path=track.path))
     target.write("      serializedVersion: 2\n")
     target.write("      m_Curve:\n" if channels[0] else "      m_Curve: []\n")
     for keys in zip(*channels, strict=True):
@@ -52,7 +50,9 @@ def _emit_curve(target: TextIO, track: FloatTrack | TransformTrack,
             or key.tangent_mode != first.tangent_mode or key.weighted_mode != first.weighted_mode
             for key in keys[1:]
         ):
-            raise ValueError(f"Unity vector curve at {track.path!r} requires matching key times and tangent modes")
+            raise ValueError(Message(
+                "Unity vector curve at {path!r} requires matching key times and tangent modes", path=track.path,
+            ))
         target.write(
             f"      - serializedVersion: 3\n"
             f"        time: {format_scalar(first.time)}\n"
@@ -114,7 +114,7 @@ def _emit_bindings(target: TextIO, clip: AnimClipIR, version: int) -> None:
 def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> None:
     version = clip.yaml_version if yaml_version is None else yaml_version
     if version not in (6, 7, 8):
-        raise ValueError(f"Unsupported Unity YAML version: {version}")
+        raise ValueError(Message("Unsupported Unity YAML version: {version}", version=version))
 
     def emit_clip_field(field: str) -> None:
         target.write(f"  {field}: {format_scalar(getattr(clip, CLIP_FIELDS[field]))}\n")
@@ -186,62 +186,16 @@ def write_anim_text(clip: AnimClipIR, *, yaml_version: int | None = None) -> str
     return target.getvalue()
 
 
-def write_anim_files(outputs: Sequence[tuple[AnimClipIR, str | os.PathLike[str]]], *,
-                     yaml_version: int | None = None) -> None:
-    """Stage UTF-8 Unity YAML and roll back published files if a replacement fails."""
-    staged: dict[Path, Path] = {}
-    cleanup: set[Path] = set()
-    try:
-        for clip, path in outputs:
-            destination = Path(os.path.abspath(path))
-            if destination in staged:
-                raise ValueError(f"Duplicate .anim destination: {destination}")
-            with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", delete=False,
-                                    dir=destination.parent) as target:
-                temporary = Path(target.name)
-                cleanup.add(temporary)
-                _emit_clip(target, clip, yaml_version)
-            staged[destination] = temporary
-
-        with _PUBLISH_LOCK:
-            backups: dict[Path, Path] = {}
-            if len(staged) > 1:
-                for destination in staged:
-                    if destination.is_symlink() or destination.exists():
-                        with NamedTemporaryFile(delete=False, dir=destination.parent) as target:
-                            backup = Path(target.name)
-                            cleanup.add(backup)
-                        if destination.is_symlink():
-                            backup.unlink()
-                        copyfile(destination, backup, follow_symlinks=False)
-                        backups[destination] = backup
-
-            published: list[Path] = []
-            try:
-                for destination, temporary in staged.items():
-                    os.replace(temporary, destination)
-                    published.append(destination)
-            except BaseException as error:
-                failures = []
-                for destination in reversed(published):
-                    backup = backups.get(destination)
-                    try:
-                        if backup is None:
-                            destination.unlink(missing_ok=True)
-                        else:
-                            os.replace(backup, destination)
-                    except OSError as rollback_error:
-                        if backup is not None:
-                            cleanup.discard(backup)
-                        failures.append(f"{destination} (backup: {backup}): {rollback_error}")
-                if failures:
-                    raise OSError(".anim export rollback failed: " + "; ".join(failures)) from error
-                raise
-    finally:
-        for temporary in cleanup:
-            temporary.unlink(missing_ok=True)
-
-
 def write_anim_file(clip: AnimClipIR, path: str | os.PathLike[str], *, yaml_version: int | None = None) -> None:
     """Atomically replace a .anim file with a UTF-8, LF-terminated clip."""
-    write_anim_files(((clip, path),), yaml_version=yaml_version)
+    destination = Path(os.path.abspath(path))
+    target = NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="\n", delete=False, dir=destination.parent,
+    )
+    temporary = Path(target.name)
+    try:
+        with target:
+            _emit_clip(target, clip, yaml_version)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)

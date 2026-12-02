@@ -7,8 +7,9 @@ from functools import cache
 from math import cos, hypot, isfinite, radians
 from typing import cast
 
+from ..i18n_catalog import Message
 from ..math_utils import (
-    Mat4, Quat, Vec3, _cross, _divide, _dot, compose_trs, decompose_trs, mat3_to_quat, mat4_inv_trs,
+    Mat4, Quat, Vec3, cross, divide, dot, compose_trs, decompose_trs, mat3_to_quat, mat4_inv_trs,
     mat4_mul, quat_conjugate, quat_mul, quat_normalize,
 )
 from .avatar_meta import HumanDescription, SkeletonBonePose
@@ -72,7 +73,7 @@ def _relative(parent: Quat, child: Quat) -> Quat:
     return quat_normalize(quat_mul(quat_conjugate(parent), child))
 
 
-def _rotate(rotation: Quat, vector: Vec3) -> Vec3:
+def rotate_vector(rotation: Quat, vector: Vec3) -> Vec3:
     return quat_mul(quat_mul(rotation, (0., *vector)), quat_conjugate(rotation))[1:]
 
 
@@ -80,32 +81,32 @@ def _aim(source: Vec3, target: Vec3, normal: Vec3) -> Quat:
     length = hypot(*source)
     if length < 1e-10:
         return _IDENTITY
-    direction = _divide(source, length)
-    cross = _cross(direction, target)
-    cosine = _dot(direction, target)
-    if cosine < 0 and hypot(*cross) < 1e-10:
+    direction = divide(source, length)
+    swing_axis = cross(direction, target)
+    cosine = dot(direction, target)
+    if cosine < 0 and hypot(*swing_axis) < 1e-10:
         # An authored aim can be oblique to the canonical swing normal.
-        if abs(_dot(normal, target)) > 1e-10:
-            axis = _cross(target, normal)
+        if abs(dot(normal, target)) > 1e-10:
+            axis = cross(target, normal)
             if hypot(*axis) < 1e-10:
-                axis = _cross(target, (1., 0., 0.) if abs(target[0]) < .9 else (0., 1., 0.))
-            normal = _divide(axis, hypot(*axis))
+                axis = cross(target, (1., 0., 0.) if abs(target[0]) < .9 else (0., 1., 0.))
+            normal = divide(axis, hypot(*axis))
         return (0., *normal)
-    return quat_normalize((1. + cosine, *cross))
+    return quat_normalize((1. + cosine, *swing_axis))
 
 
 def _frame(direction: Vec3, normal: Vec3) -> Quat:
-    third = _cross(direction, normal)
+    third = cross(direction, normal)
     return mat3_to_quat(cast(tuple[Vec3, Vec3, Vec3], tuple(zip(direction, normal, third, strict=True))))
 
 
 def _aligned_frame(direction: Vec3, canonical: Quat, prefer_z: bool) -> Quat:
-    fixed_axis = _rotate(canonical, (0., 0., 1.) if prefer_z else (0., 1., 0.))
-    perpendicular = _cross(fixed_axis, direction) if prefer_z else _cross(direction, fixed_axis)
+    fixed_axis = rotate_vector(canonical, (0., 0., 1.) if prefer_z else (0., 1., 0.))
+    perpendicular = cross(fixed_axis, direction) if prefer_z else cross(direction, fixed_axis)
     if hypot(*perpendicular) < 1e-8:
         return canonical
-    perpendicular = _divide(perpendicular, hypot(*perpendicular))
-    return _frame(direction, perpendicular if prefer_z else _cross(perpendicular, direction))
+    perpendicular = divide(perpendicular, hypot(*perpendicular))
+    return _frame(direction, perpendicular if prefer_z else cross(perpendicular, direction))
 
 
 def _aim_children() -> dict[str, tuple[str, ...]]:
@@ -132,7 +133,7 @@ def _joint_direction(positions: Mapping[str, Vec3], start: str, end: str) -> Vec
     if start in positions and end in positions:
         offset = cast(Vec3, tuple(b - a for a, b in zip(positions[start], positions[end], strict=True)))
         if (length := hypot(*offset)) > 1e-10:
-            return _divide(offset, length)
+            return divide(offset, length)
     return None
 
 
@@ -164,7 +165,7 @@ def _aligned_meta_positions(skeleton: Mapping[str, SkeletonBonePose], bone_map: 
             rest_dir = _joint_direction(positions, bone_map[start], bone_map[end])
             meta_dir = _joint_direction(meta, bone_map[start], bone_map[end])
             if rest_dir and meta_dir:
-                if _dot(rest_dir, meta_dir) <= .99:
+                if dot(rest_dir, meta_dir) <= .99:
                     return {}
                 if start == 'Hips':
                     checked_vertical = True
@@ -267,7 +268,7 @@ class _RigFit:
         if rig in self.rest_world:
             return
         if rig in self.visiting:
-            raise ValueError(f"Cycle in rig parent map at {rig!r}")
+            raise ValueError(Message("Cycle in rig parent map at {rig!r}", rig=rig))
         self.visiting.add(rig)
         matrix = self.rest_world_mats_unity[rig]
         parent = self.parents.get(rig)
@@ -288,7 +289,7 @@ class _RigFit:
         avatar_delta = self.avatar_deltas.get(parent, _IDENTITY)
         compatible_pose = (
             pose is not None and parent == pose.parent_name and parent in self.skeleton
-            and _dot(pose.position, local_pos) > .9999 * hypot(*pose.position) * hypot(*local_pos)
+            and dot(pose.position, local_pos) > .9999 * hypot(*pose.position) * hypot(*local_pos)
         )
         if compatible_pose:
             avatar_world = quat_mul(quat_mul(avatar_delta, parent_rest), pose.rotation)
@@ -320,22 +321,22 @@ class _RigFit:
                 tip - origin for tip, origin in zip(self.end_sites_unity[rig], self.positions[rig], strict=True)
             ))
             if (length := hypot(*offset)) > 1e-10:
-                aim = tip_aim = _divide(offset, length)
+                aim = tip_aim = divide(offset, length)
         if human in FINGER_BONES and compatible_pose:
             avatar_local = _relative(self.avatar_deltas.get(parent, _IDENTITY), self.avatar_deltas[rig])
             delta = quat_mul(parent_delta, avatar_local)
         if compatible_pose and human in _TPOSE_LIMB_BONES and aim:
-            aligned = _rotate(parent_delta, aim)
-            if _dot(aligned, direction) < cos(radians(self.aim_tolerance_deg)):
+            aligned = rotate_vector(parent_delta, aim)
+            if dot(aligned, direction) < cos(radians(self.aim_tolerance_deg)):
                 delta = quat_mul(_aim(aligned, direction, normal), parent_delta)
         elif virtual_aim and aim and not (tip_aim and human in FINGER_BONES):
-            aligned = _rotate(parent_delta, aim)
+            aligned = rotate_vector(parent_delta, aim)
             target_dir = meta_aim or direction
             tolerance = 10. if human in FINGER_BONES else self.aim_tolerance_deg
             threshold = cos(radians(.5 if meta_aim else tolerance))
             # An A-pose forearm can still need a small residual swing after the upper arm is leveled.
-            bent_limb = meta_aim is None and human in _TPOSE_LIMB_BONES and _dot(aim, direction) < threshold
-            if bent_limb or _dot(aligned, target_dir) < threshold:
+            bent_limb = meta_aim is None and human in _TPOSE_LIMB_BONES and dot(aim, direction) < threshold
+            if bent_limb or dot(aligned, target_dir) < threshold:
                 delta = quat_mul(_aim(aligned, target_dir, normal), parent_delta)
         canonical = _frame(direction, normal)
         anchor = human
@@ -345,7 +346,7 @@ class _RigFit:
         elif human.endswith('Foot'):
             aim = None
         if aim:
-            aligned = _rotate(self.alignment.get(self.bone_map.get(anchor), delta), aim)
+            aligned = rotate_vector(self.alignment.get(self.bone_map.get(anchor), delta), aim)
             muscle_frame = _aligned_frame(aligned, canonical, human in FINGER_BONES)
         else:
             muscle_frame = canonical
@@ -375,7 +376,7 @@ class _RigFit:
             offset = cast(Vec3, tuple(
                 value - origin for value, origin in zip(self.positions[rig], self.positions[ancestor_rig], strict=True)
             ))
-            ancestor_offset = _rotate(quat_conjugate(ancestor_world), offset)
+            ancestor_offset = rotate_vector(quat_conjugate(ancestor_world), offset)
         if 'Thumb' in human and human.endswith('Proximal'):
             canonical = _frame((-1. if human.startswith('Left') else 1., 0., 0.), (0., 0., 1.))
         if human in ('Chest', 'Spine', 'Neck', 'UpperChest'):
@@ -388,10 +389,23 @@ class _RigFit:
         post_q = _relative(target, muscle_frame)
         ik_post_q = quat_mul(post_q, (0., 1., 0., 0.)) if human == 'LeftHand' else post_q
         self.bones[human] = BoneCalibration(
-            human, rig, ancestor, _relative(target_parent, canonical),
-            post_q, rest_local,
-            _relative(target_parent, target), minimum, maximum, signs, center,
-            _relative(target, canonical), parent_offset, ancestor_offset, local_pos, axis_length, ik_post_q,
+            human_bone=human,
+            rig_bone=rig,
+            parent_human_bone=ancestor,
+            pre_q=_relative(target_parent, canonical),
+            post_q=post_q,
+            rest_local_q=rest_local,
+            tpose_local_q=_relative(target_parent, target),
+            min_deg=minimum,
+            max_deg=maximum,
+            limit_sign=signs,
+            center_deg=center,
+            neutral_frame_q=_relative(target, canonical),
+            parent_rest_offset_q=parent_offset,
+            ancestor_offset=ancestor_offset,
+            rest_local_pos=local_pos,
+            axis_length=axis_length,
+            ik_post_q=ik_post_q,
         )
 
 

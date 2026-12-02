@@ -11,7 +11,7 @@ Import and export Unity `.anim` clips directly between **Blender 4.2 LTS–5.3+*
 ## Install & Quick Start
 
 1. Install via **GitHub Releases (Offline ZIP)** or **Blender 4.2+ Remote Repository**:
-   - **Offline ZIP**: Download `dotanim-1.5.2.zip` (keep it zipped) from [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest). In Blender 4.2+, open **Edit → Preferences → Get Extensions** → top-right menu → **Install from Disk** and select `dotanim-1.5.2.zip`.
+   - **Offline ZIP**: Download `dotanim-1.5.3.zip` (keep it zipped) from [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest). In Blender 4.2+, open **Edit → Preferences → Get Extensions** → top-right menu → **Install from Disk** and select `dotanim-1.5.3.zip`.
    - **Remote Repository URL** (optional auto-updates inside Blender): `https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json` (add under **Get Extensions → Repositories → + → Add Remote Repository**).
 2. Select an armature and open the **DotAnim** tab in the 3D View sidebar (`N`).
 3. In Add-on Preferences, follow Blender's language or switch live between **English**, **简体中文**, **繁體中文**, and **日本語** without altering Blender's global UI language settings.

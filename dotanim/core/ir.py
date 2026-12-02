@@ -6,8 +6,6 @@ from dataclasses import dataclass, field
 from enum import Enum
 from itertools import chain
 
-ADDON_VERSION = "1.5.2"
-
 
 class ClipType(str, Enum):
     """Unity animation type."""
@@ -155,11 +153,3 @@ def iter_keyframe_channels(clip: AnimClipIR) -> Iterator[list[Keyframe]]:
          for channels in (track.position, track.rotation, track.euler, track.scale) if channels is not None
          for keys in channels),
     )
-
-
-def _clip_stop_time(clip: AnimClipIR) -> float:
-    last_key = max(
-        (key.time for keys in iter_keyframe_channels(clip) for key in keys),
-        default=clip.settings.stop_time,
-    )
-    return max(clip.settings.stop_time, last_key)

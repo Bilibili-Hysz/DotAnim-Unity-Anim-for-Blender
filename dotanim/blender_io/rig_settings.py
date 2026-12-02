@@ -3,20 +3,8 @@
 
 import bpy
 
-from . import rig_profile as _profile
+from . import rig_profile
 from .i18n import CONTEXT, localized_enum
-from .namespace import RIG_PROPERTY as RIG_PROPERTY
-from .rig_profile import (
-    CALIBRATION_SOURCES as CALIBRATION_SOURCES,
-    PROFILE_KEY as PROFILE_KEY,
-    get_stored_bone_map as get_stored_bone_map,
-    hydrate_rig_profile as hydrate_rig_profile,
-    persist_rig_profile as persist_rig_profile,
-    restore_mapping_names as restore_mapping_names,
-    restore_rig_profiles as restore_rig_profiles,
-    set_bone_binding as set_bone_binding,
-    set_stored_bone_map as set_stored_bone_map,
-)
 
 EXPORT_EVALUATION_MODES = (
     (
@@ -51,11 +39,7 @@ def _choices(*options: str) -> list[tuple[str, str, str]]:
 
 
 def _mapping_changed(item: bpy.types.PropertyGroup, _context: bpy.types.Context) -> None:
-    _profile._refresh_mapping(item.id_data)
-
-
-def _calibration_changed(settings: bpy.types.PropertyGroup, context: bpy.types.Context) -> None:
-    _profile._calibration_changed(settings, context)
+    rig_profile.mapping_changed(item.id_data)
 
 
 def _human_bone_changed(item: bpy.types.PropertyGroup, context: bpy.types.Context) -> None:
@@ -96,17 +80,17 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     calibration_source: bpy.props.EnumProperty(
         translation_context=CONTEXT,
         name='Calibration',
-        items=localized_enum(CALIBRATION_SOURCES),
-        get=_profile._calibration_source,
-        set=_profile._set_calibration_source,
-        update=_calibration_changed,
+        items=localized_enum(rig_profile.CALIBRATION_SOURCES),
+        get=rig_profile.calibration_source,
+        set=rig_profile.set_calibration_source,
+        update=rig_profile.calibration_changed,
     )
     use_tpose_snapshot: bpy.props.BoolProperty(
         translation_context=CONTEXT,
         name='Use Snapshot',
-        set=_profile._set_use_snapshot,
+        set=rig_profile.set_use_snapshot,
         get=lambda settings: settings.calibration_source == 'MANUAL_SNAPSHOT',
-        update=_calibration_changed,
+        update=rig_profile.calibration_changed,
     )
     use_clip_fps: bpy.props.BoolProperty(translation_context=CONTEXT, name="Use Clip FPS", default=False)
     include_ik_goals: bpy.props.BoolProperty(
@@ -117,7 +101,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         name="Translate DoF",
         default=False,
         description="Export keyed translations on supported Humanoid bones",
-        update=_calibration_changed,
+        update=rig_profile.calibration_changed,
     )
     export_evaluation_mode: bpy.props.EnumProperty(
         translation_context=CONTEXT,
@@ -145,9 +129,9 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     auto_tpose: bpy.props.BoolProperty(
         translation_context=CONTEXT,
         name="Auto T-Pose",
-        get=_profile._auto_tpose,
-        set=_profile._set_auto_tpose,
-        update=_calibration_changed,
+        get=rig_profile.auto_tpose,
+        set=rig_profile.set_auto_tpose,
+        update=rig_profile.calibration_changed,
         description="Calibrate the rig's rest pose to Unity's neutral T-pose",
     )
     export_clip_type: bpy.props.EnumProperty(
@@ -166,7 +150,4 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         )),
     )
 
-RigSettings = DOTANIM_PG_rig_settings
-MappingEntry = DOTANIM_PG_bone_mapping_item
-RegisteredRigSettings = RigSettings
-CLASSES = (MappingEntry, DOTANIM_PG_pose_matrix, RigSettings)
+CLASSES = (DOTANIM_PG_bone_mapping_item, DOTANIM_PG_pose_matrix, DOTANIM_PG_rig_settings)

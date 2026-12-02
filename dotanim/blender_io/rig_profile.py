@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Persist armature mappings and calibration across builds and older files."""
+"""Persist armature mappings and calibration in saved Blender files."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from json import dumps, loads
 from math import isfinite
 
@@ -10,8 +11,7 @@ import bpy
 from ..core.humanoid import HUMAN_BONES
 from .namespace import rig_options
 
-_replacing_mapping = False
-_restoring_profile = False
+MANUAL_SNAPSHOT_MODE = 2
 PROFILE_KEY = 'dotanim_rig_profile_v1'
 _LEGACY_PROPERTY = 'unity_anim_rig'
 _LOADED_PROFILE = '_dotanim_loaded_profile'
@@ -28,48 +28,66 @@ CALIBRATION_SOURCES = (
 )
 
 
-def _calibration_changed(settings: bpy.types.PropertyGroup, _context: bpy.types.Context) -> None:
-    if not _restoring_profile:
+class _ReentrancyGuard:
+    def __init__(self) -> None:
+        self.active = False
+
+    @contextmanager
+    def hold(self) -> Iterator[None]:
+        previous = self.active
+        self.active = True
+        try:
+            yield
+        finally:
+            self.active = previous
+
+
+_replacing_mapping = _ReentrancyGuard()
+_restoring_profile = _ReentrancyGuard()
+
+
+def calibration_changed(settings: bpy.types.PropertyGroup, _context: bpy.types.Context) -> None:
+    if not _restoring_profile.active:
         persist_rig_profile(settings.id_data)
 
 
-def _calibration_source(settings: bpy.types.PropertyGroup) -> int:
+def calibration_source(settings: bpy.types.PropertyGroup) -> int:
     stored = settings.get('calibration_source')
     if stored is not None:
         return stored
     if settings.get('use_tpose_snapshot', False):
-        return 2
+        return MANUAL_SNAPSHOT_MODE
     return int(bool(settings.get('auto_tpose', True)))
 
 
-def _auto_tpose(settings: bpy.types.PropertyGroup) -> bool:
+def auto_tpose(settings: bpy.types.PropertyGroup) -> bool:
     if settings.calibration_source == 'MANUAL_SNAPSHOT':
         return bool(settings.get('snapshot_auto_tpose', settings.get('auto_tpose', True)))
     return settings.calibration_source != 'AUTO_REST'
 
 
-def _set_calibration_source(settings: bpy.types.PropertyGroup, index: int) -> None:
-    if index == 2 and settings.calibration_source != 'MANUAL_SNAPSHOT':
-        settings['snapshot_auto_tpose'] = _auto_tpose(settings)
+def set_calibration_source(settings: bpy.types.PropertyGroup, index: int) -> None:
+    if index == MANUAL_SNAPSHOT_MODE and settings.calibration_source != 'MANUAL_SNAPSHOT':
+        settings['snapshot_auto_tpose'] = auto_tpose(settings)
     settings['calibration_source'] = index
 
 
-def _set_auto_tpose(settings: bpy.types.PropertyGroup, enabled: bool) -> None:
+def set_auto_tpose(settings: bpy.types.PropertyGroup, enabled: bool) -> None:
     if settings.calibration_source == 'MANUAL_SNAPSHOT':
         settings['snapshot_auto_tpose'] = enabled
     elif settings.calibration_source != 'EXTERNAL_AVATAR' or not enabled:
         settings.calibration_source = 'AUTO_VIRTUAL' if enabled else 'AUTO_REST'
 
 
-def _set_use_snapshot(settings: bpy.types.PropertyGroup, enabled: bool) -> None:
+def set_use_snapshot(settings: bpy.types.PropertyGroup, enabled: bool) -> None:
     if enabled:
         settings.calibration_source = 'MANUAL_SNAPSHOT'
     elif settings.calibration_source == 'MANUAL_SNAPSHOT':
-        settings.calibration_source = 'AUTO_VIRTUAL' if _auto_tpose(settings) else 'AUTO_REST'
+        settings.calibration_source = 'AUTO_VIRTUAL' if auto_tpose(settings) else 'AUTO_REST'
 
 
-def _refresh_mapping(armature: bpy.types.Object) -> None:
-    if not _replacing_mapping:
+def mapping_changed(armature: bpy.types.Object) -> None:
+    if not _replacing_mapping.active:
         persist_rig_profile(armature)
 
 
@@ -79,7 +97,7 @@ def _bone_map(settings: bpy.types.PropertyGroup) -> dict[str, str]:
 
 def persist_rig_profile(armature: bpy.types.Object) -> None:
     """Store portable bone bindings and calibration on the armature object."""
-    if _restoring_profile or not getattr(armature, 'is_editable', armature.library is None):
+    if _restoring_profile.active or not getattr(armature, 'is_editable', armature.library is None):
         return
     settings = rig_options(armature)
     profile = dumps(
@@ -110,7 +128,7 @@ def _legacy_profile(armature: bpy.types.Object) -> dict:
     mode = legacy.get('calibration_source')
     auto = bool(legacy.get('auto_tpose', True))
     if not isinstance(mode, int) or not 0 <= mode < len(CALIBRATION_SOURCES):
-        mode = 2 if legacy.get('use_tpose_snapshot', False) else int(auto)
+        mode = MANUAL_SNAPSHOT_MODE if legacy.get('use_tpose_snapshot', False) else int(auto)
     return {
         'bone_map': {
             row.get('human_bone', row.get('name', '')): row.get('rig_bone', '')
@@ -130,10 +148,9 @@ def _legacy_profile(armature: bpy.types.Object) -> dict:
 
 def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = False) -> bool:
     """Initialize the settings from a shared or legacy profile and report whether it loaded."""
-    global _restoring_profile
     settings = rig_options(armature)
     if (
-        _restoring_profile
+        _restoring_profile.active
         or settings is None
         or not getattr(armature, 'is_editable', armature.library is None)
     ):
@@ -155,8 +172,7 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
     if not profile:
         return False
 
-    _restoring_profile = True
-    try:
+    with _restoring_profile.hold():
         mapping = profile.get('bone_map')
         if isinstance(mapping, dict):
             _replace_mapping(
@@ -185,8 +201,6 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
                 ):
                     item = settings.tpose_snapshot.add()
                     item.name, item.matrix = name, matrix
-    finally:
-        _restoring_profile = False
     if migrated:
         persist_rig_profile(armature)
     else:
@@ -196,23 +210,25 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
 
 def restore_rig_profiles(objects: Iterable[bpy.types.Object]) -> None:
     """Restore saved armatures, including legacy RNA storage in Blender 5.x files."""
-    # Blender 5.x separates RNA storage from custom IDProperties. Expose the old
-    # RNA name while reading the previous armature property format. Reuse any
-    # existing RNA definition of that property.
+    armatures = [obj for obj in objects if obj.type == 'ARMATURE' and getattr(obj, 'is_editable', obj.library is None)]
+    if not armatures:
+        return
+    # Temporarily expose unity_anim_rig when loading pre-1.4 .blend files.
+    # Blender 5.x separates RNA storage from IDProperties. A future major release
+    # can remove this migration when it drops support for the old storage format.
     temporary_rna = not hasattr(bpy.types.Object, _LEGACY_PROPERTY)
     if temporary_rna:
-        from .rig_settings import RegisteredRigSettings
+        from .rig_settings import DOTANIM_PG_rig_settings
 
         setattr(
             bpy.types.Object,
             _LEGACY_PROPERTY,
-            bpy.props.PointerProperty(type=RegisteredRigSettings),
+            bpy.props.PointerProperty(type=DOTANIM_PG_rig_settings),
         )
     try:
-        for obj in objects:
-            if obj.type == 'ARMATURE' and getattr(obj, 'is_editable', obj.library is None):
-                hydrate_rig_profile(obj, read_legacy_rna=True)
-                restore_mapping_names(obj)
+        for armature in armatures:
+            hydrate_rig_profile(armature, read_legacy_rna=True)
+            restore_mapping_names(armature)
     finally:
         if temporary_rna:
             delattr(bpy.types.Object, _LEGACY_PROPERTY)
@@ -226,17 +242,13 @@ def get_stored_bone_map(armature_obj: bpy.types.Object) -> dict[str, str]:
 
 
 def _replace_mapping(armature_obj: bpy.types.Object, bone_map: dict[str, str]) -> None:
-    global _replacing_mapping
     rows = rig_options(armature_obj).bone_mappings
-    _replacing_mapping = True
-    try:
+    with _replacing_mapping.hold():
         rows.clear()
         for human in HUMAN_BONES:
             row = rows.add()
             row.human_bone = human
             row.rig_bone = bone_map.get(human, '')
-    finally:
-        _replacing_mapping = False
     rig_options(armature_obj).bone_mapping_index = 0
 
 
@@ -244,7 +256,7 @@ def set_stored_bone_map(armature_obj: bpy.types.Object, bone_map: dict[str, str]
     """Replace the mapping and initialize all editable HumanBodyBones rows."""
     hydrate_rig_profile(armature_obj)
     _replace_mapping(armature_obj, bone_map)
-    _refresh_mapping(armature_obj)
+    mapping_changed(armature_obj)
 
 
 def set_bone_binding(armature_obj: bpy.types.Object, human: str, name: str) -> None:

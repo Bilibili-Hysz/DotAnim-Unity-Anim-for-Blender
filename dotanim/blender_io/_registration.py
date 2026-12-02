@@ -37,7 +37,7 @@ class Registration:
             for cls in self.classes:
                 bpy.utils.register_class(cls)
                 teardown.callback(bpy.utils.unregister_class, cls)
-            pointer = bpy.props.PointerProperty(type=rig_settings.RegisteredRigSettings)
+            pointer = bpy.props.PointerProperty(type=rig_settings.DOTANIM_PG_rig_settings)
             setattr(bpy.types.Object, RIG_PROPERTY, pointer)
             teardown.callback(delattr, bpy.types.Object, RIG_PROPERTY)
             for menu, draw in self.menus:

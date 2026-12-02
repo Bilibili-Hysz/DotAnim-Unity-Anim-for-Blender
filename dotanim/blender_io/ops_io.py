@@ -13,8 +13,8 @@ from ..core.i18n_catalog import Message
 from ..core.ir import AnimClipIR, ClipType, iter_keyframe_channels
 from ..core.parsers import parse_clip
 from ..core.writers import write_anim_file
-from ._clip_metadata import _IK_GOAL_ATTRS, _PASSTHROUGH_FLOATS
-from ._file_browser import _ImportFilePicker, _SaveFilePicker, selected_paths
+from ._clip_metadata import IK_GOAL_ATTRS, PASSTHROUGH_FLOATS
+from ._file_browser import ImportFilePicker, SaveFilePicker, selected_paths
 from . import rig_profile
 from ._ui_common import (
     accepts_rig_drop, active_armature, draw_properties, export_clip_type, transform_export_label,
@@ -22,8 +22,8 @@ from ._ui_common import (
 from .generic_io import export_generic_clip, import_generic_clip
 from .humanoid_io import export_humanoid_clip, import_humanoid_clip
 from .i18n import CONTEXT, localized_enum, t, tr
-from .namespace import CLASS_PREFIX, OPERATOR_PREFIX, rig_options
-from .ops_mapping import _MappingOperator, _load_avatar_mapping
+from .namespace import CLASS_PREFIX, rig_options
+from .ops_mapping import MappingOperator, load_avatar_mapping
 from .rig_settings import EXPORT_EVALUATION_MODES, EXPORT_YAML_VERSIONS
 from .support import record_error
 
@@ -44,10 +44,10 @@ def _report_passthrough_goals(
 ) -> None:
     tracks = [track for track in clip.float_tracks if track.keyframes]
     if clip.transform_tracks or not tracks or not all(
-        is_humanoid_float_track(track) and track.attribute in _IK_GOAL_ATTRS for track in tracks
+        is_humanoid_float_track(track) and track.attribute in IK_GOAL_ATTRS for track in tracks
     ):
         return
-    preserved = [entry for entry in json.loads(action.get(_PASSTHROUGH_FLOATS, '[]')) if entry['keyframes']]
+    preserved = [entry for entry in json.loads(action.get(PASSTHROUGH_FLOATS, '[]')) if entry['keyframes']]
     if len(preserved) == len(tracks):
         operator.report({'INFO'}, tr('Preserved {count} IK goal tracks; no skeletal pose curves were authored',
                                       count=len(preserved)))
@@ -132,10 +132,10 @@ def _set_scene_frame_range(scene: bpy.types.Scene, start: int, end: int) -> None
         setattr(scene, name, max(prop.hard_min, min(frame, prop.hard_max)))
 
 
-class DOTANIM_OT_import_anim(_ImportFilePicker, bpy.types.Operator):
+class DOTANIM_OT_import_anim(ImportFilePicker, bpy.types.Operator):
     """Import a Unity .anim as an Action on the active armature."""
 
-    bl_idname = f'{OPERATOR_PREFIX}.import_clip'
+    bl_idname = "dotanim.import_clip"
     bl_label = 'Import Unity .anim'
     bl_description = __doc__
     bl_translation_context = CONTEXT
@@ -206,13 +206,13 @@ _EXPORT_OPTIONS = {
     'include_armature_prefix': 'export_include_armature_prefix',
     'include_ik_goals': 'include_ik_goals',
 }
-_ExportOptions = dict[str, str | bool]
+_ExportSettings = dict[str, str | bool]
 
 
 def _export_options(
     settings: bpy.types.PropertyGroup,
     operator: bpy.types.Operator | None = None,
-) -> _ExportOptions:
+) -> _ExportSettings:
     return {
         name: getattr(operator, name)
         if operator is not None and operator.properties.is_property_set(name)
@@ -259,7 +259,7 @@ def _write_export(
     armature: bpy.types.Object,
     action: bpy.types.Action,
     target: Path,
-    options: _ExportOptions,
+    options: _ExportSettings,
 ) -> None:
     options = dict(options)
     yaml_version = int(str(options.pop('yaml_version'))[1:])
@@ -296,14 +296,14 @@ def _poll_export(operator: type[bpy.types.Operator], context: bpy.types.Context)
     return True
 
 
-class DOTANIM_OT_export_anim(_SaveFilePicker, bpy.types.Operator):
+class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     """Export the active armature's Action as a Unity .anim."""
 
-    bl_idname = f'{OPERATOR_PREFIX}.export_clip'
+    bl_idname = "dotanim.export_clip"
     bl_label = 'Export Unity .anim'
     bl_description = __doc__
     bl_translation_context = CONTEXT
-    bl_options = {'REGISTER', 'UNDO', 'PRESET'}
+    bl_options = {'REGISTER', 'PRESET'}
     filename_ext = '.anim'
 
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
@@ -385,10 +385,10 @@ class DOTANIM_OT_export_anim(_SaveFilePicker, bpy.types.Operator):
         return {'FINISHED'}
 
 
-class DOTANIM_OT_import_drop_dispatch(_MappingOperator, bpy.types.Operator):
+class DOTANIM_OT_import_drop_dispatch(MappingOperator, bpy.types.Operator):
     """Apply dropped avatar bindings before importing dropped clips."""
 
-    bl_idname = f'{OPERATOR_PREFIX}.import_drop_dispatch'
+    bl_idname = "dotanim.import_drop_dispatch"
     bl_label = 'Import Dropped Unity Files'
     bl_description = 'Import avatar bindings before importing any clips dropped with them.'
     bl_translation_context = CONTEXT
@@ -417,7 +417,7 @@ class DOTANIM_OT_import_drop_dispatch(_MappingOperator, bpy.types.Operator):
         mapped = False
         for path in mappings:
             try:
-                _load_avatar_mapping(self, rig, path)
+                load_avatar_mapping(self, rig, path)
             except (OSError, ValueError, KeyError) as error:
                 record_error('Mapping', error)
                 self.report({'WARNING'}, tr('{name}: {error}', name=path.name, error=tr(error)))
@@ -444,7 +444,7 @@ class DOTANIM_FH_anim_import(bpy.types.FileHandler):
 
     bl_idname = f'{CLASS_PREFIX}_FH_anim_import'
     bl_label = 'Unity AnimationClip or Avatar Mapping'
-    bl_import_operator = f'{OPERATOR_PREFIX}.import_drop_dispatch'
+    bl_import_operator = "dotanim.import_drop_dispatch"
     bl_file_extensions = '.anim;.ht;.meta'
 
     @classmethod
@@ -456,7 +456,7 @@ class DOTANIM_FH_anim_import(bpy.types.FileHandler):
 def draw_import_menu(menu: bpy.types.Menu, context: bpy.types.Context) -> None:
     """Expose Unity import in Blender's File menu."""
     menu.layout.operator(
-        f'{OPERATOR_PREFIX}.import_clip',
+        "dotanim.import_clip",
         text=t('Unity AnimationClip (.anim)'),
         translate=False,
     )
@@ -465,7 +465,7 @@ def draw_import_menu(menu: bpy.types.Menu, context: bpy.types.Context) -> None:
 def draw_export_menu(menu: bpy.types.Menu, context: bpy.types.Context) -> None:
     """Expose Unity export in Blender's File menu."""
     menu.layout.operator(
-        f'{OPERATOR_PREFIX}.export_clip',
+        "dotanim.export_clip",
         text=t('Unity AnimationClip (.anim)'),
         translate=False,
     )

@@ -4,7 +4,7 @@
 from math import hypot
 from typing import cast
 
-from ..math_utils import Quat, Vec3, _cross, _divide, mat3_to_quat
+from ..math_utils import Quat, Vec3, cross, divide, mat3_to_quat
 
 HUMAN_BONE_DEFAULT_MASS: dict[str, float] = {
     'Hips': 12., 'Spine': 2.5, 'Chest': 12., 'UpperChest': 12., 'Neck': 1., 'Head': 4.,
@@ -68,8 +68,8 @@ def body_frame(positions: dict[str, Vec3]) -> tuple[Vec3, Quat]:
     left, right, hip_l, hip_r = (positions[name] for name in ('LeftUpperArm', 'RightUpperArm', 'LeftUpperLeg', 'RightUpperLeg'))
     up = cast(Vec3, tuple(left[axis] + right[axis] - hip_l[axis] - hip_r[axis] for axis in range(3)))
     across = cast(Vec3, tuple(right[axis] - left[axis] + hip_r[axis] - hip_l[axis] for axis in range(3)))
-    forward = _cross(across, up)
+    forward = cross(across, up)
     if min(hypot(*up), hypot(*forward)) < 1e-10:
         return center, (1., 0., 0., 0.)
-    up, forward = _divide(up, hypot(*up)), _divide(forward, hypot(*forward))
-    return center, mat3_to_quat(cast(tuple[Vec3, Vec3, Vec3], tuple(zip(_cross(up, forward), up, forward, strict=True))))
+    up, forward = divide(up, hypot(*up)), divide(forward, hypot(*forward))
+    return center, mat3_to_quat(cast(tuple[Vec3, Vec3, Vec3], tuple(zip(cross(up, forward), up, forward, strict=True))))

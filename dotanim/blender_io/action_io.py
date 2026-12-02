@@ -20,7 +20,7 @@ if not SUPPORTS_SLOTTED_ACTIONS:
     # Blender can expose RNA properties on instances and in bl_rna only.
     SUPPORTS_SLOTTED_ACTIONS = 'slots' in getattr(getattr(bpy.types.Action, 'bl_rna', None), 'properties', ())
 _LEGACY_KEY_ACTIONS = 'unity_anim_legacy_key_actions'
-_LEGACY_SLOT_NAME = 'unity_anim_legacy_slot_name'
+LEGACY_SLOT_NAME = 'unity_anim_legacy_slot_name'
 
 
 @dataclass(frozen=True)
@@ -62,7 +62,7 @@ def _flat_slot(target, owner_name='') -> _LegacyActionSlot:
     id_type = target.id_root
     if not id_type or id_type == 'UNSPECIFIED':
         id_type = 'OBJECT'
-    return _LegacyActionSlot(target, id_type, target.get(_LEGACY_SLOT_NAME, owner_name or target.name))
+    return _LegacyActionSlot(target, id_type, target.get(LEGACY_SLOT_NAME, owner_name or target.name))
 
 
 def iter_action_slots(action: bpy.types.Action) -> Iterator[ActionSlot]:
@@ -187,7 +187,7 @@ def ensure_slot_channelbag(
                 target = bpy.data.actions.new(f'{action.name} · {slot_name}')
                 companions[slot_name] = target
         target.id_root = id_type
-        target[_LEGACY_SLOT_NAME] = slot_name
+        target[LEGACY_SLOT_NAME] = slot_name
         return _flat_slot(target), _LegacyChannelbag(target)
     slot = next(
         (
@@ -199,20 +199,6 @@ def ensure_slot_channelbag(
     if slot is None:
         slot = action.slots.new(id_type=id_type, name=slot_name)
     return slot, slot_channelbag(action, slot, ensure=True)
-
-
-def write_fcurve_keyframes_bulk(
-    channelbag: Channelbag,
-    data_path: str,
-    index: int,
-    points: list[tuple[float, float]],
-) -> bpy.types.FCurve:
-    """Replace a channel's keyframes with the given (frame, value) points."""
-    fcurve = _reset_fcurve(channelbag, data_path, index, len(points))
-    if points:
-        fcurve.keyframe_points.foreach_set("co", array('f', (coordinate for point in points for coordinate in point)))
-    fcurve.update()
-    return fcurve
 
 
 def _reset_fcurve(
@@ -428,6 +414,33 @@ def find_action_slot(action: bpy.types.Action, owner: bpy.types.ID, id_type: str
         return named
     slot = slots[0]
     return slot if _slot_paths_resolve(action, slot, owner) else None
+
+
+def find_legacy_companion_key_action(
+    action: bpy.types.Action, keys: bpy.types.Key,
+) -> tuple[bpy.types.Action, ActionSlot] | None:
+    """Resolve a separate ShapeKey Action retained when Blender upgrades a flat Action."""
+    if not SUPPORTS_SLOTTED_ACTIONS:
+        return None
+    companions = action.get(_LEGACY_KEY_ACTIONS, {})
+    if (companion := companions.get(keys.name)) is not None:
+        if (slot := find_action_slot(companion, keys, 'KEY')) is not None:
+            return companion, slot
+        slot = next((slot for slot in companion.slots if slot.target_id_type == 'KEY'), None)
+        return (companion, slot) if slot is not None else None
+    matches = []
+    for name, companion in companions.items():
+        if companion is None:
+            continue
+        if (slot := find_action_slot(companion, keys, 'KEY')) is not None:
+            return companion, slot
+        if bpy.data.shape_keys.get(name) is None:
+            matches.extend(
+                (companion, slot) for slot in companion.slots
+                if slot.target_id_type == 'KEY' and _slot_available_to(slot, keys)
+                and _slot_paths_resolve(companion, slot, keys)
+            )
+    return matches[0] if len(matches) == 1 else None
 
 
 def _slot_available_to(slot: ActionSlot, owner: bpy.types.ID) -> bool:

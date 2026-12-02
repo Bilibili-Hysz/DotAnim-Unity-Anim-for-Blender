@@ -12,6 +12,31 @@ TranslationCatalog = Mapping[str, Mapping[tuple[str, str], str]]
 
 # English | Simplified Chinese | Traditional Chinese | Japanese
 _ROWS = """\
+Unity keyframes require time and value|Unity 关键帧必须包含时间和值|Unity 關鍵影格必須包含時間和值|Unity のキーフレームには時刻と値が必要です
+Unity AnimationClip serializedVersion must be an integer, got {value!r}|Unity AnimationClip 的 serializedVersion 必须为整数，实际为 {value!r}|Unity AnimationClip 的 serializedVersion 必須為整數，實際為 {value!r}|Unity AnimationClip の serializedVersion は整数である必要があります。指定値は {value!r} です
+Unknown Unity AnimationClip serializedVersion {version}. Defaulting to 7.|未知的 Unity AnimationClip serializedVersion {version}，使用默认版本 7。|未知的 Unity AnimationClip serializedVersion {version}，使用預設版本 7。|不明な Unity AnimationClip serializedVersion {version} です。既定のバージョン 7 を使用します。
+Missing HumanTemplate m_BoneTemplate dictionary|HumanTemplate 缺少 m_BoneTemplate 字典|HumanTemplate 缺少 m_BoneTemplate 字典|HumanTemplate に m_BoneTemplate 辞書がありません
+Expected a block dictionary in m_BoneTemplate|m_BoneTemplate 必须使用块式字典|m_BoneTemplate 必須使用區塊格式的字典|m_BoneTemplate にはブロック形式の辞書が必要です
+Unsupported AnimationClip extension: {suffix!r}|不支持的 AnimationClip 文件扩展名：{suffix!r}|不支援的 AnimationClip 副檔名：{suffix!r}|未対応の AnimationClip ファイル拡張子です：{suffix!r}
+Unsupported Unity YAML version: {version}|不支持的 Unity YAML 版本：{version}|不支援的 Unity YAML 版本：{version}|未対応の Unity YAML バージョンです：{version}
+Invalid YAML escape: {escape!r}|无效的 YAML 转义序列：{escape!r}|無效的 YAML 跳脫序列：{escape!r}|無効な YAML エスケープシーケンスです：{escape!r}
+Invalid quoted YAML string: {text!r}|无效的 YAML 引号字符串：{text!r}|無效的 YAML 引號字串：{text!r}|無効な YAML の引用符付き文字列です：{text!r}
+Expected a Unity vector mapping, got {text!r}|需要 Unity 向量映射，实际为 {text!r}|需要 Unity 向量映射，實際為 {text!r}|Unity のベクトルマッピングが必要です。入力は {text!r} です
+Missing {axis!r} in Unity vector: {text!r}|Unity 向量缺少 {axis!r} 分量：{text!r}|Unity 向量缺少 {axis!r} 分量：{text!r}|Unity ベクトルに {axis!r} 成分がありません：{text!r}
+Unity vector curve at {path!r} requires equal component key counts|路径 {path!r} 的 Unity 向量曲线要求各分量的关键帧数量相同|路徑 {path!r} 的 Unity 向量曲線要求各分量的關鍵影格數量相同|パス {path!r} の Unity ベクトルカーブでは、各成分のキー数が同じである必要があります
+Unity vector curve at {path!r} requires matching key times and tangent modes|路径 {path!r} 的 Unity 向量曲线要求各分量的关键帧时间和切线模式一致|路徑 {path!r} 的 Unity 向量曲線要求各分量的關鍵影格時間和切線模式一致|パス {path!r} の Unity ベクトルカーブでは、各成分のキー時刻と接線モードが一致する必要があります
+Cannot invert a singular transform|无法对奇异变换求逆|無法對奇異變換求逆|特異な変換は逆変換できません
+Unsupported Unity Euler rotation_order: {rotation_order}|不支持的 Unity 欧拉角旋转顺序：{rotation_order}|不支援的 Unity 歐拉角旋轉順序：{rotation_order}|未対応の Unity オイラー回転順序です：{rotation_order}
+FPS must be positive and value scale must be nonzero (both finite)|帧率必须为正数，值的缩放系数必须非零，且两者均须为有限值|影格速率必須為正數，值的縮放係數必須非零，且兩者皆須為有限值|FPS は正の数、値のスケール係数はゼロ以外で、いずれも有限値である必要があります
+Each Bezier point needs one keyframe type|每个贝塞尔点都必须指定一个关键帧类型|每個貝茲點都必須指定一個關鍵影格類型|各ベジェ点にキーフレームの種類が 1 つ必要です
+Calibration needs mapped Hips and unique rig bone names|校准需要映射 Hips 骨骼，且绑定的骨骼名称必须唯一|校準需要對應 Hips 骨骼，且綁定的骨骼名稱必須唯一|キャリブレーションには Hips の割り当てと重複しないリグボーン名が必要です
+Cycle in rig parent map at {rig!r}|骨骼 {rig!r} 的父级关系存在循环|骨骼 {rig!r} 的父層關係存在循環|リグの親子関係で {rig!r} に循環があります
+Invalid stored Avatar {field}: {error}|保存的 Avatar 字段 {field} 无效：{error}|已儲存的 Avatar 欄位 {field} 無效：{error}|保存済み Avatar の {field} が無効です：{error}
+Expected a vector of {size} finite numbers|需要包含 {size} 个有限数值的向量|需要包含 {size} 個有限數值的向量|有限値を {size} 個含むベクトルが必要です
+Expected a finite HumanLimit length|HumanLimit 的长度必须为有限值|HumanLimit 的長度必須為有限值|HumanLimit の長さは有限値である必要があります
+No humanDescription mapping found in Unity metadata|Unity 元数据中未找到 humanDescription 映射|Unity 中繼資料中找不到 humanDescription 映射|Unity メタデータに humanDescription マッピングがありません
+Expected exactly one {key} field in humanDescription|humanDescription 必须恰好包含一个 {key} 字段|humanDescription 必須恰好包含一個 {key} 欄位|humanDescription には {key} フィールドが 1 つだけ必要です
+Written humanDescription does not match the requested Avatar mapping|写入的 humanDescription 与请求的 Avatar 映射不一致|寫入的 humanDescription 與要求的 Avatar 對應不一致|書き込んだ humanDescription が指定した Avatar マッピングと一致しません
 Animation keyframe values must be finite|动画关键帧的值必须为有限值|動畫關鍵影格的值必須為有限值|アニメーションのキーフレーム値は有限値である必要があります
 Animation export exceeds the sampling limit ({count} samples)|动画导出超出采样上限（{count} 个采样点）|動畫匯出超出取樣上限（{count} 個取樣點）|アニメーションのエクスポートがサンプリング上限（{count} サンプル）を超えました
 The Action has no compatible OBJECT slot for the armature|该动作没有与骨架兼容的对象槽|此動作沒有與骨架相容的物件槽|アーマチュアに対応するオブジェクトスロットがアクションにありません

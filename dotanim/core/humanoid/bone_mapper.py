@@ -303,6 +303,8 @@ def auto_map_humanoid_bones(
     for human, aliases in _ALIASES.items():
         if human in mapping:
             continue
+        # Prefer primary keys, deform bones, non-ORG bones, then alias order.
+        # Exact human names win ties, followed by case-folded and original bone names.
         options = [(fallback, non_deform, org, index, bone.casefold() != human.casefold(), bone.casefold(), bone)
                    for index, alias in enumerate(aliases) for fallback, non_deform, org, bone in candidates.get(alias, ())
                    if bone not in used]

@@ -6,9 +6,12 @@ from math import isinf
 from operator import attrgetter
 
 from .ir import Keyframe
-from .math_utils import _key_weight
+from .math_utils import key_weight
 
 _key_time = attrgetter("time")
+CONSTANT_INFINITY = 2
+CYCLE_INFINITY = frozenset({0, 3})
+PING_PONG_INFINITY = frozenset({1, 4})
 
 
 def stepped_interval(left: Keyframe, right: Keyframe) -> bool:
@@ -44,18 +47,19 @@ def _bezier_parameter(time: float, outgoing: float, incoming: float) -> float:
 
 def _wrap_time(time: float, start: float, stop: float, mode: int) -> float:
     span = stop - start
-    if mode == 3:
+    if mode in CYCLE_INFINITY:
         return start + (time - start) % span
-    if mode == 4:
+    if mode in PING_PONG_INFINITY:
         offset = (time - start) % (2 * span)
         return start + min(offset, 2 * span - offset)
     return min(max(time, start), stop)
 
 
 def evaluate_curve(
-    keyframes: list[Keyframe], time: float, pre_infinity: int = 2, post_infinity: int = 2
+    keyframes: list[Keyframe], time: float,
+    pre_infinity: int = CONSTANT_INFINITY, post_infinity: int = CONSTANT_INFINITY,
 ) -> float:
-    """Evaluate sorted Unity keys with clamp (2), loop (3), or ping-pong (4) extrapolation."""
+    """Evaluate sorted Unity keys with clamp, loop, or ping-pong extrapolation."""
     if not keyframes:
         return 0.0
     first, last = keyframes[0], keyframes[-1]
@@ -80,15 +84,8 @@ def evaluate_curve(
         return ((2 * cubed - 3 * squared + 1) * left.value + (cubed - 2 * squared + fraction) * span * left.out_slope
                 + (3 * squared - 2 * cubed) * right.value + (cubed - squared) * span * right.in_slope)
 
-    outgoing = _key_weight(left, 2)
-    incoming = _key_weight(right, 1)
+    outgoing = key_weight(left, 2)
+    incoming = key_weight(right, 1)
     parameter = _bezier_parameter(fraction, outgoing, 1 - incoming)
     return _bezier(left.value, left.value + span * outgoing * left.out_slope,
                    right.value - span * incoming * right.in_slope, right.value, parameter)
-
-
-def sample_curve(
-    keyframes: list[Keyframe], times: list[float], pre_infinity: int = 2, post_infinity: int = 2
-) -> list[float]:
-    """Evaluate sorted Unity keys at each requested time."""
-    return [evaluate_curve(keyframes, time, pre_infinity, post_infinity) for time in times]

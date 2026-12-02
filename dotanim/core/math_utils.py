@@ -3,9 +3,10 @@
 
 from dataclasses import dataclass
 from itertools import pairwise
-from math import atan2, copysign, cos, degrees, hypot, inf, isfinite, isinf, radians, sin, sqrt
+from math import atan2, cos, degrees, hypot, inf, isfinite, isinf, radians, sin, sqrt
 from typing import cast
 
+from .i18n_catalog import Message
 from .ir import Keyframe
 
 Vec3 = tuple[float, float, float]
@@ -89,16 +90,16 @@ def mat4_mul(a: Mat4, b: Mat4) -> Mat4:
     return cast(Mat4, tuple(tuple(quat_dot(row, column) for column in columns) for row in a))
 
 
-def _cross(left: Vec3, right: Vec3) -> Vec3:
+def cross(left: Vec3, right: Vec3) -> Vec3:
     return (left[1] * right[2] - left[2] * right[1], left[2] * right[0] - left[0] * right[2],
             left[0] * right[1] - left[1] * right[0])
 
 
-def _dot(left: Vec3, right: Vec3) -> float:
+def dot(left: Vec3, right: Vec3) -> float:
     return sum(first * second for first, second in zip(left, right, strict=True))
 
 
-def _divide(vector: Vec3, divisor: float) -> Vec3:
+def divide(vector: Vec3, divisor: float) -> Vec3:
     return vector[0] / divisor, vector[1] / divisor, vector[2] / divisor
 
 
@@ -109,13 +110,13 @@ def _linear_columns(m: Mat4) -> _Mat3:
 def mat4_inv_trs(m: Mat4) -> Mat4:
     """Invert a nonsingular affine transform, including nonuniform scale."""
     first, second, third = _linear_columns(m)
-    cofactor_rows = (_cross(second, third), _cross(third, first), _cross(first, second))
-    determinant = _dot(first, cofactor_rows[0])
+    cofactor_rows = (cross(second, third), cross(third, first), cross(first, second))
+    determinant = dot(first, cofactor_rows[0])
     if determinant == 0:
         raise ValueError("Cannot invert a singular transform")
     position = (m[0][3], m[1][3], m[2][3])
-    inverse_rows = tuple(_divide(row, determinant) for row in cofactor_rows)
-    rows = tuple((*row, -_dot(row, position)) for row in inverse_rows)
+    inverse_rows = tuple(divide(row, determinant) for row in cofactor_rows)
+    rows = tuple((*row, -dot(row, position)) for row in inverse_rows)
     return cast(Mat4, (*rows, _AFFINE_ROW))
 
 
@@ -134,20 +135,20 @@ def decompose_trs(m: Mat4) -> tuple[Vec3, Quat, Vec3]:
     present = [axis for axis, scale in enumerate(scales) if scale]
     if not present:
         return position, _IDENTITY_QUAT, (0.0, 0.0, 0.0)
-    if _dot(columns[0], _cross(columns[1], columns[2])) < 0:
+    if dot(columns[0], cross(columns[1], columns[2])) < 0:
         scales[0] = -scales[0]
-    axes = [(_divide(column, scale) if scale else (0.0, 0.0, 0.0))
+    axes = [(divide(column, scale) if scale else (0.0, 0.0, 0.0))
             for column, scale in zip(columns, scales, strict=True)]
     if len(present) == 1:
         axis = present[0]
         cardinal = min(range(3), key=lambda index: abs(axes[axis][index]))
         unit = cast(Vec3, tuple(float(index == cardinal) for index in range(3)))
-        perpendicular = _cross(axes[axis], unit)
-        axes[(axis + 1) % 3] = _divide(perpendicular, hypot(*perpendicular))
+        perpendicular = cross(axes[axis], unit)
+        axes[(axis + 1) % 3] = divide(perpendicular, hypot(*perpendicular))
         present.append((axis + 1) % 3)
     if len(present) == 2:
         missing = 3 - sum(present)
-        axes[missing] = _cross(axes[(missing + 1) % 3], axes[(missing + 2) % 3])
+        axes[missing] = cross(axes[(missing + 1) % 3], axes[(missing + 2) % 3])
     rotation = cast(_Mat3, tuple(zip(*axes, strict=True)))
     return position, mat3_to_quat(rotation), cast(Vec3, tuple(scales))
 
@@ -158,7 +159,7 @@ UNITY_ROTATION_ORDERS: tuple[str, ...] = ("XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZY
 def unity_euler_to_quat(x_deg: float, y_deg: float, z_deg: float, rotation_order: int = 4) -> Quat:
     """Convert Unity Euler angles in degrees to a WXYZ quaternion using m_RotationOrder."""
     if not 0 <= rotation_order < len(UNITY_ROTATION_ORDERS):
-        raise ValueError(f"Unsupported Unity Euler rotation_order: {rotation_order}")
+        raise ValueError(Message("Unsupported Unity Euler rotation_order: {rotation_order}", rotation_order=rotation_order))
     half_x, half_y, half_z = (radians(angle) / 2 for angle in (x_deg, y_deg, z_deg))
     axes = {
         "X": (cos(half_x), sin(half_x), 0.0, 0.0),
@@ -175,7 +176,7 @@ _AXIS_INDEX = {"X": 0, "Y": 1, "Z": 2}
 def quat_to_unity_euler(q: Quat, rotation_order: int = 4) -> Vec3:
     """Return equivalent Unity Euler angles in degrees for the requested rotation_order."""
     if not 0 <= rotation_order < len(UNITY_ROTATION_ORDERS):
-        raise ValueError(f"Unsupported Unity Euler rotation_order: {rotation_order}")
+        raise ValueError(Message("Unsupported Unity Euler rotation_order: {rotation_order}", rotation_order=rotation_order))
     matrix = quat_to_mat3(q)
     first, second, third = UNITY_ROTATION_ORDERS[rotation_order]
     i, j, k = _AXIS_INDEX[first], _AXIS_INDEX[second], _AXIS_INDEX[third]
@@ -282,7 +283,7 @@ def cubic_bezier_controls(start: float, first_third: float, last_third: float, e
             end + 3. * fall - 1.5 * rise + 7. * span / 6.)
 
 
-def _key_weight(key: Keyframe, side: int) -> float:
+def key_weight(key: Keyframe, side: int) -> float:
     if key.weighted_mode & side:
         return key.in_weight if side == 1 else key.out_weight
     return _UNWEIGHTED
@@ -299,7 +300,7 @@ def _validate_curve_units(fps: float, value_scale: float) -> None:
         raise ValueError("FPS must be positive and value scale must be nonzero (both finite)")
 
 
-def _split_bezier(controls: _Controls, fraction: float) -> tuple[_Controls, _Controls]:
+def split_bezier(controls: _Controls, fraction: float) -> tuple[_Controls, _Controls]:
     """Return exact cubic control polygons on either side of a parameter value."""
     def mix(left: _Point, right: _Point) -> _Point:
         return left[0] + (right[0] - left[0]) * fraction, left[1] + (right[1] - left[1]) * fraction
@@ -314,7 +315,7 @@ def _subdivide_handles(left: BezierPoint, right: BezierPoint, depth: int = 0) ->
     """Split crossed controls at u=0.5, retaining both original outer handles."""
     if depth >= 8 or left.handle_right[0] <= right.handle_left[0]:
         return []
-    before, after = _split_bezier(((left.frame, left.value), left.handle_right,
+    before, after = split_bezier(((left.frame, left.value), left.handle_right,
                                    right.handle_left, (right.frame, right.value)), .5)
     left.handle_right, right.handle_left = before[1], after[2]
     middle = BezierPoint(*before[3], before[2], after[1])
@@ -331,8 +332,8 @@ def unity_keyframes_to_blender_bezier(
     for index, key in enumerate(keyframes):
         before, after = _neighbor_spans(times, index, 1 / fps)
         frame, value = frame_start + key.time * fps, key.value * value_scale
-        left_delta = -before * _key_weight(key, 1)
-        right_delta = after * _key_weight(key, 2)
+        left_delta = -before * key_weight(key, 1)
+        right_delta = after * key_weight(key, 2)
         left_slope = key.in_slope if not isinf(key.in_slope) else 0.0
         right_slope = key.out_slope if not isinf(key.out_slope) else 0.0
         stepped = isinf(key.out_slope) or (
@@ -342,7 +343,7 @@ def unity_keyframes_to_blender_bezier(
                             (frame + right_delta * fps, value + right_delta * right_slope * value_scale),
                             "CONSTANT" if stepped else "BEZIER")
         if (points and points[-1].interpolation == "BEZIER" and frame > points[-1].frame and
-                _key_weight(keyframes[index - 1], 2) + _key_weight(key, 1) > 1.0 + 1e-6):
+                key_weight(keyframes[index - 1], 2) + key_weight(key, 1) > 1.0 + 1e-6):
             points.extend(_subdivide_handles(points[-1], point))
         points.append(point)
     return points

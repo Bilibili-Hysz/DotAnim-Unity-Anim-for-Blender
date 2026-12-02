@@ -5,7 +5,7 @@ from contextlib import ExitStack
 
 import bpy
 
-from . import i18n, rig_settings
+from . import i18n, rig_profile
 from ._ui_common import active_armature
 
 
@@ -15,7 +15,7 @@ _msgbus_owner = object()
 def _notify_ui() -> None:
     rig = active_armature(bpy.context)
     if rig is not None:
-        rig_settings.hydrate_rig_profile(rig)
+        rig_profile.hydrate_rig_profile(rig)
 
 
 def _subscribe_ui() -> None:
@@ -25,7 +25,7 @@ def _subscribe_ui() -> None:
 
 
 def _restore_startup_profiles() -> None:
-    rig_settings.restore_rig_profiles(bpy.data.objects)
+    rig_profile.restore_rig_profiles(bpy.data.objects)
     _notify_ui()
 
 
@@ -47,6 +47,5 @@ def install_lifecycle(teardown: ExitStack) -> None:
     _subscribe_ui()
     bpy.app.handlers.load_post.append(_load_post)
     teardown.callback(bpy.app.handlers.load_post.remove, _load_post)
-    _notify_ui()
     bpy.app.timers.register(_restore_startup_profiles)
     teardown.callback(_cancel_startup_restore)

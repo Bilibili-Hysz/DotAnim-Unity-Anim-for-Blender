@@ -26,23 +26,27 @@ def unity_human_bone_name(human: str) -> str:
     return re.sub(r'(?<!^)(?=[A-Z])', ' ', human) if human in FINGER_BONES else human
 
 
-HUMAN_BONE_PARENTS: dict[str, str | None] = {
-    "Hips": None, "Spine": "Hips", "Chest": "Spine", "UpperChest": "Chest", "Neck": "UpperChest",
-    "Head": "Neck", "Jaw": "Head",
-}
-for _side in _SIDES:
-    for _chain in (("Hips", "UpperLeg", "LowerLeg", "Foot", "Toes"),
-                   ("UpperChest", "Shoulder", "UpperArm", "LowerArm", "Hand"), ("Head", "Eye")):
-        _parent = _chain[0]
-        for _joint in _chain[1:]:
-            HUMAN_BONE_PARENTS[_side + _joint] = _parent
-            _parent = _side + _joint
-    for _finger in _FINGERS:
-        _parent = _side + "Hand"
-        for _joint in _PHALANGES:
-            HUMAN_BONE_PARENTS[_side + _finger + _joint] = _parent
-            _parent = _side + _finger + _joint
+def _build_bone_parents() -> dict[str, str | None]:
+    parents = {
+        "Hips": None, "Spine": "Hips", "Chest": "Spine", "UpperChest": "Chest", "Neck": "UpperChest",
+        "Head": "Neck", "Jaw": "Head",
+    }
+    for side in _SIDES:
+        for chain in (("Hips", "UpperLeg", "LowerLeg", "Foot", "Toes"),
+                       ("UpperChest", "Shoulder", "UpperArm", "LowerArm", "Hand"), ("Head", "Eye")):
+            parent = chain[0]
+            for joint in chain[1:]:
+                parents[side + joint] = parent
+                parent = side + joint
+        for finger in _FINGERS:
+            parent = side + "Hand"
+            for joint in _PHALANGES:
+                parents[side + finger + joint] = parent
+                parent = side + finger + joint
+    return parents
 
+
+HUMAN_BONE_PARENTS = _build_bone_parents()
 REQUIRED_HUMAN_BONES: frozenset[str] = frozenset((
     "Hips", "Spine", "Head", *(side + bone for side in _SIDES for bone in
                               ("UpperLeg", "LowerLeg", "Foot", "UpperArm", "LowerArm", "Hand")),

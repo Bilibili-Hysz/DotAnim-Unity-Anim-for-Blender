@@ -6,7 +6,10 @@ from platform import system
 import bpy
 
 from ..core.humanoid import auto_map_humanoid_bones
+from ._ui_common import active_armature
+from .i18n import t, tf
 from .namespace import DISPLAY_NAME, EXTENSION_ID, VERSION
+from .rig_profile import get_stored_bone_map
 
 _last_error: tuple[str, str] | None = None
 _ERRORS = {'Import', 'Export', 'Mapping'}
@@ -27,10 +30,6 @@ def record_error(operation: str, error: Exception) -> None:
 
 
 def _diagnostic_fields(context: bpy.types.Context) -> dict[str, str | int]:
-    from .i18n import t, tf
-    from .rig_settings import get_stored_bone_map
-    from ._ui_common import active_armature
-
     os_name = {'Windows': 'Windows', 'Darwin': 'macOS', 'Linux': 'Linux'}.get(system(), t('Unknown'))
     backend = getattr(context.preferences.system, 'gpu_backend', '')
     if not bpy.app.background:
@@ -58,16 +57,12 @@ def _diagnostic_fields(context: bpy.types.Context) -> dict[str, str | int]:
 
 
 def _format_diagnostics(name: str, fields: dict[str, str | int]) -> str:
-    from .i18n import t, tf
-
     title = tf('{name} Diagnostics', name=name)
     return f'## {title}\n\n' + ''.join(f'- **{t(label)}**: {value}\n' for label, value in fields.items())
 
 
 def diagnostic_markdown(context: bpy.types.Context) -> str:
     """Describe the runtime and active armature with no paths or asset names."""
-    from .i18n import t
-
     fields = _diagnostic_fields(context)
 
     return _format_diagnostics(DISPLAY_NAME, fields)

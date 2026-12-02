@@ -5,6 +5,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from io import StringIO
+from math import isfinite
 from os import PathLike
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -12,6 +13,7 @@ from typing import cast
 from uuid import uuid4
 
 from .._yaml_anim import Lines, format_scalar, mapping, parse_bool, parse_float, parse_string, parse_vector, plain_scalar, sequence
+from ..i18n_catalog import Message
 from ..math_utils import Quat, Vec3
 from .human_trait import HUMAN_BONES, unity_human_bone_name
 
@@ -24,7 +26,16 @@ _SETTINGS = {
 }
 
 
-@dataclass(slots=True)
+def _finite_vector(values: Iterable[float], size: int) -> tuple[float, ...]:
+    if isinstance(values, (str, bytes)):
+        raise ValueError(Message('Expected a vector of {size} finite numbers', size=size))
+    vector = tuple(float(value) for value in values)
+    if len(vector) != size or not all(map(isfinite, vector)):
+        raise ValueError(Message('Expected a vector of {size} finite numbers', size=size))
+    return vector
+
+
+@dataclass(frozen=True, slots=True)
 class HumanLimit:
     """Serialized Avatar limit in muscle-frame XYZ order, in degrees."""
 
@@ -34,8 +45,17 @@ class HumanLimit:
     length: float = 0.0
     modified: bool = False
 
+    def __post_init__(self) -> None:
+        for name in ('min', 'max', 'value'):
+            object.__setattr__(self, name, _finite_vector(getattr(self, name), 3))
+        length = float(self.length)
+        if not isfinite(length):
+            raise ValueError('Expected a finite HumanLimit length')
+        object.__setattr__(self, 'length', length)
+        object.__setattr__(self, 'modified', bool(self.modified))
 
-@dataclass(slots=True)
+
+@dataclass(frozen=True, slots=True)
 class SkeletonBonePose:
     """Parent-local TRS, retaining the parentName when the importer supplies it."""
 
@@ -44,6 +64,10 @@ class SkeletonBonePose:
     rotation: Quat
     scale: Vec3
     parent_name: str | None = None
+
+    def __post_init__(self) -> None:
+        for name, size in (('position', 3), ('rotation', 4), ('scale', 3)):
+            object.__setattr__(self, name, _finite_vector(getattr(self, name), size))
 
 
 @dataclass(slots=True)
@@ -69,7 +93,7 @@ def _vec3(text: str) -> Vec3:
 
 def _read_human(lines: Lines, indent: int, first: str, result: HumanDescription) -> None:
     human = rig = ""
-    limit = HumanLimit()
+    fields = {}
     for key, value in mapping(lines, indent, first):
         if key == "boneName":
             rig = parse_string(value)
@@ -81,18 +105,18 @@ def _read_human(lines: Lines, indent: int, first: str, result: HumanDescription)
         elif key == "limit" and lines.current and lines.current[0] > indent:
             for name, scalar in mapping(lines, lines.current[0]):
                 if name in ("min", "max", "value"):
-                    setattr(limit, name, _vec3(scalar))
+                    fields[name] = _vec3(scalar)
                 elif name == "length":
-                    limit.length = parse_float(scalar)
+                    fields[name] = parse_float(scalar)
                 elif name == "modified":
-                    limit.modified = parse_bool(scalar)
+                    fields[name] = parse_bool(scalar)
     if human and rig:
         result.bone_map[human] = rig
-        result.limits[human] = limit
+        result.limits[human] = HumanLimit(**fields)
 
 
 def _parse(source: Iterable[str]) -> HumanDescription:
-    lines = Lines(source)
+    lines = Lines(line for line in source if not _trivia(line))
     result = HumanDescription()
     while lines.current:
         indent, content = lines.current
@@ -137,20 +161,94 @@ def _format_vector(axes: str, values: Vec3 | Quat) -> str:
     return '{' + ', '.join(f'{axis}: {format_scalar(value)}' for axis, value in zip(axes, values, strict=True)) + '}'
 
 
-def _new_human_description(source: HumanDescription) -> str:
-    lines = ['  humanDescription:', '    serializedVersion: 3']
-    lines.append('    skeleton:' if source.skeleton else '    skeleton: []')
+def _new_human_description(source: HumanDescription, indent: int) -> list[str]:
+    lines = ['humanDescription:', '  serializedVersion: 3']
+    lines.append('  skeleton:' if source.skeleton else '  skeleton: []')
     for pose in source.skeleton.values():
-        lines.extend((f'    - name: {format_scalar(pose.name)}',
-                      f'      parentName: {format_scalar(pose.parent_name or "")}',
-                      f'      position: {_format_vector("xyz", pose.position)}',
-                      f'      rotation: {_format_vector("wxyz", pose.rotation)}',
-                      f'      scale: {_format_vector("xyz", pose.scale)}'))
+        lines.extend((f'  - name: {format_scalar(pose.name)}',
+                      f'    parentName: {format_scalar(pose.parent_name or "")}',
+                      f'    position: {_format_vector("xyz", pose.position)}',
+                      f'    rotation: {_format_vector("wxyz", pose.rotation)}',
+                      f'    scale: {_format_vector("xyz", pose.scale)}'))
     for key, field_name in _SETTINGS.items():
         if key in {'upperArmTwist', 'lowerArmTwist', 'lowerLegTwist'}:
             continue  # Read aliases. Unity writes armTwist, foreArmTwist and legTwist.
-        lines.append(f'    {key}: {format_scalar(getattr(source, field_name))}')
-    return '\n'.join(lines) + '\n'
+        lines.append(f'  {key}: {format_scalar(getattr(source, field_name))}')
+    return [' ' * indent + line for line in lines]
+
+
+def _trivia(line: str) -> bool:
+    return not line.strip() or line.lstrip().startswith('#')
+
+
+def _find_mapping_span(lines: list[str], key: str, indent: int, start: int = 0) -> slice | None:
+    """Locate a Unity mapping field, including its indented or indentless sequence."""
+    prefix = ' ' * indent + key + ':'
+    for first in range(start, len(lines)):
+        line = lines[first]
+        if line.startswith(prefix) and (line == prefix or line[len(prefix)].isspace()):
+            break
+    else:
+        return None
+    end = first + 1
+    for i in range(end, len(lines)):
+        line = lines[i]
+        if _trivia(line):
+            continue
+        content = line.lstrip(' ')
+        depth = len(line) - len(content)
+        if depth < indent or (depth == indent and not (content == '-' or content.startswith('- '))):
+            break
+        end = i + 1
+    return slice(first, end)
+
+
+def _field_indent(block: list[str], default: int) -> int:
+    return next((len(line) - len(line.lstrip(' ')) for line in block[1:] if not _trivia(line)), default)
+
+
+# Only a quote at the start of a scalar quotes its hashes. An apostrophe in a
+# plain bone name does not quote the comment that follows it.
+_QUOTED_FIELD = re.compile(r'''^[^:]*:[ \t]*(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*')''')
+_INLINE_COMMENT = re.compile(r'[ \t]+#.*')
+
+
+def _set_mapping(lines: list[str], key: str, indent: int, replacement: list[str]) -> slice:
+    span = _find_mapping_span(lines, key, indent)
+    if span is None:
+        span = slice(len(lines), len(lines))
+    # Keep comments and empty lines in order, even within the list being regenerated.
+    new = iter(replacement)
+    result = []
+    for line in lines[span]:
+        if _trivia(line):
+            result.append(line)
+            continue
+        updated = next(new, None)
+        quoted = _QUOTED_FIELD.match(line)
+        match = _INLINE_COMMENT.search(line, quoted.end() if quoted else 0)
+        comment = match[0] if match else ''
+        if updated is not None or comment:
+            result.append((updated or '') + comment)
+    result.extend(new)
+    lines[span] = result
+    return slice(span.start, span.start + len(result))
+
+
+def _human_entries(bone_map: dict[str, str], source: HumanDescription, indent: int) -> list[str]:
+    prefix = ' ' * indent
+    entries = [prefix + 'human:']
+    default_limit = HumanLimit()
+    for human in HUMAN_BONES:
+        if not (bone := bone_map.get(human)):
+            continue
+        limit = source.limits.get(human, default_limit) if source.bone_map.get(human) == bone else default_limit
+        entries.extend((f'{prefix}- boneName: {format_scalar(bone)}',
+                        f'{prefix}  humanName: {format_scalar(unity_human_bone_name(human))}', prefix + '  limit:'))
+        for name in ('min', 'max', 'value'):
+            entries.append(f'{prefix}    {name}: {_format_vector("xyz", getattr(limit, name))}')
+        entries.extend((f'{prefix}    length: {format_scalar(limit.length)}', f'{prefix}    modified: {int(limit.modified)}'))
+    return entries if len(entries) > 1 else [prefix + 'human: []']
 
 
 def write_fbx_meta_file(
@@ -163,53 +261,49 @@ def write_fbx_meta_file(
         text = destination.read_text(encoding='utf-8-sig')
     except FileNotFoundError:
         text = f'fileFormatVersion: 2\nguid: {uuid4().hex}\nModelImporter:\n  serializedVersion: 22200\n'
-    if not text.endswith('\n'):
-        text += '\n'
-    importer = re.search(r'^ModelImporter:[ \t]*\n(?:^[ \t]+[^\n]*\n|^\n(?=[ \t]))*', text, re.MULTILINE)
-    if not importer:
+    lines = text.removesuffix('\n').split('\n')
+    importer = _find_mapping_span(lines, 'ModelImporter', 0)
+    if importer is None or plain_scalar(lines[importer.start]) != 'ModelImporter:':
         raise ValueError('Select an FBX ModelImporter metadata file')
-    block = importer[0]
-    human_description = re.search(r'^  humanDescription:[^\n]*\n(?:^ {3,}[^\n]*\n)*', block, re.MULTILINE)
-    payload = human_description[0] if human_description else ''
-    has_block = bool(payload and plain_scalar(payload.splitlines()[0].strip()) == 'humanDescription:')
-    source = description or (parse_human_description_text(text) if has_block else HumanDescription())
-    if not has_block:
-        payload = _new_human_description(source)
-    entries = []
-    for human in HUMAN_BONES:
-        if not (bone := bone_map.get(human)):
-            continue
-        limit = source.limits.get(human, HumanLimit()) if source.bone_map.get(human) == bone else HumanLimit()
-        entries.extend((f'    - boneName: {format_scalar(bone)}\n',
-                        f'      humanName: {format_scalar(unity_human_bone_name(human))}\n', '      limit:\n'))
-        for field_name in ('min', 'max', 'value'):
-            entries.append(f'        {field_name}: {_format_vector("xyz", getattr(limit, field_name))}\n')
-        entries.extend((f'        length: {format_scalar(limit.length)}\n', f'        modified: {int(limit.modified)}\n'))
-    bindings = '    human:\n' + ''.join(entries) if entries else '    human: []\n'
-    pattern = r'^    human:[^\n]*\n(?:^    -[^\n]*\n|^ {5,}[^\n]*\n)*'
-    payload, count = re.subn(pattern, lambda _: bindings, payload, count=1, flags=re.MULTILINE)
-    if not count:
-        payload += bindings
-    tdof = f'    hasTranslationDoF: {int(has_translation_dof)}\n'
-    payload, count = re.subn(r'^    hasTranslationDoF:[^\n]*\n', tdof, payload, count=1, flags=re.MULTILINE)
-    if not count:
-        payload += tdof
-    if human_description:
-        block = block[:human_description.start()] + payload + block[human_description.end():]
+    block = lines[importer]
+    depth = _field_indent(block, 2)
+    span = _find_mapping_span(block, 'humanDescription', depth)
+    if span is None or plain_scalar(block[span.start]) != 'humanDescription:':
+        source = description or HumanDescription()
+        span = _set_mapping(block, 'humanDescription', depth, _new_human_description(source, depth))
     else:
-        block += payload
-    block, count = re.subn(r'^  animationType:[^\n]*\n', '  animationType: 3\n', block,
-                           count=1, flags=re.MULTILINE)
-    if not count:
-        block += '  animationType: 3\n'
-    if not re.search(r'^  avatarSetup:', block, re.MULTILINE):
-        block += '  avatarSetup: 1\n'
+        source = description or parse_human_description_text('\n'.join(block[span]))
+    payload = block[span]
+    field_depth = _field_indent(payload, depth + 2)
+    prefix = ' ' * field_depth
+    _set_mapping(payload, 'human', field_depth, _human_entries(bone_map, source, field_depth))
+    _set_mapping(payload, 'hasTranslationDoF', field_depth, [f'{prefix}hasTranslationDoF: {int(bool(has_translation_dof))}'])
+    block[span] = payload
+    _set_mapping(block, 'animationType', depth, [' ' * depth + 'animationType: 3'])
+    setup = _find_mapping_span(block, 'avatarSetup', depth)
+    if setup is None or plain_scalar(block[setup.start].partition(':')[2]) == '0':
+        _set_mapping(block, 'avatarSetup', depth, [' ' * depth + 'avatarSetup: 1'])
+    lines[importer] = block
+    candidate = '\n'.join(lines) + '\n'
+
+    for key in ('human', 'hasTranslationDoF'):
+        first = _find_mapping_span(payload, key, field_depth)
+        if first is None or _find_mapping_span(payload, key, field_depth, first.stop) is not None:
+            raise ValueError(Message('Expected exactly one {key} field in humanDescription', key=key))
+    for key in ('humanDescription', 'animationType', 'avatarSetup'):
+        first = _find_mapping_span(block, key, depth)
+        if first is None or _find_mapping_span(block, key, depth, first.stop) is not None:
+            raise ValueError(f'Expected exactly one {key} field in ModelImporter')
+    check = parse_human_description_text(candidate)
+    expected = {human: bone for human, bone in bone_map.items() if human in HUMAN_BONES and bone}
+    if check.bone_map != expected or check.has_translation_dof != bool(has_translation_dof):
+        raise ValueError('Written humanDescription does not match the requested Avatar mapping')
 
     temporary = None
     try:
         with NamedTemporaryFile(mode='w', dir=destination.parent, encoding='utf-8', newline='\n', delete=False) as output:
             temporary = Path(output.name)
-            output.write(text[:importer.start()] + block + text[importer.end():])
+            output.write(candidate)
         temporary.replace(destination)
     finally:
         if temporary is not None:

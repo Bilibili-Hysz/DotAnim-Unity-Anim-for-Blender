@@ -7,7 +7,7 @@ from typing import cast
 
 from ..math_utils import Quat, Vec3, quat_conjugate, quat_mul, quat_normalize
 from .body_frame import body_frame
-from .calibration import BoneCalibration, HumanoidCalibration, _rotate
+from .calibration import BoneCalibration, HumanoidCalibration, rotate_vector
 from .human_trait import BONE_MUSCLES, TDOF_BONES
 
 _IDENTITY: Quat = (1., 0., 0., 0.)
@@ -116,7 +116,7 @@ def _encode_rotation(human_bone: str, local: Quat, neutral: Quat, post: Quat, si
                    for axis, spec in enumerate(BONE_MUSCLES[human_bone])))
 
 
-def _twist_links(calib: HumanoidCalibration) -> dict[str, tuple[str, float]]:
+def twist_links(calib: HumanoidCalibration) -> dict[str, tuple[str, float]]:
     links = {}
     for side in ('Left', 'Right'):
         for source, child, share in (('UpperArm', 'LowerArm', calib.upper_arm_twist),
@@ -139,7 +139,7 @@ def _carry(bone: BoneCalibration, child: BoneCalibration, share: float, value: f
 def _child_twist(bone: BoneCalibration, child: BoneCalibration, local: Quat, child_share: float) -> float:
     """Recover a fully propagated twist from the child's inactive DOF, preferring the principal solution."""
     frame = quat_mul(quat_conjugate(child.parent_rest_offset_q), bone.post_q)
-    axis = _rotate(frame, (1., 0., 0.))
+    axis = rotate_vector(frame, (1., 0., 0.))
     before = quat_conjugate(quat_mul(_neutral(child, child_share), child.post_q))
     after = quat_mul(local, child.post_q)
     cosine = quat_mul(before, after)
@@ -175,10 +175,10 @@ def _forward_kinematics(transforms: _Pose, calib: HumanoidCalibration, hips_pos:
         parent_pos, parent_q = world[ancestor]
         position, rotation = transforms.get(bone.rig_bone, (None, bone.rest_local_q))
         parent_frame = quat_mul(parent_q, bone.parent_rest_offset_q)
-        offset = _rotate(parent_q, bone.ancestor_offset)
+        offset = rotate_vector(parent_q, bone.ancestor_offset)
         if position is not None:
             delta = cast(Vec3, tuple(value - rest for value, rest in zip(position, bone.rest_local_pos, strict=True)))
-            offset = cast(Vec3, tuple(value + shift for value, shift in zip(offset, _rotate(parent_frame, delta), strict=True)))
+            offset = cast(Vec3, tuple(value + shift for value, shift in zip(offset, rotate_vector(parent_frame, delta), strict=True)))
         world[human] = (cast(Vec3, tuple(origin + shift for origin, shift in zip(parent_pos, offset, strict=True))),
                         quat_mul(parent_frame, rotation))
     return world
@@ -192,7 +192,7 @@ def posed_humanoid_world(transforms: _Pose, calib: HumanoidCalibration) -> dict[
         position = calib.hips_rest_pos_unity
     else:
         position = cast(Vec3, tuple(origin + shift for origin, shift in
-                        zip(calib.hips_parent_pos, _rotate(calib.hips_parent_q, position), strict=True)))
+                        zip(calib.hips_parent_pos, rotate_vector(calib.hips_parent_q, position), strict=True)))
     return _forward_kinematics(transforms, calib, position, quat_mul(calib.hips_parent_q, rotation))
 
 
@@ -212,7 +212,7 @@ def solve_humanoid_frame_forward(muscles: dict[str, float], root_t: Vec3 | None,
                                  calib: HumanoidCalibration, *, active_bones: set[str] | None = None,
                                  clamp_to_limits: bool = False, include_root: bool = True) -> _Pose:
     """Decode a HumanPose with optional sparse bone selection and Hips output."""
-    links = _twist_links(calib)
+    links = twist_links(calib)
     inherited: dict[str, Quat] = {}
     result: _Pose = {}
     folded = {dest: source for dest, source in (('Chest', 'UpperChest'), ('Head', 'Neck')) if source not in calib.bones}
@@ -236,7 +236,7 @@ def solve_humanoid_frame_forward(muscles: dict[str, float], root_t: Vec3 | None,
             channels = tuple(f'{human}TDOF.{axis}' for axis in 'xyz')
             if calib.has_translation_dof or any(name in muscles for name in channels):
                 delta = cast(Vec3, tuple(muscles.get(name, 0.) * calib.human_scale for name in channels))
-                offset = _rotate(_translation_frame(bone, calib), delta)
+                offset = rotate_vector(_translation_frame(bone, calib), delta)
                 position = cast(Vec3, tuple(rest + shift for rest, shift in zip(position or bone.rest_local_pos, offset, strict=True)))
         result[bone.rig_bone] = position, quat_mul(inherited.get(human, _IDENTITY), rotation)
         if child:
@@ -249,8 +249,8 @@ def solve_humanoid_frame_forward(muscles: dict[str, float], root_t: Vec3 | None,
     rotation = quat_mul(quat_mul(quat_conjugate(parent), delta), calib.hips_tpose_q or calib.hips_rest_rot_unity)
     position = calib.bones['Hips'].tpose_local_pos
     if root_t is not None:
-        offset = _rotate(delta, center)
-        position = _rotate(quat_conjugate(parent), cast(Vec3, tuple(value * calib.human_scale - shift - origin
+        offset = rotate_vector(delta, center)
+        position = rotate_vector(quat_conjugate(parent), cast(Vec3, tuple(value * calib.human_scale - shift - origin
                            for value, shift, origin in zip(root_t, offset, calib.hips_parent_pos, strict=True))))
     result[calib.bone_map['Hips']] = position, quat_normalize(rotation)
     return result
@@ -259,7 +259,7 @@ def solve_humanoid_frame_forward(muscles: dict[str, float], root_t: Vec3 | None,
 def solve_humanoid_frame_inverse(bone_local_transforms_unity: _Pose, calib: HumanoidCalibration,
                                  ) -> tuple[dict[str, float], Vec3, Quat]:
     """Recover mapped channels; absent UpperChest/Neck channels are folded into Chest/Head."""
-    links = _twist_links(calib)
+    links = twist_links(calib)
     inherited: dict[str, Quat] = {}
     muscles = {}
     for human, bone in calib.bones.items():
@@ -268,7 +268,7 @@ def solve_humanoid_frame_inverse(bone_local_transforms_unity: _Pose, calib: Huma
         position, local = bone_local_transforms_unity[bone.rig_bone]
         if human in TDOF_BONES and position is not None:
             delta = cast(Vec3, tuple(value - rest for value, rest in zip(position, bone.tpose_local_pos or bone.rest_local_pos, strict=True)))
-            for axis, value in zip('xyz', _rotate(quat_conjugate(_translation_frame(bone, calib)), delta), strict=True):
+            for axis, value in zip('xyz', rotate_vector(quat_conjugate(_translation_frame(bone, calib)), delta), strict=True):
                 muscles[f'{human}TDOF.{axis}'] = value / calib.human_scale
         rotation = quat_mul(quat_conjugate(inherited.get(human, _IDENTITY)), local)
         child, share = links.get(human, ('', 1.))
@@ -291,6 +291,6 @@ def solve_humanoid_frame_inverse(bone_local_transforms_unity: _Pose, calib: Huma
     if position is None:
         world = calib.hips_rest_pos_unity
     else:
-        world = cast(Vec3, tuple(origin + shift for origin, shift in zip(calib.hips_parent_pos, _rotate(parent, position), strict=True)))
-    root_t = cast(Vec3, tuple((origin + shift) / calib.human_scale for origin, shift in zip(world, _rotate(delta, center), strict=True)))
+        world = cast(Vec3, tuple(origin + shift for origin, shift in zip(calib.hips_parent_pos, rotate_vector(parent, position), strict=True)))
+    root_t = cast(Vec3, tuple((origin + shift) / calib.human_scale for origin, shift in zip(world, rotate_vector(delta, center), strict=True)))
     return muscles, root_t, quat_normalize(root_q)

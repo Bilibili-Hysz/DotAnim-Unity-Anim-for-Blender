@@ -7,16 +7,16 @@ from math import hypot, isfinite, sqrt
 from ..math_utils import (
     Quat,
     Vec3,
-    _cross,
-    _divide,
-    _dot,
+    cross,
+    divide,
+    dot,
     mat3_to_quat,
     quat_conjugate,
     quat_mul,
     quat_normalize,
 )
 from .calibration import HumanoidCalibration
-from .muscle_solver import _twist_links
+from .muscle_solver import twist_links
 
 _Mat3 = tuple[Vec3, Vec3, Vec3]
 _IDENTITY: _Mat3 = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
@@ -26,13 +26,13 @@ def _complete_frame(rows: _Mat3) -> _Mat3:
     """Recover a right-handed frame from the best-conditioned surviving columns."""
     columns = list(zip(*rows))
     i = max(range(3), key=lambda k: hypot(*columns[k]))
-    first = _divide(columns[i], hypot(*columns[i]))
-    j = max(((i + 1) % 3, (i + 2) % 3), key=lambda k: hypot(*_cross(first, columns[k])))
-    normal = _cross(first, columns[j])
+    first = divide(columns[i], hypot(*columns[i]))
+    j = max(((i + 1) % 3, (i + 2) % 3), key=lambda k: hypot(*cross(first, columns[k])))
+    normal = cross(first, columns[j])
     if hypot(*normal) < 1e-14:
-        normal = _cross(first, _IDENTITY[min(range(3), key=lambda k: abs(first[k]))])
-    normal = _divide(normal, hypot(*normal))
-    columns[i], columns[j] = first, _cross(normal, first)
+        normal = cross(first, _IDENTITY[min(range(3), key=lambda k: abs(first[k]))])
+    normal = divide(normal, hypot(*normal))
+    columns[i], columns[j] = first, cross(normal, first)
     columns[3 - i - j] = normal if j == (i + 1) % 3 else tuple(-v for v in normal)
     return tuple(zip(*columns))
 
@@ -43,16 +43,16 @@ def mat3_polar_rotation(matrix: Sequence[Sequence[float]]) -> _Mat3:
     magnitude = max(abs(v) for row in rows for v in row)
     if not magnitude or not all(isfinite(v) for row in rows for v in row):
         return _IDENTITY
-    rows = tuple(_divide(row, magnitude) for row in rows)
-    if _dot(rows[0], _cross(rows[1], rows[2])) < 0.:
+    rows = tuple(divide(row, magnitude) for row in rows)
+    if dot(rows[0], cross(rows[1], rows[2])) < 0.:
         rows = tuple((-x, y, z) for x, y, z in rows)
 
     for _ in range(32):
-        cofactors = tuple(_cross(rows[(i + 1) % 3], rows[(i + 2) % 3]) for i in range(3))
-        determinant = _dot(rows[0], cofactors[0])
+        cofactors = tuple(cross(rows[(i + 1) % 3], rows[(i + 2) % 3]) for i in range(3))
+        determinant = dot(rows[0], cofactors[0])
         if determinant <= 1e-14:
             return _complete_frame(rows)
-        inverse_t = tuple(_divide(row, determinant) for row in cofactors)
+        inverse_t = tuple(divide(row, determinant) for row in cofactors)
         gamma = sqrt(hypot(*(v for row in inverse_t for v in row)) / hypot(*(v for row in rows for v in row)))
         update = tuple(tuple(.5 * (gamma * v + w / gamma) for v, w in zip(a, b)) for a, b in zip(rows, inverse_t))
         error = max(abs(v - w) for a, b in zip(rows, update) for v, w in zip(a, b))
@@ -93,7 +93,7 @@ def resolve_effective_limb_rotations(
     effective = dict(mapped_world_unity)
     if not fold_limb_twist or not serial_helpers_unity:
         return effective
-    for parent, (child, _) in _twist_links(calibration).items():
+    for parent, (child, _) in twist_links(calibration).items():
         if parent in serial_helpers_unity:
             primary = effective[parent]
             chain = quat_mul(quat_conjugate(primary), serial_helpers_unity[parent])

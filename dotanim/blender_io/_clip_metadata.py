@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Persist Unity clip settings, events and unmatched tracks on an Action."""
+"""Persist Unity clip settings, events and unmatched tracks on an Action.
+
+Keep the unity_anim_* property keys for compatibility with older .blend files.
+"""
 
 from __future__ import annotations
 
@@ -16,26 +19,28 @@ from ..core.ir import (
 from ..core.i18n_catalog import Message
 from .action_io import iter_action_slots, iter_slot_fcurves
 
-_IK_GOAL_ATTRS: frozenset[str] = frozenset(
+IK_GOAL_ATTRS: frozenset[str] = frozenset(
     f"{goal}{kind}.{axis}"
     for goal in ("LeftFoot", "RightFoot", "LeftHand", "RightHand")
     for kind, axes in (("T", "xyz"), ("Q", "xyzw"))
     for axis in axes
 )
 
-_TYPE = "unity_anim_clip_type"
-_RATE = "unity_anim_clip_fps"
-_START = "unity_anim_clip_frame_start"
+CLIP_TYPE_KEY = "unity_anim_clip_type"
+CLIP_SAMPLE_RATE_KEY = "unity_anim_clip_fps"
+CLIP_FRAME_START_KEY = "unity_anim_clip_frame_start"
 _SETTINGS = "unity_anim_clip_settings"
 _METADATA = "unity_anim_clip_metadata"
-_BLENDSHAPE_PATHS = 'unity_anim_clip_blendshape_paths'
-_MOTION = {'MotionT': 'xyz', 'MotionQ': 'wxyz'}
-_MOTION_PATHS = frozenset(f'["unity_anim_{prefix}"]' for prefix in _MOTION)
-_MOTION_ATTRIBUTES = frozenset(f'{prefix}.{axis}' for prefix, axes in _MOTION.items() for axis in axes)
+BLENDSHAPE_TO_UNITY = 100.0
+BLENDSHAPE_FROM_UNITY = 1.0 / BLENDSHAPE_TO_UNITY
+BLENDSHAPE_PATHS = 'unity_anim_clip_blendshape_paths'
+MOTION_CHANNELS = {'MotionT': 'xyz', 'MotionQ': 'wxyz'}
+MOTION_PATHS = frozenset(f'["unity_anim_{prefix}"]' for prefix in MOTION_CHANNELS)
+_MOTION_ATTRIBUTES = frozenset(f'{prefix}.{axis}' for prefix, axes in MOTION_CHANNELS.items() for axis in axes)
 _EVENTS = "unity_anim_clip_events"
-_PASSTHROUGH_FLOATS = "unity_anim_clip_passthrough_floats"
+PASSTHROUGH_FLOATS = "unity_anim_clip_passthrough_floats"
 _PASSTHROUGH_TRANSFORMS = "unity_anim_clip_passthrough_transforms"
-_TRANSFORM_FLOAT_ATTRS: dict[str, tuple[str, int]] = {
+TRANSFORM_FLOAT_ATTRS: dict[str, tuple[str, int]] = {
     "m_LocalPosition.x": ("position", 0),
     "m_LocalPosition.y": ("position", 1),
     "m_LocalPosition.z": ("position", 2),
@@ -55,11 +60,11 @@ _TRANSFORM_FLOAT_ATTRS: dict[str, tuple[str, int]] = {
 }
 
 
-def _export_origin(action: bpy.types.Action, frame_start: float) -> float:
-    return float(action.get(_START, frame_start))
+def export_origin(action: bpy.types.Action, frame_start: float) -> float:
+    return float(action.get(CLIP_FRAME_START_KEY, frame_start))
 
 
-def _store_clip_metadata(
+def store_clip_metadata(
     action: bpy.types.Action,
     clip: AnimClipIR,
     *,
@@ -112,9 +117,9 @@ def _store_clip_metadata(
     ):
         raise ValueError(Message('The clip has no usable curves, events or passthrough tracks'))
     if passthrough:
-        action[_PASSTHROUGH_FLOATS] = json.dumps([asdict(track) for track in passthrough])
-    elif _PASSTHROUGH_FLOATS in action:
-        del action[_PASSTHROUGH_FLOATS]
+        action[PASSTHROUGH_FLOATS] = json.dumps([asdict(track) for track in passthrough])
+    elif PASSTHROUGH_FLOATS in action:
+        del action[PASSTHROUGH_FLOATS]
     if passthrough_transforms:
         action[_PASSTHROUGH_TRANSFORMS] = json.dumps([asdict(track) for track in passthrough_transforms])
     elif _PASSTHROUGH_TRANSFORMS in action:
@@ -125,27 +130,27 @@ def _is_motion_track(track: FloatTrack) -> bool:
     return track.attribute in _MOTION_ATTRIBUTES and is_humanoid_float_track(track)
 
 
-def _restore_clip_metadata(
+def restore_clip_metadata(
     action: bpy.types.Action,
     clip: AnimClipIR,
     *,
     include_transforms: bool = True,
     include_blendshapes: bool = True,
     include_ik_goals: bool = True,
-    extend_stop_time: bool = True,
 ) -> None:
-    metadata = action.get(_METADATA, {})
-    clip.wrap_mode = int(metadata.get('wrap_mode', clip.wrap_mode))
-    clip.use_high_quality_curve = bool(
-        metadata.get('use_high_quality_curve', clip.use_high_quality_curve)
-    )
-    if bounds := metadata.get('bounds'):
-        clip.bounds = ClipBounds(center=tuple(bounds['center']), extent=tuple(bounds['extent']))
-    clip.has_motion_float_curves = bool(
-        metadata.get('has_motion_float_curves', clip.has_motion_float_curves)
-    )
+    _restore_events(action, clip)
+    if include_transforms:
+        _restore_transforms(action, clip)
+    _restore_floats(action, clip, include_transforms, include_blendshapes, include_ik_goals)
+    _restore_settings(action, clip)
+
+
+def _restore_events(action: bpy.types.Action, clip: AnimClipIR) -> None:
     clip.events = [AnimEvent(**entry) for entry in json.loads(action.get(_EVENTS, '[]'))]
-    if include_transforms and (raw_transforms := action.get(_PASSTHROUGH_TRANSFORMS, '')):
+
+
+def _restore_transforms(action: bpy.types.Action, clip: AnimClipIR) -> None:
+    if raw_transforms := action.get(_PASSTHROUGH_TRANSFORMS, ''):
         by_path = {track.path: track for track in clip.transform_tracks}
         for entry in json.loads(raw_transforms):
             existing = by_path.get(entry['path'])
@@ -163,7 +168,16 @@ def _restore_clip_metadata(
             track = TransformTrack(**entry)
             clip.transform_tracks.append(track)
             by_path[track.path] = track
-    if raw_floats := action.get(_PASSTHROUGH_FLOATS, ''):
+
+
+def _restore_floats(
+    action: bpy.types.Action,
+    clip: AnimClipIR,
+    include_transforms: bool,
+    include_blendshapes: bool,
+    include_ik_goals: bool,
+) -> None:
+    if raw_floats := action.get(PASSTHROUGH_FLOATS, ''):
         def _script_key(script: str) -> str:
             return '{fileID: 0}' if is_empty_script_ref(script) else script
 
@@ -178,13 +192,13 @@ def _restore_clip_metadata(
                 entry['class_id'],
                 _script_key(entry.get('script', '{fileID: 0}')),
             )
-            if not include_transforms and key[2] == 4 and key[1] in _TRANSFORM_FLOAT_ATTRS:
+            if not include_transforms and key[2] == 4 and key[1] in TRANSFORM_FLOAT_ATTRS:
                 continue
             entry['keyframes'] = [Keyframe(**keyframe) for keyframe in entry.get('keyframes', ())]
             track = FloatTrack(**entry)
             if not include_blendshapes and is_blendshape_float_track(track):
                 continue
-            if not include_ik_goals and is_humanoid_float_track(track) and track.attribute in _IK_GOAL_ATTRS:
+            if not include_ik_goals and is_humanoid_float_track(track) and track.attribute in IK_GOAL_ATTRS:
                 continue
             if key not in existing:
                 existing[key] = len(clip.float_tracks)
@@ -193,6 +207,19 @@ def _restore_clip_metadata(
                 # Preserve authored tracks that the rig could not represent, even if
                 # export derives defaults for the same Humanoid binding.
                 clip.float_tracks[existing[key]] = track
+
+
+def _restore_settings(action: bpy.types.Action, clip: AnimClipIR) -> None:
+    metadata = action.get(_METADATA, {})
+    clip.wrap_mode = int(metadata.get('wrap_mode', clip.wrap_mode))
+    clip.use_high_quality_curve = bool(
+        metadata.get('use_high_quality_curve', clip.use_high_quality_curve)
+    )
+    if bounds := metadata.get('bounds'):
+        clip.bounds = ClipBounds(center=tuple(bounds['center']), extent=tuple(bounds['extent']))
+    clip.has_motion_float_curves = bool(
+        metadata.get('has_motion_float_curves', clip.has_motion_float_curves)
+    )
     if clip.clip_type is ClipType.HUMANOID:
         motion_infinity = metadata.get('motion_infinity', {})
         for track in clip.float_tracks:
@@ -205,12 +232,11 @@ def _restore_clip_metadata(
     defaults = asdict(ClipSettings())
     stored = action.get(_SETTINGS, {})
     values = {name: type(default)(stored.get(name, default)) for name, default in defaults.items()}
-    if extend_stop_time or 'stop_time' not in stored:
-        latest = max(
-            (key.time for keys in iter_keyframe_channels(clip) for key in keys),
-            default=values['stop_time'],
-        )
-        baseline = max(values['stop_time'], float(metadata.get('source_max_time', values['stop_time'])))
-        if 'stop_time' not in stored or latest > baseline + 1e-6:
-            values['stop_time'] = latest
+    latest = max(
+        (key.time for keys in iter_keyframe_channels(clip) for key in keys),
+        default=values['stop_time'],
+    )
+    baseline = max(values['stop_time'], float(metadata.get('source_max_time', values['stop_time'])))
+    if 'stop_time' not in stored or latest > baseline + 1e-6:
+        values['stop_time'] = latest
     clip.settings = ClipSettings(**values)

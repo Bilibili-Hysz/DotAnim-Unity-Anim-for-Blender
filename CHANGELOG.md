@@ -1,0 +1,30 @@
+# DotAnim changelog
+
+## 1.5.3
+
+- Preserve companion ShapeKey Actions and Unity mesh paths when exporting `.blend` files upgraded from Blender 4.2/4.3 in Blender 4.4–5.3+.
+- Keep Humanoid visual export relative to static armature placement, emit sparse TRS channels for position-only Generic/Legacy bone clips, detect keyframed object `delta_*` channels in Auto export, respect muted ActionGroups, and round-trip Cycle/PingPong `m_PreInfinity`/`m_PostInfinity` extrapolation.
+- Preserve blank lines, comments, GUID, and unrelated importer fields when updating an existing `.fbx.meta`; upgrade `avatarSetup: 0` to `1` and verify uniqueness and read-back before replacing the file.
+- Restore stored external Avatar limits and skeleton poses as tuples from Blender IDProperties, and make the Shift-mirror bone picker non-sticky.
+- Remove legacy single-implementation scaffolding, unused re-exports, and import-time manifest I/O; simplify registration and clip I/O; standardize LF line endings.
+- Warn and fall back to Unity YAML version 7 on unknown integer `serializedVersion`, reject non-integer values, and localize additional operator error messages.
+
+## 1.5.2
+
+- Give a user-assigned independent ShapeKey Action precedence over an imported clip's bundled facial slot in Auto, F-Curve, and Visual Depsgraph export.
+- Preserve an explicit `m_StopTime` shorter than the last keyframe, including `0.0`. Keyframes added beyond the original clip end still extend it.
+- Use the full keyframe extent for F-Curve and Visual Depsgraph export when Manual Frame Range is enabled.
+
+## 1.5.1
+
+- Keep displaced Actions available when saving and reopening a `.blend`. Preserve existing rotation modes for position-only imports.
+- Isolate each imported clip's BlendShapes and preserve a common time origin across export modes. Preserve trailing padding and extend duration for newly added keys.
+- Preserve integer bindings in Unity YAML v7 and v8 and retain the `avatarSetup` mode when updating an existing `.fbx.meta`.
+- Detect animated constraint influence in Auto export, validate Action slots, reject non-finite keyframe values, and limit export sampling.
+- Confirm preset deletions within DotAnim's user presets folder and preserve existing `.anim` files when an export has no animation to write.
+
+## 1.5.0
+
+- Add support for more bone names and hierarchies from VRChat, VRoid, PMX/MMD, Unreal, MetaHuman, Rigify, Character Creator, and Daz Genesis.
+- Import and export Unity Legacy, Generic, and Humanoid `.anim` clips directly in Blender. Save Humanoid mappings and calibration with the armature in the `.blend` file.
+- Package DotAnim as a standalone extension for Blender 4.2 LTS and later. Warn and skip populated Unity `m_CompressedRotationCurves` sections on import.

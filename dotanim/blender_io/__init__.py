@@ -5,38 +5,39 @@ from importlib import reload
 
 import bpy
 
-from . import _lifecycle, i18n, ops_io, ops_mapping, rig_profile, rig_settings
-from ._registration import Registration as _BaseRegistration
+from . import _lifecycle, i18n, ops_io, ops_mapping, rig_settings, ui_panels
+from ._registration import Registration
 
 
-def _reload_modules() -> None:
-    for module in (i18n, rig_profile, rig_settings, ops_mapping, ops_io, _panels, _lifecycle):
+def _reload_blender_types(registration: Registration) -> bool:
+    was_registered = registration.registered
+    registration.unregister()
+    # Reload Blender RNA definitions and their lifecycle callbacks. Core modules
+    # and the import/export implementation stay loaded during an add-on reload.
+    for module in (i18n, rig_settings, ops_mapping, ops_io, ui_panels, _lifecycle):
         reload(module)
+    return was_registered
 
 
-class _Registration(_BaseRegistration):
-    def rebuild(self) -> _BaseRegistration:
-        _reload_modules()
-        return _build_registration()
+_previous_registration = globals().get('_registrar')
+_restore_registration = _previous_registration is not None and _reload_blender_types(_previous_registration)
+del _previous_registration
 
-
-def _build_registration() -> _BaseRegistration:
-    global CLASSES
-    CLASSES = (
-        i18n.Preferences,
-        *rig_settings.CLASSES,
-        *ops_mapping.CLASSES,
-        *ops_io.CLASSES,
-        *_panels.CLASSES,
-    )
-    return _Registration(
-        CLASSES,
-        (
-            (bpy.types.TOPBAR_MT_file_import, ops_io.draw_import_menu),
-            (bpy.types.TOPBAR_MT_file_export, ops_io.draw_export_menu),
-        ),
-        _lifecycle.install_lifecycle,
-    )
+CLASSES = (
+    i18n.DOTANIM_AP_preferences,
+    *rig_settings.CLASSES,
+    *ops_mapping.CLASSES,
+    *ops_io.CLASSES,
+    *ui_panels.CLASSES,
+)
+_registrar = Registration(
+    CLASSES,
+    (
+        (bpy.types.TOPBAR_MT_file_import, ops_io.draw_import_menu),
+        (bpy.types.TOPBAR_MT_file_export, ops_io.draw_export_menu),
+    ),
+    _lifecycle.install_lifecycle,
+)
 
 
 def register() -> None:
@@ -49,13 +50,5 @@ def unregister() -> None:
     _registrar.unregister()
 
 
-if '_registrar' in globals():
-    _was_registered = _registrar.registered
-    unregister()
-    _registrar = _registrar.rebuild()
-    if _was_registered:
-        register()
-else:
-    from . import ui_panels as _panels
-
-    _registrar = _build_registration()
+if _restore_registration:
+    register()

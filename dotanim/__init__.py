@@ -4,9 +4,9 @@
 import sys
 from importlib import reload
 
-if 'bpy' in sys.modules:
-    if (adapter := sys.modules.get(f'{__name__}.blender_io')) is not None:
-        reload(adapter)
+# Reload only an already imported Blender adapter. Core stays importable outside Blender.
+if (adapter := sys.modules.get(f'{__name__}.blender_io')) is not None:
+    reload(adapter)
 
 
 def register() -> None:

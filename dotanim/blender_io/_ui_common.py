@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
 from textwrap import wrap
 
 import bpy
 
+from ..core.humanoid.bone_mapper import BoneHierarchyIssue, validate_bone_map
 from ..core.ir import ClipType
-from ._clip_metadata import _TYPE
+from ._clip_metadata import CLIP_TYPE_KEY
 from .i18n import t, tr
+from .namespace import WEBSITE
 
 
 def active_armature(context: bpy.types.Context) -> bpy.types.Object | None:
@@ -41,7 +44,7 @@ def export_clip_type(
     selection = settings.export_clip_type
     if selection == 'AUTO':
         raw_type = (
-            action.get(_TYPE, ClipType.GENERIC.value)
+            action.get(CLIP_TYPE_KEY, ClipType.GENERIC.value)
             if action is not None
             else ClipType.GENERIC.value
         )
@@ -93,3 +96,38 @@ def label_multiline(
     for index, line in enumerate(wrap(tr(text), width=characters)):
         line_icon = icon if index == 0 else ('BLANK1' if icon != 'NONE' else 'NONE')
         column.label(text=line, translate=False, icon=line_icon)
+
+
+def mapping_states(
+    rig: bpy.types.Object,
+    rows: bpy.types.bpy_prop_collection,
+) -> dict[str, str]:
+    """Validate the list against the rig's current bone names and hierarchy."""
+    bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
+    parents = {bone.name: bone.parent.name if bone.parent else None for bone in bones}
+    mapping = {row.human_bone: row.rig_bone for row in rows if row.rig_bone in parents}
+    _, hierarchy = validate_bone_map(mapping, parents, parent_map=parents)
+    invalid = {issue.human_bone for issue in hierarchy if isinstance(issue, BoneHierarchyIssue)}
+    counts = Counter(mapping.values())
+    states = {}
+    for row in rows:
+        name = row.rig_bone
+        if not name:
+            state = 'MISSING'
+        elif name not in parents or counts[name] > 1 or row.human_bone in invalid:
+            state = 'INVALID'
+        else:
+            state = 'MAPPED'
+        states[row.human_bone] = state
+    return states
+
+
+def draw_support_links(layout: bpy.types.UILayout) -> None:
+    """Link to the online manual and the issue tracker."""
+    row = layout.row(align=True)
+    row.operator(
+        'wm.url_open', text=t('Online Manual'), translate=False
+    ).url = f'{WEBSITE}#readme'
+    row.operator(
+        'wm.url_open', text=t('Report a Bug'), translate=False
+    ).url = f'{WEBSITE}/issues/new'

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 
 import bpy
@@ -18,14 +18,36 @@ from .action_io import (
     suspended_action,
 )
 
-_FCurves = dict[tuple[str, int], bpy.types.FCurve]
+FCurves = dict[tuple[str, int], bpy.types.FCurve]
 
 
-def _slot_fcurves(action: bpy.types.Action | None, slot: bpy.types.ActionSlot | None) -> _FCurves:
+def active_driver_channels(animation: bpy.types.AnimData | None) -> set[tuple[str, int]]:
+    if animation is None:
+        return set()
+    return {
+        (curve.data_path, curve.array_index)
+        for curve in animation.drivers
+        if not curve.mute and curve.is_valid
+    }
+
+
+def visual_channels(
+    animation: bpy.types.AnimData | None,
+    authored: Iterable[tuple[str, int]],
+) -> set[tuple[str, int]]:
+    """Collect authored and driven channels for evaluated sampling."""
+    return active_driver_channels(animation).union(authored)
+
+
+def is_curve_muted(curve: bpy.types.FCurve) -> bool:
+    return bool(curve.mute or (curve.group is not None and getattr(curve.group, 'mute', False)))
+
+
+def slot_fcurves(action: bpy.types.Action | None, slot: bpy.types.ActionSlot | None) -> FCurves:
     return {
         (curve.data_path, curve.array_index): curve
         for curve in iter_slot_fcurves(action, slot)
-        if not curve.is_empty and not curve.mute
+        if not curve.is_empty and not is_curve_muted(curve)
     }
 
 
@@ -34,8 +56,6 @@ def _visual_binding(
     owner: bpy.types.ID,
     action: bpy.types.Action | None,
     slot: bpy.types.ActionSlot | None,
-    *,
-    single_action: bool,
 ) -> Iterator[None]:
     if action is None:
         with suspended_action(owner):
@@ -48,9 +68,6 @@ def _visual_binding(
     ad = owner.animation_data_create()
     previous, previous_slot, use_nla = ad.action, active_action_slot(owner), ad.use_nla
     if previous_slot == slot and (not supports_slotted_actions() or previous == action):
-        if not single_action:
-            yield
-            return
         blend, influence = ad.action_blend_type, ad.action_influence
         try:
             if use_nla and ad.nla_tracks:
@@ -75,7 +92,7 @@ def _visual_binding(
     # Save the actual keyed properties, including controller custom properties.
     restore = ExitStack()
     try:
-        for path, index in _slot_fcurves(action, slot):
+        for path, index in slot_fcurves(action, slot):
             try:
                 value = owner.path_resolve(path)
             except ValueError:
@@ -112,15 +129,12 @@ def _visual_binding(
 
 
 @contextmanager
-def _visual_evaluation(
+def visual_evaluation(
     scene: bpy.types.Scene,
     bindings: dict[bpy.types.ID, tuple[bpy.types.Action | None, bpy.types.ActionSlot | None]],
-    *,
-    frame_range: tuple[float, float] | None,
-    single_action: bool,
 ) -> Iterator[None]:
     current, subframe = scene.frame_current, scene.frame_subframe
-    if single_action and any(
+    if any(
         owner.animation_data and owner.animation_data.use_tweak_mode for owner in bindings
     ):
         raise ValueError(Message('Exit NLA Tweak Mode before visual export.'))
@@ -129,16 +143,16 @@ def _visual_evaluation(
             for owner, (action, slot) in bindings.items():
                 # Disable NLA on unbound ShapeKeys during single-action export.
                 ad = owner.animation_data
-                if single_action and slot is None and ad and ad.use_nla and ad.nla_tracks:
+                if slot is None and ad and ad.use_nla and ad.nla_tracks:
                     stack.callback(setattr, ad, 'use_nla', True)
                     ad.use_nla = False
-                stack.enter_context(_visual_binding(owner, action, slot, single_action=single_action))
+                if supports_slotted_actions():
+                    # Layered evaluation does not honor ActionGroup.mute.
+                    for curve in iter_slot_fcurves(action, slot):
+                        if not curve.mute and is_curve_muted(curve):
+                            stack.callback(setattr, curve, 'mute', False)
+                            curve.mute = True
+                stack.enter_context(_visual_binding(owner, action, slot))
             yield
     finally:
-        if frame_range is None or frame_range[0] <= current + subframe <= frame_range[1]:
-            scene.frame_set(current, subframe=subframe)
-        else:
-            # Restore the playhead and tag time for the next normal evaluation.
-            # frame_set would run handlers and evaluate the scene outside the crop.
-            scene.frame_current = current
-            scene.frame_subframe = subframe
+        scene.frame_set(current, subframe=subframe)

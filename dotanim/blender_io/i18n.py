@@ -2,6 +2,7 @@
 """Register the extension's translations and format localized UI messages."""
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import cache
 
 import bpy
@@ -12,30 +13,36 @@ from ..core.i18n_catalog import (
     build_translations_dict,
     lookup_translation,
 )
-from .namespace import ADDON_ID, DISPLAY_NAME, OPERATOR_PREFIX
+from .namespace import DISPLAY_NAME, EXTENSION_MODULE
 
 DOMAIN = __package__
 CONTEXT = DISPLAY_NAME
 _owner = object()
-_enabled = False
-_registered = False
-_binding = None
+
+
+@dataclass(slots=True)
+class _TranslationState:
+    enabled: bool = False
+    registered: bool = False
+    binding: tuple[str, str] | None = None
+
+
+_translations = _TranslationState()
 
 
 def _selection() -> tuple[str, str]:
-    addon = bpy.context.preferences.addons.get(ADDON_ID)
+    addon = bpy.context.preferences.addons.get(EXTENSION_MODULE)
     override = getattr(addon.preferences, 'language_override', 'AUTO') if addon else 'AUTO'
     return bpy.app.translations.locale, override
 
 
 def _sync_translations(binding: tuple[str, str]) -> None:
-    global _binding, _registered
     active, override = binding
-    if _binding == binding:
+    if _translations.binding == binding:
         return
-    if _registered:
+    if _translations.registered:
         bpy.app.translations.unregister(DOMAIN)
-        _registered = False
+        _translations.registered = False
     if override != 'en_US':
         catalog = build_translations_dict(CONTEXT, catalog=TRANSLATIONS)
         if override != 'AUTO':
@@ -45,8 +52,8 @@ def _sync_translations(binding: tuple[str, str]) -> None:
             catalog = dict.fromkeys(bpy.app.translations.locales, messages)
             catalog[active] = messages
         bpy.app.translations.register(DOMAIN, catalog)
-        _registered = True
-    _binding = binding
+        _translations.registered = True
+    _translations.binding = binding
 
 
 def _language_changed() -> None:
@@ -59,7 +66,7 @@ def _language_changed() -> None:
 
 
 def _update_language(_preferences, _context) -> None:
-    if _enabled:
+    if _translations.enabled:
         _language_changed()
 
 
@@ -85,7 +92,7 @@ def localized_enum(
 class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
     """Choose a language for the extension independently of Blender's interface."""
 
-    bl_idname = ADDON_ID
+    bl_idname = EXTENSION_MODULE
 
     language_override: bpy.props.EnumProperty(
         name='Language', translation_context=CONTEXT, default='AUTO', update=_update_language,
@@ -101,41 +108,40 @@ class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
     def draw(self, context) -> None:
         self.layout.prop(self, 'language_override', text=t('Language'), translate=False)
         self.layout.operator(
-            f'{OPERATOR_PREFIX}.copy_diagnostic_info', text=t('Copy Diagnostic Info'), translate=False,
+            "dotanim.copy_diagnostic_info", text=t('Copy Diagnostic Info'), translate=False,
         )
-        from .ops_mapping import draw_support_links
+        from ._ui_common import draw_support_links
 
         draw_support_links(self.layout)
 
 
-Preferences = DOTANIM_AP_preferences
-
-
 def register_translations() -> None:
     """Refresh the domain and subscribe to Blender's language preference."""
-    global _enabled
     _sync_translations(_selection())
     bpy.msgbus.clear_by_owner(_owner)
     bpy.msgbus.subscribe_rna(key=(bpy.types.PreferencesView, 'language'), owner=_owner,
                              args=(), notify=_language_changed)
-    _enabled = True
+    _translations.enabled = True
 
 
 def unregister_translations() -> None:
     """Release the subscription and any registered translation domain."""
-    global _enabled, _binding, _registered
-    _enabled = False
+    _translations.enabled = False
     bpy.msgbus.clear_by_owner(_owner)
-    if _registered:
+    if _translations.registered:
         bpy.app.translations.unregister(DOMAIN)
-    _registered = False
-    _binding = None
+    _translations.registered = False
+    _translations.binding = None
 
 
 def current_locale() -> str:
-    """Return the language used by this extension."""
+    """Return DotAnim's locale and synchronize its own translation domain.
+
+    The local domain lets native RNA labels follow the extension's language
+    override while preserving Blender's global use_translate_* preferences.
+    """
     active, override = _selection()
-    if _enabled and _binding != (active, override):
+    if _translations.enabled and _translations.binding != (active, override):
         _sync_translations((active, override))
     return active if override == 'AUTO' else override
 

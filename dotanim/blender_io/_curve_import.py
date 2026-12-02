@@ -12,21 +12,22 @@ from struct import pack, unpack
 import bpy
 from mathutils import Euler, Quaternion
 
-from ..core.evaluator import stepped_interval
+from ..core.evaluator import CYCLE_INFINITY, PING_PONG_INFINITY, stepped_interval
 from ..core.i18n_catalog import Message
 from ..core.ir import AnimClipIR, FloatTrack, Keyframe, iter_keyframe_channels
 from ..core.math_utils import (
     BezierPoint,
-    Mat4,
     Quat,
-    _split_bezier,
+    split_bezier,
     cubic_bezier_controls,
     quat_dot,
     unity_keyframes_to_blender_bezier,
 )
+from ._clip_metadata import BLENDSHAPE_FROM_UNITY
+from ._curve_infinity import CLAMPED, Infinity, apply_curve_infinity
 from .action_io import write_fcurve_bezier_bulk
 
-_Channels = tuple[list[Keyframe], ...]
+KeyframeChannels = tuple[list[Keyframe], ...]
 _MAX_IMPORT_SAMPLES = 100_000
 _MAX_FLOAT_FRAME = float.fromhex('0x1.fffffep127')
 
@@ -36,7 +37,7 @@ def _validate_frame(frame: float) -> None:
         raise ValueError(Message('Animation timing is outside the supported Blender frame range'))
 
 
-def _validate_import_timing(clip: AnimClipIR, rate: float, start: float) -> None:
+def validate_import_timing(clip: AnimClipIR, rate: float, start: float) -> None:
     for field, value in (
         ('sample_rate', clip.sample_rate), ('start_time', clip.settings.start_time),
         ('stop_time', clip.settings.stop_time), ('frame_start', start),
@@ -73,18 +74,7 @@ def _float_frame(frame: float) -> float:
     return unpack("f", pack("f", frame))[0]
 
 
-def _write_samples(
-    bag: bpy.types.ActionChannelbag, path: str, frames: list[float], samples: list[tuple[float, ...]]
-) -> None:
-    for index, values in enumerate(zip(*samples, strict=True)):
-        points = [
-            BezierPoint(frame, value, (frame, value), (frame, value), "LINEAR")
-            for frame, value in zip(frames, values, strict=True)
-        ]
-        write_fcurve_bezier_bulk(bag, path, index, points)
-
-
-_PoseChannels = dict[str, tuple[float, ...]]
+PoseChannels = dict[str, tuple[float, ...]]
 
 
 def _append_import_segment(
@@ -108,7 +98,7 @@ def _append_import_segment(
         guard = _float_frame(b - min(0.0005, (b - a) / 4.0))
         if a < guard < b:
             controls = ((a, left.value), (a + width, h1), (b - width, h2), (b, before))
-            segment, _ = _split_bezier(controls, (guard - a) / (b - a))
+            segment, _ = split_bezier(controls, (guard - a) / (b - a))
             left.handle_right = segment[1]
             points.append(BezierPoint(guard, segment[3][1], segment[2], segment[3], 'CONSTANT'))
         else:
@@ -120,8 +110,8 @@ def _append_import_segment(
 
 
 def _align_pose(
-    pose: _PoseChannels, reference: _PoseChannels, euler_order: str, euler_orders: dict[str, str] | None
-) -> _PoseChannels:
+    pose: PoseChannels, reference: PoseChannels, euler_order: str, euler_orders: dict[str, str] | None
+) -> PoseChannels:
     for path, values in pose.items():
         if path.endswith('rotation_quaternion') and quat_dot(reference[path], values) < 0.0:
             pose[path] = tuple(-v for v in values)
@@ -140,16 +130,20 @@ def _write_import_curves(
     channels: Iterable[list[Keyframe]],
     rate: float,
     start: float,
-    sample: Callable[[float], _PoseChannels],
+    sample: Callable[[float], PoseChannels],
     *,
     dense_rate: float | None = None,
     euler_order: str = 'XYZ',
     euler_orders: dict[str, str] | None = None,
+    infinity: Infinity = CLAMPED,
+    extra_times: Iterable[float] = (),
+    extra_jumps: Iterable[float] = (),
 ) -> None:
     """Fit transformed components together, sharing each FK evaluation across the Action."""
-    source = set()
+    # Sample Unity Hermite curves in pose space and subdivide each Bezier fit to tolerance.
+    source = set(extra_times)
     holds = []
-    jumps = set()
+    jumps = set(extra_jumps)
     for keys in channels:
         source.update(key.time for key in keys)
         for left, right in pairwise(keys):
@@ -197,9 +191,9 @@ def _write_import_curves(
         b: float,
         ta: float,
         tb: float,
-        initial: _PoseChannels,
-        end: _PoseChannels,
-        before: _PoseChannels,
+        initial: PoseChannels,
+        end: PoseChannels,
+        before: PoseChannels,
         held: bool,
         depth: int = 0,
     ) -> None:
@@ -247,76 +241,120 @@ def _write_import_curves(
         previous = end
     for path, components in curves.items():
         for index, points in enumerate(components):
-            write_fcurve_bezier_bulk(bag, path, index, points)
+            curve = write_fcurve_bezier_bulk(bag, path, index, points)
+            apply_curve_infinity(curve, infinity)
 
 
 @dataclass(frozen=True, slots=True)
-class _TransformRotation:
+class TransformRotation:
     path: str
-    keys: _Channels | None
-    inverse_rest: Mat4
     euler_order: str | None
 
 
-@dataclass(frozen=True, slots=True)
-class _ImportCurves:
-    rotation: str = 'QUATERNION'
+def write_pose(
+    bag: bpy.types.ActionChannelbag,
+    channels: Sequence[list[Keyframe]],
+    rate: float,
+    start: float,
+    sample: Callable[[float], PoseChannels],
+    *,
+    euler_orders: dict[str, str],
+    dense_rate: float | None = None,
+) -> None:
+    """Fit synchronized pose channels while keeping cached samples reusable."""
+    _write_import_curves(
+        bag,
+        channels,
+        rate,
+        start,
+        lambda time: sample(time).copy(),
+        dense_rate=dense_rate,
+        euler_orders=euler_orders,
+    )
 
-    def target_mode(self, target: bpy.types.PoseBone | bpy.types.Object, assign: bool) -> str:
-        if self.rotation == 'KEEP' or (self.rotation == 'QUATERNION' and not assign):
-            return target.rotation_mode
-        return self.rotation.removeprefix('EULER_')
 
-    def rotation_values(self, quat: Quat, channel: str, order: str) -> tuple[float, ...]:
-        return _rotation_from_quat(quat, channel, order)
-
-    def write_pose(
-        self,
-        bag: bpy.types.ActionChannelbag,
-        channels: Sequence[list[Keyframe]],
-        rate: float,
-        start: float,
-        sample: Callable[[float], _PoseChannels],
-        *,
-        euler_orders: dict[str, str],
-        dense_rate: float | None = None,
-    ) -> None:
+def write_transform(
+    bag: bpy.types.ActionChannelbag,
+    sections: dict[str, tuple[KeyframeChannels, Infinity]],
+    rate: float,
+    start: float,
+    sample: Callable[[float], PoseChannels],
+    rotation: TransformRotation,
+    clip_bounds: tuple[float, float],
+) -> None:
+    """Write a transform's position, rotation and scale samples."""
+    orders = {rotation.path: rotation.euler_order} if rotation.euler_order else {}
+    if all(infinity == CLAMPED for _, infinity in sections.values()):
+        channels = [keys for group, _ in sections.values() for keys in group]
+        write_pose(bag, channels, rate, start, sample, euler_orders=orders)
+        return
+    for path, (channels, infinity) in sections.items():
+        # A Cycles modifier has one period per F-Curve. Coordinate conversion
+        # can mix axes with different source periods into one Blender channel.
+        ranges = {(keys[0].time, keys[-1].time) for keys in channels if keys}
+        times: set[float] = set()
+        jumps: set[float] = set()
+        if infinity != CLAMPED and len(ranges) > 1:
+            first = min(clip_bounds[0], *(a for a, _ in ranges))
+            last = max(clip_bounds[1], *(b for _, b in ranges))
+            times, jumps = _wrapped_knots(channels, infinity, first, last, rate)
+            infinity = CLAMPED
         _write_import_curves(
-            bag,
-            channels,
-            rate,
-            start,
-            lambda time: sample(time).copy(),
-            dense_rate=dense_rate,
-            euler_orders=euler_orders,
+            bag, channels, rate, start, lambda time: {path: sample(time)[path]},
+            euler_orders=orders, infinity=infinity, extra_times=times, extra_jumps=jumps,
         )
 
-    def write_transform(
-        self,
-        bag: bpy.types.ActionChannelbag,
-        channels: Sequence[list[Keyframe]],
-        rate: float,
-        start: float,
-        sample: Callable[[float], _PoseChannels],
-        rotation: _TransformRotation,
-    ) -> None:
-        """Write a transform's position, rotation and scale samples."""
-        orders = {rotation.path: rotation.euler_order} if rotation.euler_order else {}
-        self.write_pose(bag, channels, rate, start, sample, euler_orders=orders)
 
-    def write_shape(
-        self,
-        bag: bpy.types.ActionChannelbag,
-        path: str,
-        track: FloatTrack,
-        rate: float,
-        start: float,
-    ) -> None:
-        points = unity_keyframes_to_blender_bezier(track.keyframes, rate, start, 0.01)
-        write_fcurve_bezier_bulk(bag, path, 0, points)
+def _wrapped_knots(
+    channels: KeyframeChannels, infinity: Infinity, first: float, last: float, rate: float,
+) -> tuple[set[float], set[float]]:
+    times, jumps = {first, last}, set()
+    for keys in channels:
+        if len(keys) < 2 or (span := keys[-1].time - keys[0].time) <= 0:
+            continue
+        a, b = keys[0].time, keys[-1].time
+        for mode, low, high in (
+            (infinity[0], (first - b) / span, -1),
+            (infinity[1], 1, (last - a) / span),
+        ):
+            if mode not in CYCLE_INFINITY and mode not in PING_PONG_INFINITY:
+                continue
+            cycles = _bounded_ticks(low, high)
+            _check_sample_count(len(times) + len(cycles) * len(keys))
+            for cycle in cycles:
+                mirror = mode in PING_PONG_INFINITY and cycle % 2
+                for key in keys:
+                    time = a + (b - key.time if mirror else key.time - a) + cycle * span
+                    if first <= time <= last:
+                        times.add(time)
+                boundary = a + cycle * span
+                if mode in CYCLE_INFINITY and keys[0].value != keys[-1].value:
+                    if cycle == 1:
+                        # The original end key precedes the first post-cycle jump.
+                        guard = b + min(0.001 / rate, span / 4)
+                        if guard < last:
+                            times.add(guard)
+                            jumps.add(guard)
+                    elif first < boundary <= last:
+                        jumps.add(boundary)
+        if infinity[0] in CYCLE_INFINITY and keys[0].value != keys[-1].value:
+            jumps.add(a)
+    return times, jumps
 
 
-def _target_rotation_channel(mode: str) -> tuple[str, str]:
+def write_shape(
+    bag: bpy.types.ActionChannelbag,
+    path: str,
+    track: FloatTrack,
+    rate: float,
+    start: float,
+) -> None:
+    points = unity_keyframes_to_blender_bezier(track.keyframes, rate, start, BLENDSHAPE_FROM_UNITY)
+    curve = write_fcurve_bezier_bulk(bag, path, 0, points)
+    apply_curve_infinity(curve, (track.pre_infinity, track.post_infinity))
+
+
+def target_rotation_channel(mode: str) -> tuple[str, str]:
     if mode == 'QUATERNION':
         return 'rotation_quaternion', 'XYZ'
     if mode == 'AXIS_ANGLE':
@@ -324,7 +362,7 @@ def _target_rotation_channel(mode: str) -> tuple[str, str]:
     return 'rotation_euler', mode
 
 
-def _rotation_from_quat(orientation: Quat, channel: str, euler_mode: str) -> tuple[float, ...]:
+def rotation_from_quat(orientation: Quat, channel: str, euler_mode: str) -> tuple[float, ...]:
     if channel == 'rotation_quaternion':
         return orientation
     q = Quaternion(orientation)

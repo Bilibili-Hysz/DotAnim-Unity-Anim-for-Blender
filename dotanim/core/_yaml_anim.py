@@ -5,6 +5,8 @@ import re
 from collections.abc import Iterable, Iterator
 from math import inf, nan
 
+from .i18n_catalog import Message
+
 TRANSFORM_SECTIONS = {
     "m_RotationCurves": ("rotation", "xyzw"),
     "m_EulerCurves": ("euler", "xyz"),
@@ -82,7 +84,7 @@ def _decode_escape(match: re.Match[str]) -> str:
     if len(escape) > 1:
         return chr(int(escape[1:], 16))
     if escape not in _ESCAPES:
-        raise ValueError(f"Invalid YAML escape: {match[0]!r}")
+        raise ValueError(Message("Invalid YAML escape: {escape!r}", escape=match[0]))
     return _ESCAPES[escape]
 
 
@@ -105,7 +107,7 @@ def parse_string(text: str) -> str:
             return match[1].replace("''", "'")
     else:
         return plain_scalar(text)
-    raise ValueError(f"Invalid quoted YAML string: {text!r}")
+    raise ValueError(Message("Invalid quoted YAML string: {text!r}", text=text))
 
 
 def parse_float(text: str) -> float:
@@ -185,7 +187,7 @@ def parse_vector(text: str, axes: str) -> tuple[float, ...]:
     """Read a Unity inline vector in requested component order."""
     scalar = plain_scalar(text)
     if not (scalar.startswith("{") and scalar.endswith("}")):
-        raise ValueError(f"Expected a Unity vector mapping, got {text!r}")
+        raise ValueError(Message("Expected a Unity vector mapping, got {text!r}", text=text))
     components = {}
     for entry in scalar[1:-1].split(","):
         axis, _, value = entry.partition(":")
@@ -193,7 +195,7 @@ def parse_vector(text: str, axes: str) -> tuple[float, ...]:
     try:
         return tuple(components[axis] for axis in axes)
     except KeyError as error:
-        raise ValueError(f"Missing {error.args[0]!r} in Unity vector: {text!r}") from error
+        raise ValueError(Message("Missing {axis!r} in Unity vector: {text!r}", axis=error.args[0], text=text)) from error
 
 
 def format_scalar(value: str | float | int | bool) -> str:

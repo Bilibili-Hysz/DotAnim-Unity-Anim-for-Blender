@@ -2,7 +2,6 @@
 """Pure-Python building blocks for Unity AnimationClips."""
 
 from .ir import (
-    ADDON_VERSION,
     AnimClipIR,
     AnimEvent,
     ClipBounds,
@@ -14,7 +13,6 @@ from .ir import (
 )
 
 __all__ = [
-    "ADDON_VERSION",
     "AnimClipIR",
     "AnimEvent",
     "ClipBounds",
