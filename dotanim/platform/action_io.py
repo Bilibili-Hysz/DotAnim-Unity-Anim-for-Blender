@@ -114,6 +114,11 @@ def iter_slot_fcurves(
         yield from channelbag_fcurves(bag)
 
 
+def action_has_keyframes(action: bpy.types.Action) -> bool:
+    """Check for authored keys across all native or flat Action slots."""
+    return any(curve.keyframe_points for slot in iter_action_slots(action) for curve in iter_slot_fcurves(action, slot))
+
+
 def active_action_slot(datablock: bpy.types.ID) -> ActionSlot | None:
     """Return the binding for a datablock's active Action."""
     animation = datablock.animation_data
@@ -291,7 +296,9 @@ def read_fcurve_bezier(fcurve: bpy.types.FCurve) -> list[BezierPoint]:
 
 
 def ensure_armature_pose(armature: bpy.types.Object) -> None:
-    """Initialize the pose of a newly linked armature before reading it or binding a slot."""
+    """Flush Edit Mode bones and initialize the pose before reading it or binding a slot."""
+    if armature.mode == 'EDIT' and hasattr(armature, 'update_from_editmode'):
+        armature.update_from_editmode()
     if armature.type == 'ARMATURE' and armature.pose is None:
         # Older Blender releases dereference the pose in the native slot setter.
         bpy.context.view_layer.update()
@@ -304,7 +311,7 @@ def assign_action_slot(datablock: bpy.types.ID, action: bpy.types.Action, slot: 
     if SUPPORTS_SLOTTED_ACTIONS:
         if slot not in action.slots[:]:
             raise ValueError(Message('The Action slot does not belong to the Action'))
-        if isinstance(datablock, bpy.types.Object):
+        if isinstance(datablock, bpy.types.Object) and datablock.pose is None:
             ensure_armature_pose(datablock)
     animation = datablock.animation_data_create()
     if SUPPORTS_SLOTTED_ACTIONS:
@@ -353,10 +360,10 @@ def suspended_action(owner: bpy.types.ID) -> Iterator[None]:
 @contextmanager
 def staged_import_action(
     name: str, armature: bpy.types.Object,
-) -> Iterator[tuple[bpy.types.Action, dict[bpy.types.ID, ActionSlot], ExitStack]]:
+) -> Iterator[tuple[bpy.types.Action, dict[bpy.types.ID, ActionSlot | None], ExitStack]]:
     """Write a new Action before binding it and roll back any partial commit."""
     action = create_slotted_action(name)
-    bindings: dict[bpy.types.ID, ActionSlot] = {}
+    bindings: dict[bpy.types.ID, ActionSlot | None] = {}
     with ExitStack() as rollback:
         rollback.callback(_remove_import_action, action)
         for target in (armature, *armature.pose.bones):
@@ -374,7 +381,12 @@ def staged_import_action(
                 if previous is not None and previous.users <= 1 and not previous.use_fake_user:
                     rollback.callback(setattr, previous, 'use_fake_user', False)
                     previous.use_fake_user = True
-            assign_action_slot(owner, action, slot)
+            if slot is not None:
+                assign_action_slot(owner, action, slot)
+            elif animation is not None:
+                animation.action = None
+                if animation.action is not None:
+                    raise ValueError(Message('The Action could not be cleared from its target'))
         rollback.pop_all()
 
 

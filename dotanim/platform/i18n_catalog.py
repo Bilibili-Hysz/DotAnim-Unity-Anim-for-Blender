@@ -18,6 +18,13 @@ Missing HumanTemplate m_BoneTemplate dictionary|HumanTemplate 缺少 m_BoneTempl
 Expected a block dictionary in m_BoneTemplate|m_BoneTemplate 必须使用块式字典|m_BoneTemplate 必須使用區塊格式的字典|m_BoneTemplate にはブロック形式の辞書が必要です
 Unsupported AnimationClip extension: {suffix!r}|不支持的 AnimationClip 文件扩展名：{suffix!r}|不支援的 AnimationClip 副檔名：{suffix!r}|未対応の AnimationClip ファイル拡張子です：{suffix!r}
 max_bytes must be a positive integer|max_bytes 必须为正整数|max_bytes 必須為正整數|max_bytes は正の整数である必要があります
+Path must be a regular file|路径必须指向普通文件|路徑必須指向一般檔案|パスは通常のファイルを指している必要があります
+File exceeds the size limit ({size} > {limit} bytes)|文件超过大小限制（{size} > {limit} 字节）|檔案超過大小限制（{size} > {limit} 位元組）|ファイルがサイズ上限を超えています（{size} > {limit} バイト）
+Invalid boolean value: {text!r}|无效的布尔值：{text!r}|無效的布林值：{text!r}|無効な真偽値：{text!r}
+Avatar setting {field} must be finite|Avatar 设置 {field} 必须为有限值|Avatar 設定 {field} 必須為有限值|Avatar の設定 {field} は有限値である必要があります
+Animation sample rate must be a positive finite number|动画采样率必须为有限正数|動畫取樣率必須為有限正數|アニメーションのサンプルレートは有限の正数である必要があります
+Bone mapping names must be valid UTF-8 strings|骨骼映射名称必须是有效的 UTF-8 字符串|骨骼對應名稱必須是有效的 UTF-8 字串|ボーン割り当ての名前は有効な UTF-8 文字列である必要があります
+The Action could not be cleared from its target|无法从目标清除动作|無法從目標清除動作|対象からアクションを解除できませんでした
 AnimationClip path must be a regular file|AnimationClip 路径必须指向普通文件|AnimationClip 路徑必須指向一般檔案|AnimationClip のパスは通常のファイルを指している必要があります
 AnimationClip file exceeds the size limit ({size} > {limit} bytes)|AnimationClip 文件超出大小上限（{size} > {limit} 字节）|AnimationClip 檔案超出大小上限（{size} > {limit} 位元組）|AnimationClip ファイルがサイズ上限を超えています（{size} > {limit} バイト）
 Unsupported Unity YAML version: {version}|不支持的 Unity YAML 版本：{version}|不支援的 Unity YAML 版本：{version}|未対応の Unity YAML バージョンです：{version}

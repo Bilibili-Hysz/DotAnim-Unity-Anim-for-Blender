@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Persist armature mappings and calibration in saved Blender files."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from json import dumps, loads
 from logging import getLogger
@@ -9,6 +9,7 @@ from math import isfinite
 
 import bpy
 
+from ..core.diagnostics import Message
 from ..core.humanoid import HUMAN_BONES
 from ..platform.namespace import rig_options
 
@@ -260,19 +261,105 @@ def get_stored_bone_map(armature_obj: bpy.types.Object) -> dict[str, str]:
     return _bone_map(settings) if settings is not None else {}
 
 
-def _replace_mapping(armature_obj: bpy.types.Object, bone_map: dict[str, str]) -> None:
-    rows = rig_options(armature_obj).bone_mappings
+def _write_mapping_rows(settings: bpy.types.PropertyGroup, bindings: Iterable[tuple[str, str, str]]) -> None:
+    rows = settings.bone_mappings
     with _replacing_mapping.hold():
         rows.clear()
-        for human in HUMAN_BONES:
+        for human, name, bone in bindings:
             row = rows.add()
             row.human_bone = human
-            row.rig_bone = bone_map.get(human, '')
-    rig_options(armature_obj).bone_mapping_index = 0
+            row.name = name
+            row.rig_bone = bone
+
+
+def _replace_mapping(armature_obj: bpy.types.Object, bone_map: dict[str, str]) -> None:
+    settings = rig_options(armature_obj)
+    _write_mapping_rows(settings, ((human, human, bone_map.get(human, '')) for human in HUMAN_BONES))
+    settings.bone_mapping_index = 0
+
+
+def _validate_utf8_string(value: str) -> None:
+    message = Message('Bone mapping names must be valid UTF-8 strings')
+    if not isinstance(value, str):
+        raise ValueError(message)
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError as error:
+        raise ValueError(message) from error
+
+
+def validate_utf8_strings(mapping: Mapping[str, str]) -> None:
+    """Reject invalid names before passing them to Blender RNA or IDProperties."""
+    for key, value in mapping.items():
+        _validate_utf8_string(key)
+        _validate_utf8_string(value)
+
+
+def _mapping_rows(settings: bpy.types.PropertyGroup) -> list[tuple[str, str, str]]:
+    return [(row.human_bone, row.name, row.rig_bone) for row in settings.bone_mappings]
+
+
+def _snapshot_rows(settings: bpy.types.PropertyGroup) -> list[tuple[str, tuple[float, ...]]]:
+    return [(row.name, tuple(row.matrix)) for row in settings.tpose_snapshot]
+
+
+def _detached_properties(owner: bpy.types.bpy_struct, keys: Iterable[str]) -> dict:
+    values = {}
+    for key in keys:
+        if key in owner:
+            value = owner[key]
+            if hasattr(value, 'to_dict'):
+                value = value.to_dict()
+            elif hasattr(value, 'to_list'):
+                value = value.to_list()
+            values[key] = value
+    return values
+
+
+@contextmanager
+def mapping_transaction(armature: bpy.types.Object, *property_keys: str) -> Iterator[None]:
+    """Restore the rig profile and Avatar metadata if a mapping import fails."""
+    settings = rig_options(armature)
+    state_keys = (_LOADED_PROFILE, 'calibration_source', 'snapshot_auto_tpose')
+    object_keys = (PROFILE_KEY, *property_keys)
+    state = _detached_properties(settings, state_keys)
+    properties = _detached_properties(armature, object_keys)
+    rows, index = _mapping_rows(settings), settings.bone_mapping_index
+    pose = _snapshot_rows(settings)
+    tdof = settings.has_translation_dof, settings.is_property_set('has_translation_dof')
+    try:
+        yield
+    except (TypeError, ValueError, KeyError, OverflowError, RuntimeError) as error:
+        with _restoring_profile.hold():
+            if _mapping_rows(settings) != rows:
+                _write_mapping_rows(settings, rows)
+            if settings.bone_mapping_index != index:
+                settings.bone_mapping_index = index
+            if _snapshot_rows(settings) != pose:
+                settings.tpose_snapshot.clear()
+                for name, matrix in pose:
+                    row = settings.tpose_snapshot.add()
+                    row.name, row.matrix = name, matrix
+            if (settings.has_translation_dof, settings.is_property_set('has_translation_dof')) != tdof:
+                if tdof[1]:
+                    settings.has_translation_dof = tdof[0]
+                else:
+                    settings.property_unset('has_translation_dof')
+            for owner, keys, previous in ((settings, state_keys, state), (armature, object_keys, properties)):
+                current = _detached_properties(owner, keys)
+                for key in current.keys() - previous.keys():
+                    del owner[key]
+                for key, value in previous.items():
+                    if current.get(key) != value:
+                        owner[key] = value
+        if isinstance(error, ValueError):
+            raise
+        raise ValueError(str(error)) from error
 
 
 def set_stored_bone_map(armature_obj: bpy.types.Object, bone_map: dict[str, str]) -> None:
     """Replace the mapping and initialize all editable HumanBodyBones rows."""
+    validate_utf8_strings(bone_map)
     hydrate_rig_profile(armature_obj)
     _replace_mapping(armature_obj, bone_map)
     mapping_changed(armature_obj)
@@ -280,6 +367,8 @@ def set_stored_bone_map(armature_obj: bpy.types.Object, bone_map: dict[str, str]
 
 def set_bone_binding(armature_obj: bpy.types.Object, human: str, name: str) -> None:
     """Edit a Humanoid binding, filling any missing canonical rows first."""
+    _validate_utf8_string(human)
+    _validate_utf8_string(name)
     hydrate_rig_profile(armature_obj)
     rows = rig_options(armature_obj).bone_mappings
     row = next((row for row in rows if row.human_bone == human), None)

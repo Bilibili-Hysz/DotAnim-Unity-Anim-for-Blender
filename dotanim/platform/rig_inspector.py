@@ -12,7 +12,9 @@ import bpy
 from ..core.math_utils import Mat4
 
 
-def save_pose_matrices(rows: bpy.types.bpy_prop_collection, bones: Iterable[bpy.types.PoseBone], attribute: str) -> None:
+def save_pose_matrices(
+    rows: bpy.types.bpy_prop_collection, bones: Iterable[bpy.types.Bone | bpy.types.PoseBone], attribute: str,
+) -> None:
     """Copy pose matrices into an RNA snapshot collection."""
     rows.clear()
     for bone in bones:

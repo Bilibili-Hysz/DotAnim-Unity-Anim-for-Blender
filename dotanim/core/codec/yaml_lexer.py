@@ -4,6 +4,9 @@
 import re
 from collections.abc import Iterable, Iterator
 from math import inf, nan
+from os import PathLike
+from pathlib import Path
+from stat import S_ISREG
 
 from ..diagnostics import Message
 
@@ -60,6 +63,7 @@ EVENT_FIELDS = {
 RAW_REFERENCE_FIELDS = {"additive_reference_pose_clip", "object_reference_parameter", "script"}
 
 _COMMENT = re.compile(r"(?<!\S)#")
+_FLOW_TOKEN = re.compile(r'''(?<=[\s{\[,:?])(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')|(?<!\S)#.*|[{}]''')
 _DOUBLE_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"\s*(?:#.*)?\Z')
 _SINGLE_QUOTED = re.compile(r"'((?:[^']|'')*)'\s*(?:#.*)?\Z")
 _ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)")
@@ -93,6 +97,47 @@ def plain_scalar(text: str) -> str:
     if "#" in text:
         text = _COMMENT.split(text, maxsplit=1)[0]
     return text.strip()
+
+
+def _flow_line(text: str, depth: int) -> tuple[str, int]:
+    for match in _FLOW_TOKEN.finditer(text):
+        token = match[0]
+        if token.startswith('#'):
+            return text[:match.start()].rstrip(), depth
+        if token == '{':
+            depth += 1
+        elif token == '}':
+            depth -= 1
+    return text, depth
+
+
+def validate_byte_limit(max_bytes: int | None) -> None:
+    if max_bytes is not None and (
+        not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0
+    ):
+        raise ValueError(Message('max_bytes must be a positive integer'))
+
+
+def regular_file_size(path: Path, *, error: str = 'Path must be a regular file') -> int:
+    info = path.stat()
+    if not S_ISREG(info.st_mode):
+        raise ValueError(Message(error))
+    return info.st_size
+
+
+def read_bounded_text(path: str | PathLike[str], *, max_bytes: int | None, encoding: str = 'utf-8-sig') -> str:
+    """Read a regular text file, enforcing the byte limit before and during the read."""
+    validate_byte_limit(max_bytes)
+    path = Path(path)
+    size = regular_file_size(path)
+    if max_bytes is not None and size > max_bytes:
+        raise ValueError(Message('File exceeds the size limit ({size} > {limit} bytes)', size=size, limit=max_bytes))
+    with path.open('rb') as source:
+        data = source.read() if max_bytes is None else source.read(max_bytes + 1)
+    if max_bytes is not None and len(data) > max_bytes:
+        raise ValueError(Message('File exceeds the size limit ({size} > {limit} bytes)',
+                                 size=len(data), limit=max_bytes))
+    return data.decode(encoding).replace('\r\n', '\n').replace('\r', '\n')
 
 
 def parse_string(text: str) -> str:
@@ -150,12 +195,14 @@ def mapping(lines: Lines, indent: int, first: str = "") -> Iterator[tuple[str, s
                 continue
         key, _, value = content.partition(":")
         value = value.lstrip()
-        if value.startswith("{") and "}" not in value:
-            while lines.current and lines.current[0] > indent:
-                value += " " + lines.current[1]
+        if value.startswith("{"):
+            value, depth = _flow_line(value, 0)
+            parts = [value]
+            while depth > 0 and lines.current and lines.current[0] > indent:
+                content, depth = _flow_line(' ' + lines.current[1], depth)
+                parts.append(content)
                 lines.advance()
-                if "}" in value:
-                    break
+            value = ''.join(parts)
         yield key, value
 
 
@@ -180,7 +227,12 @@ def sequence(lines: Lines, parent_indent: int) -> Iterator[tuple[int, str]]:
 
 def parse_bool(text: str) -> bool:
     """Read Unity's numeric or YAML boolean."""
-    return plain_scalar(text).lower() in ("1", "true", "yes", "y", "on")
+    scalar = plain_scalar(text).lower()
+    if scalar in ("1", "true", "yes", "y", "on"):
+        return True
+    if scalar in ("0", "false", "no", "n", "off"):
+        return False
+    raise ValueError(Message('Invalid boolean value: {text!r}', text=text))
 
 
 def parse_vector(text: str, axes: str) -> tuple[float, ...]:

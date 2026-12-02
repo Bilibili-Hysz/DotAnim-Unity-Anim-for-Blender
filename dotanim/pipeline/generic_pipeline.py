@@ -100,7 +100,7 @@ def import_generic_clip(
     validate_import_timing(clip, rate, frame_start)
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj)
-    with staged_import_action(action_name or clip.name, armature_obj) as (action, bindings, _):
+    with staged_import_action(action_name or clip.name, armature_obj) as (action, bindings, rollback):
         action[CLIP_SAMPLE_RATE_KEY] = rate
         action[CLIP_FRAME_START_KEY] = frame_start
         action[CLIP_TYPE_KEY] = clip.clip_type.value
@@ -122,7 +122,7 @@ def import_generic_clip(
             unmatched_transforms=unmatched_transforms,
         )
         import_blendshapes(
-            clip, rig, action, rate, frame_start, bindings if assign else None,
+            clip, rig, action, rate, frame_start, bindings if assign else None, rollback,
             consumed_floats=consumed_floats,
         )
         store_clip_metadata(
@@ -465,6 +465,7 @@ def export_generic_clip(
     """Export a single Action's bone transforms and linked ShapeKeys to a Unity clip."""
     rate = action_rate(action, sample_rate)
     _validate_settings(clip_type, rate)
+    ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj)
     clip = AnimClipIR(action.name, clip_type, rate)
     frame_start = export_origin(action, frame_start)

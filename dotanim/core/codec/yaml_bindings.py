@@ -20,7 +20,6 @@ HUMANOID_ATTRIBUTES = {
     "LeftHandTDOF.z": 187,
     "RightHandTDOF.z": 199,
 }
-HUMANOID_PREFIXES = ("RootT.", "RootQ.", "LeftHand.", "RightHand.")
 TRANSFORM_BINDINGS = {"position": 1, "rotation": 2, "scale": 3, "euler": 4}
 
 
@@ -42,7 +41,7 @@ def is_humanoid_float_track(track: FloatTrack) -> bool:
     """Return True when a scalar curve targets the root Animator Humanoid muscle/motion stream."""
     if track.path or not is_empty_script_ref(track.script) or track.class_id not in (95, 0):
         return False
-    return track.attribute in HUMANOID_ATTRIBUTES or track.attribute.startswith(HUMANOID_PREFIXES)
+    return track.attribute in HUMANOID_ATTRIBUTES
 
 
 def is_blendshape_float_track(track: FloatTrack) -> bool:
@@ -56,7 +55,7 @@ def is_blendshape_float_track(track: FloatTrack) -> bool:
 
 def float_binding(track: FloatTrack) -> tuple[int, int, int]:
     """Return the attribute ID, Unity class ID, and custom type for a scalar curve."""
-    if is_humanoid_float_track(track) and track.attribute in HUMANOID_ATTRIBUTES:
+    if is_humanoid_float_track(track):
         return HUMANOID_ATTRIBUTES[track.attribute], 95, 8
     if is_blendshape_float_track(track):
         return binding_hash(track.attribute.removeprefix("blendShape.")), 137 if track.class_id == 0 else track.class_id, 20

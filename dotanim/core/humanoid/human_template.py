@@ -5,8 +5,10 @@ from io import StringIO
 from os import PathLike
 from pathlib import Path
 
-from ..codec.yaml_lexer import Lines, format_scalar, mapping, parse_string, plain_scalar
+from ..codec.yaml_lexer import Lines, format_scalar, mapping, parse_string, plain_scalar, read_bounded_text
 from .human_trait import HUMAN_BONES, unity_human_bone_name
+
+_MAX_TEMPLATE_BYTES = 16 * 1024 * 1024
 
 
 def parse_human_template_text(text: str, *, include_unknown: bool = False) -> dict[str, str]:
@@ -40,7 +42,9 @@ def parse_human_template_text(text: str, *, include_unknown: bool = False) -> di
 
 def parse_human_template_file(path: str | PathLike[str], *, include_unknown: bool = False) -> dict[str, str]:
     """Read a UTF-8 Unity .ht file, including files with a BOM."""
-    return parse_human_template_text(Path(path).read_text(encoding='utf-8-sig'), include_unknown=include_unknown)
+    return parse_human_template_text(
+        read_bounded_text(path, max_bytes=_MAX_TEMPLATE_BYTES), include_unknown=include_unknown,
+    )
 
 
 def write_human_template_file(bone_map: dict[str, str], path: str | PathLike[str],

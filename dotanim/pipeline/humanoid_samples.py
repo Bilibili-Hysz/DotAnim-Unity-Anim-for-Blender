@@ -70,20 +70,17 @@ def human_motion(
         if name in extra:
             continue
         bone = armature_obj.pose.bones[name]
-        rotations = {
-            channel: bone_channels(bone, channel, count, fcurves)
-            for channel, count in ROTATION_CHANNELS.items()
-        }
-        channel = rotation_channel(bone, rotations)
+        channel = rotation_channel(bone)
+        rotation = bone_channels(bone, channel, ROTATION_CHANNELS[channel], fcurves)
         location = (
             bone_channels(bone, "location", 3, fcurves)
             if human == "Hips" or human in translated
             else (None,) * 3
         )
-        if any(rotations[channel]) or any(location):
+        if any(rotation) or any(location):
             motion[name] = BoneMotion(
                 channel,
-                rotations[channel],
+                rotation,
                 tuple(getattr(bone, channel)),
                 location,
                 cast(Vec3, tuple(bone.location)),

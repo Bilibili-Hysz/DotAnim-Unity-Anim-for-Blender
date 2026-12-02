@@ -61,7 +61,8 @@ class ImportFilePicker(FilePicker):
                 preview = ''
             else:
                 try:
-                    stamp = str(path), path.stat().st_mtime_ns, current_locale()
+                    info = path.stat()
+                    stamp = str(path), info.st_mtime_ns, info.st_size, current_locale()
                     if getattr(self, '_preview_stamp', None) == stamp:
                         return False
                     name, kind, rate = inspect_anim_header(path)

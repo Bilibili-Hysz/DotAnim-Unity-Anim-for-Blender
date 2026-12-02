@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import warnings
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import replace
 from itertools import chain
 from typing import cast
@@ -73,6 +74,17 @@ OBJECT_DELTA_CHANNELS = frozenset({
 def has_visual_animation(
     armature: bpy.types.Object, rig: RigInfo, action: bpy.types.Action | None = None,
 ) -> bool:
+    if any(abs(value) > 1e-6 for value in armature.delta_location) or any(
+        abs(value - 1.0) > 1e-6 for value in armature.delta_scale
+    ):
+        return True
+    if armature.rotation_mode == 'QUATERNION':
+        w, *xyz = armature.delta_rotation_quaternion
+        if abs(abs(w) - 1.0) > 1e-6 or any(abs(value) > 1e-6 for value in xyz):
+            return True
+    # Blender applies neither delta rotation channel in Axis Angle mode.
+    elif armature.rotation_mode != 'AXIS_ANGLE' and any(abs(value) > 1e-6 for value in armature.delta_rotation_euler):
+        return True
     driver_channels = active_driver_channels(armature.animation_data)
     if action is None and armature.animation_data is not None:
         action = armature.animation_data.action
@@ -507,7 +519,8 @@ def import_blendshapes(
     action: bpy.types.Action,
     rate: float,
     frame_start: float,
-    bindings: dict[bpy.types.ID, bpy.types.ActionSlot] | None,
+    bindings: dict[bpy.types.ID, bpy.types.ActionSlot | None] | None,
+    rollback: ExitStack,
     *,
     consumed_floats: set[int] | None = None,
 ) -> None:
@@ -520,6 +533,14 @@ def import_blendshapes(
         keys = mesh.data.shape_keys if mesh is not None else None
         block = keys.key_blocks.get(name) if keys is not None else None
         if block is not None:
+            weights = [key.value / 100.0 for key in track.keyframes]
+            lo, hi = max(-10.0, min(weights)), min(10.0, max(weights))
+            if lo < block.slider_min:
+                rollback.callback(setattr, block, 'slider_min', block.slider_min)
+                block.slider_min = lo
+            if hi > block.slider_max:
+                rollback.callback(setattr, block, 'slider_max', block.slider_max)
+                block.slider_max = hi
             shape_slot, shape_bag = ensure_slot_channelbag(action, 'KEY', keys.name)
             path = block.path_from_id('value')
             write_shape(shape_bag, path, track, rate, frame_start)
@@ -531,6 +552,11 @@ def import_blendshapes(
                 bindings[keys] = shape_slot
     for owner, paths in saved_paths.items():
         owner[BLENDSHAPE_PATHS] = json.dumps(paths)
+    if bindings is not None:
+        for mesh in rig.meshes.values():
+            keys = mesh.data.shape_keys
+            if keys is not None and keys not in bindings and keys.animation_data and keys.animation_data.action:
+                bindings[keys] = None
 
 
 def bone_channels(
@@ -551,17 +577,9 @@ def evaluate_channels(
     )
 
 
-def rotation_channel(
-    pose_bone: bpy.types.PoseBone, groups: dict[str, tuple[bpy.types.FCurve | None, ...]]
-) -> str:
-    mode = pose_bone.rotation_mode
-    preferred = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(
-        mode, "rotation_euler"
-    )
-    return (
-        preferred
-        if any(groups[preferred])
-        else next((name for name in ROTATION_CHANNELS if any(groups[name])), preferred)
+def rotation_channel(pose_bone: bpy.types.PoseBone) -> str:
+    return {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(
+        pose_bone.rotation_mode, "rotation_euler",
     )
 
 
@@ -618,10 +636,9 @@ def _export_transform(
     start: float,
     path: str,
 ) -> TransformTrack | None:
-    groups = {
-        name: bone_channels(pose_bone, name, count, fcurves) for name, count in BONE_CHANNELS.items()
-    }
-    rotation = rotation_channel(pose_bone, groups)
+    rotation = rotation_channel(pose_bone)
+    groups = {name: bone_channels(pose_bone, name, BONE_CHANNELS[name], fcurves)
+              for name in ('location', rotation, 'scale')}
     has_pos = any(groups['location'])
     has_rot = any(groups[rotation])
     has_scale = any(groups['scale'])

@@ -7,10 +7,9 @@ transform curve encountered for that path.
 
 from collections.abc import Iterable
 from io import BufferedReader, RawIOBase, StringIO, TextIOWrapper
-from math import isfinite
+from math import isfinite, isnan
 from os import PathLike
 from pathlib import Path
-from stat import S_ISREG
 from warnings import warn
 
 from ..diagnostics import Message
@@ -30,14 +29,17 @@ from .yaml_lexer import (
     parse_string,
     parse_vector,
     plain_scalar,
+    regular_file_size,
     sequence,
+    validate_byte_limit,
 )
 
 DEFAULT_MAX_ANIM_BYTES = 256 * 1024 * 1024
 _TRACK_FIELDS = {"attribute": "attribute", "classID": "class_id", "flags": "flags"}
 _KEY_NUMBERS = ("value", "inSlope", "outSlope", "inWeight", "outWeight")
 _HEADER_SCAN_LIMIT = 512 * 1024
-_TIMING_FIELDS = {"sample_rate", "start_time", "stop_time", "time"}
+_TIMING_FIELDS = {"start_time", "stop_time", "time"}
+_REGULAR_FILE_ERROR = 'AnimationClip path must be a regular file'
 
 
 def _timing_float(text: str, field: str) -> float:
@@ -51,13 +53,23 @@ def _int(text: str) -> int:
     return int(plain_scalar(text))
 
 
-def _finite_key_value(value: float) -> float:
-    if not isfinite(value):
+def _sample_rate(text: str) -> float:
+    rate = parse_float(text)
+    if not isfinite(rate) or rate <= 0:
+        raise ValueError(Message('Animation sample rate must be a positive finite number'))
+    return rate
+
+
+def _validate_key_numbers(value: float, in_slope: float, out_slope: float, in_weight: float, out_weight: float) -> None:
+    # Unity uses infinite slopes for stepped interpolation.
+    if (not isfinite(value) or isnan(in_slope) or isnan(out_slope)
+            or not isfinite(in_weight) or not isfinite(out_weight)):
         raise ValueError(Message('Animation keyframe values must be finite'))
-    return value
 
 
 def _read_reference(text: str, lines: Lines, indent: int) -> str:
+    if text.startswith('{'):
+        return text  # mapping() already stripped flow comments without changing quoted values.
     scalar = plain_scalar(text)
     if not scalar and lines.current is not None and lines.current[0] > indent:
         entries = [f'{key}: {plain_scalar(value)}' for key, value in mapping(lines, lines.current[0])]
@@ -71,6 +83,8 @@ def _assign(target: AnimClipIR | AnimEvent | ClipSettings | FloatTrack | Transfo
     current = getattr(target, attribute)
     if attribute in RAW_REFERENCE_FIELDS:
         value = _read_reference(text, lines, indent)
+    elif attribute == 'sample_rate':
+        value = _sample_rate(text)
     elif isinstance(current, bool):
         value = parse_bool(text)
     elif isinstance(current, int):
@@ -94,8 +108,9 @@ def _read_keys(lines: Lines, curve_indent: int, axes: str, components: tuple[lis
             value, in_slope, out_slope = (parse_float(fields.get(key, "0")) for key in _KEY_NUMBERS[:3])
             in_weight = parse_float(fields["inWeight"]) if "inWeight" in fields else 1.0 / 3.0
             out_weight = parse_float(fields["outWeight"]) if "outWeight" in fields else 1.0 / 3.0
+            _validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
             components[0].append(Keyframe(
-                time, _finite_key_value(value), in_slope, out_slope, tangent, weighted, in_weight, out_weight,
+                time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight,
             ))
         else:
             numbers = []
@@ -109,8 +124,9 @@ def _read_keys(lines: Lines, curve_indent: int, axes: str, components: tuple[lis
                 numbers.append(values)
             for channel, values in zip(components, zip(*numbers, strict=True), strict=True):
                 value, in_slope, out_slope, in_weight, out_weight = values
+                _validate_key_numbers(*values)
                 channel.append(Keyframe(
-                    time, _finite_key_value(value), in_slope, out_slope, tangent, weighted, in_weight, out_weight,
+                    time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight,
                 ))
 
 
@@ -271,13 +287,6 @@ def parse_anim_text(text: str) -> AnimClipIR:
     return _parse_lines(StringIO(text.removeprefix("\ufeff"), newline=None))
 
 
-def _regular_file_size(path: Path) -> int:
-    info = path.stat()
-    if not S_ISREG(info.st_mode):
-        raise ValueError(Message('AnimationClip path must be a regular file'))
-    return info.st_size
-
-
 def _check_size(size: int, limit: int) -> None:
     if size > limit:
         raise ValueError(Message(
@@ -303,12 +312,9 @@ class _SizeLimitedReader(RawIOBase):
 
 def parse_anim_file(path: str | PathLike[str], *, max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES) -> AnimClipIR:
     """Parse a UTF-8 Unity .anim file, with no size limit when max_bytes is None."""
-    if max_bytes is not None and (
-        not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0
-    ):
-        raise ValueError(Message('max_bytes must be a positive integer'))
+    validate_byte_limit(max_bytes)
     path = Path(path)
-    size = _regular_file_size(path)
+    size = regular_file_size(path, error=_REGULAR_FILE_ERROR)
     if max_bytes is None:
         with path.open(encoding='utf-8-sig') as source:
             return _parse_lines(source)
@@ -346,7 +352,7 @@ def _preview_is_humanoid(lines: Lines, indent: int, *, complete: bool) -> bool:
 def inspect_anim_header(path: str | PathLike[str]) -> tuple[str, str, float | None]:
     """Read a bounded AnimationClip metadata preview without parsing curve keys."""
     path = Path(path)
-    _regular_file_size(path)
+    regular_file_size(path, error=_REGULAR_FILE_ERROR)
     with path.open('rb') as source:
         data = source.read(_HEADER_SCAN_LIMIT + 1)
     complete = len(data) <= _HEADER_SCAN_LIMIT
@@ -356,6 +362,7 @@ def inspect_anim_header(path: str | PathLike[str]) -> tuple[str, str, float | No
         preview_lines.pop()
     lines = Lines(preview_lines)
     name, rate, legacy, humanoid = path.stem, None, False, False
+    legacy_seen = False
     while lines.current is not None:
         if lines.current[0] == 0 and lines.current[1].startswith('AnimationClip:'):
             break
@@ -369,15 +376,16 @@ def inspect_anim_header(path: str | PathLike[str]) -> tuple[str, str, float | No
             if key == 'm_Name':
                 name = parse_string(value)
             elif key == 'm_SampleRate':
-                rate = parse_float(value)
+                rate = _sample_rate(value)
             elif key == 'm_Legacy':
                 legacy = parse_bool(value)
+                legacy_seen = True
             elif key == 'm_FloatCurves' and not plain_scalar(value):
                 humanoid |= _preview_is_humanoid(lines, indent, complete=complete)
     complete |= lines.current is not None and lines.current[0] == 0
     if legacy:
         kind = 'Legacy'
-    elif humanoid:
+    elif humanoid and (complete or legacy_seen):
         kind = 'Humanoid'
     else:
         kind = 'Generic' if complete else 'Type pending import'

@@ -9,10 +9,12 @@ from unittest.mock import patch
 from dotanim.core.codec import (
     inspect_anim_header, parse_anim_file, parse_anim_text, parse_clip, write_anim_file, write_anim_text,
 )
+from dotanim.core.codec.yaml_lexer import parse_bool, read_bounded_text
 from dotanim.core.diagnostics import Message
 from dotanim.core.evaluator import evaluate_curve
 from dotanim.core.humanoid import (
-    HumanLimit, SkeletonBonePose, calibrate_humanoid_rig, parse_human_description_text,
+    HumanDescription, HumanLimit, SkeletonBonePose, calibrate_humanoid_rig, load_bone_map_preset,
+    parse_human_description_file, parse_human_description_text,
     parse_human_template_file, solve_humanoid_frame_forward, solve_humanoid_frame_inverse,
     write_fbx_meta_file, write_human_template_file,
 )
@@ -182,6 +184,66 @@ class CoreRoundTrips(unittest.TestCase):
                 self.assertEqual(inspect_anim_header(path), ('Preview', 'Type pending import', 24.0))
             self.assertEqual(inspect_anim_header(path), ('Preview', 'Generic', 24.0))
 
+    def test_truncated_humanoid_preview_waits_for_legacy_flag(self):
+        prefix = (b'AnimationClip:\n  m_FloatCurves:\n  - attribute: RootT.x\n'
+                  b'    classID: 95\n  m_Name: Preview\n  m_SampleRate: 24\n')
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'preview.anim')
+            path.write_bytes(prefix + b'  m_Legacy: 1\n')
+            with patch('dotanim.core.codec.yaml_parser._HEADER_SCAN_LIMIT', len(prefix)):
+                self.assertEqual(inspect_anim_header(path), ('Preview', 'Type pending import', 24.0))
+            self.assertEqual(inspect_anim_header(path), ('Preview', 'Legacy', 24.0))
+            self.assertEqual(parse_anim_file(path).clip_type, ClipType.LEGACY)
+
+    def test_generic_parameter_with_humanoid_prefix(self):
+        track = FloatTrack('', 'LeftHand.GripStrength', 95, [Keyframe(0, 0), Keyframe(1, 1)])
+        clip = AnimClipIR('Grip', float_tracks=[track])
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'grip.anim')
+            write_anim_file(clip, path)
+            self.assertEqual(parse_anim_file(path).clip_type, ClipType.GENERIC)
+            self.assertEqual(inspect_anim_header(path)[1], 'Generic')
+
+    def test_invalid_sample_rate_rejected_by_parser_and_preview(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'bad-rate.anim')
+            for rate in ('-5', '0', '.nan', '.inf', '-Infinity'):
+                path.write_text(f'AnimationClip:\n  m_SampleRate: {rate}\n', encoding='utf-8')
+                for reader in (parse_anim_file, inspect_anim_header):
+                    with self.subTest(rate=rate, reader=reader.__name__):
+                        with self.assertRaisesRegex(ValueError, 'sample rate must be a positive finite number'):
+                            reader(path)
+
+    def test_boolean_fields_reject_invalid_tokens(self):
+        for expected, tokens in ((True, ('1', 'true', 'yes', 'y', 'on')), (False, ('0', 'false', 'no', 'n', 'off'))):
+            for token in tokens:
+                with self.subTest(token=token):
+                    self.assertIs(parse_bool(f'{token.upper()} # comment'), expected)
+        for reader, text in ((parse_anim_text, 'AnimationClip:\n  m_Legacy: typo\n'),
+                             (parse_human_description_text, 'humanDescription:\n  hasTranslationDoF: typo\n')):
+            with self.subTest(reader=reader.__name__):
+                with self.assertRaisesRegex(ValueError, "Invalid boolean value: 'typo'"):
+                    reader(text)
+
+    def test_keyframe_tangents_and_weights_are_validated(self):
+        for section, scalar in (('m_FloatCurves', '{}'), ('m_PositionCurves', '{{x: {}, y: 0, z: 0}}')):
+            def read(field, value):
+                return parse_anim_text(f'AnimationClip:\n  {section}:\n  - curve:\n      m_Curve:\n'
+                                       f'      - time: 0\n        value: {scalar.format(1)}\n'
+                                       f'        {field}: {scalar.format(value)}\n')
+
+            for field in ('inSlope', 'outSlope', 'inWeight', 'outWeight'):
+                invalid = ('.nan',) if field.endswith('Slope') else ('.nan', '.inf', '-Infinity')
+                for number in invalid:
+                    with self.subTest(section=section, field=field, number=number):
+                        with self.assertRaisesRegex(ValueError, 'keyframe values must be finite'):
+                            read(field, number)
+            for number in ('Infinity', '-Infinity'):
+                clip = read('outSlope', number)
+                keys = clip.float_tracks[0].keyframes if clip.float_tracks else clip.transform_tracks[0].position[0]
+                self.assertEqual(keys[0].out_slope, float(number))
+                self.assertEqual(evaluate_curve([*keys, Keyframe(1, 2)], 0.5), 1)
+
     def test_block_object_references_round_trip(self):
         clip = parse_anim_text('''AnimationClip:
   m_Name: References
@@ -214,10 +276,38 @@ class CoreRoundTrips(unittest.TestCase):
         self.assertEqual(track.script, '{fileID: 11500000, guid: abc123, type: 3}')
         self.assertEqual(parse_anim_text(write_anim_text(clip)), clip)
 
+    def test_multiline_flow_object_references_strip_only_comments(self):
+        clip = parse_anim_text('''AnimationClip:
+  m_FloatCurves:
+  - attribute: ScriptValue
+    classID: 114
+    script: {fileID: 11500000, # ignore this closing brace }
+      guid: deadbeef, # script GUID
+      type: 3} # script type
+  m_AnimationClipSettings:
+    m_AdditiveReferencePoseClip: {fileID: 7400000, # pose
+      guid: "abc #def}", type: 2} # keep the quoted hash
+  m_Events:
+  - objectReferenceParameter: {fileID: 2100000, # audio
+      guid: 'fed'' #321}', # reference GUID
+      type: 2}
+    functionName: ApplyReference
+''')
+        self.assertEqual(clip.float_tracks[0].script, '{fileID: 11500000, guid: deadbeef, type: 3}')
+        self.assertEqual(clip.settings.additive_reference_pose_clip, '{fileID: 7400000, guid: "abc #def}", type: 2}')
+        self.assertEqual(clip.events[0].object_reference_parameter, "{fileID: 2100000, guid: 'fed'' #321}', type: 2}")
+        self.assertEqual(parse_anim_text(write_anim_text(clip)), clip)
+
     def test_new_diagnostics_are_available_in_four_languages(self):
         messages = (
             Message('max_bytes must be a positive integer'),
             Message('AnimationClip path must be a regular file'),
+            Message('Path must be a regular file'),
+            Message('File exceeds the size limit ({size} > {limit} bytes)', size=17, limit=16),
+            Message('Animation sample rate must be a positive finite number'),
+            Message('Avatar setting {field} must be finite', field='armStretch'),
+            Message('Invalid boolean value: {text!r}', text='typo'),
+            Message('Bone mapping names must be valid UTF-8 strings'),
             Message('Expected exactly one {key} field in ModelImporter', key='animationType'),
             Message(
                 'Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).',
@@ -278,6 +368,51 @@ class CoreRoundTrips(unittest.TestCase):
 
 
 class AvatarMetadata(unittest.TestCase):
+    def test_numeric_settings_are_finite_in_text_and_constructed_descriptions(self):
+        for field, attribute in (('armStretch', 'arm_stretch'), ('legStretch', 'leg_stretch'),
+                                 ('upperArmTwist', 'upper_arm_twist'), ('lowerArmTwist', 'lower_arm_twist'),
+                                 ('upperLegTwist', 'upper_leg_twist'), ('lowerLegTwist', 'lower_leg_twist'),
+                                 ('feetSpacing', 'feet_spacing')):
+            for text, number in (('.nan', float('nan')), ('-.inf', float('-inf')), ('Infinity', float('inf'))):
+                with self.subTest(field=field, text=text):
+                    with self.assertRaisesRegex(ValueError, f'{field} must be finite'):
+                        parse_human_description_text(f'humanDescription:\n  {field}: {text}\n')
+                    with self.assertRaisesRegex(ValueError, f'{attribute} must be finite'):
+                        HumanDescription(**{attribute: number})
+
+    def test_mapping_files_reject_directories_and_oversized_files_before_opening(self):
+        readers = ((parse_human_description_file, 64), (parse_human_template_file, 16),
+                   (load_bone_map_preset, 16), (lambda path: write_fbx_meta_file({}, path), 64))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'oversized')
+            with path.open('wb') as output:
+                output.truncate(64 * 1024 * 1024 + 1)
+            with patch.object(Path, 'open') as open_file:
+                for reader, limit_mib in readers:
+                    with self.subTest(reader=reader.__name__):
+                        with self.assertRaisesRegex(ValueError, 'must be a regular file'):
+                            reader(tmp)
+                        with self.assertRaisesRegex(ValueError, f'size limit .* > {limit_mib * 1024 * 1024} bytes'):
+                            reader(path)
+                open_file.assert_not_called()
+
+    def test_bounded_text_rechecks_size_after_stat_and_reads_bom(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'mapping')
+            data = b'\xef\xbb\xbfTest\r\n'
+            path.write_bytes(data)
+            self.assertEqual(read_bounded_text(path, max_bytes=len(data)), 'Test\n')
+            self.assertEqual(read_bounded_text(path, max_bytes=None), 'Test\n')
+            with patch.object(Path, 'stat', return_value=path.stat()) as stat:
+                path.write_bytes(data + b'1234')
+                with self.assertRaisesRegex(ValueError, r'10 > 9 bytes'):
+                    read_bounded_text(path, max_bytes=len(data))
+                stat.assert_called_once()
+            for limit in (False, True, 0, -2, 1.5):
+                with self.subTest(limit=limit):
+                    with self.assertRaisesRegex(ValueError, 'max_bytes must be a positive integer'):
+                        read_bounded_text(path, max_bytes=limit)
+
     def test_upgrade_avatar_setup(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp, 'rig.fbx.meta')

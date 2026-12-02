@@ -3,6 +3,8 @@
 
 import importlib
 import json
+from math import cos, sin
+from os import utime
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -21,7 +23,7 @@ import dotanim
 from dotanim.core.codec import parse_anim_file, write_anim_file
 from dotanim.core.diagnostics import Message
 from dotanim.core.evaluator import evaluate_curve
-from dotanim.core.ir import AnimClipIR, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
+from dotanim.core.ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
 from dotanim.pipeline.options import ExportOptions, ImportOptions
 from dotanim.pipeline.service import export_anim_file, import_anim_file
 from dotanim.platform import lifecycle
@@ -84,6 +86,34 @@ def draw_with_layout(owner_type, layout):
 
 
 class Registration(unittest.TestCase):
+    def test_failed_hot_reload_retries_restore_registration(self):
+        dotanim.register()
+        self.addCleanup(dotanim.unregister)
+        real_reload = importlib.reload
+        old_timer = lifecycle.active_startup_timer()
+
+        def fail_on_track_codec(module):
+            if module.__name__ == 'dotanim.pipeline.track_codec':
+                raise ImportError('Injected submodule reload failure')
+            return real_reload(module)
+
+        with patch.object(importlib, 'reload', side_effect=fail_on_track_codec):
+            with self.assertRaisesRegex(ImportError, 'submodule reload failure'):
+                real_reload(dotanim)
+        self.assertFalse(hasattr(bpy.types.Object, 'dotanim_rig'))
+        self.assertFalse(bpy.app.timers.is_registered(old_timer))
+
+        with patch.object(bpy.app.timers, 'register', side_effect=RuntimeError('Timer failed')):
+            with self.assertRaisesRegex(RuntimeError, 'Timer failed'):
+                real_reload(dotanim)
+        self.assertFalse(hasattr(bpy.types.Object, 'dotanim_rig'))
+
+        real_reload(dotanim)
+        self.assertTrue(hasattr(bpy.types.Object, 'dotanim_rig'))
+        self.assertTrue(all(cls.is_registered for cls in dotanim.addon.CLASSES))
+        self.assertTrue(bpy.app.timers.is_registered(lifecycle.active_startup_timer()))
+        self.assertEqual(sum(fn.__module__ == lifecycle.__name__ for fn in bpy.app.handlers.load_post), 1)
+
     def test_non_armature_scene_skips_legacy_rna(self):
         from dotanim.state.rig_profile import restore_rig_profiles
 
@@ -168,6 +198,24 @@ class HeadlessPipeline(unittest.TestCase):
         write_anim_file(clip, self.source)
         text = self.source.read_text(encoding='utf-8')
         self.source.write_text(text.replace('m_PPtrCurves: []', 'm_PPtrCurves: [unsupported]'), encoding='utf-8')
+
+    def test_event_only_import_uses_clip_frame_range(self):
+        clip = AnimClipIR('Events', sample_rate=24, settings=ClipSettings(stop_time=3),
+                          events=[AnimEvent(time=1, function_name='Footstep')])
+        write_anim_file(clip, self.source)
+        result = import_anim_file(self.source, self.armature, scene_fps=24,
+                                  options=ImportOptions(frame_start=100, set_frame_range=True))
+        self.assertEqual(result.frame_range, (100, 172))
+        self.assertEqual(result.clip.events, clip.events)
+
+    def test_invalid_sample_rate_fails_with_either_fps_source(self):
+        self.source.write_text('AnimationClip:\n  m_SampleRate: -5\n', encoding='utf-8')
+        for use_clip_fps in (False, True):
+            with self.subTest(use_clip_fps=use_clip_fps):
+                with self.assertRaisesRegex(ValueError, 'sample rate must be a positive finite number'):
+                    import_anim_file(self.source, self.armature, scene_fps=24,
+                                     options=ImportOptions(use_clip_fps=use_clip_fps))
+        self.assertIsNone(self.armature.animation_data)
 
     def test_service_round_trip_without_operator_registration(self):
         position = tuple([Keyframe(0, 0), Keyframe(0.5, value)] for value in (1, 0, 0))
@@ -383,6 +431,28 @@ class ClipOperators(unittest.TestCase):
         with patch.object(DOTANIM_OT_import_anim, 'execute', execute):
             self.assertEqual(bpy.ops.dotanim.import_clip(filepath=str(valid)), {'FINISHED'})
 
+    def test_file_browser_refreshes_when_size_changes_at_same_mtime(self):
+        from dotanim.ui.ops_io import DOTANIM_OT_import_anim
+
+        path = self.directory / 'preview.anim'
+        write_anim_file(AnimClipIR('Short', sample_rate=24), path)
+        old = path.stat()
+
+        def execute(owner, _context):
+            self.assertTrue(owner.check(context))
+            self.assertIn('24 FPS', owner.metadata_preview)
+            write_anim_file(AnimClipIR('Longer Clip Name', sample_rate=60), path)
+            utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+            self.assertEqual(path.stat().st_mtime_ns, old.st_mtime_ns)
+            self.assertNotEqual(path.stat().st_size, old.st_size)
+            self.assertTrue(owner.check(context))
+            self.assertIn('60 FPS', owner.metadata_preview)
+            self.assertFalse(owner.check(context))
+            return {'FINISHED'}
+
+        with patch.object(DOTANIM_OT_import_anim, 'execute', execute):
+            self.assertEqual(bpy.ops.dotanim.import_clip(filepath=str(path)), {'FINISHED'})
+
     def test_panels_list_and_preferences_draw(self):
         from dotanim.ui.panels import DOTANIM_PT_main, DOTANIM_PT_rig_setup, DOTANIM_UL_humanoid_bones
         from dotanim.platform.i18n import t
@@ -542,6 +612,88 @@ class ClipOperators(unittest.TestCase):
                 self.assert_fields(tracks[''], 'position')
                 x = tracks[''].position[0]
                 self.assertAlmostEqual(x[-1].value - x[0].value, -2.)
+
+    def test_generic_auto_exports_static_object_deltas(self):
+        from dotanim.pipeline.track_codec import has_visual_animation
+        from dotanim.platform.rig_inspector import inspect_armature
+
+        self.key_location(self.arm, end=1.)
+        self.arm.keyframe_insert(data_path='scale', frame=1)
+        self.arm.keyframe_insert(data_path='rotation_quaternion', frame=1)
+        self.arm.keyframe_insert(data_path='rotation_euler', frame=1)
+        defaults = {'delta_location': (0, 0, 0), 'delta_scale': (1, 1, 1),
+                    'delta_rotation_quaternion': (1, 0, 0, 0), 'delta_rotation_euler': (0, 0, 0)}
+        for mode, prop, value, field, axis, expected in (
+            ('QUATERNION', 'delta_location', (2, 0, 0), 'position', 0, -2.),
+            ('QUATERNION', 'delta_scale', (2, 1, 1), 'scale', 0, 2.),
+            ('QUATERNION', 'delta_rotation_quaternion', (cos(.25), sin(.25), 0, 0), 'rotation', 3, cos(.25)),
+            ('XYZ', 'delta_rotation_euler', (.5, 0, 0), 'rotation', 3, cos(.25)),
+        ):
+            with self.subTest(mode=mode, prop=prop):
+                for name, default in defaults.items():
+                    setattr(self.arm, name, default)
+                self.arm.rotation_mode = mode
+                setattr(self.arm, prop, value)
+                track = next(track for track in self.export('AUTO').transform_tracks if not track.path)
+                self.assertAlmostEqual(getattr(track, field)[axis][0].value, expected, places=5)
+
+        self.arm.rotation_mode = 'QUATERNION'
+        self.arm.delta_rotation_quaternion = (-1, 0, 0, 0)
+        rig = inspect_armature(self.arm)
+        self.assertFalse(has_visual_animation(self.arm, rig))  # Euler delta is inactive.
+        self.arm.rotation_mode = 'AXIS_ANGLE'
+        self.arm.delta_rotation_quaternion = (cos(.25), sin(.25), 0, 0)
+        self.assertFalse(has_visual_animation(self.arm, rig))
+
+    def test_export_ignores_keyed_rotation_from_inactive_bone_mode(self):
+        self.spine.rotation_mode = 'QUATERNION'
+        for frame, angle in ((1, 0.), (5, 1.57)):
+            self.spine.rotation_quaternion = (cos(angle / 2), sin(angle / 2), 0, 0)
+            self.spine.keyframe_insert(data_path='rotation_quaternion', frame=frame)
+        self.key_location(self.spine)
+        for mode in ('AUTO', 'FCURVE'):
+            with self.subTest(evaluation=mode):
+                self.spine.rotation_mode = 'QUATERNION'
+                active, = self.export(mode).transform_tracks
+                self.assert_fields(active, 'position', 'rotation')
+                self.spine.rotation_mode = 'XYZ'
+                self.spine.rotation_euler = (0, 0, 0)
+                inactive, = self.export(mode).transform_tracks
+                self.assert_fields(inactive, 'position')
+
+    def test_bone_only_clips_detach_previous_shape_key_action(self):
+        from dotanim.platform.action_io import active_action_slot
+
+        face, _ = self.make_face()
+        keys = face.data.shape_keys
+        shape = FloatTrack(face.name, 'blendShape.Smile', 137, [Keyframe(0, 0), Keyframe(1, 100)])
+        position = tuple([Keyframe(0, 0), Keyframe(1, value)] for value in (1, 0, 0))
+        clips = (
+            AnimClipIR('Bone Only', transform_tracks=[TransformTrack('Hips', position=position)]),
+            AnimClipIR('Human Only', ClipType.HUMANOID,
+                       float_tracks=[FloatTrack('', 'RootT.x', 95, position[0])]),
+        )
+        for clip in clips:
+            with self.subTest(clip=clip.name):
+                self.import_clip(AnimClipIR('Face', float_tracks=[shape]))
+                previous = keys.animation_data.action
+                self.assertIsNotNone(previous)
+                self.import_clip(clip)
+                self.assertIsNone(keys.animation_data.action)
+                self.assertIsNone(active_action_slot(keys))
+                self.assertIn(previous.name, bpy.data.actions)
+
+    def test_import_blendshapes_widens_slider_bounds_for_evaluated_weights(self):
+        face, block = self.make_face()
+        for lo, hi, expected in ((-50, 150, (-.5, 1.5)), (-2000, 2000, (-10., 10.))):
+            with self.subTest(weights=(lo, hi)):
+                track = FloatTrack(face.name, 'blendShape.Smile', 137, [Keyframe(0, lo), Keyframe(1, hi)])
+                self.import_clip(AnimClipIR('Wide Weights', sample_rate=24, float_tracks=[track]))
+                self.assertEqual((block.slider_min, block.slider_max), expected)
+                for frame, value in zip((1, 25), expected, strict=True):
+                    self.scene.frame_set(frame)
+                    evaluated = face.evaluated_get(context.evaluated_depsgraph_get())
+                    self.assertAlmostEqual(evaluated.data.shape_keys.key_blocks['Smile'].value, value)
 
     def test_pick_bone_mirror_uses_current_event_or_explicit_property(self):
         from dotanim.ui.ops_mapping import DOTANIM_OT_pick_active_bone_for_slot
@@ -727,6 +879,113 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(self.arm[LEG_STRETCH_KEY], 0.25)
         self.assertEqual(self.arm[ARM_STRETCH_KEY], 0.5)
 
+    def test_avatar_import_rolls_back_after_mapping_and_calibration_change(self):
+        from dotanim.pipeline.humanoid_calibration import (
+            ARM_STRETCH_KEY, AVATAR_DESCRIPTION_KEY, FOOT_LENGTHS_KEY, LEG_STRETCH_KEY,
+        )
+        from dotanim.state.rig_profile import PROFILE_KEY, get_stored_bone_map, set_stored_bone_map
+        from dotanim.ui import ops_mapping
+
+        settings = self.arm.dotanim_rig
+        set_stored_bone_map(self.arm, {'Spine': 'Spine'})
+        settings.bone_mapping_index = 2
+        settings.calibration_source = 'AUTO_REST'
+        settings.has_translation_dof = True
+        self.arm[AVATAR_DESCRIPTION_KEY] = {'bone_map': {'Spine': 'Spine'}}
+        self.arm[FOOT_LENGTHS_KEY] = {'LeftFoot': 0.25}
+        self.arm[LEG_STRETCH_KEY] = 0.25
+        profile = self.arm[PROFILE_KEY]
+        path = self.directory / 'avatar.fbx.meta'
+        path.write_text('humanDescription:\n  human:\n  - boneName: Hips\n    humanName: Hips\n'
+                        '  armStretch: 0.75\n  legStretch: 0.9\n  hasTranslationDoF: 0\n', encoding='utf-8')
+
+        def fail_after_updates(mapping):
+            self.assertEqual(mapping, {'Hips': 'Hips'})
+            self.assertEqual(get_stored_bone_map(self.arm), mapping)
+            self.assertEqual(settings.calibration_source, 'EXTERNAL_AVATAR')
+            self.assertFalse(settings.has_translation_dof)
+            self.assertEqual(self.arm[ARM_STRETCH_KEY], 0.75)
+            raise RuntimeError('Injected failure after avatar state changed')
+
+        with patch.object(ops_mapping, 'find_suspicious_bindings', side_effect=fail_after_updates):
+            with self.assertRaisesRegex(ValueError, 'after avatar state changed'):
+                ops_mapping.load_avatar_mapping(SimpleNamespace(), self.arm, path, fill_missing=False)
+
+        self.assertEqual(get_stored_bone_map(self.arm), {'Spine': 'Spine'})
+        self.assertEqual(settings.bone_mapping_index, 2)
+        self.assertEqual(settings.calibration_source, 'AUTO_REST')
+        self.assertTrue(settings.has_translation_dof)
+        self.assertEqual(self.arm[PROFILE_KEY], profile)
+        self.assertEqual(self.arm[AVATAR_DESCRIPTION_KEY].to_dict(), {'bone_map': {'Spine': 'Spine'}})
+        self.assertEqual(self.arm[FOOT_LENGTHS_KEY].to_dict(), {'LeftFoot': 0.25})
+        self.assertEqual(self.arm[LEG_STRETCH_KEY], 0.25)
+        self.assertNotIn(ARM_STRETCH_KEY, self.arm)
+
+    def test_avatar_import_rejects_unknown_slots_and_invalid_utf8(self):
+        from dotanim.pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY
+        from dotanim.state.rig_profile import PROFILE_KEY, get_stored_bone_map, set_stored_bone_map
+        from dotanim.ui.ops_mapping import load_avatar_mapping
+
+        set_stored_bone_map(self.arm, {'Spine': 'Spine'})
+        profile = self.arm[PROFILE_KEY]
+        path = self.directory / 'avatar.fbx.meta'
+        for human, extra, error in (
+            ('UndefinedHumanSlot', '', 'No Humanoid bindings'),
+            ('Hips', '  skeleton:\n  - name: Spine\n    parentName: "\\uD800"\n'
+                     '    position: {x: 0, y: 0, z: 0}\n    rotation: {w: 1, x: 0, y: 0, z: 0}\n'
+                     '    scale: {x: 1, y: 1, z: 1}\n', 'valid UTF-8'),
+        ):
+            path.write_text('humanDescription:\n  human:\n  - boneName: Hips\n'
+                            f'    humanName: {human}\n{extra}', encoding='utf-8')
+            for fill_missing in (False, True):
+                with self.subTest(human=human, fill_missing=fill_missing):
+                    with self.assertRaisesRegex(ValueError, error):
+                        load_avatar_mapping(SimpleNamespace(), self.arm, path, fill_missing=fill_missing)
+                    self.assertEqual(get_stored_bone_map(self.arm), {'Spine': 'Spine'})
+                    self.assertEqual(self.arm[PROFILE_KEY], profile)
+                    self.assertNotIn(AVATAR_DESCRIPTION_KEY, self.arm)
+
+    def test_failed_avatar_import_restores_unhydrated_profile(self):
+        from dotanim.pipeline.humanoid_calibration import ARM_STRETCH_KEY, AVATAR_DESCRIPTION_KEY
+        from dotanim.state.rig_profile import PROFILE_KEY
+        from dotanim.ui.ops_mapping import load_avatar_mapping
+
+        profile = json.dumps({'bone_map': {'Hips': '\ud800'}, 'calibration_source': 'MANUAL_SNAPSHOT'})
+        self.arm[PROFILE_KEY] = profile
+        path = self.directory / 'valid.fbx.meta'
+        path.write_text('humanDescription:\n  human:\n  - boneName: Hips\n    humanName: Hips\n'
+                        '  armStretch: 0.75\n', encoding='utf-8')
+
+        with self.assertRaises(ValueError):
+            load_avatar_mapping(SimpleNamespace(), self.arm, path, fill_missing=False)
+        self.assertEqual(self.arm[PROFILE_KEY], profile)
+        self.assertFalse(self.arm.dotanim_rig.bone_mappings)
+        self.assertEqual(self.arm.dotanim_rig.calibration_source, 'AUTO_VIRTUAL')
+        self.assertNotIn(ARM_STRETCH_KEY, self.arm)
+        self.assertNotIn(AVATAR_DESCRIPTION_KEY, self.arm)
+
+    def test_invalid_utf8_preset_and_binding_preserve_live_rows(self):
+        from dotanim.state.rig_profile import PROFILE_KEY, set_bone_binding, set_stored_bone_map
+
+        set_stored_bone_map(self.arm, {'Spine': 'Spine'})
+        settings = self.arm.dotanim_rig
+        settings.bone_mapping_index = 2
+        profile = self.arm[PROFILE_KEY]
+        previous = [(row.human_bone, row.rig_bone) for row in settings.bone_mappings]
+        path = self.directory / 'invalid.json'
+        path.write_text(json.dumps({'bone_map': {'Hips': '\ud800'}}), encoding='utf-8')
+        with self.assertRaisesRegex(RuntimeError, 'valid UTF-8'):
+            bpy.ops.dotanim.load_mapping_preset(filepath=str(path))
+        for human, name in (('Spine', '\ud800'), ('\ud800', 'Spine'), ('Spine', 123), (1, 'Spine')):
+            with self.subTest(human=human, name=name):
+                with self.assertRaisesRegex(ValueError, 'valid UTF-8'):
+                    set_bone_binding(self.arm, human, name)
+                with self.assertRaisesRegex(ValueError, 'valid UTF-8'):
+                    set_stored_bone_map(self.arm, {human: name})
+        self.assertEqual([(row.human_bone, row.rig_bone) for row in settings.bone_mappings], previous)
+        self.assertEqual(settings.bone_mapping_index, 2)
+        self.assertEqual(self.arm[PROFILE_KEY], profile)
+
     def test_large_snapshot_integer_does_not_interrupt_profile_restore(self):
         from dotanim.state.rig_profile import PROFILE_KEY, restore_rig_profiles
 
@@ -768,10 +1027,45 @@ class ClipOperators(unittest.TestCase):
 
         self.assertEqual(bpy.ops.dotanim.focus_mapped_bone(human_bone='Spine'), {'FINISHED'})
 
-        self.assertFalse(spine.bone.hide)
+        self.assertEqual(spine.bone.hide, hasattr(spine, 'hide'))
         if hasattr(spine, 'hide'):
             self.assertFalse(spine.hide)
         self.assertEqual(self.arm.data.bones.active, spine.bone)
+        bpy.ops.object.mode_set(mode='EDIT')
+        edit_spine = self.arm.data.edit_bones['Spine']
+        self.assertEqual(edit_spine.hide, hasattr(spine, 'hide'))
+        self.assertEqual(bpy.ops.dotanim.focus_mapped_bone(human_bone='Spine'), {'FINISHED'})
+        self.assertFalse(edit_spine.hide)
+
+    def test_edit_mode_export_uses_moved_rest_pose(self):
+        hips = self.arm.pose.bones['Hips']
+        self.key_location(hips, start=0., end=1.)
+        before, = self.export('AUTO').transform_tracks
+        self.assertAlmostEqual(before.position[0][0].value, 0.)
+        bpy.ops.object.mode_set(mode='EDIT')
+        self.addCleanup(bpy.ops.object.mode_set, mode='OBJECT')
+        edit_hips = self.arm.data.edit_bones['Hips']
+        edit_hips.head.x += 2.
+        edit_hips.tail.x += 2.
+        in_edit, = self.export('AUTO').transform_tracks
+        self.assertEqual(self.arm.mode, 'EDIT')
+        self.assertAlmostEqual(in_edit.position[0][0].value, -2.)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        after, = self.export('AUTO').transform_tracks
+        self.assertEqual(in_edit.position, after.position)
+
+    def test_freeze_snapshot_captures_new_edit_mode_bone(self):
+        bpy.ops.object.mode_set(mode='EDIT')
+        self.addCleanup(bpy.ops.object.mode_set, mode='OBJECT')
+        neck = self.arm.data.edit_bones.new('Neck')
+        neck.head, neck.tail = (2, 0, 3), (2, 0, 4)
+        self.assertNotIn('Neck', self.arm.pose.bones)
+        self.assertEqual(bpy.ops.dotanim.freeze_tpose_snapshot(), {'FINISHED'})
+        self.assertEqual(self.arm.mode, 'EDIT')
+        settings = self.arm.dotanim_rig
+        self.assertTrue(settings.use_tpose_snapshot)
+        snapshot = settings.tpose_snapshot['Neck']
+        self.assertEqual((snapshot.matrix[3], snapshot.matrix[7], snapshot.matrix[11]), (2., 0., 3.))
 
     def test_mapping_and_import_see_new_edit_mode_bone(self):
         from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves

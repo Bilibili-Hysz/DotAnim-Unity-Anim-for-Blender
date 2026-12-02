@@ -32,11 +32,14 @@ from ..pipeline.humanoid_calibration import (
     FOOT_LENGTHS_KEY,
     stored_avatar_description,
 )
+from ..platform.action_io import ensure_armature_pose
 from ..platform.i18n import CONTEXT, t, tr
 from ..platform.namespace import DISPLAY_NAME, rig_options
 from ..platform.presets import preset_directory
 from ..platform.rig_inspector import save_pose_matrices
-from ..state.rig_profile import get_stored_bone_map, set_bone_binding, set_stored_bone_map
+from ..state.rig_profile import (
+    get_stored_bone_map, mapping_transaction, set_bone_binding, set_stored_bone_map, validate_utf8_strings,
+)
 from .support import record_error
 
 
@@ -200,7 +203,9 @@ class DOTANIM_OT_load_mapping_preset(_PresetFileOperator, bpy.types.Operator):
     filter_glob: bpy.props.StringProperty(default="*.json", options={'HIDDEN'})
 
     def _process(self, armature: bpy.types.Object, path: Path) -> None:
-        set_stored_bone_map(armature, load_bone_map_preset(path))
+        mapping = load_bone_map_preset(path)
+        with mapping_transaction(armature):
+            set_stored_bone_map(armature, mapping)
 
 
 class DOTANIM_OT_clear_mapping(MappingOperator, bpy.types.Operator):
@@ -296,9 +301,10 @@ class DOTANIM_OT_focus_mapped_bone(_MappingCommand, bpy.types.Operator):
                 parent = parent.parent
             if not collection.is_visible_effectively:
                 collection.is_solo = True
-        data_bone.hide = False
         if not edit and hasattr(bone, 'hide'):
             bone.hide = False
+        else:
+            data_bone.hide = False
         selection_bone(bone).select = True
         if edit:
             bone.select_head = bone.select_tail = True
@@ -331,6 +337,7 @@ def load_avatar_mapping(
     if path.suffix.casefold() == '.ht':
         parents = _parent_map(armature)
         template = parse_human_template_file(path, include_unknown=True)
+        validate_utf8_strings(template)
         known = {human: name for human, name in template.items() if human in HUMAN_BONES}
         mapping, unresolved = resolve_template_bones(known, parents)
         unresolved.extend((human, name) for human, name in template.items() if human not in known)
@@ -340,7 +347,6 @@ def load_avatar_mapping(
                 Message('No template bones match the active armature ({bindings})', bindings=unmatched or 'empty')
             )
         missing, hierarchy = validate_bone_map(mapping, parents, parent_map=parents)
-        set_stored_bone_map(armature, mapping)
         summary = [tr('Mapped {count} bones', count=len(mapping))]
         if unresolved:
             summary.append(
@@ -366,12 +372,14 @@ def load_avatar_mapping(
                     issues=', '.join(map(tr, hierarchy)),
                 )
             )
-        if AVATAR_DESCRIPTION_KEY in armature:
-            del armature[AVATAR_DESCRIPTION_KEY]
-        rig_options(armature).calibration_source = 'EXTERNAL_AVATAR'
-        operator.report(
-            {'WARNING'} if unresolved or missing or hierarchy else {'INFO'}, '; '.join(summary)
-        )
+        with mapping_transaction(armature, AVATAR_DESCRIPTION_KEY):
+            set_stored_bone_map(armature, mapping)
+            if AVATAR_DESCRIPTION_KEY in armature:
+                del armature[AVATAR_DESCRIPTION_KEY]
+            rig_options(armature).calibration_source = 'EXTERNAL_AVATAR'
+            operator.report(
+                {'WARNING'} if unresolved or missing or hierarchy else {'INFO'}, '; '.join(summary)
+            )
         return
     _apply_avatar_description(
         operator,
@@ -388,9 +396,15 @@ def _apply_avatar_description(
     *,
     fill_missing: bool,
 ) -> None:
+    validate_utf8_strings(description.bone_map)
+    validate_utf8_strings(dict.fromkeys(description.limits, ''))
+    validate_utf8_strings({name: pose.name for name, pose in description.skeleton.items()})
+    validate_utf8_strings({name: pose.parent_name for name, pose in description.skeleton.items()
+                           if pose.parent_name is not None})
     parents = _parent_map(armature)
-    if not parents.keys() & description.bone_map.values():
-        raise ValueError("No Humanoid bindings in the metadata match the active armature")
+    # Require a metadata binding before filling gaps from the rig's bone names.
+    if not any(human in HUMAN_BONES and bone in parents for human, bone in description.bone_map.items()):
+        raise ValueError(Message('No Humanoid bindings in the metadata match the active armature'))
     deform_bones = {bone.name for bone in _rig_bones(armature) if bone.use_deform} or None
     mapping = auto_map_humanoid_bones(
         parents,
@@ -399,6 +413,9 @@ def _apply_avatar_description(
         fill_missing=fill_missing,
         deform_bones=deform_bones,
     )
+    if not mapping:
+        raise ValueError(Message('No Humanoid bindings in the metadata match the active armature'))
+    validate_utf8_strings(mapping)
     payload = asdict(description)
     for pose in payload['skeleton'].values():
         if pose['parent_name'] is None:
@@ -413,37 +430,18 @@ def _apply_avatar_description(
             if (limit := description.limits.get(human)) and limit.length > 0.0
         },
     }
-    previous = {}
-    for key in properties:
-        if key in armature:
-            value = armature[key]
-            # Detach nested values before Blender replaces their backing IDProperty.
-            if hasattr(value, 'to_dict'):
-                value = value.to_dict()
-            elif hasattr(value, 'to_list'):
-                value = value.to_list()
-            previous[key] = value
-    written = []
-    try:
+    with mapping_transaction(armature, *properties):
         for key, value in properties.items():
             armature[key] = value
-            written.append(key)
-    except (TypeError, ValueError, KeyError, OverflowError, RuntimeError) as error:
-        for key in reversed(written):
-            if key in previous:
-                armature[key] = previous[key]
-            else:
-                del armature[key]
-        raise ValueError(str(error)) from error
-    set_stored_bone_map(armature, mapping)
-    settings = rig_options(armature)
-    settings.has_translation_dof = description.has_translation_dof
-    settings.calibration_source = 'EXTERNAL_AVATAR'
-    if suspicious := find_suspicious_bindings(mapping):
-        bindings = ', '.join(f'{t(human)} -> {bone}' for human, bone in suspicious)
-        operator.report(
-            {'WARNING'}, tr('Suspicious Humanoid bindings ({bindings})', bindings=bindings)
-        )
+        set_stored_bone_map(armature, mapping)
+        settings = rig_options(armature)
+        settings.has_translation_dof = description.has_translation_dof
+        settings.calibration_source = 'EXTERNAL_AVATAR'
+        if suspicious := find_suspicious_bindings(mapping):
+            bindings = ', '.join(f'{t(human)} -> {bone}' for human, bone in suspicious)
+            operator.report(
+                {'WARNING'}, tr('Suspicious Humanoid bindings ({bindings})', bindings=bindings)
+            )
 
 
 class DOTANIM_OT_load_meta_mapping(_MappingFileOperator, bpy.types.Operator):
@@ -535,10 +533,15 @@ class DOTANIM_OT_freeze_tpose_snapshot(_MappingCommand, bpy.types.Operator):
     bl_translation_context = CONTEXT
 
     def run(self, armature: bpy.types.Object, context: bpy.types.Context) -> None:
-        context.view_layer.update()
-        evaluated = armature.evaluated_get(context.evaluated_depsgraph_get())
+        ensure_armature_pose(armature)
         settings = rig_options(armature)
-        save_pose_matrices(settings.tpose_snapshot, evaluated.pose.bones, 'matrix')
+        if armature.mode == 'EDIT':
+            # Edit Mode displays the rest pose and skips evaluating pose matrices.
+            save_pose_matrices(settings.tpose_snapshot, armature.data.bones, 'matrix_local')
+        else:
+            context.view_layer.update()
+            evaluated = armature.evaluated_get(context.evaluated_depsgraph_get())
+            save_pose_matrices(settings.tpose_snapshot, evaluated.pose.bones, 'matrix')
         settings.use_tpose_snapshot = True
         self.report({'INFO'}, tr('Captured {count} bones', count=len(settings.tpose_snapshot)))
 

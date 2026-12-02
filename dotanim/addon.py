@@ -34,17 +34,18 @@ _RELOAD_ORDER = (
 )
 
 
-def _reload_blender_types(registration: registry.Registration) -> bool:
-    was_registered = registration.registered
+def _reload_blender_types(registration: registry.Registration) -> None:
     registration.unregister()
     for name in _RELOAD_ORDER:
         if (module := modules.get(f'{__package__}.{name}')) is not None:
             reload(module)
-    return was_registered
 
 
 _previous_registration = globals().get('_registrar')
-_restore_registration = _previous_registration is not None and _reload_blender_types(_previous_registration)
+_pending_restore = globals().get('_pending_restore', False)
+if _previous_registration is not None:
+    _pending_restore |= _previous_registration.registered
+    _reload_blender_types(_previous_registration)
 del _previous_registration
 
 
@@ -101,7 +102,9 @@ _registrar = registry.Registration(
 
 def register() -> None:
     """Install DotAnim's Blender resources."""
+    global _pending_restore
     _registrar.register()
+    _pending_restore = False
 
 
 def unregister() -> None:
@@ -109,5 +112,5 @@ def unregister() -> None:
     _registrar.unregister()
 
 
-if _restore_registration:
+if _pending_restore:
     register()

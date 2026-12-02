@@ -10,8 +10,10 @@ from unicodedata import normalize
 
 from .avatar_meta import HumanDescription
 from .human_trait import HUMAN_BONE_PARENTS, HUMAN_BONES, REQUIRED_HUMAN_BONES
+from ..codec.yaml_lexer import read_bounded_text
 from ..diagnostics import Message
 
+_MAX_PRESET_BYTES = 16 * 1024 * 1024
 _PREFIX = re.compile(
     r"^(?:mixamorig\d*:|bip\d+[_ .:-]+|valvebiped[.:]|j_(?:bip|adj)_([clr])_|def[_.-]|"
     r"cc_base_|rl_|b_|bn_|bone_|jnt_|sk_)"
@@ -407,8 +409,7 @@ def load_bone_map_preset(path: str | PathLike[str]) -> dict[str, str]:
     """Read and validate the mapping in a JSON preset."""
     invalid = 'Expected a JSON preset with a bone_map of human names to rig bone names'
     try:
-        with open(path, encoding='utf-8-sig') as source:
-            preset = json.load(source)
+        preset = json.loads(read_bounded_text(path, max_bytes=_MAX_PRESET_BYTES))
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise ValueError(Message(invalid)) from error
     mapping = preset.get("bone_map") if isinstance(preset, dict) else None

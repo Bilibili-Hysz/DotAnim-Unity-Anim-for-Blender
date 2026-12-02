@@ -12,12 +12,16 @@ from tempfile import NamedTemporaryFile
 from typing import cast
 from uuid import uuid4
 
-from ..codec.yaml_lexer import Lines, format_scalar, mapping, parse_bool, parse_float, parse_string, parse_vector, plain_scalar, sequence
+from ..codec.yaml_lexer import (
+    Lines, format_scalar, mapping, parse_bool, parse_float, parse_string, parse_vector, plain_scalar,
+    read_bounded_text, sequence,
+)
 from ..diagnostics import Message
 from ..math_utils import Quat, Vec3
 from .human_trait import HUMAN_BONES, unity_human_bone_name
 
 _ZERO: Vec3 = (0., 0., 0.)
+_MAX_META_BYTES = 64 * 1024 * 1024
 _SETTINGS = {
     "armTwist": "upper_arm_twist", "foreArmTwist": "lower_arm_twist", "upperLegTwist": "upper_leg_twist",
     "legTwist": "lower_leg_twist", "armStretch": "arm_stretch", "legStretch": "leg_stretch",
@@ -33,6 +37,12 @@ def _finite_vector(values: Iterable[float], size: int) -> tuple[float, ...]:
     if len(vector) != size or not all(map(isfinite, vector)):
         raise ValueError(Message('Expected a vector of {size} finite numbers', size=size))
     return vector
+
+
+def _finite_setting(value: float, field: str) -> float:
+    if not isfinite(value):
+        raise ValueError(Message('Avatar setting {field} must be finite', field=field))
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +95,10 @@ class HumanDescription:
     leg_stretch: float = 0.05
     feet_spacing: float = 0.0
     has_translation_dof: bool = False
+
+    def __post_init__(self) -> None:
+        for field_name in set(_SETTINGS.values()):
+            _finite_setting(getattr(self, field_name), field_name)
 
 
 def _vec3(text: str) -> Vec3:
@@ -139,7 +153,7 @@ def _parse(source: Iterable[str]) -> HumanDescription:
                             _vec3(fields["scale"]), parse_string(fields.get("parentName", "")) or None,
                         )
             elif key in _SETTINGS:
-                setattr(result, _SETTINGS[key], parse_float(value))
+                setattr(result, _SETTINGS[key], _finite_setting(parse_float(value), key))
             elif key == "hasTranslationDoF":
                 result.has_translation_dof = parse_bool(value)
         return result
@@ -153,8 +167,7 @@ def parse_human_description_text(text: str) -> HumanDescription:
 
 def parse_human_description_file(path: str | PathLike[str]) -> HumanDescription:
     """Read a Unity .fbx.meta file, allowing a UTF-8 BOM."""
-    with open(path, encoding="utf-8-sig") as source:
-        return _parse(source)
+    return parse_human_description_text(read_bounded_text(path, max_bytes=_MAX_META_BYTES))
 
 
 def _format_vector(axes: str, values: Vec3 | Quat) -> str:
@@ -258,7 +271,7 @@ def write_fbx_meta_file(
     """Write Humanoid mapping metadata, preserving the target's GUID and other importer settings."""
     destination = Path(path)
     try:
-        text = destination.read_text(encoding='utf-8-sig')
+        text = read_bounded_text(destination, max_bytes=_MAX_META_BYTES)
     except FileNotFoundError:
         text = f'fileFormatVersion: 2\nguid: {uuid4().hex}\nModelImporter:\n  serializedVersion: 22200\n'
     lines = text.removesuffix('\n').split('\n')

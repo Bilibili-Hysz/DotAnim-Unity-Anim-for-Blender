@@ -14,7 +14,7 @@ from ..core.codec import parse_clip, write_anim_file
 from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR, ClipType, iter_keyframe_channels
-from ..platform.action_io import ensure_armature_pose
+from ..platform.action_io import action_has_keyframes
 from ..platform.namespace import rig_options
 from ..state import rig_profile
 from .clip_metadata import IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, export_clip_type
@@ -70,9 +70,6 @@ def import_anim_file(
             if options.set_frame_range:
                 clip_start = floor(options.frame_start + clip.settings.start_time * rate)
                 clip_end = ceil(options.frame_start + clip.settings.stop_time * rate)
-            if armature.mode == 'EDIT':
-                armature.update_from_editmode()
-            ensure_armature_pose(armature)
             if clip.clip_type is ClipType.HUMANOID:
                 settings = rig_options(armature)
                 action = import_humanoid_clip(
@@ -90,8 +87,10 @@ def import_anim_file(
             if options.keep_actions:
                 action.use_fake_user = True
             if options.set_frame_range:
-                start, end = action.frame_range
-                frame_range = (min(floor(start), clip_start), max(ceil(end), clip_end))
+                frame_range = (clip_start, clip_end)
+                if action_has_keyframes(action):
+                    start, end = action.frame_range
+                    frame_range = (min(floor(start), clip_start), max(ceil(end), clip_end))
         except (OSError, ValueError, OverflowError, RuntimeError) as error:
             # Keep the exception type and text used by Blender's diagnostic reporting.
             error.warnings = _import_warnings(captured)
@@ -116,7 +115,6 @@ def export_anim_file(
     action: bpy.types.Action, armature: bpy.types.Object, target: Path, *, options: ExportOptions,
 ) -> ExportResult:
     """Export one Action. Failures retain any prior messages in ``warnings``."""
-    ensure_armature_pose(armature)
     rig_profile.hydrate_rig_profile(armature)
     settings = rig_options(armature)
     clip_type = export_clip_type(action, settings)

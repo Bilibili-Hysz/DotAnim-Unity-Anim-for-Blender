@@ -320,7 +320,7 @@ def import_humanoid_clip(
         if mapped_extras := extra.intersection(calibration.rig_to_human):
             action[_EXTRA_MAPPED] = dict.fromkeys(mapped_extras, True)
         import_blendshapes(
-            clip, rig, action, rate, frame_start, bindings if assign else None,
+            clip, rig, action, rate, frame_start, bindings if assign else None, rollback,
             consumed_floats=consumed_floats,
         )
         store_clip_metadata(
@@ -492,6 +492,7 @@ def export_humanoid_clip(
     rate = action_rate(action, sample_rate)
     validate_rate(rate)
     frame_start = export_origin(action, frame_start)
+    ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj)
     calibration, local_rest = calibrate_rig(rig, armature_obj, bone_map, human_description, auto_tpose)
     fcurves = slot_fcurves(action, object_slot_for_export(action, armature_obj))
