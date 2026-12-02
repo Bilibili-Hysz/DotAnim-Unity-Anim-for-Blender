@@ -4,6 +4,7 @@
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from json import dumps, loads
+from logging import getLogger
 from math import isfinite
 
 import bpy
@@ -146,6 +147,15 @@ def _legacy_profile(armature: bpy.types.Object) -> dict:
     }
 
 
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
 def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = False) -> bool:
     """Initialize the settings from a shared or legacy profile and report whether it loaded."""
     settings = rig_options(armature)
@@ -172,6 +182,17 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
     if not profile:
         return False
 
+    snapshots = profile.get('tpose_snapshot')
+    valid_snapshots = None
+    if isinstance(snapshots, dict):
+        valid_snapshots = {
+            name: matrix
+            for name, matrix in snapshots.items()
+            if isinstance(name, str) and name
+            and isinstance(matrix, list) and len(matrix) == 16
+            and all(_is_finite_number(value) for value in matrix)
+        }
+
     with _restoring_profile.hold():
         mapping = profile.get('bone_map')
         if isinstance(mapping, dict):
@@ -189,18 +210,11 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
             if mode == 'MANUAL_SNAPSHOT':
                 settings.auto_tpose = bool(profile.get('auto_tpose', True))
         settings.has_translation_dof = bool(profile.get('has_translation_dof', False))
-        snapshots = profile.get('tpose_snapshot')
-        if isinstance(snapshots, dict):
+        if valid_snapshots is not None:
             settings.tpose_snapshot.clear()
-            for name, matrix in snapshots.items():
-                if (
-                    name
-                    and isinstance(matrix, list)
-                    and len(matrix) == 16
-                    and all(isinstance(value, (int, float)) and isfinite(value) for value in matrix)
-                ):
-                    item = settings.tpose_snapshot.add()
-                    item.name, item.matrix = name, matrix
+            for name, matrix in valid_snapshots.items():
+                item = settings.tpose_snapshot.add()
+                item.name, item.matrix = name, matrix
     if migrated:
         persist_rig_profile(armature)
     else:
@@ -229,8 +243,11 @@ def restore_rig_profiles(
         )
     try:
         for armature in armatures:
-            hydrate_rig_profile(armature, read_legacy_rna=True)
-            restore_mapping_names(armature)
+            try:
+                hydrate_rig_profile(armature, read_legacy_rna=True)
+                restore_mapping_names(armature)
+            except (KeyError, TypeError, ValueError, OverflowError, RuntimeError, ReferenceError) as error:
+                getLogger(__name__).warning('Could not restore profile for %s: %s', armature.name, error)
     finally:
         if temporary_rna:
             delattr(bpy.types.Object, _LEGACY_PROPERTY)

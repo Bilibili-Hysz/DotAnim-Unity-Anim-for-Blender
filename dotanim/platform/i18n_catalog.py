@@ -17,6 +17,8 @@ Unknown Unity AnimationClip serializedVersion {version}. Defaulting to 7.|未知
 Missing HumanTemplate m_BoneTemplate dictionary|HumanTemplate 缺少 m_BoneTemplate 字典|HumanTemplate 缺少 m_BoneTemplate 字典|HumanTemplate に m_BoneTemplate 辞書がありません
 Expected a block dictionary in m_BoneTemplate|m_BoneTemplate 必须使用块式字典|m_BoneTemplate 必須使用區塊格式的字典|m_BoneTemplate にはブロック形式の辞書が必要です
 Unsupported AnimationClip extension: {suffix!r}|不支持的 AnimationClip 文件扩展名：{suffix!r}|不支援的 AnimationClip 副檔名：{suffix!r}|未対応の AnimationClip ファイル拡張子です：{suffix!r}
+max_bytes must be a positive integer|max_bytes 必须为正整数|max_bytes 必須為正整數|max_bytes は正の整数である必要があります
+AnimationClip path must be a regular file|AnimationClip 路径必须指向普通文件|AnimationClip 路徑必須指向一般檔案|AnimationClip のパスは通常のファイルを指している必要があります
 AnimationClip file exceeds the size limit ({size} > {limit} bytes)|AnimationClip 文件超出大小上限（{size} > {limit} 字节）|AnimationClip 檔案超出大小上限（{size} > {limit} 位元組）|AnimationClip ファイルがサイズ上限を超えています（{size} > {limit} バイト）
 Unsupported Unity YAML version: {version}|不支持的 Unity YAML 版本：{version}|不支援的 Unity YAML 版本：{version}|未対応の Unity YAML バージョンです：{version}
 Invalid YAML escape: {escape!r}|无效的 YAML 转义序列：{escape!r}|無效的 YAML 跳脫序列：{escape!r}|無効な YAML エスケープシーケンスです：{escape!r}
@@ -27,6 +29,7 @@ Unity vector curve at {path!r} requires equal component key counts|路径 {path!
 Unity vector curve at {path!r} requires matching key times and tangent modes|路径 {path!r} 的 Unity 向量曲线要求各分量的关键帧时间和切线模式一致|路徑 {path!r} 的 Unity 向量曲線要求各分量的關鍵影格時間和切線模式一致|パス {path!r} の Unity ベクトルカーブでは、各成分のキー時刻と接線モードが一致する必要があります
 Cannot invert a singular transform|无法对奇异变换求逆|無法對奇異變換求逆|特異な変換は逆変換できません
 Unsupported Unity Euler rotation_order: {rotation_order}|不支持的 Unity 欧拉角旋转顺序：{rotation_order}|不支援的 Unity 歐拉角旋轉順序：{rotation_order}|未対応の Unity オイラー回転順序です：{rotation_order}
+Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).|变换轨道 {path!r} 的 m_RotationOrder={rotation_order} 超出范围，改用 ZXY (4)。|變換軌道 {path!r} 的 m_RotationOrder={rotation_order} 超出範圍，改用 ZXY (4)。|トランスフォームトラック {path!r} の m_RotationOrder={rotation_order} は範囲外です。ZXY (4) を使用します。
 FPS must be positive and value scale must be nonzero (both finite)|帧率必须为正数，值的缩放系数必须非零，且两者均须为有限值|影格速率必須為正數，值的縮放係數必須非零，且兩者皆須為有限值|FPS は正の数、値のスケール係数はゼロ以外で、いずれも有限値である必要があります
 Each Bezier point needs one keyframe type|每个贝塞尔点都必须指定一个关键帧类型|每個貝茲點都必須指定一個關鍵影格類型|各ベジェ点にキーフレームの種類が 1 つ必要です
 Calibration needs mapped Hips and unique rig bone names|校准需要映射 Hips 骨骼，且绑定的骨骼名称必须唯一|校準需要對應 Hips 骨骼，且綁定的骨骼名稱必須唯一|キャリブレーションには Hips の割り当てと重複しないリグボーン名が必要です
@@ -36,6 +39,7 @@ Expected a vector of {size} finite numbers|需要包含 {size} 个有限数值�
 Expected a finite HumanLimit length|HumanLimit 的长度必须为有限值|HumanLimit 的長度必須為有限值|HumanLimit の長さは有限値である必要があります
 No humanDescription mapping found in Unity metadata|Unity 元数据中未找到 humanDescription 映射|Unity 中繼資料中找不到 humanDescription 映射|Unity メタデータに humanDescription マッピングがありません
 Expected exactly one {key} field in humanDescription|humanDescription 必须恰好包含一个 {key} 字段|humanDescription 必須恰好包含一個 {key} 欄位|humanDescription には {key} フィールドが 1 つだけ必要です
+Expected exactly one {key} field in ModelImporter|ModelImporter 必须恰好包含一个 {key} 字段|ModelImporter 必須恰好包含一個 {key} 欄位|ModelImporter には {key} フィールドが 1 つだけ必要です
 Written humanDescription does not match the requested Avatar mapping|写入的 humanDescription 与请求的 Avatar 映射不一致|寫入的 humanDescription 與要求的 Avatar 對應不一致|書き込んだ humanDescription が指定した Avatar マッピングと一致しません
 Animation keyframe values must be finite|动画关键帧的值必须为有限值|動畫關鍵影格的值必須為有限值|アニメーションのキーフレーム値は有限値である必要があります
 Animation export exceeds the sampling limit ({count} samples)|动画导出超出采样上限（{count} 个采样点）|動畫匯出超出取樣上限（{count} 個取樣點）|アニメーションのエクスポートがサンプリング上限（{count} サンプル）を超えました

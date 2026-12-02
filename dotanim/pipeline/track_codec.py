@@ -14,6 +14,7 @@ import bpy
 from mathutils import Euler, Matrix, Quaternion
 
 from ..core.codec.yaml_bindings import is_blendshape_float_track
+from ..core.diagnostics import Message
 from ..core.evaluator import evaluate_curve
 from ..core.ir import AnimClipIR, FloatTrack, TransformTrack
 from ..core.math_utils import (
@@ -263,8 +264,10 @@ def _resolve_euler_order(track: TransformTrack) -> int:
     if 0 <= track.rotation_order < 6:
         return track.rotation_order
     warnings.warn(
-        f"Transform track {track.path!r} uses unvalidated m_RotationOrder={track.rotation_order}; falling back to ZXY (4).",
-        RuntimeWarning,
+        Message(
+            'Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).',
+            path=track.path, rotation_order=track.rotation_order,
+        ),
         stacklevel=2,
     )
     return 4

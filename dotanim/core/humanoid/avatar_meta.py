@@ -293,7 +293,7 @@ def write_fbx_meta_file(
     for key in ('humanDescription', 'animationType', 'avatarSetup'):
         first = _find_mapping_span(block, key, depth)
         if first is None or _find_mapping_span(block, key, depth, first.stop) is not None:
-            raise ValueError(f'Expected exactly one {key} field in ModelImporter')
+            raise ValueError(Message('Expected exactly one {key} field in ModelImporter', key=key))
     check = parse_human_description_text(candidate)
     expected = {human: bone for human, bone in bone_map.items() if human in HUMAN_BONES and bone}
     if check.bone_map != expected or check.has_translation_dof != bool(has_translation_dof):

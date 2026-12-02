@@ -4,6 +4,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from dotanim.core.codec import (
     inspect_anim_header, parse_anim_file, parse_anim_text, parse_clip, write_anim_file, write_anim_text,
@@ -17,6 +18,7 @@ from dotanim.core.humanoid import (
 )
 from dotanim.core.ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
 from dotanim.core.math_utils import compose_trs, quat_dot
+from dotanim.platform.i18n_catalog import lookup_translation
 
 
 class CoreRoundTrips(unittest.TestCase):
@@ -58,12 +60,48 @@ class CoreRoundTrips(unittest.TestCase):
             self.assertEqual(parse_anim_file(path, max_bytes=None).name, 'Sized Clip')
             self.assertEqual(parse_anim_file(path, max_bytes=len(text)).name, 'Sized Clip')
 
-    def test_parse_anim_file_rejects_nonpositive_size_limits(self):
+    def test_parse_anim_file_rejects_invalid_size_limits(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp, 'clip.anim')
-            for limit in (0, -1):
-                with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, 'max_bytes must be positive'):
+            for limit in (0, -1, True, False, float('nan'), 1.0):
+                with self.subTest(limit=limit):
+                    with self.assertRaises(ValueError) as raised:
+                        parse_anim_file(path, max_bytes=limit)
+                    message = raised.exception.args[0]
+                    self.assertIsInstance(message, Message)
+                    self.assertEqual(message.template, 'max_bytes must be a positive integer')
+
+    def test_parse_anim_file_checks_bytes_added_after_stat(self):
+        text = b'AnimationClip:\n  m_Name: Growing Clip\n--- !u!1 &1\nGameObject:\n'
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'growing.anim')
+            path.write_bytes(text)
+            open_file = Path.open
+            limit = 16 * 1024
+
+            def open_after_growth(file_path, *args, **kwargs):
+                with open_file(file_path, 'ab') as destination:
+                    destination.write(b'#' * limit)
+                return open_file(file_path, *args, **kwargs)
+
+            with patch.object(Path, 'open', autospec=True, side_effect=open_after_growth):
+                with self.assertRaises(ValueError) as raised:
                     parse_anim_file(path, max_bytes=limit)
+            message = raised.exception.args[0]
+            self.assertIsInstance(message, Message)
+            self.assertEqual(message.template, 'AnimationClip file exceeds the size limit ({size} > {limit} bytes)')
+            self.assertEqual(message.values, {'size': limit + 1, 'limit': limit})
+
+    def test_parse_and_preview_reject_nonregular_files_before_opening(self):
+        with TemporaryDirectory(suffix='.anim') as tmp, patch.object(Path, 'open') as open_file:
+            for read in (parse_anim_file, inspect_anim_header):
+                with self.subTest(reader=read.__name__):
+                    with self.assertRaises(ValueError) as raised:
+                        read(tmp)
+                    message = raised.exception.args[0]
+                    self.assertIsInstance(message, Message)
+                    self.assertEqual(message.template, 'AnimationClip path must be a regular file')
+            open_file.assert_not_called()
 
     def test_parse_clip_forwards_size_limit(self):
         with TemporaryDirectory() as tmp:
@@ -113,6 +151,87 @@ class CoreRoundTrips(unittest.TestCase):
                 encoding='utf-8',
             )
             self.assertEqual(inspect_anim_header(path), ('Preview', 'Generic', 24.0))
+
+    def test_inspect_anim_header_recognizes_class_and_script_bindings(self):
+        cases = (
+            ('114 # MonoBehaviour', '    script: {fileID: 0}\n', 'Generic'),
+            ('95', '    script: # Object reference\n      fileID: 11500000\n      guid: abc123\n      type: 3\n',
+             'Generic'),
+            ('95', '    script:\n      fileID: 0\n', 'Humanoid'),
+        )
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'preview.anim')
+            for class_id, script, kind in cases:
+                with self.subTest(class_id=class_id, script=script):
+                    path.write_text(
+                        'AnimationClip:\n  m_Name: Preview\n  m_FloatCurves:\n'
+                        f'  - attribute: RootT.x\n    classID: {class_id}\n{script}'
+                        '    path: ""\n  m_SampleRate: 24\n', encoding='utf-8',
+                    )
+                    self.assertEqual(inspect_anim_header(path), ('Preview', kind, 24.0))
+
+    def test_inspect_anim_header_defers_classification_for_truncated_float_track(self):
+        prefix = (
+            b'AnimationClip:\n  m_Name: Preview\n  m_SampleRate: 24\n  m_FloatCurves:\n'
+            b'  - attribute: RootT.x\n    classID: 95\n'
+        )
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'preview.anim')
+            path.write_bytes(prefix + b'    script:\n      fileID: 11500000\n')
+            with patch('dotanim.core.codec.yaml_parser._HEADER_SCAN_LIMIT', len(prefix)):
+                self.assertEqual(inspect_anim_header(path), ('Preview', 'Type pending import', 24.0))
+            self.assertEqual(inspect_anim_header(path), ('Preview', 'Generic', 24.0))
+
+    def test_block_object_references_round_trip(self):
+        clip = parse_anim_text('''AnimationClip:
+  m_Name: References
+  m_FloatCurves:
+  - attribute: ScriptValue
+    classID: 114
+    script:
+      fileID: 11500000
+      guid: abc123
+      type: 3
+  m_AnimationClipSettings:
+    m_AdditiveReferencePoseClip:
+      fileID: 7400000
+      guid: def456 # Pose clip
+      type: 2
+    m_HasAdditiveReferencePose: 1
+  m_Events:
+  - objectReferenceParameter:
+      fileID: 2100000
+      guid: fed321
+      type: 2
+    functionName: ApplyReference
+''')
+        event, = clip.events
+        track, = clip.float_tracks
+        self.assertEqual(event.object_reference_parameter, '{fileID: 2100000, guid: fed321, type: 2}')
+        self.assertEqual(clip.settings.additive_reference_pose_clip, '{fileID: 7400000, guid: def456, type: 2}')
+        self.assertTrue(clip.settings.has_additive_reference_pose)
+        self.assertEqual(event.function_name, 'ApplyReference')
+        self.assertEqual(track.script, '{fileID: 11500000, guid: abc123, type: 3}')
+        self.assertEqual(parse_anim_text(write_anim_text(clip)), clip)
+
+    def test_new_diagnostics_are_available_in_four_languages(self):
+        messages = (
+            Message('max_bytes must be a positive integer'),
+            Message('AnimationClip path must be a regular file'),
+            Message('Expected exactly one {key} field in ModelImporter', key='animationType'),
+            Message(
+                'Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).',
+                path='Hips', rotation_order=99,
+            ),
+        )
+        for message in messages:
+            self.assertEqual(lookup_translation('en_US', message.template).format(**message.values), message)
+            for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
+                with self.subTest(locale=locale, template=message.template):
+                    localized = lookup_translation(locale, message.template).format(**message.values)
+                    self.assertNotEqual(localized, message)
+                    for value in message.values.values():
+                        self.assertIn(str(value), localized)
 
     def test_curve_infinity(self):
         keys = [Keyframe(0, 0, out_slope=4), Keyframe(1, 4, in_slope=4)]
@@ -181,8 +300,12 @@ class AvatarMetadata(unittest.TestCase):
                 with self.subTest(field=name):
                     original = ('ModelImporter:\n' + ''.join(fields.values()) + field).replace('\n', '\r\n').encode()
                     path.write_bytes(original)
-                    with self.assertRaisesRegex(ValueError, f'exactly one {name}'):
+                    with self.assertRaisesRegex(ValueError, f'exactly one {name}') as raised:
                         write_fbx_meta_file({'Hips': 'pelvis'}, path)
+                    message = raised.exception.args[0]
+                    self.assertIsInstance(message, Message)
+                    self.assertEqual(message.template, 'Expected exactly one {key} field in ModelImporter')
+                    self.assertEqual(message.values, {'key': name})
                     self.assertEqual(path.read_bytes(), original)
                     self.assertEqual(list(path.parent.iterdir()), [path])
 

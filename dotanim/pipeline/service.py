@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from math import ceil, floor
 from pathlib import Path
+import warnings
 
 import bpy
 
@@ -44,45 +45,59 @@ def _passthrough_goals_info(clip: AnimClipIR, action: bpy.types.Action) -> Messa
     return None
 
 
+def _import_warnings(captured: list[warnings.WarningMessage]) -> tuple[Message, ...]:
+    return tuple(dict.fromkeys(
+        entry.message.args[0]
+        for entry in captured
+        if isinstance(entry.message, UserWarning) and entry.message.args
+        and isinstance(entry.message.args[0], Message)
+    ))
+
+
 def import_anim_file(
     path: Path, armature: bpy.types.Object, *, scene_fps: float, options: ImportOptions,
 ) -> ImportResult:
     """Import one clip. Failures retain any prior messages in ``warnings`` and ``info``."""
-    clip = parse_clip(path, max_bytes=options.max_bytes)
-    warning = _unsupported_sections_warning(clip, path)
-    warnings = (warning,) if warning is not None else ()
     info: tuple[Message, ...] = ()
     frame_range = None
-    rate = clip.sample_rate if options.use_clip_fps else scene_fps
-    try:
-        if options.set_frame_range:
-            clip_start = floor(options.frame_start + clip.settings.start_time * rate)
-            clip_end = ceil(options.frame_start + clip.settings.stop_time * rate)
-        if clip.clip_type is ClipType.HUMANOID:
-            settings = rig_options(armature)
-            action = import_humanoid_clip(
-                clip,
-                armature,
-                fps=rate,
-                frame_start=options.frame_start,
-                auto_tpose=getattr(settings, 'auto_tpose', True),
-                has_translation_dof=getattr(settings, 'has_translation_dof', False),
-            )
-            if (message := _passthrough_goals_info(clip, action)) is not None:
-                info = (message,)
-        else:
-            action = import_generic_clip(clip, armature, fps=rate, frame_start=options.frame_start)
-        if options.keep_actions:
-            action.use_fake_user = True
-        if options.set_frame_range:
-            start, end = action.frame_range
-            frame_range = (min(floor(start), clip_start), max(ceil(end), clip_end))
-    except (OSError, ValueError, OverflowError, RuntimeError) as error:
-        # Keep the exception type and text used by Blender's diagnostic reporting.
-        error.warnings = warnings
-        error.info = info
-        raise
-    return ImportResult(action, clip, frame_range, warnings, info)
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter('always', UserWarning)
+        try:
+            clip = parse_clip(path, max_bytes=options.max_bytes)
+            if (warning := _unsupported_sections_warning(clip, path)) is not None:
+                warnings.warn(warning, stacklevel=2)
+            rate = clip.sample_rate if options.use_clip_fps else scene_fps
+            if options.set_frame_range:
+                clip_start = floor(options.frame_start + clip.settings.start_time * rate)
+                clip_end = ceil(options.frame_start + clip.settings.stop_time * rate)
+            if armature.mode == 'EDIT':
+                armature.update_from_editmode()
+            ensure_armature_pose(armature)
+            if clip.clip_type is ClipType.HUMANOID:
+                settings = rig_options(armature)
+                action = import_humanoid_clip(
+                    clip,
+                    armature,
+                    fps=rate,
+                    frame_start=options.frame_start,
+                    auto_tpose=getattr(settings, 'auto_tpose', True),
+                    has_translation_dof=getattr(settings, 'has_translation_dof', False),
+                )
+                if (message := _passthrough_goals_info(clip, action)) is not None:
+                    info = (message,)
+            else:
+                action = import_generic_clip(clip, armature, fps=rate, frame_start=options.frame_start)
+            if options.keep_actions:
+                action.use_fake_user = True
+            if options.set_frame_range:
+                start, end = action.frame_range
+                frame_range = (min(floor(start), clip_start), max(ceil(end), clip_end))
+        except (OSError, ValueError, OverflowError, RuntimeError) as error:
+            # Keep the exception type and text used by Blender's diagnostic reporting.
+            error.warnings = _import_warnings(captured)
+            error.info = info
+            raise
+    return ImportResult(action, clip, frame_range, _import_warnings(captured), info)
 
 
 def _empty_export_warning(clip: AnimClipIR, target: Path) -> Message | None:

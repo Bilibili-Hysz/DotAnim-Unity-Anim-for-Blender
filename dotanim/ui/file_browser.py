@@ -70,6 +70,7 @@ class ImportFilePicker(FilePicker):
                         preview += tf(' · {rate:g} FPS', rate=rate)
                     self._preview_stamp = stamp
                 except (OSError, ValueError):
+                    self._preview_stamp = None
                     preview = t('AnimationClip preview unavailable')
         if preview == self.metadata_preview:
             return False

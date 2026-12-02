@@ -59,8 +59,12 @@ class _MappingCommand(MappingOperator):
         return {'FINISHED'}
 
 
+def _rig_bones(armature: bpy.types.Object) -> bpy.types.bpy_prop_collection:
+    return armature.data.edit_bones if armature.mode == 'EDIT' else armature.data.bones
+
+
 def _parent_map(armature: bpy.types.Object) -> dict[str, str | None]:
-    return {bone.name: bone.parent.name if bone.parent else None for bone in armature.data.bones}
+    return {bone.name: bone.parent.name if bone.parent else None for bone in _rig_bones(armature)}
 
 
 class DOTANIM_OT_auto_map_bones(MappingOperator, bpy.types.Operator):
@@ -76,7 +80,7 @@ class DOTANIM_OT_auto_map_bones(MappingOperator, bpy.types.Operator):
         """Replace the rig's mapping with inferred bindings."""
         armature = active_armature(context)
         parents = _parent_map(armature)
-        deform_bones = {bone.name for bone in armature.data.bones if bone.use_deform} or None
+        deform_bones = {bone.name for bone in _rig_bones(armature) if bone.use_deform} or None
         mapping = auto_map_humanoid_bones(parents, parent_map=parents, deform_bones=deform_bones)
         set_stored_bone_map(armature, mapping)
         self.report({'INFO'}, tr('Mapped {count} Humanoid bones', count=len(mapping)))
@@ -293,6 +297,8 @@ class DOTANIM_OT_focus_mapped_bone(_MappingCommand, bpy.types.Operator):
             if not collection.is_visible_effectively:
                 collection.is_solo = True
         data_bone.hide = False
+        if not edit and hasattr(bone, 'hide'):
+            bone.hide = False
         selection_bone(bone).select = True
         if edit:
             bone.select_head = bone.select_tail = True
@@ -385,7 +391,7 @@ def _apply_avatar_description(
     parents = _parent_map(armature)
     if not parents.keys() & description.bone_map.values():
         raise ValueError("No Humanoid bindings in the metadata match the active armature")
-    deform_bones = {bone.name for bone in armature.data.bones if bone.use_deform} or None
+    deform_bones = {bone.name for bone in _rig_bones(armature) if bone.use_deform} or None
     mapping = auto_map_humanoid_bones(
         parents,
         parent_map=parents,
@@ -393,21 +399,46 @@ def _apply_avatar_description(
         fill_missing=fill_missing,
         deform_bones=deform_bones,
     )
-    set_stored_bone_map(armature, mapping)
-    rig_options(armature).has_translation_dof = description.has_translation_dof
-    armature[LEG_STRETCH_KEY] = description.leg_stretch
-    armature[ARM_STRETCH_KEY] = description.arm_stretch
-    armature[FOOT_LENGTHS_KEY] = {
-        human: limit.length
-        for human in ('LeftFoot', 'RightFoot')
-        if (limit := description.limits.get(human)) and limit.length > 0.0
-    }
     payload = asdict(description)
     for pose in payload['skeleton'].values():
         if pose['parent_name'] is None:
             del pose['parent_name']
-    armature[AVATAR_DESCRIPTION_KEY] = payload
-    rig_options(armature).calibration_source = 'EXTERNAL_AVATAR'
+    properties = {
+        AVATAR_DESCRIPTION_KEY: payload,
+        LEG_STRETCH_KEY: description.leg_stretch,
+        ARM_STRETCH_KEY: description.arm_stretch,
+        FOOT_LENGTHS_KEY: {
+            human: limit.length
+            for human in ('LeftFoot', 'RightFoot')
+            if (limit := description.limits.get(human)) and limit.length > 0.0
+        },
+    }
+    previous = {}
+    for key in properties:
+        if key in armature:
+            value = armature[key]
+            # Detach nested values before Blender replaces their backing IDProperty.
+            if hasattr(value, 'to_dict'):
+                value = value.to_dict()
+            elif hasattr(value, 'to_list'):
+                value = value.to_list()
+            previous[key] = value
+    written = []
+    try:
+        for key, value in properties.items():
+            armature[key] = value
+            written.append(key)
+    except (TypeError, ValueError, KeyError, OverflowError, RuntimeError) as error:
+        for key in reversed(written):
+            if key in previous:
+                armature[key] = previous[key]
+            else:
+                del armature[key]
+        raise ValueError(str(error)) from error
+    set_stored_bone_map(armature, mapping)
+    settings = rig_options(armature)
+    settings.has_translation_dof = description.has_translation_dof
+    settings.calibration_source = 'EXTERNAL_AVATAR'
     if suspicious := find_suspicious_bindings(mapping):
         bindings = ', '.join(f'{t(human)} -> {bone}' for human, bone in suspicious)
         operator.report(
