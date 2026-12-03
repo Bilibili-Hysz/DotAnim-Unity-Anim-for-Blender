@@ -65,7 +65,11 @@ TRANSFORM_FLOAT_ATTRS: dict[str, tuple[str, int]] = {
 
 def get_source_path(action: bpy.types.Action) -> Path | None:
     raw = action.get(SOURCE_PATH_KEY)
-    return Path(raw) if isinstance(raw, str) and raw and '\0' not in raw else None
+    if isinstance(raw, str) and raw and '\0' not in raw:
+        path = Path(raw)
+        if path.suffix.casefold() == '.anim':
+            return path
+    return None
 
 
 def set_source_path(action: bpy.types.Action, path: Path) -> None:

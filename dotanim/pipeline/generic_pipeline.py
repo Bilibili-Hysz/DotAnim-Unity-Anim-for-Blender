@@ -208,7 +208,7 @@ _Bindings = dict[bpy.types.ID, tuple[bpy.types.Action | None, 'ActionSlot | None
 
 
 def _visual_shape_bindings(
-    action: bpy.types.Action, rig: RigInfo, include_shapes: bool, *, is_active: bool = True,
+    action: bpy.types.Action, rig: RigInfo, include_shapes: bool, *, is_active: bool, include_live_shapekeys: bool,
 ) -> tuple[_Bindings, list[bpy.types.FCurve], _ShapeSamples, dict[bpy.types.Object, dict[str, str]]]:
     bindings: _Bindings = {}
     curves: list[bpy.types.FCurve] = []
@@ -218,13 +218,13 @@ def _visual_shape_bindings(
         keys = mesh.data.shape_keys
         if not keys:
             continue
-        binding = shape_key_binding(action, keys, is_active=is_active)
-        bindings[keys] = binding
+        binding = shape_key_binding(action, keys, is_active=is_active and include_live_shapekeys)
+        bindings[keys] = binding if binding[1] is not None else (None, None)
         if not include_shapes:
             continue
         authored = slot_fcurves(*binding)
         curves.extend(authored.values())
-        channels = active_driver_channels(keys.animation_data)
+        channels = active_driver_channels(keys.animation_data) if include_live_shapekeys else ()
         paths = {path for path, _ in channels}
         paths.update(curve.data_path for curve in authored.values() if has_curve_modifiers(curve))
         names = {block.name: [] for block in keys.key_blocks if block.path_from_id('value') in paths}
@@ -415,6 +415,7 @@ def sample_visual_export(
     *,
     frame_start: float,
     fps: float,
+    include_live_shapekeys: bool = True,
     exclude: set[str] | None = None,
     sample_human: Callable[[bpy.types.Object], None] | None = None,
 ) -> ExportGrid:
@@ -424,7 +425,7 @@ def sample_visual_export(
     curves = _visual_object_curves(action, armature, slot)
     is_active = bool(armature.animation_data and armature.animation_data.action == action)
     bindings, shape_curves, shape_samples, shape_paths = _visual_shape_bindings(
-        action, rig, include_shapes, is_active=is_active,
+        action, rig, include_shapes, is_active=is_active, include_live_shapekeys=include_live_shapekeys,
     )
     bindings = {armature: (action, slot), **bindings}
     transforms = _visual_transforms(
@@ -459,6 +460,7 @@ def sample_visual_export(
     if include_shapes:
         clip.float_tracks.extend(export_blendshapes(
             rig, action, fps, frame_start, sampled_shapes=shape_samples, is_active=is_active,
+            include_live_shapekeys=include_live_shapekeys,
         ))
         clip.float_tracks.extend(_encode_visual_shapes(
             shape_samples, shape_paths, grid, fps, frame_start,
@@ -476,6 +478,7 @@ def export_generic_clip(
     include_armature_prefix: bool = True,
     include_extra_transforms: bool = True,
     include_blendshapes: bool = True,
+    include_live_shapekeys: bool = True,
     evaluation_mode: str = 'AUTO',
     warn: Callable[[Message], None] | None = None,
 ) -> AnimClipIR:
@@ -501,6 +504,7 @@ def export_generic_clip(
             include_blendshapes,
             frame_start=frame_start,
             fps=fps,
+            include_live_shapekeys=include_live_shapekeys,
         )
     else:
         warn_fcurve(armature_obj, action, warn)
@@ -513,7 +517,9 @@ def export_generic_clip(
             clip.transform_tracks = [root_track, *bone_tracks] if root_track is not None else bone_tracks
         if include_blendshapes:
             is_active = bool(armature_obj.animation_data and armature_obj.animation_data.action == action)
-            clip.float_tracks = export_blendshapes(rig, action, rate, frame_start, is_active=is_active)
+            clip.float_tracks = export_blendshapes(
+                rig, action, rate, frame_start, is_active=is_active, include_live_shapekeys=include_live_shapekeys,
+            )
     restore_clip_metadata(
         action,
         clip,

@@ -9,8 +9,9 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from io import BufferedReader, RawIOBase, StringIO, TextIOWrapper
 from math import isfinite, isnan
-from os import SEEK_END, PathLike
+from os import SEEK_END, PathLike, fstat
 from pathlib import Path
+from stat import S_ISREG
 from warnings import warn
 
 from ..diagnostics import Message
@@ -373,33 +374,36 @@ def _populated_section(value: str, lines: Lines, indent: int) -> bool:
     ))
 
 
-def _preview_clip_windows(head: Lines, tail: Lines | None, indent: int) -> Iterator[tuple[Lines, bool]]:
-    yield head, tail is None
-    # If the first document ended in the head window, the tail belongs elsewhere.
-    if tail is not None and head.current is None:
-        while tail.current is not None and tail.current[0] > indent:
-            tail.advance()
-        yield tail, True
+def _preview_tail(tail: list[str], indent: int, seen_in_head: set[str]) -> Lines | None:
+    # A boundary before the first tail field or a repeated top-level key means
+    # the window cannot safely supply metadata for the first AnimationClip.
+    keys = {key for key, _ in mapping(Lines(tail), indent)}
+    return Lines(tail) if keys and keys.isdisjoint(seen_in_head) else None
 
 
 def inspect_anim_preview(path: str | PathLike[str]) -> AnimHeaderPreview:
     """Read clip facts without decoding curve keys or traversing a large file."""
     path = Path(path)
-    complete = regular_file_size(path, error=_REGULAR_FILE_ERROR) <= _HEADER_SCAN_LIMIT
+    regular_file_size(path, error=_REGULAR_FILE_ERROR)
     tail = None
     with path.open('rb') as source:
-        if complete:
-            head = Lines(source.read().decode('utf-8-sig', errors='replace').splitlines())
-        else:
-            prefix = source.read(_PREVIEW_WINDOW)
-            head_lines = prefix.decode('utf-8-sig', errors='replace').splitlines()
-            if head_lines and not prefix.endswith((b'\n', b'\r')):
-                head_lines.pop()
-            head = Lines(head_lines)
-            source.seek(-_PREVIEW_WINDOW, SEEK_END)
-            tail_lines = source.read(_PREVIEW_WINDOW).decode('utf-8', errors='replace').splitlines()
-            # The first tail line may start in the middle of a scalar or curve.
-            tail = Lines(tail_lines[1:])
+        if not S_ISREG(fstat(source.fileno()).st_mode):
+            raise ValueError(Message(_REGULAR_FILE_ERROR))
+        chunk = source.read(_HEADER_SCAN_LIMIT + 1)
+        complete = len(chunk) <= _HEADER_SCAN_LIMIT
+        prefix = chunk if complete else chunk[:_PREVIEW_WINDOW]
+        head_lines = prefix.decode('utf-8-sig', errors='replace').splitlines()
+        if not complete and head_lines and not prefix.endswith((b'\n', b'\r')):
+            head_lines.pop()
+        head = Lines(head_lines)
+        if not complete:
+            size = source.seek(0, SEEK_END)
+            window_size = _PREVIEW_WINDOW + 1
+            if size > _PREVIEW_WINDOW:
+                source.seek(size - window_size)
+                raw = source.read(window_size)
+                tail_lines = raw[1:].decode('utf-8', errors='replace').splitlines()
+                tail = tail_lines if raw[:1] in (b'\n', b'\r') else tail_lines[1:]
 
     while head.current is not None:
         if head.current[0] == 0 and head.current[1].startswith('AnimationClip:'):
@@ -415,8 +419,17 @@ def inspect_anim_preview(path: str | PathLike[str]) -> AnimHeaderPreview:
     unsupported: dict[str, None] = {}
     if head.current is not None and head.current[0] > 0:
         indent = head.current[0]
-        for lines, at_eof in _preview_clip_windows(head, tail, indent):
+        seen_in_head: set[str] = set()
+
+        def windows() -> Iterator[tuple[Lines, bool]]:
+            yield head, complete
+            if tail is not None and head.current is None and (lines := _preview_tail(tail, indent, seen_in_head)):
+                yield lines, True
+
+        for lines, at_eof in windows():
             for key, value in mapping(lines, indent):
+                if lines is head:
+                    seen_in_head.add(key)
                 if key == 'm_Name':
                     name = parse_string(value)
                 elif key == 'm_SampleRate':

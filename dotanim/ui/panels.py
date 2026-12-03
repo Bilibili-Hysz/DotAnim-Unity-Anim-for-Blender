@@ -9,7 +9,7 @@ import bpy
 
 from ..core.humanoid import HUMAN_BONES, REQUIRED_HUMAN_BONES
 from ..core.ir import ClipType
-from ..pipeline.clip_inspector import clip_badge_summary, inspect_rig_clip, is_visible_rig_action
+from ..pipeline.clip_inspector import clip_badge_summary, inspect_rig_clip, visible_rig_action_mask
 from ..pipeline.clip_metadata import export_clip_type, get_source_path
 from ..pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY
 from ..platform.gpu_hud import is_overlay_active
@@ -273,9 +273,8 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
         if rig is None:
             return [0] * len(actions), []
         mode = rig_options(rig).clip_list_filter
-        query = self.filter_name.casefold()
-        return [self.bitflag_filter_item if query in action.name.casefold()
-                and is_visible_rig_action(rig, action, filter_mode=mode) else 0 for action in actions], []
+        visible = visible_rig_action_mask(rig, actions, filter_mode=mode, query=self.filter_name)
+        return [self.bitflag_filter_item if show else 0 for show in visible], []
 
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index, flt_flag):
         rig = active_armature(context)

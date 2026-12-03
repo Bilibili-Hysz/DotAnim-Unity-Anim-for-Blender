@@ -293,6 +293,9 @@ Could not enter Object Mode|无法进入物体模式|無法進入物件模式|�
 Could not enter Pose Mode|无法进入姿态模式|無法進入姿勢模式|ポーズモードに切り替えられませんでした
 Could not open the clip folder|无法打开剪辑文件夹|無法開啟剪輯資料夾|クリップのフォルダーを開けませんでした
 Delete Clip|删除剪辑|刪除剪輯|クリップを削除
+Delete from all objects|从所有物体删除|從所有物件刪除|すべてのオブジェクトから削除
+Remove the Action {name} from this rig?|要从此骨架移除动作 {name} 吗？|要從此骨架移除動作 {name} 嗎？|このリグからアクション {name} を解除しますか？
+Action also used by {names}|动作也由 {names} 使用|動作也由 {names} 使用|このアクションは {names} でも使用されています
 Delete the Action {name}?|要删除动作 {name} 吗？|要刪除動作 {name} 嗎？|アクション {name} を削除しますか？
 Direction|方向|方向|方向
 Left to Right|从左到右|從左到右|左から右

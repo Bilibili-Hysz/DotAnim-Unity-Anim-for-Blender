@@ -12,14 +12,33 @@ from mathutils import Matrix
 
 from ..core.diagnostics import Message
 from ..platform.action_io import (
-    action_frame_range, action_owns_key_binding, action_slot_keys_animated, assign_action_slot,
-    assign_action_without_slot, clear_action_binding, ensure_armature_pose, find_key_action_slot,
-    object_slot_for_export, remove_action_and_unused_companions, reset_shapekey_values, stage_action_binding,
+    action_frame_range, action_owns_key_binding, action_slot_animated_bone_channels, action_slot_keys_animated,
+    active_action_slot, assign_action_slot, assign_action_without_slot, clear_action_binding, ensure_armature_pose,
+    find_key_action_slot, object_slot_for_export, other_action_users, record_key_slot_owner,
+    remove_action_and_unused_companions, remove_clip_nla_strips, reset_shapekey_values, stage_action_binding,
 )
 from ..platform.lifecycle import bump_scene_epoch
 from ..platform.namespace import rig_options
 from ..platform.rig_inspector import inspect_armature
 from .clip_inspector import clear_inspector_cache
+
+_NEUTRAL_POSE_CHANNELS = (
+    ('location', 'location', (0.0, 0.0, 0.0)),
+    ('rotation', 'rotation_quaternion', (1.0, 0.0, 0.0, 0.0)),
+    ('rotation', 'rotation_euler', (0.0, 0.0, 0.0)),
+    ('rotation', 'rotation_axis_angle', (0.0, 0.0, 1.0, 0.0)),
+    ('scale', 'scale', (1.0, 1.0, 1.0)),
+)
+
+
+def _reset_pose_channels(armature, animated, rollback=None):
+    for bone in armature.pose.bones:
+        keep = animated.get(bone.name, ())
+        for group, prop, neutral in _NEUTRAL_POSE_CHANNELS:
+            if group not in keep and (previous := tuple(getattr(bone, prop))) != neutral:
+                if rollback is not None:
+                    rollback.callback(setattr, bone, prop, previous)
+                setattr(bone, prop, neutral)
 
 
 def _rig_keys(meshes: Iterable[bpy.types.Object]) -> dict[bpy.types.Key, None]:
@@ -43,20 +62,20 @@ def switch_rig_action(
     previous = armature.animation_data.action if armature.animation_data else None
     frame_range = None
     with ExitStack() as rollback:
+        _reset_pose_channels(armature, action_slot_animated_bone_channels(target_action, slot), rollback)
         stage_action_binding(armature, rollback, protect_previous=protect_previous)
         if slot is None:
             assign_action_without_slot(armature, target_action)
         else:
             assign_action_slot(armature, target_action, slot)
         for keys in _rig_keys(meshes):
+            if (previous is not None and action_owns_key_binding(previous, keys)
+                    and (previous_slot := active_action_slot(keys)) is not None):
+                record_key_slot_owner(keys, keys.animation_data.action, previous_slot, rollback=rollback)
             action, key_slot = find_key_action_slot(target_action, keys)
-            # An Action shared by the armature and its Keys can lose its last user here.
-            stage_action_binding(keys, rollback, protect_previous=(
-                protect_previous and previous is not None and keys.animation_data is not None
-                and keys.animation_data.action == previous
-            ))
+            stage_action_binding(keys, rollback, protect_previous=protect_previous)
             if key_slot is not None:
-                assign_action_slot(keys, action, key_slot)
+                assign_action_slot(keys, action, key_slot, rollback=rollback)
             else:
                 clear_action_binding(keys)
             reset_shapekey_values(keys, keep=action_slot_keys_animated(action, keys, key_slot), rollback=rollback)
@@ -69,9 +88,14 @@ def switch_rig_action(
     return frame_range
 
 
-def delete_rig_action(armature: bpy.types.Object, target_action: bpy.types.Action) -> None:
-    """Detach the clip from the rig and remove it and its unused companions."""
-    keys_to_detach = [keys for keys in _rig_keys(inspect_armature(armature).meshes.values())
+def delete_rig_action(
+    armature: bpy.types.Object, target_action: bpy.types.Action, *, force_remove_shared: bool = False,
+) -> bool:
+    """Detach the clip from this rig and return whether its Action was removed."""
+    meshes = inspect_armature(armature).meshes.values()
+    rig_keys = _rig_keys(meshes)
+    remove = force_remove_shared or not other_action_users(target_action, armature, meshes)
+    keys_to_detach = [keys for keys in rig_keys
                       if action_owns_key_binding(target_action, keys)]
     with ExitStack() as rollback:
         if armature.animation_data and armature.animation_data.action == target_action:
@@ -81,32 +105,62 @@ def delete_rig_action(armature: bpy.types.Object, target_action: bpy.types.Actio
             stage_action_binding(keys, rollback)
             clear_action_binding(keys)
             reset_shapekey_values(keys, rollback=rollback)
-        remove_action_and_unused_companions(target_action)
+        remove_clip_nla_strips(target_action, (armature, *rig_keys))
+        if remove:
+            remove_action_and_unused_companions(target_action)
         rollback.pop_all()
     bump_scene_epoch()
     clear_inspector_cache()
+    return remove
 
 
 def reset_rig_neutral(armature: bpy.types.Object) -> None:
     """Reset pose channels and unlocked ShapeKeys to neutral values."""
     ensure_armature_pose(armature)
     meshes = inspect_armature(armature).meshes.values()
-    for bone in armature.pose.bones:
-        bone.location = (0.0, 0.0, 0.0)
-        bone.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
-        bone.rotation_euler = (0.0, 0.0, 0.0)
-        bone.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
-        bone.scale = (1.0, 1.0, 1.0)
+    _reset_pose_channels(armature, {})
     for keys in _rig_keys(meshes):
         reset_shapekey_values(keys, respect_locks=True)
 
 
-def preview_tpose_snapshot(armature: bpy.types.Object) -> int:
+def _constrained_snapshot_matrix(armature, pose, target, parent_args, view_layer, depsgraph):
+    def evaluate(basis):
+        pose.matrix_basis = basis
+        view_layer.update()
+        return armature.evaluated_get(depsgraph).pose.bones[pose.name].matrix.copy()
+
+    def matrix_error(matrix, size):
+        return sum((matrix[i][j] - target[i][j]) ** 2 for i in range(size) for j in range(size))
+
+    best_basis = Matrix.Identity(4)
+    neutral = best = evaluate(best_basis)
+    if (neutral.translation - target.translation).length <= 1e-5 and matrix_error(neutral, 3) <= 1e-8:
+        return neutral
+
+    bone = pose.bone
+    target_local = bone.convert_local_to_pose(target, bone.matrix_local, invert=True, **parent_args)
+    neutral_local = bone.convert_local_to_pose(neutral, bone.matrix_local, invert=True, **parent_args)
+    offset = neutral_local.inverted_safe()
+    best_error = matrix_error(best, 4)
+    for basis in (offset @ target_local, target_local @ offset, target_local):
+        evaluated = evaluate(basis)
+        if (error := matrix_error(evaluated, 4)) < best_error:
+            best, best_basis, best_error = evaluated, basis, error
+        if best_error <= 1e-12:
+            break
+    if basis is not best_basis:
+        best = evaluate(best_basis)
+    return best
+
+
+def preview_tpose_snapshot(armature: bpy.types.Object, *, view_layer=None, depsgraph=None) -> int:
     """Apply captured armature-space matrices from parents to children."""
     settings = rig_options(armature)
     if settings is None or not settings.tpose_snapshot:
         raise ValueError(Message('No T-pose snapshot is captured on this armature'))
     ensure_armature_pose(armature)
+    if view_layer is None:
+        view_layer = bpy.context.view_layer
     snapshot = {row.name: Matrix(tuple(row.matrix[i:i + 4] for i in range(0, 16, 4)))
                 for row in settings.tpose_snapshot}
     matrices = {}
@@ -116,9 +170,19 @@ def preview_tpose_snapshot(armature: bpy.types.Object) -> int:
         parent_args = {} if parent is None else {
             'parent_matrix': matrices[parent.name], 'parent_matrix_local': parent.bone.matrix_local,
         }
+        constrained = any(not constraint.mute and constraint.influence > 0.0 for constraint in pose.constraints)
+        if constrained and depsgraph is None:
+            depsgraph = bpy.context.evaluated_depsgraph_get()
         if (matrix := snapshot.get(pose.name)) is not None:
-            pose.matrix_basis = pose.bone.convert_local_to_pose(matrix, pose.bone.matrix_local, invert=True, **parent_args)
+            if constrained:
+                matrix = _constrained_snapshot_matrix(armature, pose, matrix, parent_args, view_layer, depsgraph)
+            else:
+                pose.matrix_basis = pose.bone.convert_local_to_pose(matrix, pose.bone.matrix_local,
+                                                                    invert=True, **parent_args)
             count += 1
+        elif constrained:
+            view_layer.update()
+            matrix = armature.evaluated_get(depsgraph).pose.bones[pose.name].matrix.copy()
         else:
             matrix = pose.bone.convert_local_to_pose(pose.matrix_basis, pose.bone.matrix_local, **parent_args)
         matrices[pose.name] = matrix

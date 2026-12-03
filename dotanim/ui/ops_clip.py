@@ -8,8 +8,9 @@ import bpy
 
 from ..pipeline import clip_switcher
 from ..pipeline.clip_metadata import get_source_path
-from ..platform.action_io import action_frame_range, set_shapekey_curves_mute
+from ..platform.action_io import action_frame_range, other_action_users, set_shapekey_curves_mute
 from ..platform.i18n import CONTEXT, t, tr
+from ..platform.rig_inspector import inspect_armature
 from .common import activate_object, active_armature, focus_rig_bone, rig_action, set_scene_frame_range
 
 
@@ -60,6 +61,8 @@ class DOTANIM_OT_delete_clip(_ClipCommand, bpy.types.Operator):
     bl_idname = 'dotanim.delete_clip'
     bl_label = 'DotAnim: Delete Clip'
     action_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    delete_for_all_users: bpy.props.BoolProperty(name='Delete from all objects', translation_context=CONTEXT,
+                                               default=False, options={'SKIP_SAVE'})
 
     def invoke(self, context, event):
         try:
@@ -71,10 +74,25 @@ class DOTANIM_OT_delete_clip(_ClipCommand, bpy.types.Operator):
                                                          translate=False)
 
     def draw(self, context):
-        self.layout.label(text=tr('Delete the Action {name}?', name=self.action_name), translate=False)
+        rig = active_armature(context)
+        action = bpy.data.actions.get(self.action_name)
+        users = other_action_users(action, rig, inspect_armature(rig).meshes.values()) if rig and action else ()
+        if users:
+            self.layout.label(text=tr('Remove the Action {name} from this rig?', name=self.action_name),
+                              translate=False)
+            names = ', '.join(users[:3])
+            if len(users) > 3:
+                names += f' +{len(users) - 3}'
+            row = self.layout.row()
+            row.alert = True
+            row.label(text=tr('Action also used by {names}', names=names), icon='ERROR', translate=False)
+            self.layout.prop(self, 'delete_for_all_users')
+        else:
+            self.layout.label(text=tr('Delete the Action {name}?', name=self.action_name), translate=False)
 
     def run(self, context, rig):
-        clip_switcher.delete_rig_action(rig, _named_action(self.action_name, rig))
+        clip_switcher.delete_rig_action(rig, _named_action(self.action_name, rig),
+                                        force_remove_shared=self.delete_for_all_users)
 
 
 class DOTANIM_OT_sync_scene_range(_ClipCommand, bpy.types.Operator):
@@ -144,7 +162,12 @@ class DOTANIM_OT_jump_to_event_frame(_ClipCommand, bpy.types.Operator):
     def run(self, context, rig):
         if not isfinite(self.frame):
             raise ValueError('Choose a finite event frame')
-        context.scene.frame_set(round(self.frame))
+        whole = floor(self.frame)
+        subframe = self.frame - whole
+        if subframe >= 1.0:
+            whole += 1
+            subframe = 0.0
+        context.scene.frame_set(whole, subframe=subframe)
 
 
 class DOTANIM_OT_reset_neutral_pose(_ClipCommand, bpy.types.Operator):

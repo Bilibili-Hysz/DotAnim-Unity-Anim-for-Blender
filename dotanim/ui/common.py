@@ -176,7 +176,7 @@ def bone_in_region(human_bone: str, region: str) -> bool:
     if region == 'BODY':
         return human_bone not in FINGER_BONES
     if region == 'HANDS':
-        return human_bone in FINGER_BONES
+        return human_bone in FINGER_BONES or human_bone in ('LeftHand', 'RightHand')
     return True
 
 

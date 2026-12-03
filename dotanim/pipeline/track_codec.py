@@ -818,13 +818,14 @@ def export_blendshapes(
     *,
     sampled_shapes: dict[bpy.types.Object, dict[str, list[float]]] | None = None,
     is_active: bool = True,
+    include_live_shapekeys: bool = True,
 ) -> list[FloatTrack]:
     tracks = []
     for mesh in sorted(rig.meshes.values(), key=lambda obj: obj.name):
         keys = mesh.data.shape_keys
         if keys is None:
             continue
-        bound_action, slot = shape_key_binding(action, keys, is_active=is_active)
+        bound_action, slot = shape_key_binding(action, keys, is_active=is_active and include_live_shapekeys)
         fcurves = slot_fcurves(bound_action, slot)
         unity_paths = blendshape_paths(bound_action, slot)
         sampled = sampled_shapes.get(mesh, {}) if sampled_shapes else {}
@@ -877,7 +878,4 @@ def shape_key_binding(
     bound_action, clip_slot = find_key_action_slot(action, keys)
     if clip_slot is not None:
         return bound_action, clip_slot
-    if live_action is not None and live_action != action and BLENDSHAPE_PATHS not in live_action:
-        if (slot := find_action_slot(live_action, keys, 'KEY')) is not None:
-            return live_action, slot
     return action, None

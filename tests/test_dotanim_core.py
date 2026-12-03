@@ -258,18 +258,72 @@ class CoreRoundTrips(unittest.TestCase):
             path.write_bytes(data)
             stream = BytesIO(data)
             with (
+                path.open('rb') as descriptor,
+                patch.object(stream, 'fileno', return_value=descriptor.fileno()),
                 patch.object(Path, 'open', return_value=stream),
                 patch.object(stream, 'read', wraps=stream.read) as read,
                 patch.object(stream, 'seek', wraps=stream.seek) as seek,
             ):
                 preview = inspect_anim_preview(path)
-            self.assertEqual([call.args for call in read.call_args_list], [(128 * 1024,), (128 * 1024,)])
-            seek.assert_called_once_with(-128 * 1024, os.SEEK_END)
+            self.assertEqual([call.args for call in read.call_args_list], [(512 * 1024 + 1,), (128 * 1024 + 1,)])
+            self.assertEqual([call.args for call in seek.call_args_list],
+                             [(0, os.SEEK_END), (len(data) - 128 * 1024 - 1,)])
             self.assertEqual(preview, AnimHeaderPreview(
                 'Large Clip', 'Legacy', 48.0, .5, 2.5, False, True, True, 2,
                 ('m_CompressedRotationCurves',), False,
             ))
             self.assertEqual(preview.stop_time - preview.start_time, 2.0)
+
+    def test_large_preview_rejects_a_later_document_in_the_tail(self):
+        first = b'AnimationClip:\n  m_Name: First\n  m_SampleRate: 24\n  m_Legacy: 0\n'
+        second = b'--- !u!74 &2\nAnimationClip:\n'
+        padding = b'  # padding inside an AnimationClip\n' * 10000
+        later_fields = (b'  m_Name: Second\n  m_SampleRate: broken\n  m_Legacy: 1\n'
+                        b'  m_AnimationClipSettings:\n    m_StopTime: 3\n')
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'multi.anim')
+            for rate in (b'120', b'broken'):
+                with self.subTest(rate=rate):
+                    path.write_bytes(first + padding + second + padding + later_fields.replace(b'broken', rate))
+                    preview = inspect_anim_preview(path)
+                    self.assertFalse(preview.complete)
+                    self.assertEqual((preview.name, preview.sample_rate, preview.stop_time), ('First', 24., None))
+                    self.assertNotEqual(preview.clip_type, 'Legacy')
+
+    def test_growing_preview_file_stays_bounded_after_descriptor_validation(self):
+        from dotanim.core.codec import yaml_parser
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'growing.anim')
+            path.write_bytes(b'AnimationClip:\n  m_Name: Growing\n')
+            with path.open('rb') as stream, path.open('ab') as writer:
+                def grow_after_stat(fd):
+                    info = os.fstat(fd)
+                    writer.write(b'  # padding\n' * 50000)
+                    writer.flush()
+                    return info
+
+                with (
+                    patch.object(Path, 'open', return_value=stream),
+                    patch.object(yaml_parser, 'fstat', side_effect=grow_after_stat),
+                    patch.object(stream, 'read', wraps=stream.read) as read,
+                ):
+                    preview = inspect_anim_preview(path)
+            self.assertFalse(preview.complete)
+            self.assertEqual(preview.name, 'Growing')
+            self.assertEqual([call.args for call in read.call_args_list], [(512 * 1024 + 1,), (128 * 1024 + 1,)])
+
+    def test_large_preview_keeps_first_complete_tail_line(self):
+        head = b'AnimationClip:\n  m_Name: Boundary\n'
+        rate = b'  m_SampleRate: 48\n'
+        tail = rate + b'  #' + b'x' * (128 * 1024 - len(rate) - 4) + b'\n'
+        self.assertEqual(len(tail), 128 * 1024)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'tail.anim')
+            path.write_bytes(head + b'  # middle\n' * 50000 + tail)
+            preview = inspect_anim_preview(path)
+            self.assertFalse(preview.complete)
+            self.assertEqual(preview.sample_rate, 48.)
 
     def test_inspect_anim_header_without_reading_key_values(self):
         with TemporaryDirectory() as tmp:

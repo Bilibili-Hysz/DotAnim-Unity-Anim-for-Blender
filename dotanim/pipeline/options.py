@@ -33,6 +33,7 @@ class ExportOptions:
     loop_mode: str = 'AUTO'
     clip_type: str | None = None
     has_translation_dof: bool | None = None
+    include_live_shapekeys: bool = True
 
 
 @dataclass(frozen=True, slots=True)

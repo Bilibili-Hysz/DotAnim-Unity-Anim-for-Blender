@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from contextlib import suppress
+from dataclasses import replace
 from math import ceil, floor
 from pathlib import Path
 import re
@@ -75,9 +77,9 @@ def import_anim_file(
             if (warning := _unsupported_sections_warning(clip, path)) is not None:
                 warnings.warn(warning, stacklevel=2)
             rate = clip.sample_rate if options.use_clip_fps else scene_fps
-            if options.set_frame_range:
-                clip_start = floor(options.frame_start + clip.settings.start_time * rate)
-                clip_end = ceil(options.frame_start + clip.settings.stop_time * rate)
+            if options.set_frame_range and clip.settings.stop_time >= clip.settings.start_time:
+                frame_range = (floor(options.frame_start + clip.settings.start_time * rate),
+                               ceil(options.frame_start + clip.settings.stop_time * rate))
             if clip.clip_type is ClipType.HUMANOID:
                 settings = rig_options(armature)
                 action = import_humanoid_clip(
@@ -94,11 +96,10 @@ def import_anim_file(
                 action = import_generic_clip(clip, armature, fps=rate, frame_start=options.frame_start)
             if options.keep_actions:
                 action.use_fake_user = True
-            if options.set_frame_range:
-                frame_range = (clip_start, clip_end)
-                if (bounds := action_frame_range(action)) is not None:
-                    start, end = bounds
-                    frame_range = (min(floor(start), clip_start), max(ceil(end), clip_end))
+            if options.set_frame_range and (bounds := action_frame_range(action)) is not None:
+                start, end = floor(bounds[0]), ceil(bounds[1])
+                frame_range = ((start, end) if frame_range is None else
+                               (min(start, frame_range[0]), max(end, frame_range[1])))
             set_source_path(action, source)
             bump_scene_epoch()
         except (OSError, ValueError, OverflowError, RuntimeError) as error:
@@ -134,6 +135,7 @@ def export_anim_file(
     clip_options = dict(
         include_extra_transforms=options.include_extra_transforms,
         include_blendshapes=options.include_blendshapes,
+        include_live_shapekeys=options.include_live_shapekeys,
         include_armature_prefix=options.include_armature_prefix,
         evaluation_mode=options.evaluation_mode,
         warn=warnings.append,
@@ -168,7 +170,7 @@ def quick_reexport_action(
 ) -> ExportResult:
     """Export again to the Action's last saved Unity file path."""
     target = get_source_path(action)
-    if target is None or not target.parent.is_dir():
+    if target is None or target.is_dir() or not target.parent.is_dir():
         raise FileNotFoundError(Message('No previous .anim path is saved on this Action'))
     return export_anim_file(action, armature, target, options=options)
 
@@ -181,23 +183,44 @@ def action_filename_stem(name: str) -> str:
     return stem
 
 
+def _reserve_batch_target(target_dir: Path, stem: str, used: set[str]) -> Path:
+    suffix = 1
+    while True:
+        candidate = stem if suffix == 1 else f'{stem}_{suffix}'
+        suffix += 1
+        folded = candidate.casefold()
+        target = target_dir / f'{candidate}.anim'
+        if folded in used or target.exists():
+            continue
+        try:
+            target.touch(exist_ok=False)
+        except FileExistsError:
+            continue
+        used.add(folded)
+        return target
+
+
 def batch_export_actions(
     actions: Iterable[bpy.types.Action], armature: bpy.types.Object, target_dir: Path, *, options: ExportOptions,
 ) -> BatchExportResult:
     """Export each Action to a unique filename in the chosen directory."""
-    used: set[str] = set()
+    try:
+        used = {entry.stem.casefold() for entry in target_dir.iterdir() if entry.suffix.casefold() == '.anim'}
+    except OSError as error:
+        return BatchExportResult((), tuple((action.name, str(error)) for action in actions), ())
+    options = replace(options, include_live_shapekeys=False)
     exported, failed, messages = [], [], []
     for action in actions:
         name = action.name
-        stem = action_filename_stem(name)
-        candidate = stem
-        suffix = 2
-        while candidate.casefold() in used:
-            candidate = f'{stem}_{suffix}'
-            suffix += 1
-        used.add(candidate.casefold())
         try:
-            result = export_anim_file(action, armature, target_dir / f'{candidate}.anim', options=options)
+            target = _reserve_batch_target(target_dir, action_filename_stem(name), used)
+            try:
+                result = export_anim_file(action, armature, target, options=options)
+            finally:
+                # The atomic writer replaces this reservation once the clip is ready.
+                with suppress(FileNotFoundError):
+                    if target.stat().st_size == 0:
+                        target.unlink()
         except (OSError, ValueError, RuntimeError) as error:
             failed.append((name, str(error)))
             messages.extend(getattr(error, 'warnings', ()))

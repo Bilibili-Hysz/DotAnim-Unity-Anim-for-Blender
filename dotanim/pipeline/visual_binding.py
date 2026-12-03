@@ -55,8 +55,11 @@ def _visual_binding(
     slot: bpy.types.ActionSlot | None,
 ) -> Iterator[None]:
     if action is None:
-        with suspended_action(owner):
+        if owner.animation_data is None:
             yield
+        else:
+            with suspended_action(owner):
+                yield
         return
     if slot is None:
         yield
@@ -108,7 +111,7 @@ def _visual_binding(
         ad.use_nla = False
         ad.action_blend_type = 'REPLACE'
         ad.action_influence = 1.0
-        assign_action_slot(owner, action, slot)
+        assign_action_slot(owner, action, slot, record_owner=False)
         yield
     finally:
         with restore:

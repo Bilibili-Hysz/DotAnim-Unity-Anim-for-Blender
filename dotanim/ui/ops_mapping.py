@@ -287,9 +287,16 @@ class DOTANIM_OT_pick_active_bone_for_slot(_MappingCommand, bpy.types.Operator):
         settings = rig_options(armature)
         rows = settings.bone_mappings
         current = rows.find(self.human_bone)
+        mode = settings.bone_mapping_filter
+        if mode == 'MAPPED':
+            settings.bone_mapping_index = current
+            return
+        states, _ = mapping_status(armature, rows)
+        next_state = 'INVALID' if mode == 'INVALID' else 'MISSING'
         candidates = (
             index for index in (*range(current + 1, len(rows)), *range(current))
-            if not rows[index].rig_bone and bone_in_region(rows[index].human_bone, settings.bone_region_filter)
+            if states[rows[index].human_bone] == next_state
+            and bone_in_region(rows[index].human_bone, settings.bone_region_filter)
         )
         settings.bone_mapping_index = min(
             candidates, key=lambda index: rows[index].human_bone not in REQUIRED_HUMAN_BONES, default=current,

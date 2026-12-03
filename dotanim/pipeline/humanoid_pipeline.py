@@ -481,6 +481,7 @@ def export_humanoid_clip(
     frame_start: float = 1.0,
     include_extra_transforms: bool = True,
     include_blendshapes: bool = True,
+    include_live_shapekeys: bool = True,
     include_armature_prefix: bool = True,
     include_ik_goals: bool = True,
     has_translation_dof: bool = False,
@@ -524,6 +525,7 @@ def export_humanoid_clip(
             clip, action, armature_obj, rig, pose, fcurves, rate, frame_start,
             include_armature_prefix=include_armature_prefix,
             include_extra_transforms=include_extra_transforms, include_blendshapes=include_blendshapes,
+            include_live_shapekeys=include_live_shapekeys,
             fold_limb_twist=fold_limb_twist,
         )
     else:
@@ -538,6 +540,7 @@ def export_humanoid_clip(
             is_active = bool(armature_obj.animation_data and armature_obj.animation_data.action == action)
             clip.float_tracks.extend(export_blendshapes(
                 rig, action, rate, frame_start, is_active=is_active,
+                include_live_shapekeys=include_live_shapekeys,
             ))
     human_tracks = encode_humanoid_curves(
         samples, pose.names, pose.locations, grid, rate, frame_start,
@@ -578,7 +581,7 @@ def _sample_visual_humanoid(
     clip: AnimClipIR, action: bpy.types.Action, armature: bpy.types.Object, rig: RigInfo,
     pose: _HumanoidExportPose, fcurves: FCurves, fps: float, start: float, *,
     include_armature_prefix: bool, include_extra_transforms: bool, include_blendshapes: bool,
-    fold_limb_twist: bool,
+    fold_limb_twist: bool, include_live_shapekeys: bool,
 ) -> tuple[ExportGrid, HumanoidSamples, _VisualMotion]:
     calibration = pose.calibration
     visual_locations = {name for name in pose.mapped if calibration.rig_to_human[name] in pose.translated}
@@ -624,7 +627,7 @@ def _sample_visual_humanoid(
     grid = sample_visual_export(
         clip, action, armature, rig, include_armature_prefix, include_extra_transforms,
         include_blendshapes, frame_start=start, fps=fps, exclude=pose.mapped,
-        sample_human=sample,
+        sample_human=sample, include_live_shapekeys=include_live_shapekeys,
     )
     # Unity distributes twist downstream, so include the child's residual rotation.
     for parent, (child, share) in links.items():

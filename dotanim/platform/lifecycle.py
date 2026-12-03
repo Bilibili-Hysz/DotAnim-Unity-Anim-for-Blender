@@ -48,6 +48,8 @@ def install_lifecycle(
         bpy.msgbus.clear_by_owner(owner)
         for key in ((bpy.types.LayerObjects, 'active'), (bpy.types.Window, 'workspace')):
             bpy.msgbus.subscribe_rna(key=key, owner=owner, args=(), notify=on_active_changed)
+        for id_type in (bpy.types.Object, bpy.types.Key, bpy.types.Action):
+            bpy.msgbus.subscribe_rna(key=(id_type, 'name'), owner=owner, args=(), notify=bump_scene_epoch)
 
     @bpy.app.handlers.persistent
     def load_post(_filepath: str) -> None:
@@ -62,7 +64,7 @@ def install_lifecycle(
 
     @bpy.app.handlers.persistent
     def depsgraph_post(_scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph) -> None:
-        if any(isinstance(update.id, (bpy.types.Action, bpy.types.Armature, bpy.types.Key))
+        if any(isinstance(update.id, (bpy.types.Action, bpy.types.Armature, bpy.types.Key, bpy.types.Object))
                for update in depsgraph.updates):
             bump_scene_epoch()
 

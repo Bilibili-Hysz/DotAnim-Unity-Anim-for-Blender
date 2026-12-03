@@ -23,6 +23,8 @@ if not SUPPORTS_SLOTTED_ACTIONS:
     SUPPORTS_SLOTTED_ACTIONS = 'slots' in getattr(getattr(bpy.types.Action, 'bl_rna', None), 'properties', ())
 _LEGACY_KEY_ACTIONS = 'unity_anim_legacy_key_actions'
 _LEGACY_COMPANION_FLAG = '_dotanim_companion_only'
+_KEY_OWNER = '_dotanim_key_owner'
+_KEY_OWNERS = '_dotanim_key_owners'
 LEGACY_SLOT_NAME = 'unity_anim_legacy_slot_name'
 
 
@@ -326,7 +328,44 @@ def ensure_armature_pose(armature: bpy.types.Object) -> None:
             raise ValueError(Message('The armature pose is unavailable in the active view layer'))
 
 
-def assign_action_slot(datablock: bpy.types.ID, action: bpy.types.Action, slot: ActionSlot) -> None:
+def _recorded_key_owner(action: bpy.types.Action, slot: ActionSlot) -> bpy.types.Key | None:
+    target, handle = slot_metadata_owner(action, slot)
+    owner = target.get(_KEY_OWNER)
+    if SUPPORTS_SLOTTED_ACTIONS:
+        owner = target.get(_KEY_OWNERS, {}).get(handle, owner)
+    return owner if isinstance(owner, bpy.types.Key) and getattr(owner.user, 'shape_keys', None) == owner else None
+
+
+def record_key_slot_owner(
+    keys: bpy.types.Key, action: bpy.types.Action, slot: ActionSlot, *,
+    replace_existing: bool = False, rollback: ExitStack | None = None,
+) -> None:
+    """Remember the Key datablock for a binding that survives detachment or a rename."""
+    target, handle = slot_metadata_owner(action, slot)
+    if slot.target_id_type != 'KEY' or not getattr(target, 'is_editable', target.library is None):
+        return
+    owner = _recorded_key_owner(action, slot)
+    if owner == keys or (owner is not None and not replace_existing):
+        return
+    properties, prop = target, _KEY_OWNER
+    if SUPPORTS_SLOTTED_ACTIONS:
+        if _KEY_OWNERS not in target:
+            target[_KEY_OWNERS] = {}
+            if rollback is not None:
+                rollback.callback(target.__delitem__, _KEY_OWNERS)
+        properties, prop = target[_KEY_OWNERS], handle
+    if rollback is not None:
+        if prop in properties:
+            rollback.callback(properties.__setitem__, prop, properties[prop])
+        else:
+            rollback.callback(properties.__delitem__, prop)
+    properties[prop] = keys
+
+
+def assign_action_slot(
+    datablock: bpy.types.ID, action: bpy.types.Action, slot: ActionSlot, *,
+    record_owner: bool = True, rollback: ExitStack | None = None,
+) -> None:
     """Bind a typed slot to the datablock's active Action."""
     if SUPPORTS_SLOTTED_ACTIONS:
         if slot not in action.slots[:]:
@@ -338,12 +377,13 @@ def assign_action_slot(datablock: bpy.types.ID, action: bpy.types.Action, slot: 
         animation.action = action
         if animation.action != action:
             raise ValueError(Message('The Action could not be assigned to its target'))
-        if animation.action_slot == slot:
-            return
-    set_action_slot(datablock, slot)
+    if not SUPPORTS_SLOTTED_ACTIONS or animation.action_slot != slot:
+        set_action_slot(datablock, slot)
     assigned = animation.action_slot == slot if SUPPORTS_SLOTTED_ACTIONS else animation.action == slot.target
     if not assigned:
         raise ValueError(Message('The Action slot is incompatible with its target'))
+    if record_owner and isinstance(datablock, bpy.types.Key):
+        record_key_slot_owner(datablock, action, slot, replace_existing=True, rollback=rollback)
 
 
 def _restore_action_binding(
@@ -374,7 +414,8 @@ def stage_action_binding(owner: bpy.types.ID, rollback: ExitStack, *, protect_pr
         _restore_action_binding, owner, previous, active_action_slot(owner),
         getattr(animation, 'last_slot_identifier', None),
     )
-    if protect_previous and previous is not None and previous.users <= 1 and not previous.use_fake_user:
+    if (protect_previous and previous is not None and previous.users <= 1 and not previous.use_fake_user
+            and not is_companion_action(previous)):
         rollback.callback(setattr, previous, 'use_fake_user', False)
         previous.use_fake_user = True
 
@@ -446,7 +487,7 @@ def staged_import_action(
         for owner, slot in bindings.items():
             stage_action_binding(owner, rollback, protect_previous=True)
             if slot is not None:
-                assign_action_slot(owner, action, slot)
+                assign_action_slot(owner, action, slot, rollback=rollback)
             else:
                 clear_action_binding(owner)
             if isinstance(owner, bpy.types.Key):
@@ -460,6 +501,60 @@ def is_companion_action(action: bpy.types.Action) -> bool:
         action in other.get(_LEGACY_KEY_ACTIONS, {}).values()
         for other in bpy.data.actions if other != action
     )
+
+
+def legacy_companion_action_pointers(actions: Iterable[bpy.types.Action] | None = None) -> set[int]:
+    """Collect tagged companions and companion references in one scan."""
+    pointers = set()
+    for action in bpy.data.actions if actions is None else actions:
+        if action.get(_LEGACY_COMPANION_FLAG):
+            pointers.add(action.as_pointer())
+        pointers.update(target.as_pointer() for target in action.get(_LEGACY_KEY_ACTIONS, {}).values()
+                        if target is not None and target != action)
+    return pointers
+
+
+def _nla_strips(strips):
+    for strip in strips:
+        yield strips, strip
+        if strip.type == 'META':
+            yield from _nla_strips(strip.strips)
+
+
+def _action_nla_strips(owner: bpy.types.ID):
+    if (animation := owner.animation_data) is not None:
+        for track in animation.nla_tracks:
+            yield from _nla_strips(track.strips)
+
+
+def _clip_actions(action: bpy.types.Action) -> set[bpy.types.Action]:
+    return {action, *(target for target in action.get(_LEGACY_KEY_ACTIONS, {}).values() if target is not None)}
+
+
+def other_action_users(
+    action: bpy.types.Action, armature: bpy.types.Object, meshes: Iterable[bpy.types.Object] = (),
+) -> tuple[str, ...]:
+    """List object and Key datablocks outside this rig with active or NLA bindings to the clip."""
+    excluded = {armature, *(mesh.data.shape_keys for mesh in meshes)}
+    targets = _clip_actions(action)
+    names = [owner.name for owners in (bpy.data.objects, bpy.data.shape_keys) for owner in owners
+             if owner not in excluded and (animation := owner.animation_data) is not None and (
+                 animation.action in targets or any(strip.action in targets for _, strip in _action_nla_strips(owner))
+             )]
+    return tuple(sorted(names, key=str.casefold))
+
+
+def remove_clip_nla_strips(action: bpy.types.Action, owners: Iterable[bpy.types.ID]) -> None:
+    """Remove local NLA bindings to the clip and its companions."""
+    targets = _clip_actions(action)
+    for owner in owners:
+        for strips, strip in list(_action_nla_strips(owner)):
+            if strip.action in targets:
+                if hasattr(strips, 'remove'):
+                    strips.remove(strip)
+                else:
+                    # Blender exposes the contents of a Meta strip as a read-only collection.
+                    strip.action = None
 
 
 def action_owns_key_binding(action: bpy.types.Action, keys: bpy.types.Key) -> bool:
@@ -478,29 +573,64 @@ def remove_action_and_unused_companions(action: bpy.types.Action) -> None:
             bpy.data.actions.remove(companion)
 
 
-def find_action_slot(action: bpy.types.Action, owner: bpy.types.ID, id_type: str) -> ActionSlot | None:
+@dataclass(slots=True)
+class SlotBindingIndex:
+    owners: dict[tuple[bpy.types.Action, int], set[bpy.types.ID]]
+    nla: dict[tuple[bpy.types.ID, bpy.types.Action], set[int | None]]
+
+
+def index_slot_bindings() -> SlotBindingIndex:
+    """Index current and NLA bindings once for a batch of slot lookups."""
+    index = SlotBindingIndex({}, {})
+    for candidates in (bpy.data.objects, bpy.data.shape_keys):
+        for owner in candidates:
+            if SUPPORTS_SLOTTED_ACTIONS and (slot := active_action_slot(owner)) is not None:
+                index.owners.setdefault((owner.animation_data.action, slot.handle), set()).add(owner)
+            for _, strip in _action_nla_strips(owner):
+                if (action := strip.action) is None:
+                    continue
+                slot = nla_strip_slot(strip) if SUPPORTS_SLOTTED_ACTIONS else None
+                handle = slot.handle if slot is not None else None
+                index.nla.setdefault((owner, action), set()).add(handle)
+                if handle is not None:
+                    index.owners.setdefault((action, handle), set()).add(owner)
+    return index
+
+
+def find_action_slot(
+    action: bpy.types.Action, owner: bpy.types.ID, id_type: str, *,
+    bindings: SlotBindingIndex | None = None, slots: Sequence[ActionSlot] | None = None,
+) -> ActionSlot | None:
     """Resolve a slot from an existing binding, owner name or compatible unbound channels."""
     animation = owner.animation_data
-    active = active_action_slot(owner)
-    if (SUPPORTS_SLOTTED_ACTIONS and active is not None and animation.action == action
-            and active.target_id_type == id_type):
-        return active
-    slots = [slot for slot in iter_action_slots(action) if slot.target_id_type == id_type]
-    if not SUPPORTS_SLOTTED_ACTIONS and active is not None:
-        match = next((slot for slot in slots if slot.target == active.target), None)
-        if match is not None:
+    slots = [slot for slot in (iter_action_slots(action) if slots is None else slots) if slot.target_id_type == id_type]
+    if id_type == 'KEY':
+        recorded = [(slot, _recorded_key_owner(action, slot)) for slot in slots]
+        if (match := next((slot for slot, keys in recorded if keys == owner), None)) is not None:
             return match
-    if animation is not None:
+        slots = [slot for slot, keys in recorded if keys is None]
+    if slots and animation is not None:
         if SUPPORTS_SLOTTED_ACTIONS:
-            bound = {slot for track in animation.nla_tracks for strip in track.strips
-                     if strip.action == action and (slot := nla_strip_slot(strip)) in slots}
+            if animation.action == action and animation.action_slot in slots:
+                return animation.action_slot
+            if bindings is None:
+                bound = {slot for _, strip in _action_nla_strips(owner)
+                         if strip.action == action and (slot := nla_strip_slot(strip)) in slots}
+            else:
+                handles = bindings.nla.get((owner, action), ())
+                bound = {slot for slot in slots if slot.handle in handles}
         else:
-            targets = {strip.action for track in animation.nla_tracks for strip in track.strips}
-            bound = {slot for slot in slots if slot.target in targets}
+            if (match := next((slot for slot in slots if slot.target == animation.action), None)) is not None:
+                return match
+            if bindings is None:
+                targets = {strip.action for _, strip in _action_nla_strips(owner)}
+                bound = {slot for slot in slots if slot.target in targets}
+            else:
+                bound = {slot for slot in slots if (owner, slot.target) in bindings.nla}
         if len(bound) == 1:
             return next(iter(bound))
     if SUPPORTS_SLOTTED_ACTIONS and id_type == 'OBJECT':
-        slots = [slot for slot in slots if _slot_available_to(action, slot, owner)]
+        slots = [slot for slot in slots if _slot_available_to(action, slot, owner, bindings=bindings)]
     named = next((slot for slot in slots if slot.name_display == owner.name), None)
     if named is not None or id_type != 'OBJECT' or len(slots) != 1:
         return named
@@ -509,38 +639,38 @@ def find_action_slot(action: bpy.types.Action, owner: bpy.types.ID, id_type: str
 
 
 def find_legacy_companion_key_action(
-    action: bpy.types.Action, keys: bpy.types.Key,
+    action: bpy.types.Action, keys: bpy.types.Key, *, bindings: SlotBindingIndex | None = None,
 ) -> tuple[bpy.types.Action, ActionSlot] | None:
     """Resolve a separate ShapeKey Action retained when Blender upgrades a flat Action."""
     if not SUPPORTS_SLOTTED_ACTIONS:
         return None
     companions = action.get(_LEGACY_KEY_ACTIONS, {})
-    if (companion := companions.get(keys.name)) is not None:
-        if (slot := find_action_slot(companion, keys, 'KEY')) is not None:
+    candidates = [(name, companion, slot, _recorded_key_owner(companion, slot))
+                  for name, companion in companions.items() if companion is not None
+                  for slot in companion.slots if slot.target_id_type == 'KEY']
+    for _, companion, slot, owner in candidates:
+        if owner == keys:
             return companion, slot
-        slot = next((slot for slot in companion.slots if slot.target_id_type == 'KEY'), None)
-        return (companion, slot) if slot is not None else None
     matches = []
-    for name, companion in companions.items():
-        if companion is None:
+    for name, companion, slot, owner in candidates:
+        if owner is not None:
             continue
-        if (slot := find_action_slot(companion, keys, 'KEY')) is not None:
+        if name == keys.name or find_action_slot(companion, keys, 'KEY', bindings=bindings) == slot:
             return companion, slot
-        if bpy.data.shape_keys.get(name) is None:
-            matches.extend(
-                (companion, slot) for slot in companion.slots
-                if slot.target_id_type == 'KEY' and _slot_available_to(companion, slot, keys)
-                and _slot_paths_resolve(companion, slot, keys)
-            )
+        if (bpy.data.shape_keys.get(name) is None and _slot_available_to(companion, slot, keys, bindings=bindings)
+                and _slot_paths_resolve(companion, slot, keys)):
+            matches.append((companion, slot))
     return matches[0] if len(matches) == 1 else None
 
 
-def find_key_action_slot(action: bpy.types.Action, keys: bpy.types.Key) -> tuple[bpy.types.Action, ActionSlot | None]:
+def find_key_action_slot(
+    action: bpy.types.Action, keys: bpy.types.Key, *, bindings: SlotBindingIndex | None = None,
+) -> tuple[bpy.types.Action, ActionSlot | None]:
     """Resolve the clip's KEY binding, including an upgraded companion Action."""
-    slot = find_action_slot(action, keys, 'KEY')
+    slot = find_action_slot(action, keys, 'KEY', bindings=bindings)
     if slot is not None:
         return (action if SUPPORTS_SLOTTED_ACTIONS else slot.target), slot
-    return find_legacy_companion_key_action(action, keys) or (action, None)
+    return find_legacy_companion_key_action(action, keys, bindings=bindings) or (action, None)
 
 
 def _shape_curves(
@@ -568,9 +698,20 @@ def set_shapekey_curves_mute(
 ) -> int:
     """Set the mute flag of ShapeKey value curves in the clip's KEY binding."""
     target, slot = find_key_action_slot(action, keys)
+    targets = {curve for name, curve in _shape_curves(target, keys, slot) if key_name is None or key_name == name}
     updated = 0
-    for name, curve in _shape_curves(target, keys, slot):
-        if (key_name is None or key_name == name) and curve.mute != mute:
+    for curve in targets:
+        group = curve.group
+        if not mute and group is not None and group.mute:
+            # Layered Action groups expose an empty legacy channels collection.
+            channels = group.channels or (channel for channel in iter_slot_fcurves(target, slot)
+                                          if channel.group == group)
+            for channel in channels:
+                if channel not in targets:
+                    channel.mute = True
+            group.mute = False
+            updated += 1
+        if curve.mute != mute:
             curve.mute = mute
             updated += 1
     if updated:
@@ -585,7 +726,6 @@ class ActionChannelSummary:
     bone_channels: dict[str, tuple[str, ...]]
     bone_keyframe_count: int
     shapekeys: tuple[tuple[str, str, int, float, float, bool], ...]
-    signature: tuple[int, ...]
 
 
 _TRANSFORM_TAGS = {
@@ -595,25 +735,43 @@ _TRANSFORM_TAGS = {
 _BONE_PATH = re.compile(r'pose\.bones\["((?:[^"\\]|\\.)+)"\]\.(\w+)')
 
 
-def action_channel_layout(action: bpy.types.Action) -> tuple[int, int]:
-    """Count slots and curves without visiting individual curves."""
-    slots, curves = 0, 0
-    for target, slot in _action_bindings(action):
-        slots += 1
-        curves += sum(len(channelbag_fcurves(bag)) for bag in iter_slot_channelbags(target, slot))
-    return slots, curves
+def action_slot_animated_bone_channels(action: bpy.types.Action, slot: ActionSlot | None) -> dict[str, set[str]]:
+    """Return the transform groups driven by populated, unmuted pose curves."""
+    channels: dict[str, set[str]] = {}
+    for curve in iter_slot_fcurves(action, slot):
+        if curve.is_empty or is_curve_muted(curve):
+            continue
+        match = _BONE_PATH.fullmatch(curve.data_path)
+        if match is not None and match[2] in _TRANSFORM_TAGS:
+            name = bpy.utils.unescape_identifier(match[1])
+            channels.setdefault(name, set()).add(match[2].partition('_')[0])
+    return channels
 
 
 def action_channel_signature(action: bpy.types.Action) -> tuple[int, ...]:
-    """Count structural channel changes without reading key coordinates."""
+    """Track channel layout, frame bounds, and the displayed values of KEY curves."""
     slots, curves, points, muted = 0, 0, 0, 0
+    bounds = None
+    details = []
     for target, slot in _action_bindings(action):
         slots += 1
+        if slot.target_id_type == 'KEY':
+            owner = _recorded_key_owner(target, slot)
+            details.append((slot.name_display, owner.as_pointer() if owner is not None else None))
         for curve in iter_slot_fcurves(target, slot):
             curves += 1
-            points += len(curve.keyframe_points)
-            muted += is_curve_muted(curve)
-    return slots, curves, points, muted
+            count = len(curve.keyframe_points)
+            sampled = len(curve.sampled_points)
+            points += count
+            is_muted = is_curve_muted(curve)
+            muted += is_muted
+            details.append((curve.data_path, curve.array_index, count, sampled, is_muted))
+            if count or sampled:
+                start, end = curve.range()
+                bounds = (start, end) if bounds is None else (min(bounds[0], start), max(bounds[1], end))
+                if slot.target_id_type == 'KEY':
+                    details.append(_shape_curve_range(curve))
+    return slots, curves, points, muted, hash((bounds, tuple(details)))
 
 
 def _shape_curve_range(curve: bpy.types.FCurve) -> tuple[float, float]:
@@ -659,12 +817,16 @@ def collect_action_channel_summary(
             rows[name] = (size + len(curve.keyframe_points), min(lo, minimum), max(hi, maximum),
                           muted and is_curve_muted(curve))
         shapes.extend((mesh_name, name, *row) for name, row in sorted(rows.items()))
-    return ActionChannelSummary(root, {name: tuple(sorted(tags)) for name, tags in bones.items()},
-                                count, tuple(shapes), action_channel_signature(action))
+    return ActionChannelSummary(root, {name: tuple(sorted(tags)) for name, tags in bones.items()}, count, tuple(shapes))
 
 
-def _slot_available_to(action: bpy.types.Action, slot: ActionSlot, owner: bpy.types.ID) -> bool:
+def _slot_available_to(
+    action: bpy.types.Action, slot: ActionSlot, owner: bpy.types.ID, *, bindings: SlotBindingIndex | None = None,
+) -> bool:
     """Check bindings directly to bypass Blender's native slot user cache."""
+    if bindings is not None:
+        owners = bindings.owners.get((action, slot.handle), ())
+        return not owners or (len(owners) == 1 and owner in owners)
     if slot.target_id_type == 'OBJECT':
         candidates = bpy.data.objects
     elif slot.target_id_type == 'KEY':
@@ -679,10 +841,8 @@ def _slot_available_to(action: bpy.types.Action, slot: ActionSlot, owner: bpy.ty
             continue
         if anim.action == action and active_action_slot(candidate) == slot:
             return False
-        for track in anim.nla_tracks:
-            for strip in track.strips:
-                if strip.action == action and nla_strip_slot(strip) == slot:
-                    return False
+        if any(strip.action == action and nla_strip_slot(strip) == slot for _, strip in _action_nla_strips(candidate)):
+            return False
     return True
 
 

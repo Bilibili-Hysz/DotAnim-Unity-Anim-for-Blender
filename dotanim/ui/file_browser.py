@@ -95,12 +95,16 @@ class ImportFilePicker(FilePicker):
             kind += f" · {t('Loop')}"
         fps_label = tf('{rate:g} FPS', rate=preview.sample_rate) if preview.sample_rate is not None else '—'
         rows = [('Type', kind), ('FPS', fps_label)]
-        if preview.start_time is not None and preview.stop_time is not None:
-            rows.append(('Duration', tf('{duration:g} s', duration=preview.stop_time - preview.start_time)))
-            rate = preview.sample_rate if self.use_clip_fps and preview.sample_rate else scene_fps(context.scene)
+        if (preview.start_time is not None and preview.stop_time is not None
+                and isfinite(preview.start_time) and isfinite(preview.stop_time)
+                and preview.stop_time >= preview.start_time):
+            duration = preview.stop_time - preview.start_time
+            clip_rate = preview.sample_rate if preview.sample_rate is not None else 60.0
+            rate = clip_rate if self.use_clip_fps else scene_fps(context.scene)
             start = self.frame_start + preview.start_time * rate
             end = self.frame_start + preview.stop_time * rate
-            if isfinite(start) and isfinite(end):
+            if isfinite(duration) and isfinite(start) and isfinite(end):
+                rows.append(('Duration', tf('{duration:g} s', duration=duration)))
                 rows.append(('Frames', f'{floor(start)}–{ceil(end)}'))
         tags = []
         if preview.has_bones:

@@ -9,7 +9,7 @@ import bpy
 from ..core.diagnostics import Message
 from ..core.ir import ClipType
 from ..pipeline import service
-from ..pipeline.clip_inspector import is_visible_rig_action
+from ..pipeline.clip_inspector import visible_rig_action_mask
 from ..pipeline.clip_metadata import export_clip_type, get_source_path
 from ..pipeline.options import ExportOptions, ImportOptions
 from ..platform.i18n import CONTEXT, localized_enum, t, tr
@@ -364,7 +364,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         if not _poll_export(cls, context):
             return False
         target = get_source_path(rig_action(active_armature(context)))
-        if target is None or not target.parent.is_dir():
+        if target is None or target.is_dir() or not target.parent.is_dir():
             cls.poll_message_set(t('No previous .anim path is saved on this Action'))
             return False
         return True
@@ -401,7 +401,9 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
             return {'CANCELLED'}
         options = _make_export_options(rig)
         mode = rig_options(rig).clip_list_filter
-        actions = [action for action in bpy.data.actions if is_visible_rig_action(rig, action, filter_mode=mode)]
+        candidates = bpy.data.actions[:]
+        visible = visible_rig_action_mask(rig, candidates, filter_mode=mode)
+        actions = [action for action, show in zip(candidates, visible, strict=True) if show]
         result = service.batch_export_actions(actions, rig, target, options=options)
         _export_messages(self, result.warnings)
         for name, error in result.failed:
