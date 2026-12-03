@@ -487,6 +487,7 @@ def export_humanoid_clip(
     warn: Callable[[Message], None] | None = None,
     evaluation_mode: str = 'AUTO',
     fold_limb_twist: bool = True,
+    translation_dof_override: bool | None = None,
 ) -> AnimClipIR:
     """Export a single Action as muscle and root curves, plus optional hybrid tracks."""
     rate = action_rate(action, sample_rate)
@@ -498,7 +499,10 @@ def export_humanoid_clip(
     fcurves = slot_fcurves(action, object_slot_for_export(action, armature_obj, meshes=rig.meshes.values()))
     extra = set(action.get(_EXTRA_MAPPED, ()))
     translated = set(action.get(_TRANSLATED, ()))
-    if has_translation_dof or calibration.has_translation_dof:
+    use_tdof = has_translation_dof or calibration.has_translation_dof
+    if translation_dof_override is not None:
+        use_tdof = translation_dof_override
+    if use_tdof:
         translated.update(TDOF_BONES)
     if 'UpperChest' in translated and 'UpperChest' not in calibration.bones:
         translated.discard('UpperChest')

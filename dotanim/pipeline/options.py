@@ -31,6 +31,8 @@ class ExportOptions:
     evaluation_mode: str = 'AUTO'
     yaml_version: int = 7
     loop_mode: str = 'AUTO'
+    clip_type: str | None = None
+    has_translation_dof: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

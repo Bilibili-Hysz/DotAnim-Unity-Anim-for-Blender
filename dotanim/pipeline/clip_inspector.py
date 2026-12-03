@@ -150,8 +150,10 @@ def inspect_rig_clip(
     return summary
 
 
-def clip_badge_summary(armature: bpy.types.Object, action: bpy.types.Action) -> ClipBadgeSummary:
-    summary = inspect_rig_clip(armature, action)
+def clip_badge_summary(
+    armature: bpy.types.Object, action: bpy.types.Action, *, scene_fps: float = 60.0,
+) -> ClipBadgeSummary:
+    summary = inspect_rig_clip(armature, action, scene_fps=scene_fps)
     return ClipBadgeSummary(summary.clip_type, CLIP_TYPE_KEY in action,
                             summary.rig.has_root_transform or bool(summary.rig.bones),
                             bool(summary.blendshapes), len(summary.events))

@@ -6,13 +6,15 @@ properties to refresh the preview before the import operator runs.
 """
 
 from collections.abc import Sequence
+from math import ceil, floor, isfinite
 from pathlib import Path
 
 import bpy
 
-from ..core.codec import inspect_anim_header
-from .common import label_multiline
-from ..platform.i18n import current_locale, t, tf
+from ..core.codec import inspect_anim_preview
+from ..platform.i18n import t, tf
+from ..platform.namespace import rig_options
+from .common import active_armature, label_multiline, mapping_status, scene_fps
 
 
 class FilePicker:
@@ -48,47 +50,80 @@ class ImportFilePicker(FilePicker):
 
     def check(self, context: bpy.types.Context) -> bool:
         """Refresh metadata when Blender changes the file selection."""
-        if self.files and len(self.files) > 1:
-            preview = tf('{count} clips selected', count=len(self.files))
+        previous = getattr(self, '_preview_data', None)
+        stamp = getattr(self, '_preview_stamp', None)
+        data, new_stamp, summary = None, None, ''
+        if len(self.files) > 1:
+            summary = tf('{count} clips selected', count=len(self.files))
         else:
-            filename = self.files[0].name if self.files else ''
-            path = (
-                Path(bpy.path.abspath(self.directory)) / filename
-                if filename
-                else Path(bpy.path.abspath(self.filepath))
-            )
-            if path.suffix.casefold() != '.anim':
-                preview = ''
-            else:
+            paths = selected_paths(self.filepath, self.directory, self.files)
+            if paths and (path := paths[0]).suffix.casefold() == '.anim':
                 try:
                     info = path.stat()
-                    stamp = str(path), info.st_mtime_ns, info.st_size, current_locale()
-                    if getattr(self, '_preview_stamp', None) == stamp:
-                        return False
-                    name, kind, rate = inspect_anim_header(path)
-                    preview = tf('{name} · {kind}', name=name, kind=t(kind))
-                    if rate is not None:
-                        preview += tf(' · {rate:g} FPS', rate=rate)
-                    self._preview_stamp = stamp
+                    new_stamp = str(path), info.st_mtime_ns, info.st_size
+                    data = previous if new_stamp == stamp else inspect_anim_preview(path)
+                    summary = tf('{name} · {kind}', name=data.name, kind=t(data.clip_type))
+                    if data.sample_rate is not None:
+                        summary += tf(' · {rate:g} FPS', rate=data.sample_rate)
                 except (OSError, ValueError):
-                    self._preview_stamp = None
-                    preview = t('AnimationClip preview unavailable')
-        if preview == self.metadata_preview:
-            return False
-        if not preview or len(self.files) > 1:
-            self._preview_stamp = None
-        self.metadata_preview = preview
-        return True
+                    new_stamp = None
+                    summary = t('AnimationClip preview unavailable')
+        self._preview_data, self._preview_stamp = data, new_stamp
+        changed = stamp != new_stamp or self.metadata_preview != summary
+        if self.metadata_preview != summary:
+            self.metadata_preview = summary
+        return changed
 
     def draw_preview(self, context: bpy.types.Context) -> None:
-        if self.metadata_preview:
-            label_multiline(
-                self.layout.box(),
-                self.metadata_preview,
-                context.region.width,
-                icon='ACTION',
-                ui_scale=context.preferences.system.ui_scale,
+        if len(self.files) > 1:
+            self.layout.box().label(
+                text=tf('{count} clips selected', count=len(self.files)), icon='ACTION', translate=False,
             )
+            return
+        preview = getattr(self, '_preview_data', None)
+        if preview is None:
+            if self.metadata_preview:
+                self.layout.box().label(
+                    text=t('AnimationClip preview unavailable') if self.filepath else self.metadata_preview,
+                    icon='ACTION', translate=False,
+                )
+            return
+        card = self.layout.box()
+        card.row().label(text=preview.name, icon='ACTION', translate=False)
+        kind = t(preview.clip_type)
+        if preview.loop_time:
+            kind += f" · {t('Loop')}"
+        fps_label = tf('{rate:g} FPS', rate=preview.sample_rate) if preview.sample_rate is not None else '—'
+        rows = [('Type', kind), ('FPS', fps_label)]
+        if preview.start_time is not None and preview.stop_time is not None:
+            rows.append(('Duration', tf('{duration:g} s', duration=preview.stop_time - preview.start_time)))
+            rate = preview.sample_rate if self.use_clip_fps and preview.sample_rate else scene_fps(context.scene)
+            start = self.frame_start + preview.start_time * rate
+            end = self.frame_start + preview.stop_time * rate
+            if isfinite(start) and isfinite(end):
+                rows.append(('Frames', f'{floor(start)}–{ceil(end)}'))
+        tags = []
+        if preview.has_bones:
+            tags.append(t('Bones'))
+        if preview.has_blendshapes:
+            tags.append(t('BlendShapes'))
+        if preview.event_count:
+            tags.append(tf('Events ({count})', count=preview.event_count))
+        if preview.unsupported_sections:
+            tags.append(t('Skipped'))
+        rows.append(('Content', ' · '.join(tags) or '—'))
+        for name, value in rows:
+            split = card.split(factor=0.38)
+            split.label(text=t(name), translate=False)
+            split.label(text=value, translate=False)
+        rig = active_armature(context)
+        if preview.clip_type == 'Humanoid' and rig is not None:
+            states, _ = mapping_status(rig, rig_options(rig).bone_mappings)
+            if states.get('Hips') != 'MAPPED':
+                warning = self.layout.row()
+                warning.alert = True
+                label_multiline(warning, 'Armature has no Humanoid mapping', context.region.width, icon='ERROR',
+                                ui_scale=context.preferences.system.ui_scale)
 
 
 def selected_paths(

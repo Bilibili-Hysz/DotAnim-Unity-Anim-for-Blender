@@ -8,8 +8,8 @@ from sys import modules
 import bpy
 
 from .platform import i18n, lifecycle, namespace, registry
-from .state import rig_profile, rig_settings
-from .ui import common, ops_io, ops_mapping, panels, preferences
+from .state import rig_profile, rig_settings, session_notice
+from .ui import common, ops_clip, ops_io, ops_mapping, panels, preferences
 
 
 # Reload dependencies before the modules and packages that import their symbols.
@@ -24,14 +24,14 @@ _RELOAD_ORDER = (
     'platform.action_io', 'platform.diagnostics_env', 'platform.i18n_catalog',
     'platform.lifecycle', 'platform.namespace', 'platform.registry', 'platform.rig_inspector',
     'platform.i18n', 'platform.presets', 'platform',
-    'state.rig_profile', 'state.rig_settings', 'state',
+    'state.rig_profile', 'state.rig_settings', 'state.session_notice', 'state',
     'pipeline.clip_metadata', 'pipeline.clip_inspector', 'pipeline.clip_switcher',
     'pipeline.curve_infinity', 'pipeline.humanoid_calibration',
     'pipeline.options', 'pipeline.visual_binding', 'pipeline.curve_import', 'pipeline.curve_export',
     'pipeline.track_codec', 'pipeline.generic_pipeline', 'pipeline.humanoid_samples',
     'pipeline.humanoid_pipeline', 'pipeline.service', 'pipeline',
-    'ui.common', 'ui.file_browser', 'ui.panels', 'ui.preferences', 'ui.support',
-    'ui.ops_mapping', 'ui.ops_io', 'ui',
+    'ui.common', 'ui.file_browser', 'ui.preferences', 'ui.support',
+    'ui.ops_mapping', 'ui.ops_clip', 'ui.ops_io', 'ui.panels', 'ui',
 )
 
 
@@ -59,6 +59,7 @@ def _on_active_changed() -> None:
     rig = common.active_armature(bpy.context)
     if rig is not None:
         rig_profile.hydrate_rig_profile(rig)
+        preferences.apply_new_rig_defaults(rig)
 
 
 def _on_startup() -> None:
@@ -69,11 +70,13 @@ def _on_startup() -> None:
 
 
 def _on_load_post() -> None:
+    session_notice.clear_notice()
     _on_startup()
     i18n.register_translations()
 
 
 def _lifecycle_hook(teardown: ExitStack) -> None:
+    teardown.callback(session_notice.clear_notice)
     lifecycle.install_lifecycle(
         teardown, on_active_changed=_on_active_changed, on_startup=_on_startup, on_load_post=_on_load_post,
     )
@@ -83,6 +86,7 @@ CLASSES = (
     preferences.DOTANIM_AP_preferences,
     *rig_settings.CLASSES,
     *ops_mapping.CLASSES,
+    *ops_clip.CLASSES,
     *ops_io.CLASSES,
     *panels.CLASSES,
 )
@@ -111,6 +115,7 @@ def register() -> None:
 def unregister() -> None:
     """Release DotAnim's Blender resources."""
     _registrar.unregister()
+    session_notice.clear_notice()
 
 
 if _pending_restore:

@@ -3,9 +3,27 @@
 
 import bpy
 
-from ..platform.i18n import CONTEXT, on_language_updated, t
-from ..platform.namespace import EXTENSION_MODULE
-from .common import draw_support_links
+from ..platform.i18n import CONTEXT, localized_enum, on_language_updated, t
+from ..platform.namespace import EXTENSION_MODULE, rig_options
+from ..state.rig_profile import PROFILE_KEY
+from ..state.rig_settings import CLIP_FPS_TOOLTIP, EXPORT_YAML_VERSIONS, FRAME_RANGE_TOOLTIP, PREFIX_TOOLTIP
+from .common import draw_properties, draw_support_links
+
+
+def apply_new_rig_defaults(armature: bpy.types.Object) -> None:
+    """Seed unset settings once on an editable rig without a saved profile."""
+    addon = bpy.context.preferences.addons.get(EXTENSION_MODULE)
+    if addon is None or PROFILE_KEY in armature or not armature.is_editable:
+        return
+    settings = rig_options(armature)
+    for name, preference in (
+        ('export_yaml_version', 'default_yaml_version'),
+        ('use_clip_fps', 'default_use_clip_fps'),
+        ('set_frame_range_on_import', 'default_set_frame_range'),
+        ('export_include_armature_prefix', 'default_include_armature_prefix'),
+    ):
+        if not settings.is_property_set(name):
+            setattr(settings, name, getattr(addon.preferences, preference))
 
 
 class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
@@ -23,9 +41,26 @@ class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
             ('ja_JP', 'Japanese', 'Use Japanese for this extension'),
         ),
     )
+    default_yaml_version: bpy.props.EnumProperty(
+        name='Unity YAML Version', translation_context=CONTEXT, default=0, items=localized_enum(EXPORT_YAML_VERSIONS),
+    )
+    default_use_clip_fps: bpy.props.BoolProperty(
+        name='Use Clip FPS', translation_context=CONTEXT, default=False, description=CLIP_FPS_TOOLTIP,
+    )
+    default_set_frame_range: bpy.props.BoolProperty(
+        name='Set Scene Frame Range', translation_context=CONTEXT, default=False, description=FRAME_RANGE_TOOLTIP,
+    )
+    default_include_armature_prefix: bpy.props.BoolProperty(
+        name='Include Armature Prefix', translation_context=CONTEXT, default=True, description=PREFIX_TOOLTIP,
+    )
 
     def draw(self, context) -> None:
         self.layout.prop(self, 'language_override', text=t('Language'), translate=False)
+        defaults = self.layout.box()
+        defaults.label(text=t('New Rig Defaults'), translate=False)
+        draw_properties(defaults, self, (
+            'default_yaml_version', 'default_use_clip_fps', 'default_set_frame_range', 'default_include_armature_prefix',
+        ))
         self.layout.operator(
             "dotanim.copy_diagnostic_info", text=t('Copy Diagnostic Info'), translate=False,
         )

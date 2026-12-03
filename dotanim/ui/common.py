@@ -9,6 +9,7 @@ from textwrap import wrap
 
 import bpy
 
+from ..core.humanoid import FINGER_BONES, REQUIRED_HUMAN_BONES
 from ..core.humanoid.bone_mapper import BoneHierarchyIssue, validate_bone_map
 from ..core.ir import ClipType
 from ..platform.i18n import t, tr
@@ -29,6 +30,63 @@ def active_bone(rig: bpy.types.Object) -> bpy.types.EditBone | bpy.types.PoseBon
         return rig.data.edit_bones.active
     bone = rig.data.bones.active
     return rig.pose.bones.get(bone.name) if bone else None
+
+
+def rig_action(rig: bpy.types.Object | None) -> bpy.types.Action | None:
+    return rig.animation_data.action if rig is not None and rig.animation_data else None
+
+
+def scene_fps(scene: bpy.types.Scene) -> float:
+    return scene.render.fps / scene.render.fps_base
+
+
+def set_scene_frame_range(scene: bpy.types.Scene, start: int, end: int) -> None:
+    for name, frame in (('frame_start', start), ('frame_end', end)):
+        prop = scene.bl_rna.properties[name]
+        setattr(scene, name, max(prop.hard_min, min(frame, prop.hard_max)))
+
+
+def activate_object(context: bpy.types.Context, obj: bpy.types.Object) -> None:
+    if context.view_layer.objects.get(obj.name) != obj or not obj.visible_get() or obj.hide_select:
+        raise ValueError('The target object is hidden or unavailable in this view layer')
+    active = context.view_layer.objects.active
+    if active is not None and active.mode != 'OBJECT' and bpy.ops.object.mode_set(mode='OBJECT') != {'FINISHED'}:
+        raise ValueError('Could not enter Object Mode')
+    for selected in context.selected_objects:
+        if selected != obj:
+            selected.select_set(False)
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
+
+
+def focus_rig_bone(context: bpy.types.Context, rig: bpy.types.Object, name: str) -> None:
+    if name not in (rig.data.edit_bones if rig.mode == 'EDIT' else rig.pose.bones):
+        raise ValueError('This slot has no existing rig bone')
+    if context.view_layer.objects.active != rig or rig.mode == 'OBJECT':
+        activate_object(context, rig)
+    if rig.mode == 'OBJECT' and bpy.ops.object.mode_set(mode='POSE') != {'FINISHED'}:
+        raise ValueError('Could not enter Pose Mode')
+    edit = rig.mode == 'EDIT'
+    bones = rig.data.edit_bones if edit else rig.pose.bones
+    bone = bones[name]
+    data_bone = bone if edit else bone.bone
+    for collection in data_bone.collections:
+        parent = collection
+        while parent:
+            parent.is_visible = True
+            parent = parent.parent
+        if not collection.is_visible_effectively:
+            collection.is_solo = True
+    if not edit and hasattr(bone, 'hide'):
+        bone.hide = False
+    else:
+        data_bone.hide = False
+    selection_bone(bone).select = True
+    if edit:
+        bone.select_head = bone.select_tail = True
+        bones.active = bone
+    else:
+        rig.data.bones.active = data_bone
 
 
 def selection_bone(bone: bpy.types.EditBone | bpy.types.PoseBone) -> bpy.types.Bone:
@@ -79,28 +137,47 @@ def label_multiline(
         column.label(text=line, translate=False, icon=line_icon)
 
 
-def mapping_states(
+def mapping_status(
     rig: bpy.types.Object,
     rows: bpy.types.bpy_prop_collection,
-) -> dict[str, str]:
-    """Validate the list against the rig's current bone names and hierarchy."""
+) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
+    """Validate bindings and retain each invalid row's diagnostic messages."""
     bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
     parents = {bone.name: bone.parent.name if bone.parent else None for bone in bones}
     mapping = {row.human_bone: row.rig_bone for row in rows if row.rig_bone in parents}
     _, hierarchy = validate_bone_map(mapping, parents, parent_map=parents)
-    invalid = {issue.human_bone for issue in hierarchy if isinstance(issue, BoneHierarchyIssue)}
+    invalid = {}
+    for issue in hierarchy:
+        if isinstance(issue, BoneHierarchyIssue):
+            invalid.setdefault(issue.human_bone, []).append(tr(issue))
     counts = Counter(mapping.values())
     states = {}
+    reasons = {}
     for row in rows:
         name = row.rig_bone
         if not name:
             state = 'MISSING'
-        elif name not in parents or counts[name] > 1 or row.human_bone in invalid:
-            state = 'INVALID'
         else:
-            state = 'MAPPED'
+            messages = invalid.get(row.human_bone, []).copy()
+            if name not in parents:
+                messages.append(tr('Rig bone {name} does not exist', name=name))
+            if counts[name] > 1:
+                messages.append(tr('Rig bone {name} is bound to multiple slots', name=name))
+            state = 'INVALID' if messages else 'MAPPED'
+            if messages:
+                reasons[row.human_bone] = tuple(messages)
         states[row.human_bone] = state
-    return states
+    return states, reasons
+
+
+def bone_in_region(human_bone: str, region: str) -> bool:
+    if region == 'REQUIRED':
+        return human_bone in REQUIRED_HUMAN_BONES
+    if region == 'BODY':
+        return human_bone not in FINGER_BONES
+    if region == 'HANDS':
+        return human_bone in FINGER_BONES
+    return True
 
 
 def draw_support_links(layout: bpy.types.UILayout) -> None:

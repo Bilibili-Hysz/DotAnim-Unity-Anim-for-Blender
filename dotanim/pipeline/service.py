@@ -129,7 +129,7 @@ def export_anim_file(
     """Export one Action. Failures retain any prior messages in ``warnings``."""
     rig_profile.hydrate_rig_profile(armature)
     settings = rig_options(armature)
-    clip_type = export_clip_type(action, settings)
+    clip_type = export_clip_type(action, settings, override=options.clip_type)
     warnings: list[Message] = []
     clip_options = dict(
         include_extra_transforms=options.include_extra_transforms,
@@ -145,7 +145,7 @@ def export_anim_file(
                 armature,
                 auto_tpose=getattr(settings, 'auto_tpose', True),
                 include_ik_goals=options.include_ik_goals,
-                has_translation_dof=getattr(settings, 'has_translation_dof', False),
+                translation_dof_override=options.has_translation_dof,
                 **clip_options,
             )
         else:
@@ -173,6 +173,14 @@ def quick_reexport_action(
     return export_anim_file(action, armature, target, options=options)
 
 
+def action_filename_stem(name: str) -> str:
+    """Return a usable clip filename stem across supported operating systems."""
+    stem = _UNSAFE_FILENAME_CHARS.sub('_', name).strip(' .') or 'Action'
+    if _RESERVED_FILENAME.fullmatch(stem.partition('.')[0].rstrip()):
+        return f'_{stem}'
+    return stem
+
+
 def batch_export_actions(
     actions: Iterable[bpy.types.Action], armature: bpy.types.Object, target_dir: Path, *, options: ExportOptions,
 ) -> BatchExportResult:
@@ -181,9 +189,7 @@ def batch_export_actions(
     exported, failed, messages = [], [], []
     for action in actions:
         name = action.name
-        stem = _UNSAFE_FILENAME_CHARS.sub('_', name).strip(' .') or 'Action'
-        if _RESERVED_FILENAME.fullmatch(stem.partition('.')[0].rstrip()):
-            stem = f'_{stem}'
+        stem = action_filename_stem(name)
         candidate = stem
         suffix = 2
         while candidate.casefold() in used:

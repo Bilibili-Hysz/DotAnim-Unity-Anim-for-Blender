@@ -46,6 +46,13 @@ class RecordingLayout:
     column = row
     box = row
 
+    def split(self, *, factor):
+        assert factor == 0.38
+        return self
+
+    def menu(self, idname, **options):
+        assert issubclass(getattr(bpy.types, idname), bpy.types.Menu)
+
     def label(self, *, text, **options):
         self.labels.append(text)
 
@@ -465,10 +472,13 @@ class ClipOperators(unittest.TestCase):
         )
         cases = (
             (DOTANIM_OT_import_anim, bpy.ops.dotanim.import_clip, {'metadata_preview': 'Clip preview'},
-             ('use_clip_fps', 'frame_start', 'set_frame_range'), 'Clip preview'),
-            (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {},
-             ('yaml_version', 'evaluation_mode', 'include_extra_transforms', 'include_blendshapes',
-              'include_armature_prefix', 'include_ik_goals'), None),
+             ('use_clip_fps', 'frame_start', 'set_frame_range', 'keep_action'), 'Clip preview'),
+            (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {'clip_type': 'HUMANOID'},
+             ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'include_extra_transforms',
+              'include_blendshapes', 'include_armature_prefix', 'include_ik_goals', 'has_translation_dof'), None),
+            (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {'clip_type': 'GENERIC'},
+             ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'include_extra_transforms',
+              'include_blendshapes', 'include_armature_prefix'), None),
             (DOTANIM_OT_delete_mapping_preset, bpy.ops.dotanim.delete_mapping_preset,
              {'filepath': str(self.directory / 'example.json')}, (), 'example.json'),
         )
@@ -483,7 +493,8 @@ class ClipOperators(unittest.TestCase):
                     for name in names:
                         self.assertNotIn(name, owner.bl_rna.properties)
                         rna_label = owner.properties.bl_rna.properties[name].name
-                        text = 'Include Extra Transforms' if name == 'include_extra_transforms' else rna_label
+                        text = ('Include Extra Transforms' if name == 'include_extra_transforms'
+                                and args.get('clip_type') == 'HUMANOID' else rna_label)
                         expected.append((name, {'text': t(text), 'translate': False}))
                     owner.draw(draw_context)
                     self.assertEqual(layout.properties, expected)
@@ -547,12 +558,31 @@ class ClipOperators(unittest.TestCase):
         from dotanim.platform.i18n import t
         from dotanim.platform.namespace import EXTENSION_MODULE
 
+        from dotanim.state.session_notice import clear_notice, set_notice
+
+        clear_notice()
+        self.addCleanup(clear_notice)
         settings = self.arm.dotanim_rig
         layout = RecordingLayout()
         panel = SimpleNamespace(layout=layout)
         with context.temp_override(active_object=None):
             DOTANIM_PT_main.draw(panel, context)
         self.assertEqual(layout.labels, [t('Select an armature')])
+        self.assertIn('dotanim.select_scene_armature', layout.operators)
+        self.assertEqual(bpy.ops.dotanim.select_scene_armature(armature_name=self.arm.name), {'FINISHED'})
+        settings.export_yaml_version = 'V8'
+        settings.export_include_armature_prefix = False
+        set_notice('WARNING', 'Missing Hips', fix_operator='dotanim.auto_map_bones', fix_label='Auto-Map')
+        panel.layout = layout = RecordingLayout()
+        DOTANIM_PT_main.draw(panel, context)
+        self.assertIn('v8 · No Prefix', layout.labels)
+        self.assertNotIn('export_yaml_version', dict(layout.properties))
+        self.assertIn('Last Notice', layout.labels)
+        self.assertIn('Missing Hips', layout.labels)
+        self.assertIn('dotanim.dismiss_notice', layout.operators)
+        self.assertIn('dotanim.auto_map_bones', layout.operators)
+        self.assertEqual(bpy.ops.dotanim.dismiss_notice(), {'FINISHED'})
+        settings.show_export_advanced = True
         self.assertIsInstance(settings, bpy.types.PropertyGroup)
         for kind, label in (('GENERIC', 'Include Transform Animation'), ('HUMANOID', 'Include Extra Transforms')):
             with self.subTest(clip_type=kind):
@@ -560,7 +590,7 @@ class ClipOperators(unittest.TestCase):
                 settings.export_clip_type = kind
                 DOTANIM_PT_main.draw_header(panel, context)
                 DOTANIM_PT_main.draw(panel, context)
-                self.assertEqual(layout.operators, ['dotanim.import_clip', 'dotanim.export_clip'])
+                self.assertEqual(layout.operators, ['dotanim.import_clip', 'dotanim.export_clip', 'dotanim.quick_reexport'])
                 props = dict(layout.properties)
                 self.assertEqual(props['export_include_extra_transforms']['text'], t(label))
                 self.assertEqual(props['use_clip_fps']['text'], t(settings.bl_rna.properties['use_clip_fps'].name))
@@ -571,15 +601,24 @@ class ClipOperators(unittest.TestCase):
         self.assertFalse(layout.lists)
         self.assertEqual(bpy.ops.dotanim.auto_map_bones(), {'FINISHED'})
         settings.calibration_source = 'MANUAL_SNAPSHOT'
+        settings.bone_mappings['Spine'].rig_bone = 'MissingSpine'
+        settings.bone_mapping_index = settings.bone_mappings.find('Spine')
+        settings.bone_region_filter = 'REQUIRED'
         DOTANIM_PT_rig_setup.draw_header(panel, context)
         DOTANIM_PT_rig_setup.draw(panel, context)
         self.assertEqual(layout.lists, [DOTANIM_UL_humanoid_bones.__name__])
         self.assertIn('dotanim.freeze_tpose_snapshot', layout.operators)
+        self.assertIn('dotanim.preview_tpose_snapshot', layout.operators)
+        self.assertIn('Invalid 1', layout.labels)
+        self.assertIn('Rig bone MissingSpine does not exist', ' '.join(layout.labels))
+        self.assertIn('Mapped 1/55 · Required 1/15', layout.labels)
 
         uilist = SimpleNamespace(bl_rna=DOTANIM_UL_humanoid_bones.bl_rna, filter_name='', bitflag_filter_item=1 << 30)
         DOTANIM_UL_humanoid_bones.draw_filter(uilist, context, layout)
         self.assertIn('bone_mapping_filter', dict(layout.properties))
+        self.assertIn('bone_region_filter', dict(layout.properties))
         flags, _ = DOTANIM_UL_humanoid_bones.filter_items(uilist, context, settings, 'bone_mappings')
+        self.assertEqual(sum(bool(flag & uilist.bitflag_filter_item) for flag in flags), 15)
         try:
             for mode, search in (('OBJECT', 'bones'), ('EDIT', 'edit_bones')):
                 bpy.ops.object.mode_set(mode=mode)
@@ -600,8 +639,227 @@ class ClipOperators(unittest.TestCase):
         layout = RecordingLayout()
         with draw_with_layout(preferences.DOTANIM_AP_preferences, layout):
             addon.preferences.draw(context)
-        self.assertEqual(layout.properties, [('language_override', {'text': t('Language'), 'translate': False})])
+        self.assertIn('New Rig Defaults', layout.labels)
+        self.assertEqual(set(dict(layout.properties)), {
+            'language_override', 'default_yaml_version', 'default_use_clip_fps', 'default_set_frame_range',
+            'default_include_armature_prefix',
+        })
         self.assertEqual(layout.operators, ['dotanim.copy_diagnostic_info', 'wm.url_open', 'wm.url_open'])
+
+    def test_import_info_card_live_range_uses_cached_header(self):
+        from dotanim.ui import file_browser
+        from dotanim.ui.ops_io import DOTANIM_OT_import_anim
+
+        path = self.directory / 'preview.anim'
+        clip = AnimClipIR('Live Preview', ClipType.HUMANOID, sample_rate=60,
+                          settings=ClipSettings(start_time=.25, stop_time=1.25, loop_time=True),
+                          float_tracks=[FloatTrack('', 'Spine Front-Back', 95, [Keyframe(.25, 0), Keyframe(1.25, 1)])],
+                          events=[AnimEvent(time=.5, function_name='Step')])
+        write_anim_file(clip, path)
+        layout = RecordingLayout()
+        draw_context = SimpleNamespace(scene=self.scene, active_object=self.arm, preferences=context.preferences,
+                                       region=SimpleNamespace(width=400))
+
+        def execute(owner, _context):
+            with patch.object(file_browser, 'inspect_anim_preview', wraps=file_browser.inspect_anim_preview) as parse:
+                self.assertTrue(owner.check(context))
+                owner.draw(draw_context)
+                self.assertTrue({'Live Preview', 'Humanoid · Loop', 'Bones · Events (1)', '7–31',
+                                 'Armature has no Humanoid mapping'}.issubset(layout.labels), layout.labels)
+                layout.labels.clear()
+                owner.use_clip_fps = True
+                owner.frame_start = 10.5
+                self.assertFalse(owner.check(context))
+                owner.draw(draw_context)
+                self.assertIn('25–86', layout.labels)
+                parse.assert_called_once()
+            return {'FINISHED'}
+
+        with patch.object(DOTANIM_OT_import_anim, 'execute', execute), draw_with_layout(DOTANIM_OT_import_anim, layout):
+            self.assertEqual(bpy.ops.dotanim.import_clip(filepath=str(path), frame_start=1, use_clip_fps=False), {'FINISHED'})
+
+    def test_export_filename_and_per_file_options(self):
+        from dotanim.ui.ops_io import DOTANIM_OT_export_anim
+
+        self.key_location(self.spine)
+        self.arm.animation_data.action.name = 'Walk:Run?'
+        original_invoke = DOTANIM_OT_export_anim.invoke
+        opened = []
+
+        def execute(owner, _context):
+            manager = SimpleNamespace(fileselect_add=lambda picker: opened.append(picker.filepath))
+            invoke_context = SimpleNamespace(active_object=self.arm, window_manager=manager)
+            self.assertEqual(original_invoke(owner, invoke_context, None), {'RUNNING_MODAL'})
+            return {'FINISHED'}
+
+        with patch.object(DOTANIM_OT_export_anim, 'execute', execute):
+            self.assertEqual(bpy.ops.dotanim.export_clip(), {'FINISHED'})
+        self.assertEqual(opened, ['Walk_Run_.anim'])
+        target = self.directory / 'explicit.anim'
+        self.assertEqual(bpy.ops.dotanim.export_clip(filepath=str(target), clip_type='LEGACY', loop_mode='ON'), {'FINISHED'})
+        result = parse_anim_file(target)
+        self.assertEqual(result.clip_type, ClipType.LEGACY)
+        self.assertTrue(result.settings.loop_time)
+        self.assertEqual(self.arm.dotanim_rig.export_clip_type, 'AUTO')
+
+    def test_unmapped_humanoid_import_notices_clear_on_file_load(self):
+        from dotanim.state.rig_profile import set_stored_bone_map
+        from dotanim.state.session_notice import clear_notice, get_notice
+
+        self.addCleanup(clear_notice)
+        set_stored_bone_map(self.arm, {'Spine': 'Spine'})
+        path = self.directory / 'unmapped.anim'
+        track = FloatTrack('', 'Spine Front-Back', 95, [Keyframe(0, 0), Keyframe(1, 1)])
+        write_anim_file(AnimClipIR('Unmapped', ClipType.HUMANOID, float_tracks=[track]), path)
+        with self.assertRaisesRegex(RuntimeError, 'Humanoid sync requires Hips mapped'):
+            bpy.ops.dotanim.import_clip(filepath=str(path))
+        notice = get_notice()
+        self.assertEqual((notice.level, notice.fix_operator, notice.fix_label), ('ERROR', 'dotanim.auto_map_bones', 'Auto-Map'))
+        load_post, = [handler for handler in bpy.app.handlers.load_post if handler.__module__ == lifecycle.__name__]
+        load_post('')
+        self.assertIsNone(get_notice())
+
+    def test_drag_drop_preferences_and_single_import_overrides(self):
+        from dotanim.platform.action_io import action_frame_range
+        from dotanim.platform.namespace import EXTENSION_MODULE
+
+        addons = context.preferences.addons
+        addon = addons.new()
+        self.addCleanup(addons.remove, addon)
+        addon.module = EXTENSION_MODULE
+        prefs = addon.preferences
+        prefs.default_use_clip_fps = prefs.default_set_frame_range = True
+        prefs.default_yaml_version = 'V8'
+        prefs.default_include_armature_prefix = False
+        self.addCleanup(setattr, self.scene, 'frame_start', self.scene.frame_start)
+        self.addCleanup(setattr, self.scene, 'frame_end', self.scene.frame_end)
+        path = self.directory / 'dropped.anim'
+        position = tuple([Keyframe(0, 0), Keyframe(1, value)] for value in (1, 0, 0))
+        write_anim_file(AnimClipIR('Dropped', sample_rate=60, settings=ClipSettings(stop_time=1),
+                                   transform_tracks=[TransformTrack('Hips/Spine', position=position)]), path)
+        self.assertEqual(bpy.ops.dotanim.import_drop_dispatch(filepath=str(path)), {'FINISHED'})
+        self.assertEqual((self.scene.frame_start, self.scene.frame_end), (1, 61))
+        self.assertEqual(self.arm.dotanim_rig.export_yaml_version, 'V8')
+        self.assertFalse(self.arm.dotanim_rig.export_include_armature_prefix)
+        self.assertEqual(bpy.ops.dotanim.import_clip(filepath=str(path), set_frame_range=False,
+                                                    use_clip_fps=False, keep_action=True), {'FINISHED'})
+        self.assertEqual(action_frame_range(self.arm.animation_data.action), (1., 25.))
+        self.assertEqual((self.scene.frame_start, self.scene.frame_end), (1, 61))
+        self.assertTrue(self.arm.animation_data.action.use_fake_user)
+
+    def test_clip_panel_and_interaction_operators(self):
+        from dotanim.pipeline.clip_inspector import inspect_rig_clip
+        from dotanim.ui.panels import DOTANIM_PT_clip_inspector, DOTANIM_UL_rig_clips
+
+        face, _ = self.make_face()
+        position = tuple([Keyframe(0, 0), Keyframe(1, value)] for value in (1, 0, 0))
+        self.import_clip(AnimClipIR('Inspector UI', sample_rate=24,
+                                   transform_tracks=[TransformTrack('Hips/Spine', position=position)],
+                                   float_tracks=[FloatTrack(face.name, f'blendShape.{name}', 137,
+                                                            [Keyframe(0, 25), Keyframe(1, 75)])
+                                                 for name in ('Smile', 'Missing Key')],
+                                   events=[AnimEvent(time=.5, function_name='Step')]))
+        first = self.arm.animation_data.action
+        self.import_clip(AnimClipIR('Second UI', transform_tracks=[TransformTrack('Hips/Spine', position=position)]))
+        self.addCleanup(setattr, self.scene, 'frame_start', self.scene.frame_start)
+        self.addCleanup(setattr, self.scene, 'frame_end', self.scene.frame_end)
+        self.assertEqual(bpy.ops.dotanim.switch_clip(action_name=first.name, sync_scene_range=True), {'FINISHED'})
+        self.assertEqual(self.arm.animation_data.action, first)
+        self.assertEqual((self.scene.frame_start, self.scene.frame_end), (1, 25))
+        settings = self.arm.dotanim_rig
+        settings.show_armature_detail = settings.show_events_detail = True
+        settings.clip_list_filter = 'IMPORTED'
+        layout = RecordingLayout()
+        DOTANIM_PT_clip_inspector.draw(SimpleNamespace(layout=layout), context)
+        self.assertEqual(layout.lists, [DOTANIM_UL_rig_clips.__name__])
+        self.assertTrue({'Unmatched BlendShapes', '25% → 75%'}.issubset(layout.labels))
+        self.assertTrue({'dotanim.focus_shapekey', 'dotanim.focus_animated_bone', 'dotanim.copy_text',
+                         'dotanim.jump_to_event_frame', 'dotanim.batch_export_clips'}.issubset(layout.operators))
+        uilist = SimpleNamespace(bitflag_filter_item=1 << 30, filter_name=first.name,
+                                 bl_rna=DOTANIM_UL_rig_clips.bl_rna)
+        DOTANIM_UL_rig_clips.draw_filter(uilist, context, layout)
+        flags, _ = DOTANIM_UL_rig_clips.filter_items(uilist, context, bpy.data, 'actions')
+        self.assertEqual([action for action, flag in zip(bpy.data.actions, flags, strict=True) if flag], [first])
+        DOTANIM_UL_rig_clips.draw_item(uilist, context, layout, bpy.data, first, 0, settings, 'clip_list_index', 0, 0)
+        self.assertTrue({'dotanim.switch_clip', 'dotanim.toggle_clip_fake_user'}.issubset(layout.operators))
+        fake = first.use_fake_user
+        self.assertEqual(bpy.ops.dotanim.toggle_clip_fake_user(action_name=first.name), {'FINISHED'})
+        self.assertNotEqual(first.use_fake_user, fake)
+        self.assertEqual(bpy.ops.dotanim.toggle_shapekey_mute(mesh_name=face.name, key_name='Smile', mute=True),
+                         {'FINISHED'})
+        self.assertTrue(inspect_rig_clip(self.arm, first).blendshapes[0].muted)
+        self.assertEqual(bpy.ops.dotanim.toggle_shapekey_mute(mesh_name=face.name, mute=False), {'FINISHED'})
+        self.assertFalse(inspect_rig_clip(self.arm, first).blendshapes[0].muted)
+        self.assertEqual(bpy.ops.dotanim.focus_animated_bone(bone_name='Spine'), {'FINISHED'})
+        self.assertEqual(self.arm.mode, 'POSE')
+        self.assertEqual(self.arm.data.bones.active.name, 'Spine')
+        self.assertEqual(bpy.ops.dotanim.focus_shapekey(mesh_name=face.name, key_name='Smile'), {'FINISHED'})
+        self.assertEqual(context.active_object, face)
+        self.assertEqual(self.arm.mode, 'OBJECT')
+        self.assertEqual(face.active_shape_key.name, 'Smile')
+        self.assertEqual(bpy.ops.dotanim.jump_to_event_frame(frame=13.1), {'FINISHED'})
+        self.assertEqual(self.scene.frame_current, 13)
+        self.assertEqual(bpy.ops.dotanim.sync_scene_range(), {'FINISHED'})
+        self.assertEqual(bpy.ops.dotanim.delete_clip(action_name=first.name), {'FINISHED'})
+        self.assertIsNone(self.arm.animation_data.action)
+        self.assertIsNone(bpy.data.actions.get('Inspector UI'))
+
+    def test_reexport_and_filtered_batch_operators(self):
+        from dotanim.pipeline.clip_metadata import get_source_path
+        from dotanim.platform.action_io import create_slotted_action
+        from dotanim.ui import ops_io
+
+        position = tuple([Keyframe(0, 0), Keyframe(1, value)] for value in (1, 0, 0))
+        self.import_clip(AnimClipIR('Batch Operator Clip', transform_tracks=[TransformTrack('', position=position)]))
+        action = self.arm.animation_data.action
+        path = get_source_path(action)
+        self.arm.dotanim_rig.export_loop_mode = 'ON'
+        self.assertTrue(bpy.ops.dotanim.quick_reexport.poll())
+        self.assertEqual(bpy.ops.dotanim.quick_reexport(), {'FINISHED'})
+        self.assertTrue(parse_anim_file(path).settings.loop_time)
+        unrelated = create_slotted_action('Batch Unimported')
+        self.addCleanup(bpy.data.actions.remove, unrelated)
+        target = self.directory / 'batch'
+        target.mkdir()
+        self.arm.dotanim_rig.clip_list_filter = 'IMPORTED'
+        with patch.object(ops_io, 'bpy', wraps=bpy, data=SimpleNamespace(actions=[action, unrelated])):
+            self.assertEqual(bpy.ops.dotanim.batch_export_clips(directory=str(target)), {'FINISHED'})
+        self.assertEqual([file.name for file in target.iterdir()], ['Batch Operator Clip.anim'])
+        self.assertTrue(parse_anim_file(target / 'Batch Operator Clip.anim').settings.loop_time)
+
+    def test_mirror_clear_and_preview_mapping_operators(self):
+        from dotanim.core.humanoid import REQUIRED_HUMAN_BONES
+        from dotanim.state.rig_profile import set_stored_bone_map
+
+        bpy.ops.object.mode_set(mode='EDIT')
+        for side in ('L', 'R'):
+            bone = self.arm.data.edit_bones.new(f'Arm.{side}')
+            bone.head, bone.tail = (0, 0, 1), (0, 1, 1)
+            bone.parent = self.arm.data.edit_bones['Spine']
+        bpy.ops.object.mode_set(mode='OBJECT')
+        set_stored_bone_map(self.arm, {'Hips': 'Hips', 'Spine': 'Spine', 'LeftUpperArm': 'Arm.L',
+                                     'RightFoot': 'Missing Foot'})
+        rows = self.arm.dotanim_rig.bone_mappings
+        self.assertEqual(bpy.ops.dotanim.mirror_mapping(direction='L_TO_R'), {'FINISHED'})
+        self.assertEqual(rows['RightUpperArm'].rig_bone, 'Arm.R')
+        self.assertEqual(bpy.ops.dotanim.clear_invalid_mappings(), {'FINISHED'})
+        self.assertFalse(rows['RightFoot'].rig_bone)
+        self.assertEqual(bpy.ops.dotanim.focus_mapped_bone(human_bone='RightUpperArm'), {'FINISHED'})
+        self.assertEqual(self.arm.data.bones.active.name, 'Arm.R')
+        self.assertEqual(bpy.ops.dotanim.clear_slot(human_bone='RightUpperArm'), {'FINISHED'})
+        self.assertFalse(rows['RightUpperArm'].rig_bone)
+        settings = self.arm.dotanim_rig
+        settings.bone_region_filter = 'REQUIRED'
+        self.assertEqual(bpy.ops.dotanim.pick_active_bone_for_slot(human_bone='RightUpperArm'), {'FINISHED'})
+        selected = rows[settings.bone_mapping_index]
+        self.assertIn(selected.human_bone, REQUIRED_HUMAN_BONES)
+        self.assertFalse(selected.rig_bone)
+        self.spine.location.x = 2
+        self.assertEqual(bpy.ops.dotanim.freeze_tpose_snapshot(), {'FINISHED'})
+        self.spine.location.x = 0
+        self.assertEqual(bpy.ops.dotanim.preview_tpose_snapshot(), {'FINISHED'})
+        self.assertAlmostEqual(self.spine.location.x, 2.)
+        bpy.ops.object.mode_set(mode='OBJECT')
 
     def test_generic_legacy_and_shape_key_round_trip(self):
         face, smile = self.make_face()

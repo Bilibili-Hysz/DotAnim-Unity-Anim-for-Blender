@@ -9,6 +9,7 @@ import bpy
 
 from ..core.humanoid import (
     HUMAN_BONES,
+    REQUIRED_HUMAN_BONES,
     HumanDescription,
     auto_map_humanoid_bones,
     find_suspicious_bindings,
@@ -24,7 +25,8 @@ from ..core.humanoid import (
 from ..core.diagnostics import Message
 from . import support
 from .file_browser import FilePicker, SaveFilePicker
-from .common import active_armature, active_bone, selection_bone
+from .common import active_armature, active_bone, bone_in_region, focus_rig_bone, label_multiline, mapping_status
+from ..pipeline.clip_switcher import preview_tpose_snapshot
 from ..pipeline.humanoid_calibration import (
     ARM_STRETCH_KEY,
     LEG_STRETCH_KEY,
@@ -33,7 +35,7 @@ from ..pipeline.humanoid_calibration import (
     stored_avatar_description,
 )
 from ..platform.action_io import ensure_armature_pose
-from ..platform.i18n import CONTEXT, t, tr
+from ..platform.i18n import CONTEXT, localized_enum, t, tr
 from ..platform.namespace import DISPLAY_NAME, rig_options
 from ..platform.presets import preset_directory
 from ..platform.rig_inspector import save_pose_matrices
@@ -74,7 +76,7 @@ class DOTANIM_OT_auto_map_bones(MappingOperator, bpy.types.Operator):
     """Map Humanoid bones by name and hierarchy."""
 
     bl_idname = "dotanim.auto_map_bones"
-    bl_label = "Auto-Map Bones"
+    bl_label = "DotAnim: Auto-Map Bones"
     bl_description = 'Map Humanoid bones by name and hierarchy.'
     bl_translation_context = CONTEXT
     bl_options = {'REGISTER', 'UNDO'}
@@ -108,7 +110,7 @@ class DOTANIM_OT_save_human_template(SaveFilePicker, _MappingFileOperator, bpy.t
     """Write the active rig's mapping as a Unity HumanTemplate."""
 
     bl_idname = "dotanim.save_human_template"
-    bl_label = 'Save Unity Template (.ht)'
+    bl_label = 'DotAnim: Save Unity Template (.ht)'
     bl_description = "Write the active rig's mapping as a Unity HumanTemplate."
     bl_translation_context = CONTEXT
     filename_ext = '.ht'
@@ -127,7 +129,7 @@ class DOTANIM_OT_save_fbx_meta(SaveFilePicker, _MappingFileOperator, bpy.types.O
     """Write the active rig's mapping as Unity FBX metadata."""
 
     bl_idname = "dotanim.save_fbx_meta"
-    bl_label = 'Save FBX Metadata (.fbx.meta)'
+    bl_label = 'DotAnim: Save FBX Metadata (.fbx.meta)'
     bl_description = 'Write the active rig’s Humanoid mapping as Unity FBX metadata.'
     bl_translation_context = CONTEXT
     filename_ext = '.fbx.meta'
@@ -136,6 +138,10 @@ class DOTANIM_OT_save_fbx_meta(SaveFilePicker, _MappingFileOperator, bpy.types.O
         translation_context=CONTEXT, name='filepath', subtype='FILE_PATH', options={'SKIP_SAVE'}
     )
     filter_glob: bpy.props.StringProperty(default='*.fbx.meta', options={'HIDDEN'})
+
+    def draw(self, context: bpy.types.Context) -> None:
+        label_multiline(self.layout, 'Updates Humanoid mapping only; preserves GUID and other FBX settings',
+                        context.region.width, icon='INFO', ui_scale=context.preferences.system.ui_scale)
 
     def _save_filepath(self, filepath: str) -> str:
         if filepath.casefold().endswith('.meta'):
@@ -170,7 +176,7 @@ class DOTANIM_OT_save_mapping_preset(SaveFilePicker, _PresetFileOperator, bpy.ty
     """Save the active rig's Humanoid mapping as JSON."""
 
     bl_idname = "dotanim.save_mapping_preset"
-    bl_label = "Save Mapping Preset"
+    bl_label = "DotAnim: Save Mapping Preset"
     bl_description = "Save the active rig's Humanoid mapping as JSON."
     bl_translation_context = CONTEXT
     filename_ext = '.json'
@@ -192,7 +198,7 @@ class DOTANIM_OT_load_mapping_preset(_PresetFileOperator, bpy.types.Operator):
     """Load a JSON Humanoid mapping preset into the active rig."""
 
     bl_idname = "dotanim.load_mapping_preset"
-    bl_label = "Load Mapping Preset"
+    bl_label = "DotAnim: Load Mapping Preset"
     bl_description = 'Load a JSON Humanoid mapping preset into the active rig.'
     bl_translation_context = CONTEXT
     bl_options = {'REGISTER', 'UNDO'}
@@ -212,7 +218,7 @@ class DOTANIM_OT_clear_mapping(MappingOperator, bpy.types.Operator):
     """Clear the active armature's bindings, leaving editable rows."""
 
     bl_idname = "dotanim.clear_mapping"
-    bl_label = "Clear Mapping"
+    bl_label = "DotAnim: Clear Mapping"
     bl_description = "Clear the active armature's bindings, leaving editable rows."
     bl_translation_context = CONTEXT
     bl_options = {'REGISTER', 'UNDO'}
@@ -250,8 +256,8 @@ class DOTANIM_OT_pick_active_bone_for_slot(_MappingCommand, bpy.types.Operator):
     """Bind the active bone, or its opposite-side counterpart with Shift."""
 
     bl_idname = "dotanim.pick_active_bone_for_slot"
-    bl_label = 'Pick Active Bone'
-    bl_description = 'Bind the active bone, or its opposite-side counterpart with Shift.'
+    bl_label = 'DotAnim: Pick Active Bone'
+    bl_description = 'Click to bind the active bone. Shift+Click to bind its mirrored bone.'
     bl_translation_context = CONTEXT
     human_bone: bpy.props.StringProperty(translation_context=CONTEXT, name='human_bone')
     mirror: bpy.props.BoolProperty(translation_context=CONTEXT, name='Use Mirrored Bone', options={'SKIP_SAVE'})
@@ -273,51 +279,129 @@ class DOTANIM_OT_pick_active_bone_for_slot(_MappingCommand, bpy.types.Operator):
             if bone is None:
                 raise ValueError('The active bone has no mirrored counterpart')
         set_bone_binding(armature, self.human_bone, bone.name)
+        settings = rig_options(armature)
+        rows = settings.bone_mappings
+        current = rows.find(self.human_bone)
+        candidates = (
+            index for index in (*range(current + 1, len(rows)), *range(current))
+            if not rows[index].rig_bone and bone_in_region(rows[index].human_bone, settings.bone_region_filter)
+        )
+        settings.bone_mapping_index = min(
+            candidates, key=lambda index: rows[index].human_bone not in REQUIRED_HUMAN_BONES, default=current,
+        )
 
 
 class DOTANIM_OT_focus_mapped_bone(_MappingCommand, bpy.types.Operator):
-    """Reveal and select the mapped bone in Pose or Edit Mode."""
+    """Reveal and select the mapped bone, entering Pose Mode when needed."""
 
-    bl_idname = "dotanim.focus_mapped_bone"
-    bl_label = 'Select Mapped Bone'
-    bl_description = 'Reveal and select the mapped bone in Pose or Edit Mode.'
+    bl_idname = 'dotanim.focus_mapped_bone'
+    bl_label = 'DotAnim: Select Mapped Bone'
+    bl_description = __doc__
     bl_translation_context = CONTEXT
     human_bone: bpy.props.StringProperty(translation_context=CONTEXT, name='human_bone')
 
-    def run(self, armature: bpy.types.Object, context: bpy.types.Context) -> None:
-        if armature.mode not in {'POSE', 'EDIT'}:
-            raise ValueError('Enter Pose or Edit Mode to select a mapped bone')
+    def run(self, armature, context):
         name = get_stored_bone_map(armature).get(self.human_bone, '')
-        edit = armature.mode == 'EDIT'
-        bones = armature.data.edit_bones if edit else armature.pose.bones
-        bone = bones.get(name)
-        if bone is None:
-            raise ValueError('This slot has no existing rig bone')
-        data_bone = bone if edit else bone.bone
-        for collection in data_bone.collections:
-            parent = collection
-            while parent:
-                parent.is_visible = True
-                parent = parent.parent
-            if not collection.is_visible_effectively:
-                collection.is_solo = True
-        if not edit and hasattr(bone, 'hide'):
-            bone.hide = False
-        else:
-            data_bone.hide = False
-        selection_bone(bone).select = True
-        if edit:
-            bone.select_head = bone.select_tail = True
-            bones.active = bone
-        else:
-            armature.data.bones.active = data_bone
+        focus_rig_bone(context, armature, name)
+
+
+class DOTANIM_OT_mirror_mapping(_MappingCommand, bpy.types.Operator):
+    bl_idname = 'dotanim.mirror_mapping'
+    bl_label = 'DotAnim: Mirror Mapping'
+    bl_translation_context = CONTEXT
+    direction: bpy.props.EnumProperty(
+        name='Direction', translation_context=CONTEXT,
+        items=localized_enum((('L_TO_R', 'Left to Right', ''), ('R_TO_L', 'Right to Left', ''))), default=0,
+    )
+
+    def run(self, armature, context):
+        source, target = ('Left', 'Right') if self.direction == 'L_TO_R' else ('Right', 'Left')
+        bones = _rig_bones(armature)
+        binding = get_stored_bone_map(armature)
+        changes = {}
+        for human, name in binding.items():
+            if human.startswith(source) and name in bones and (opposite := _mirrored_bone(bones, name)):
+                changes[target + human[len(source):]] = opposite.name
+        if changes:
+            with mapping_transaction(armature):
+                for human, name in changes.items():
+                    set_bone_binding(armature, human, name)
+        self.report({'INFO'}, tr('Mirrored {count} bindings', count=len(changes)))
+
+
+class DOTANIM_OT_clear_slot(_MappingCommand, bpy.types.Operator):
+    bl_idname = 'dotanim.clear_slot'
+    bl_label = 'DotAnim: Clear Slot'
+    bl_translation_context = CONTEXT
+    human_bone: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+    def run(self, armature, context):
+        if self.human_bone not in HUMAN_BONES:
+            raise ValueError('Choose a Unity Humanoid slot')
+        set_bone_binding(armature, self.human_bone, '')
+
+
+class DOTANIM_OT_clear_invalid_mappings(_MappingCommand, bpy.types.Operator):
+    bl_idname = 'dotanim.clear_invalid_mappings'
+    bl_label = 'DotAnim: Clear Invalid Bindings'
+    bl_translation_context = CONTEXT
+
+    def run(self, armature, context):
+        get_stored_bone_map(armature)
+        _, invalid = mapping_status(armature, rig_options(armature).bone_mappings)
+        with mapping_transaction(armature):
+            for human in invalid:
+                set_bone_binding(armature, human, '')
+        self.report({'INFO'}, tr('Cleared {count} invalid bindings', count=len(invalid)))
+
+
+class DOTANIM_OT_preview_tpose_snapshot(_MappingCommand, bpy.types.Operator):
+    bl_idname = 'dotanim.preview_tpose_snapshot'
+    bl_label = 'DotAnim: Preview Snapshot'
+    bl_translation_context = CONTEXT
+
+    def run(self, armature, context):
+        count = preview_tpose_snapshot(armature)
+        self.report({'INFO'}, tr('Previewing {count} snapshot bones', count=count))
+
+
+class DOTANIM_MT_mapping_presets(bpy.types.Menu):
+    bl_label = 'Mapping Presets'
+    bl_translation_context = CONTEXT
+
+    def draw(self, context):
+        try:
+            paths = sorted((path for path in preset_directory(create=False).iterdir()
+                            if path.suffix.casefold() == '.json' and path.is_file()), key=lambda path: path.name.casefold())
+        except FileNotFoundError:
+            paths = []
+        except OSError:
+            self.layout.label(text=t('Could not access the user presets folder.'), translate=False, icon='ERROR')
+            return
+        self.layout.operator_context = 'EXEC_DEFAULT'
+        for path in paths:
+            self.layout.operator('dotanim.load_mapping_preset', text=path.stem, translate=False).filepath = str(path)
+        if not paths:
+            self.layout.label(text=t('No mapping presets saved'), translate=False)
+
+
+class DOTANIM_OT_copy_text(bpy.types.Operator):
+    bl_idname = 'dotanim.copy_text'
+    bl_label = 'DotAnim: Copy Name'
+    bl_translation_context = CONTEXT
+    text: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        context.window_manager.clipboard = self.text
+        self.report({'INFO'}, t('Name copied to the clipboard'))
+        return {'FINISHED'}
 
 
 class DOTANIM_OT_copy_diagnostic_info(bpy.types.Operator):
     """Copy a privacy-safe snapshot of the current DotAnim environment."""
 
     bl_idname = "dotanim.copy_diagnostic_info"
-    bl_label = 'Copy Diagnostic Info'
+    bl_label = 'DotAnim: Copy Diagnostic Info'
     bl_description = 'Copy sanitized support information to the clipboard'
     bl_translation_context = CONTEXT
 
@@ -448,7 +532,7 @@ class DOTANIM_OT_load_meta_mapping(_MappingFileOperator, bpy.types.Operator):
     """Load a Humanoid mapping from a Unity template or FBX metadata."""
 
     bl_idname = "dotanim.load_meta_mapping"
-    bl_label = 'Load Unity Bone Mapping'
+    bl_label = 'DotAnim: Load Unity Bone Mapping'
     bl_description = __doc__
     bl_translation_context = CONTEXT
     bl_options = {'REGISTER', 'UNDO'}
@@ -482,7 +566,7 @@ class DOTANIM_OT_delete_mapping_preset(_PresetFileOperator, bpy.types.Operator):
     """Delete the selected JSON Humanoid mapping preset."""
 
     bl_idname = "dotanim.delete_mapping_preset"
-    bl_label = 'Delete Mapping Preset'
+    bl_label = 'DotAnim: Delete Mapping Preset'
     bl_description = __doc__
     bl_translation_context = CONTEXT
 
@@ -528,7 +612,7 @@ class DOTANIM_OT_freeze_tpose_snapshot(_MappingCommand, bpy.types.Operator):
     """Use the currently evaluated pose as the virtual T-pose."""
 
     bl_idname = "dotanim.freeze_tpose_snapshot"
-    bl_label = 'Freeze Snapshot'
+    bl_label = 'DotAnim: Freeze Snapshot'
     bl_description = __doc__
     bl_translation_context = CONTEXT
 
@@ -550,7 +634,7 @@ class DOTANIM_OT_clear_tpose_snapshot(_MappingCommand, bpy.types.Operator):
     """Discard the saved T-pose and resume normal calibration."""
 
     bl_idname = "dotanim.clear_tpose_snapshot"
-    bl_label = 'Clear Snapshot'
+    bl_label = 'DotAnim: Clear Snapshot'
     bl_description = __doc__
     bl_translation_context = CONTEXT
 
@@ -572,6 +656,12 @@ CLASSES = (
     DOTANIM_OT_clear_mapping,
     DOTANIM_OT_pick_active_bone_for_slot,
     DOTANIM_OT_focus_mapped_bone,
+    DOTANIM_OT_mirror_mapping,
+    DOTANIM_OT_clear_slot,
+    DOTANIM_OT_clear_invalid_mappings,
+    DOTANIM_OT_preview_tpose_snapshot,
+    DOTANIM_MT_mapping_presets,
+    DOTANIM_OT_copy_text,
     DOTANIM_OT_freeze_tpose_snapshot,
     DOTANIM_OT_clear_tpose_snapshot,
 )

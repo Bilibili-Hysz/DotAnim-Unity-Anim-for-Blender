@@ -135,9 +135,10 @@ def read_clip_inspector_meta(
 
 def export_clip_type(
     action: bpy.types.Action | None, settings: bpy.types.PropertyGroup | None,
+    *, override: str | None = None,
 ) -> ClipType:
     """Resolve the rig's clip type override or use the Action's saved type."""
-    selection = settings.export_clip_type if settings is not None else 'AUTO'
+    selection = override if override is not None else getattr(settings, 'export_clip_type', 'AUTO')
     if selection == 'AUTO':
         raw_type = (
             action.get(CLIP_TYPE_KEY, ClipType.GENERIC.value)

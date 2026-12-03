@@ -247,6 +247,151 @@ directory|目录|目錄|ディレクトリ
 human_bone|人形骨骼|人形骨骼|ヒューマノイドボーン
 No previous .anim path is saved on this Action|此动作未保存上次使用的 .anim 路径|此動作未儲存上次使用的 .anim 路徑|このアクションには前回の .anim パスが保存されていません
 No T-pose snapshot is captured on this armature|此骨架尚未捕获 T 姿势快照|此骨架尚未擷取 T 姿勢快照|このアーマチュアには T ポーズのスナップショットがありません
+Action: {name} · {frames}|动作：{name} · {frames}|動作：{name} · {frames}|アクション：{name} · {frames}
+Advanced|高级|進階|詳細設定
+Armature|骨架|骨架|アーマチュア
+Armature has no Humanoid mapping|骨架没有有效的人形映射|骨架沒有有效的人形對應|アーマチュアに有効な Humanoid 割り当てがありません
+Auto → {type}|自动 → {type}|自動 → {type}|自動 → {type}
+BlendShapes|混合形状|混合形狀|ブレンドシェイプ
+Bone Region|骨骼区域|骨骼區域|ボーンの部位
+Bones|骨骼|骨骼|ボーン
+Body|身体|身體|体
+Hands|手部|手部|手
+Required|必需|必要|必須
+Choose a finite event frame|请选择有限的事件帧|請選擇有限的事件影格|有限のイベントフレームを指定してください
+Choose an existing Action|请选择现有动作|請選擇現有動作|既存のアクションを選択してください
+Choose an existing export folder|请选择现有导出文件夹|請選擇現有匯出資料夾|既存のエクスポート先フォルダーを選択してください
+Clear Invalid|清除无效映射|清除無效對應|無効な割り当てを解除
+Cleared {count} invalid bindings|已清除 {count} 个无效映射|已清除 {count} 個無效對應|無効な割り当てを {count} 件解除しました
+Click to bind the active bone. Shift+Click to bind its mirrored bone.|单击绑定活动骨骼，Shift+单击绑定镜像骨骼。|點擊綁定作用中骨骼，Shift+點擊綁定鏡像骨骼。|クリックでアクティブボーンを、Shift+クリックで反対側のボーンを割り当てます。
+Clip Content|剪辑内容|剪輯內容|クリップの内容
+Clip Filter|剪辑筛选|剪輯篩選|クリップフィルター
+Content|内容|內容|内容
+Could not enter Object Mode|无法进入物体模式|無法進入物件模式|オブジェクトモードに切り替えられませんでした
+Could not enter Pose Mode|无法进入姿态模式|無法進入姿勢模式|ポーズモードに切り替えられませんでした
+Could not open the clip folder|无法打开剪辑文件夹|無法開啟剪輯資料夾|クリップのフォルダーを開けませんでした
+Delete Clip|删除剪辑|刪除剪輯|クリップを削除
+Delete the Action {name}?|要删除动作 {name} 吗？|要刪除動作 {name} 嗎？|アクション {name} を削除しますか？
+Direction|方向|方向|方向
+Left to Right|从左到右|從左到右|左から右
+Right to Left|从右到左|從右到左|右から左
+DotAnim: Auto-Map Bones|DotAnim：自动映射骨骼|DotAnim：自動對應骨骼|DotAnim: ボーンを自動割り当て
+DotAnim: Clear Invalid Bindings|DotAnim：清除无效映射|DotAnim：清除無效對應|DotAnim: 無効な割り当てを解除
+DotAnim: Clear Mapping|DotAnim：清除映射|DotAnim：清除對應|DotAnim: 割り当てを解除
+DotAnim: Clear Slot|DotAnim：清除槽位|DotAnim：清除欄位|DotAnim: スロットをクリア
+DotAnim: Clear Snapshot|DotAnim：清除快照|DotAnim：清除快照|DotAnim: スナップショットを消去
+DotAnim: Copy Diagnostic Info|DotAnim：复制诊断信息|DotAnim：複製診斷資訊|DotAnim: 診断情報をコピー
+DotAnim: Copy Name|DotAnim：复制名称|DotAnim：複製名稱|DotAnim: 名前をコピー
+DotAnim: Delete Clip|DotAnim：删除剪辑|DotAnim：刪除剪輯|DotAnim: クリップを削除
+DotAnim: Delete Mapping Preset|DotAnim：删除映射预设|DotAnim：刪除對應預設|DotAnim: 割り当てプリセットを削除
+DotAnim: Dismiss Notice|DotAnim：关闭通知|DotAnim：關閉通知|DotAnim: 通知を閉じる
+DotAnim: Export All to Folder|DotAnim：全部导出到文件夹|DotAnim：全部匯出到資料夾|DotAnim: すべてフォルダーにエクスポート
+DotAnim: Export Unity .anim|DotAnim：导出 Unity .anim|DotAnim：匯出 Unity .anim|DotAnim: Unity .anim をエクスポート
+DotAnim: Focus Animated Bone|DotAnim：定位动画骨骼|DotAnim：定位動畫骨骼|DotAnim: アニメーション付きボーンを選択
+DotAnim: Focus ShapeKey|DotAnim：定位形态键|DotAnim：定位形態鍵|DotAnim: シェイプキーを選択
+DotAnim: Freeze Snapshot|DotAnim：捕获快照|DotAnim：擷取快照|DotAnim: スナップショットを記録
+DotAnim: Import Dropped Unity Files|DotAnim：导入拖放的 Unity 文件|DotAnim：匯入拖放的 Unity 檔案|DotAnim: ドロップした Unity ファイルをインポート
+DotAnim: Import Unity .anim|DotAnim：导入 Unity .anim|DotAnim：匯入 Unity .anim|DotAnim: Unity .anim をインポート
+DotAnim: Jump to Event Frame|DotAnim：跳转到事件帧|DotAnim：跳至事件影格|DotAnim: イベントフレームに移動
+DotAnim: Load Mapping Preset|DotAnim：加载映射预设|DotAnim：載入對應預設|DotAnim: 割り当てプリセットを読み込む
+DotAnim: Load Unity Bone Mapping|DotAnim：加载 Unity 骨骼映射|DotAnim：載入 Unity 骨骼對應|DotAnim: Unity ボーン割り当てを読み込む
+DotAnim: Mirror Mapping|DotAnim：镜像映射|DotAnim：鏡像對應|DotAnim: 割り当てを左右反転
+DotAnim: Mute ShapeKey Animation|DotAnim：静音形态键动画|DotAnim：靜音形態鍵動畫|DotAnim: シェイプキーアニメーションをミュート
+DotAnim: Open Clip Folder|DotAnim：打开剪辑文件夹|DotAnim：開啟剪輯資料夾|DotAnim: クリップのフォルダーを開く
+DotAnim: Pick Active Bone|DotAnim：拾取活动骨骼|DotAnim：拾取作用中骨骼|DotAnim: アクティブボーンを割り当て
+DotAnim: Preview Snapshot|DotAnim：预览快照|DotAnim：預覽快照|DotAnim: スナップショットをプレビュー
+DotAnim: Quick Re-Export|DotAnim：快速重新导出|DotAnim：快速重新匯出|DotAnim: クイック再エクスポート
+DotAnim: Reset Neutral Pose|DotAnim：重置中立姿势|DotAnim：重設中立姿勢|DotAnim: ニュートラルポーズに戻す
+DotAnim: Save FBX Metadata (.fbx.meta)|DotAnim：保存 FBX 元数据 (.fbx.meta)|DotAnim：儲存 FBX 中繼資料 (.fbx.meta)|DotAnim: FBX メタデータ (.fbx.meta) を保存
+DotAnim: Save Mapping Preset|DotAnim：保存映射预设|DotAnim：儲存對應預設|DotAnim: 割り当てプリセットを保存
+DotAnim: Save Unity Template (.ht)|DotAnim：保存 Unity 模板 (.ht)|DotAnim：儲存 Unity 範本 (.ht)|DotAnim: Unity テンプレート (.ht) を保存
+DotAnim: Select Mapped Bone|DotAnim：选择已映射骨骼|DotAnim：選取已對應骨骼|DotAnim: 割り当て済みボーンを選択
+DotAnim: Select Scene Armature|DotAnim：选择场景骨架|DotAnim：選取場景骨架|DotAnim: シーンのアーマチュアを選択
+DotAnim: Switch Clip|DotAnim：切换剪辑|DotAnim：切換剪輯|DotAnim: クリップを切り替え
+DotAnim: Sync Scene Range|DotAnim：同步场景帧范围|DotAnim：同步場景影格範圍|DotAnim: シーンのフレーム範囲を同期
+DotAnim: Toggle Fake User|DotAnim：切换伪用户|DotAnim：切換假使用者|DotAnim: フェイクユーザーを切り替え
+Duration|时长|長度|長さ
+Events|事件|事件|イベント
+Events ({count})|事件（{count}）|事件（{count}）|イベント ({count})
+Export All…|全部导出…|全部匯出…|すべてエクスポート…
+Export Visually|按可视结果导出|依視覺結果匯出|評価後の動きでエクスポート
+Exported {exported}, failed {failed}|已导出 {exported} 个，失败 {failed} 个|已匯出 {exported} 個，失敗 {failed} 個|エクスポート {exported} 件、失敗 {failed} 件
+External Avatar loaded|已加载外部 Avatar|已載入外部 Avatar|外部アバター読み込み済み
+Fit the scene range to the imported clip, for example frames 1–61|将场景帧范围设为导入剪辑的范围，例如第 1–61 帧|將場景影格範圍設為匯入剪輯的範圍，例如第 1–61 格|シーンの範囲をインポートしたクリップに合わせます。例：1～61 フレーム
+Follow Clip Metadata|跟随剪辑元数据|依剪輯中繼資料|クリップのメタデータに従う
+FPS|帧率|影格速率|FPS
+Frame|帧|影格|フレーム
+Frames|帧范围|影格範圍|フレーム範囲
+Imported (.anim)|已导入 (.anim)|已匯入 (.anim)|インポート済み (.anim)
+Imported '{name}'|已导入“{name}”|已匯入「{name}」|「{name}」をインポートしました
+Imported '{name}' ({content})|已导入“{name}”（{content}）|已匯入「{name}」（{content}）|「{name}」をインポートしました（{content}）
+Include Humanoid hand and foot IK tracks, for example LeftFootT|包含 Humanoid 手脚 IK 轨道，例如 LeftFootT|包含 Humanoid 手腳 IK 軌道，例如 LeftFootT|Humanoid の手足の IK トラックを含めます。例：LeftFootT
+Include facial curves, for example blendShape.Blink|包含面部曲线，例如 blendShape.Blink|包含臉部曲線，例如 blendShape.Blink|表情カーブを含めます。例：blendShape.Blink
+Include keyed translations for supported Humanoid bones, for example SpineTDOF|包含受支持的 Humanoid 骨骼位移关键帧，例如 SpineTDOF|包含支援的 Humanoid 骨骼位移關鍵影格，例如 SpineTDOF|対応する Humanoid ボーンの移動キーを含めます。例：SpineTDOF
+Include transform curves, for example a keyed accessory bone|包含变换曲线，例如带关键帧的配饰骨骼|包含變換曲線，例如有關鍵影格的配件骨骼|トランスフォームカーブを含めます。例：キー付きのアクセサリーボーン
+Invalid {count}|无效 {count} 个|無效 {count} 個|無効 {count} 件
+Keep Action (Fake User)|保留动作（伪用户）|保留動作（假使用者）|アクションを保持（フェイクユーザー）
+Keep the Action in the blend file even if no object uses it|即使没有物体使用，也在 .blend 文件中保留该动作|即使沒有物件使用，也在 .blend 檔案中保留該動作|オブジェクトから参照されていなくても .blend ファイルにアクションを保存します
+Last Notice|最近通知|最近通知|最新の通知
+Loop|循环|循環|ループ
+Loop Time|循环时间|循環時間|ループタイム
+Loop On|循环开启|開啟循環|ループを有効化
+Loop Off|循环关闭|關閉循環|ループを無効化
+Reuse the imported Loop Time value|使用导入剪辑的循环时间设置|使用匯入剪輯的循環時間設定|インポートしたクリップのループタイム設定を使用します
+Enable Loop Time, for example for a walk cycle|启用循环时间，例如用于行走循环|啟用循環時間，例如用於行走循環|ループタイムを有効にします。例：歩行サイクル
+Disable Loop Time, for example for a jump|关闭循环时间，例如用于单次跳跃|關閉循環時間，例如用於單次跳躍|ループタイムを無効にします。例：単発のジャンプ
+Mapped {mapped}/{total} · Required {required}/{required_total}|已映射 {mapped}/{total} · 必需 {required}/{required_total}|已對應 {mapped}/{total} · 必要 {required}/{required_total}|割り当て済み {mapped}/{total} · 必須 {required}/{required_total}
+Mapping Presets|映射预设|對應預設|割り当てプリセット
+Mirror L→R|镜像 左→右|鏡像 左→右|ミラー 左→右
+Mirror R→L|镜像 右→左|鏡像 右→左|ミラー 右→左
+Mirrored {count} bindings|已镜像 {count} 个绑定|已鏡像 {count} 個綁定|{count} 件の割り当てを反対側にコピーしました
+Mute|静音|靜音|ミュート
+Name copied to the clipboard|名称已复制到剪贴板|名稱已複製到剪貼簿|名前をクリップボードにコピーしました
+Neutral|中立姿势|中立姿勢|ニュートラル
+New Rig Defaults|新骨架默认设置|新骨架預設設定|新規リグの初期設定
+No Action|无动作|無動作|アクションなし
+No BlendShapes|无混合形状|無混合形狀|ブレンドシェイプなし
+No IK Goals|无 IK 目标|無 IK 目標|IK ゴールなし
+No Prefix|无前缀|無前綴|接頭辞なし
+No Transforms|无变换|無變換|トランスフォームなし
+No mapping presets saved|没有已保存的映射预设|沒有已儲存的對應預設|保存された割り当てプリセットはありません
+Not captured|未捕获|未擷取|未記録
+Not loaded|未加载|未載入|未読み込み
+ON: "Armature/Hips/Spine" · OFF: "Hips/Spine"|开启："Armature/Hips/Spine" · 关闭："Hips/Spine"|開啟："Armature/Hips/Spine" · 關閉："Hips/Spine"|オン："Armature/Hips/Spine" · オフ："Hips/Spine"
+ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene FPS|开启：60 FPS 下 1 秒为 60 帧 · 关闭：使用场景帧率|開啟：60 FPS 下 1 秒為 60 格 · 關閉：使用場景影格速率|オン：60 FPS の 1 秒は 60 フレーム · オフ：シーンの FPS を使用
+Presets|预设|預設|プリセット
+Preview Snapshot|预览快照|預覽快照|スナップショットをプレビュー
+Previewing {count} snapshot bones|正在预览快照中的 {count} 个骨骼|正在預覽快照中的 {count} 個骨骼|スナップショットの {count} ボーンをプレビューしました
+Re-export to the last saved .anim path|重新导出到上次保存的 .anim 路径|重新匯出到上次儲存的 .anim 路徑|最後に保存した .anim パスへ再エクスポートします
+Re-exported {name}|已重新导出 {name}|已重新匯出 {name}|{name} を再エクスポートしました
+Reveal and select the mapped bone, entering Pose Mode when needed.|显示并选择已映射骨骼，必要时进入姿态模式。|顯示並選取已對應骨骼，必要時進入姿勢模式。|割り当て済みボーンを表示して選択します。必要に応じてポーズモードに切り替えます。
+Rig bone {name} does not exist|骨架中不存在骨骼 {name}|骨架中不存在骨骼 {name}|リグボーン {name} がありません
+Rig bone {name} is bound to multiple slots|骨骼 {name} 已绑定到多个槽位|骨骼 {name} 已綁定到多個欄位|リグボーン {name} が複数のスロットに割り当てられています
+Rig: {name} · {type}|骨架：{name} · {type}|骨架：{name} · {type}|リグ：{name} · {type}
+Root|根节点|根節點|ルート
+Search BlendShapes|搜索混合形状|搜尋混合形狀|ブレンドシェイプを検索
+Search Bones|搜索骨骼|搜尋骨骼|ボーンを検索
+Select '{name}'|选择“{name}”|選取「{name}」|「{name}」を選択
+Skipped|含已跳过内容|含已略過內容|一部スキップ
+Snapshot: {count} bones|快照：{count} 个骨骼|快照：{count} 個骨骼|スナップショット：{count} ボーン
+Sync Scene Range|同步场景帧范围|同步場景影格範圍|シーンのフレーム範囲を同期
+The Action has no frame range|该动作没有帧范围|此動作沒有影格範圍|アクションにフレーム範囲がありません
+The ShapeKey no longer exists|形态键已不存在|形態鍵已不存在|シェイプキーが見つかりません
+The clip folder is unavailable|剪辑文件夹不可用|剪輯資料夾無法使用|クリップのフォルダーにアクセスできません
+The mesh has no ShapeKeys in this view layer|当前视图层中的网格没有形态键|目前視圖層中的網格沒有形態鍵|このビューレイヤーのメッシュにシェイプキーがありません
+The target object is hidden or unavailable in this view layer|目标物体在当前视图层中隐藏或不可用|目標物件在目前視圖層中隱藏或無法使用|対象オブジェクトはこのビューレイヤーで非表示か使用できません
+Type|类型|類型|タイプ
+Unmatched BlendShapes|未匹配的混合形状|未配對的混合形狀|未対応のブレンドシェイプ
+Unmatched transforms: {count}|未匹配的变换：{count}|未配對的變換：{count}|未対応のトランスフォーム：{count}
+Updates Humanoid mapping only; preserves GUID and other FBX settings|只更新 Humanoid 映射，保留 GUID 和其他 FBX 设置|只更新 Humanoid 對應，保留 GUID 和其他 FBX 設定|Humanoid の割り当てのみ更新し、GUID と他の FBX 設定は保持します
+f{frame:g} · {name}|第 {frame:g} 帧 · {name}|第 {frame:g} 格 · {name}|{frame:g} フレーム · {name}
+{count} bones|{count} 个骨骼|{count} 個骨骼|{count} ボーン
+{count} BlendShapes|{count} 个混合形状|{count} 個混合形狀|{count} ブレンドシェイプ
+{count} events|{count} 个事件|{count} 個事件|{count} イベント
+{duration:g} s|{duration:g} 秒|{duration:g} 秒|{duration:g} 秒
+{minimum:g}% → {maximum:g}%|{minimum:g}% → {maximum:g}%|{minimum:g}% → {maximum:g}%|{minimum:g}% → {maximum:g}%
+{rate:g} FPS|{rate:g} FPS|{rate:g} FPS|{rate:g} FPS
+{start:g}–{end:g}f|第 {start:g}–{end:g} 帧|第 {start:g}–{end:g} 格|{start:g}～{end:g} フレーム
 """
 
 
