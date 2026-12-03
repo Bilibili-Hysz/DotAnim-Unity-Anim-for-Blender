@@ -5,16 +5,19 @@ Each merged transform path takes its shared curve metadata from the first
 transform curve encountered for that path.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from io import BufferedReader, RawIOBase, StringIO, TextIOWrapper
 from math import isfinite, isnan
-from os import PathLike
+from os import SEEK_END, PathLike
 from pathlib import Path
 from warnings import warn
 
 from ..diagnostics import Message
 from ..ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
-from .yaml_bindings import binding_hash, float_binding, is_humanoid_float_track, script_binding_key
+from .yaml_bindings import (
+    binding_hash, float_binding, is_blendshape_float_track, is_humanoid_float_track, script_binding_key,
+)
 from .yaml_lexer import (
     CLIP_FIELDS,
     CURVE_FIELDS,
@@ -38,6 +41,8 @@ DEFAULT_MAX_ANIM_BYTES = 256 * 1024 * 1024
 _TRACK_FIELDS = {"attribute": "attribute", "classID": "class_id", "flags": "flags"}
 _KEY_NUMBERS = ("value", "inSlope", "outSlope", "inWeight", "outWeight")
 _HEADER_SCAN_LIMIT = 512 * 1024
+_PREVIEW_WINDOW = 128 * 1024
+_UNSUPPORTED_SECTIONS = ("m_PPtrCurves", "m_CompressedRotationCurves")
 _TIMING_FIELDS = {"start_time", "stop_time", "time"}
 _REGULAR_FILE_ERROR = 'AnimationClip path must be a regular file'
 
@@ -230,13 +235,8 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
                 _read_tracks(lines, indent, key, clip, transforms)
         elif key == 'm_ClipBindingConstant' and lines.current and lines.current[0] > indent:
             integer_bindings = _read_integer_bindings(lines, lines.current[0])
-        elif key in ("m_PPtrCurves", "m_CompressedRotationCurves"):
-            section = plain_scalar(value)
-            populated = bool(section and ''.join(section.split()) not in ("[]", "{}"))
-            if not section and lines.current is not None:
-                depth, content = lines.current
-                populated = depth >= indent and (content == '-' or content.startswith('- '))
-            if populated and key not in unsupported:
+        elif key in _UNSUPPORTED_SECTIONS:
+            if _populated_section(value, lines, indent) and key not in unsupported:
                 unsupported.append(key)
         elif key in ("m_Bounds", "m_AnimationClipSettings"):
             if lines.current is None or lines.current[0] <= indent:
@@ -329,8 +329,24 @@ def parse_anim_file(path: str | PathLike[str], *, max_bytes: int | None = DEFAUL
         return clip
 
 
-def _preview_is_humanoid(lines: Lines, indent: int, *, complete: bool) -> bool:
-    humanoid = False
+@dataclass(frozen=True, slots=True)
+class AnimHeaderPreview:
+    """Metadata observed in the file's bounded preview windows."""
+
+    name: str
+    clip_type: str
+    sample_rate: float | None
+    start_time: float | None
+    stop_time: float | None
+    loop_time: bool | None
+    has_bones: bool
+    has_blendshapes: bool
+    event_count: int
+    unsupported_sections: tuple[str, ...]
+    complete: bool
+
+
+def _preview_float_tracks(lines: Lines, indent: int, *, at_eof: bool) -> Iterable[FloatTrack]:
     for depth, first in sequence(lines, indent):
         track = FloatTrack('', '')
         for key, value in mapping(lines, depth, first):
@@ -343,50 +359,105 @@ def _preview_is_humanoid(lines: Lines, indent: int, *, complete: bool) -> bool:
                     pass
             elif key == 'script':
                 track.script = _read_reference(value, lines, depth)
-        # A truncated entry may still have path, classID, or script fields outside the scan.
-        if complete or lines.current is not None:
-            humanoid |= is_humanoid_float_track(track)
-    return humanoid
+        # Later fields can change the binding of a cut-off track.
+        if at_eof or lines.current is not None:
+            yield track
 
 
-def inspect_anim_header(path: str | PathLike[str]) -> tuple[str, str, float | None]:
-    """Read a bounded AnimationClip metadata preview without parsing curve keys."""
+def _populated_section(value: str, lines: Lines, indent: int) -> bool:
+    scalar = plain_scalar(value)
+    if scalar:
+        return ''.join(scalar.split()) not in ('[]', '{}')
+    return bool(lines.current and lines.current[0] >= indent and (
+        lines.current[1] == '-' or lines.current[1].startswith('- ')
+    ))
+
+
+def _preview_clip_windows(head: Lines, tail: Lines | None, indent: int) -> Iterator[tuple[Lines, bool]]:
+    yield head, tail is None
+    # If the first document ended in the head window, the tail belongs elsewhere.
+    if tail is not None and head.current is None:
+        while tail.current is not None and tail.current[0] > indent:
+            tail.advance()
+        yield tail, True
+
+
+def inspect_anim_preview(path: str | PathLike[str]) -> AnimHeaderPreview:
+    """Read clip facts without decoding curve keys or traversing a large file."""
     path = Path(path)
-    regular_file_size(path, error=_REGULAR_FILE_ERROR)
+    complete = regular_file_size(path, error=_REGULAR_FILE_ERROR) <= _HEADER_SCAN_LIMIT
+    tail = None
     with path.open('rb') as source:
-        data = source.read(_HEADER_SCAN_LIMIT + 1)
-    complete = len(data) <= _HEADER_SCAN_LIMIT
-    prefix = data[:_HEADER_SCAN_LIMIT]
-    preview_lines = prefix.decode('utf-8-sig', errors='replace').splitlines()
-    if not complete and not prefix.endswith((b'\n', b'\r')):
-        preview_lines.pop()
-    lines = Lines(preview_lines)
-    name, rate, legacy, humanoid = path.stem, None, False, False
-    legacy_seen = False
-    while lines.current is not None:
-        if lines.current[0] == 0 and lines.current[1].startswith('AnimationClip:'):
+        if complete:
+            head = Lines(source.read().decode('utf-8-sig', errors='replace').splitlines())
+        else:
+            prefix = source.read(_PREVIEW_WINDOW)
+            head_lines = prefix.decode('utf-8-sig', errors='replace').splitlines()
+            if head_lines and not prefix.endswith((b'\n', b'\r')):
+                head_lines.pop()
+            head = Lines(head_lines)
+            source.seek(-_PREVIEW_WINDOW, SEEK_END)
+            tail_lines = source.read(_PREVIEW_WINDOW).decode('utf-8', errors='replace').splitlines()
+            # The first tail line may start in the middle of a scalar or curve.
+            tail = Lines(tail_lines[1:])
+
+    while head.current is not None:
+        if head.current[0] == 0 and head.current[1].startswith('AnimationClip:'):
             break
-        lines.advance()
+        head.advance()
     else:
         raise ValueError('No AnimationClip mapping found in Unity YAML')
-    lines.advance()
-    if lines.current is not None and lines.current[0] > 0:
-        indent = lines.current[0]
-        for key, value in mapping(lines, indent):
-            if key == 'm_Name':
-                name = parse_string(value)
-            elif key == 'm_SampleRate':
-                rate = _sample_rate(value)
-            elif key == 'm_Legacy':
-                legacy = parse_bool(value)
-                legacy_seen = True
-            elif key == 'm_FloatCurves' and not plain_scalar(value):
-                humanoid |= _preview_is_humanoid(lines, indent, complete=complete)
-    complete |= lines.current is not None and lines.current[0] == 0
+    head.advance()
+    name, rate = path.stem, None
+    start, stop, loop = None, None, None
+    legacy, legacy_seen, humanoid = False, False, False
+    transforms, blendshapes, event_count = False, False, 0
+    unsupported: dict[str, None] = {}
+    if head.current is not None and head.current[0] > 0:
+        indent = head.current[0]
+        for lines, at_eof in _preview_clip_windows(head, tail, indent):
+            for key, value in mapping(lines, indent):
+                if key == 'm_Name':
+                    name = parse_string(value)
+                elif key == 'm_SampleRate':
+                    rate = _sample_rate(value)
+                elif key == 'm_Legacy':
+                    legacy = parse_bool(value)
+                    legacy_seen = True
+                elif key in TRANSFORM_SECTIONS:
+                    transforms |= _populated_section(value, lines, indent)
+                elif key == 'm_FloatCurves' and not plain_scalar(value):
+                    for track in _preview_float_tracks(lines, indent, at_eof=at_eof):
+                        humanoid |= is_humanoid_float_track(track)
+                        blendshapes |= is_blendshape_float_track(track)
+                elif key == 'm_Events' and not plain_scalar(value):
+                    for depth, first in sequence(lines, indent):
+                        event_count += 1
+                        for _ in mapping(lines, depth, first):
+                            pass
+                elif key in _UNSUPPORTED_SECTIONS and _populated_section(value, lines, indent):
+                    unsupported[key] = None
+                elif key == 'm_AnimationClipSettings' and lines.current and lines.current[0] > indent:
+                    for field, scalar in mapping(lines, lines.current[0]):
+                        if field == 'm_StartTime':
+                            start = _timing_float(scalar, 'start_time')
+                        elif field == 'm_StopTime':
+                            stop = _timing_float(scalar, 'stop_time')
+                        elif field == 'm_LoopTime':
+                            loop = parse_bool(scalar)
     if legacy:
         kind = 'Legacy'
     elif humanoid and (complete or legacy_seen):
         kind = 'Humanoid'
     else:
         kind = 'Generic' if complete else 'Type pending import'
-    return name, kind, rate
+    return AnimHeaderPreview(
+        name, kind, rate, start, stop, loop, transforms or humanoid, blendshapes,
+        event_count, tuple(unsupported), complete,
+    )
+
+
+def inspect_anim_header(path: str | PathLike[str]) -> tuple[str, str, float | None]:
+    """Return the name, clip type, and sample rate from the bounded preview."""
+    preview = inspect_anim_preview(path)
+    return preview.name, preview.clip_type, preview.sample_rate

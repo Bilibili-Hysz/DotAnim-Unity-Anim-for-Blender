@@ -7,6 +7,23 @@ from contextlib import ExitStack
 import bpy
 
 _startup_timer: Callable[[], None] | None = None
+_scene_epoch: int = globals().get('_scene_epoch', 0)
+_epoch_handlers_installed = False
+
+
+def scene_epoch() -> int:
+    """Return the current revision for scene-dependent caches."""
+    return _scene_epoch
+
+
+def bump_scene_epoch() -> None:
+    global _scene_epoch
+    _scene_epoch += 1
+
+
+def scene_epoch_handlers_installed() -> bool:
+    """Check whether Blender events are updating the epoch."""
+    return _epoch_handlers_installed
 
 
 def active_startup_timer() -> Callable[[], None] | None:
@@ -24,7 +41,7 @@ def install_lifecycle(
     on_load_post: Callable[[], None],
 ) -> None:
     """Install callbacks and release them with the owning registration."""
-    global _startup_timer
+    global _startup_timer, _epoch_handlers_installed
     owner = object()
 
     def subscribe_active_changes() -> None:
@@ -34,9 +51,20 @@ def install_lifecycle(
 
     @bpy.app.handlers.persistent
     def load_post(_filepath: str) -> None:
+        bump_scene_epoch()
         # Blender clears message bus subscriptions when it loads a file.
         subscribe_active_changes()
         on_load_post()
+
+    @bpy.app.handlers.persistent
+    def history_post(*_args) -> None:
+        bump_scene_epoch()
+
+    @bpy.app.handlers.persistent
+    def depsgraph_post(_scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph) -> None:
+        if any(isinstance(update.id, (bpy.types.Action, bpy.types.Armature, bpy.types.Key))
+               for update in depsgraph.updates):
+            bump_scene_epoch()
 
     def startup_timer() -> None:
         on_startup()
@@ -47,10 +75,24 @@ def install_lifecycle(
             bpy.app.timers.unregister(startup_timer)
         _startup_timer = None
 
+    def stop_tracking_epoch() -> None:
+        global _epoch_handlers_installed
+        _epoch_handlers_installed = False
+        bump_scene_epoch()
+
     teardown.callback(bpy.msgbus.clear_by_owner, owner)
     subscribe_active_changes()
-    bpy.app.handlers.load_post.append(load_post)
-    teardown.callback(bpy.app.handlers.load_post.remove, load_post)
+    for handlers, callback in (
+        (bpy.app.handlers.load_post, load_post),
+        (bpy.app.handlers.undo_post, history_post),
+        (bpy.app.handlers.redo_post, history_post),
+        (bpy.app.handlers.depsgraph_update_post, depsgraph_post),
+    ):
+        handlers.append(callback)
+        teardown.callback(handlers.remove, callback)
+    _epoch_handlers_installed = True
+    bump_scene_epoch()
+    teardown.callback(stop_tracking_epoch)
     bpy.app.timers.register(startup_timer)
     _startup_timer = startup_timer
     teardown.callback(cancel_startup_timer)

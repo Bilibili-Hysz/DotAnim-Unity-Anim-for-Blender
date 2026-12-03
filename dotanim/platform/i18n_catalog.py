@@ -245,6 +245,8 @@ AnimationClip preview unavailable|无法预览 AnimationClip|無法預覽 Animat
 filepath|文件路径|檔案路徑|ファイルパス
 directory|目录|目錄|ディレクトリ
 human_bone|人形骨骼|人形骨骼|ヒューマノイドボーン
+No previous .anim path is saved on this Action|此动作未保存上次使用的 .anim 路径|此動作未儲存上次使用的 .anim 路徑|このアクションには前回の .anim パスが保存されていません
+No T-pose snapshot is captured on this armature|此骨架尚未捕获 T 姿势快照|此骨架尚未擷取 T 姿勢快照|このアーマチュアには T ポーズのスナップショットがありません
 """
 
 

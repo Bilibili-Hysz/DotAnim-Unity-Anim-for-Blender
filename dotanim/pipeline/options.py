@@ -30,6 +30,7 @@ class ExportOptions:
     include_ik_goals: bool = True
     evaluation_mode: str = 'AUTO'
     yaml_version: int = 7
+    loop_mode: str = 'AUTO'
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,9 @@ class ImportResult:
     frame_range: tuple[int, int] | None
     warnings: tuple[Message, ...] = ()
     info: tuple[Message, ...] = ()
+    bone_count: int = 0
+    blendshape_count: int = 0
+    event_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,3 +50,10 @@ class ExportResult:
     clip: AnimClipIR
     path: Path
     warnings: tuple[Message, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class BatchExportResult:
+    exported: tuple[Path, ...]
+    failed: tuple[tuple[str, str], ...]
+    warnings: tuple[Message, ...]

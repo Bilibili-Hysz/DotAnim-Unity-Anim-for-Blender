@@ -54,10 +54,10 @@ from .curve_import import (
     write_shape,
     write_transform,
 )
-from .visual_binding import FCurves, active_driver_channels, is_curve_muted, slot_fcurves
+from .visual_binding import FCurves, active_driver_channels, slot_fcurves
 from ..platform.action_io import (
-    LEGACY_SLOT_NAME, ensure_slot_channelbag, find_action_slot, find_legacy_companion_key_action,
-    iter_slot_fcurves, read_fcurve_bezier, slot_metadata_owner,
+    LEGACY_SLOT_NAME, ensure_slot_channelbag, find_action_slot, find_key_action_slot,
+    is_curve_muted, iter_slot_fcurves, read_fcurve_bezier, slot_metadata_owner,
 )
 from ..platform.rig_inspector import BoneInfo, RigInfo, resolve_bone_name, resolve_mesh_object
 
@@ -88,7 +88,9 @@ def has_visual_animation(
     elif armature.rotation_mode != 'AXIS_ANGLE' and any(abs(value) > 1e-6 for value in armature.delta_rotation_euler):
         return True
     if any(
-        bone.parent is not None and (not bone.use_inherit_rotation or bone.inherit_scale != 'FULL')
+        bone.parent is not None and (
+            not bone.use_inherit_rotation or bone.inherit_scale != 'FULL' or not bone.use_local_location
+        )
         for bone in armature.data.bones
     ):
         return True
@@ -608,10 +610,15 @@ def evaluate_channels(
     )
 
 
-def rotation_channel(pose_bone: bpy.types.PoseBone) -> str:
+def rotation_channel(target: bpy.types.Object | bpy.types.PoseBone) -> str:
     return {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(
-        pose_bone.rotation_mode, "rotation_euler",
+        target.rotation_mode, "rotation_euler",
     )
+
+
+def object_rotation_channels(obj: bpy.types.Object) -> tuple[str, ...]:
+    channel = rotation_channel(obj)
+    return (channel,) if channel == 'rotation_axis_angle' else (channel, f'delta_{channel}')
 
 
 def basis_rotation(pose_bone: bpy.types.PoseBone, channel: str, values: tuple[float, ...]) -> Quat:
@@ -867,11 +874,9 @@ def shape_key_binding(
         # owned by a different imported clip.
         if (slot := find_action_slot(live_action, keys, 'KEY')) is not None:
             return live_action, slot
-    clip_slot = find_action_slot(action, keys, 'KEY')
+    bound_action, clip_slot = find_key_action_slot(action, keys)
     if clip_slot is not None:
-        return action, clip_slot
-    if (companion := find_legacy_companion_key_action(action, keys)) is not None:
-        return companion
+        return bound_action, clip_slot
     if live_action is not None and live_action != action and BLENDSHAPE_PATHS not in live_action:
         if (slot := find_action_slot(live_action, keys, 'KEY')) is not None:
             return live_action, slot

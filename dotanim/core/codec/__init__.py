@@ -6,12 +6,17 @@ from pathlib import Path
 
 from ..diagnostics import Message
 from ..ir import AnimClipIR
-from .yaml_parser import DEFAULT_MAX_ANIM_BYTES, inspect_anim_header, parse_anim_file, parse_anim_text
+from .yaml_parser import (
+    DEFAULT_MAX_ANIM_BYTES, AnimHeaderPreview, inspect_anim_header, inspect_anim_preview,
+    parse_anim_file, parse_anim_text,
+)
 from .yaml_writer import write_anim_file, write_anim_text
 
 __all__ = [
     "DEFAULT_MAX_ANIM_BYTES",
+    "AnimHeaderPreview",
     "inspect_anim_header",
+    "inspect_anim_preview",
     "parse_anim_file",
     "parse_anim_text",
     "parse_clip",

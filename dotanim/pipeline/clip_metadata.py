@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
+from math import isfinite
+from pathlib import Path
 
 import bpy
 
@@ -29,6 +31,7 @@ IK_GOAL_ATTRS: frozenset[str] = frozenset(
 CLIP_TYPE_KEY = "unity_anim_clip_type"
 CLIP_SAMPLE_RATE_KEY = "unity_anim_clip_fps"
 CLIP_FRAME_START_KEY = "unity_anim_clip_frame_start"
+SOURCE_PATH_KEY = 'dotanim_source_path'
 _SETTINGS = "unity_anim_clip_settings"
 _METADATA = "unity_anim_clip_metadata"
 BLENDSHAPE_TO_UNITY = 100.0
@@ -58,6 +61,76 @@ TRANSFORM_FLOAT_ATTRS: dict[str, tuple[str, int]] = {
     "m_LocalScale.y": ("scale", 1),
     "m_LocalScale.z": ("scale", 2),
 }
+
+
+def get_source_path(action: bpy.types.Action) -> Path | None:
+    raw = action.get(SOURCE_PATH_KEY)
+    return Path(raw) if isinstance(raw, str) and raw and '\0' not in raw else None
+
+
+def set_source_path(action: bpy.types.Action, path: Path) -> None:
+    action[SOURCE_PATH_KEY] = str(path)
+
+
+def _json_rows(action: bpy.types.Action, key: str) -> list[dict]:
+    try:
+        rows = json.loads(action.get(key, '[]'))
+    except (ValueError, TypeError, RecursionError):
+        return []
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, (float, int)) and not isinstance(value, bool):
+        try:
+            return float(value) if isfinite(value) else None
+        except OverflowError:
+            pass
+    return None
+
+
+def _inspector_events(action: bpy.types.Action) -> tuple[AnimEvent, ...]:
+    events = []
+    defaults = asdict(AnimEvent())
+    for row in _json_rows(action, _EVENTS):
+        if _finite_number(row.get('time')) is None:
+            continue
+        values = {}
+        for key, default in defaults.items():
+            value = row.get(key, default)
+            if isinstance(default, float):
+                value = _finite_number(value)
+            if type(value) is type(default):
+                values[key] = value
+        events.append(AnimEvent(**values))
+    return tuple(events)
+
+
+def read_clip_inspector_meta(
+    action: bpy.types.Action,
+) -> tuple[str, float | None, bool, tuple[AnimEvent, ...], tuple[str, ...], tuple[str, ...]]:
+    """Read inspector metadata from Actions saved by current or earlier releases."""
+    kind = export_clip_type(action, None).value
+    rate = _finite_number(action.get(CLIP_SAMPLE_RATE_KEY))
+    settings = action.get(_SETTINGS)
+    loop = settings.get('loop_time') if hasattr(settings, 'get') else None
+    transforms = dict.fromkeys(row['path'] for row in _json_rows(action, _PASSTHROUGH_TRANSFORMS)
+                              if isinstance(row.get('path'), str))
+    shapes = {}
+    for row in _json_rows(action, PASSTHROUGH_FLOATS):
+        path, attr = row.get('path'), row.get('attribute')
+        script = row.get('script', '{fileID: 0}')
+        if not all(isinstance(value, str) for value in (path, attr, script)):
+            continue
+        class_id = row.get('class_id')
+        if is_blendshape_float_track(FloatTrack(path, attr, class_id, script=script)):
+            shapes[attr.removeprefix('blendShape.')] = None
+        elif class_id == 4 and attr in TRANSFORM_FLOAT_ATTRS and is_empty_script_ref(script):
+            transforms[path] = None
+    return (
+        kind, rate if rate and rate > 0 else None, loop in (True, 1),
+        _inspector_events(action), tuple(shapes), tuple(transforms),
+    )
 
 
 def export_clip_type(

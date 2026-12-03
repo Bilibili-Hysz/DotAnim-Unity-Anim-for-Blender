@@ -189,7 +189,7 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
         valid_snapshots = {
             name: matrix
             for name, matrix in snapshots.items()
-            if isinstance(name, str) and name
+            if _is_utf8_string(name) and name
             and isinstance(matrix, list) and len(matrix) == 16
             and all(_is_finite_number(value) for value in matrix)
         }

@@ -495,7 +495,7 @@ def export_humanoid_clip(
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj)
     calibration, local_rest = calibrate_rig(rig, armature_obj, bone_map, human_description, auto_tpose)
-    fcurves = slot_fcurves(action, object_slot_for_export(action, armature_obj))
+    fcurves = slot_fcurves(action, object_slot_for_export(action, armature_obj, meshes=rig.meshes.values()))
     extra = set(action.get(_EXTRA_MAPPED, ()))
     translated = set(action.get(_TRANSLATED, ()))
     if has_translation_dof or calibration.has_translation_dof:

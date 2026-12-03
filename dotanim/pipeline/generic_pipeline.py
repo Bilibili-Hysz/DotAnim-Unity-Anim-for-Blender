@@ -40,7 +40,6 @@ from .curve_infinity import CLAMPED, Infinity, shared_curve_infinity
 from .track_codec import (
     BONE_CHANNELS,
     IDENTITY_MAT4,
-    OBJECT_DELTA_CHANNELS,
     ROTATION_CHANNELS,
     blendshape_paths,
     export_blendshapes,
@@ -50,6 +49,7 @@ from .track_codec import (
     has_visual_animation,
     import_blendshapes,
     import_extra_transforms,
+    object_rotation_channels,
     parent_rest,
     rotation_channel,
     shape_key_binding,
@@ -338,11 +338,13 @@ def _visual_transforms(
         rest = Matrix(pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest(rig, bone)))
         cyclic = cycles(pb, fields, properties) if preserve_cycles else {}
         bones[bone.name] = _VisualTrack(_visual_trs(rest), {field: [] for field in fields}, cyclic)
-    fields = _transform_fields(armature, paths, BONE_CHANNELS.keys() | OBJECT_DELTA_CHANNELS) | _constraint_fields(armature)
+    base_properties = ('location', rotation_channel(armature), 'scale')
+    properties = ('location', 'scale', 'delta_location', 'delta_scale', *object_rotation_channels(armature))
+    fields = _transform_fields(armature, paths, properties) | _constraint_fields(armature)
     cyclic = {}
     if include_transforms and preserve_cycles and not hybrid:
         if armature.parent is None:
-            cyclic = cycles(armature, fields, BONE_CHANNELS)
+            cyclic = cycles(armature, fields, base_properties)
         elif armature.parent_type == 'OBJECT':
             cyclic = cycles(armature, fields & {'position'}, ('location',))
     return _VisualTransforms(bones, _VisualTrack(None, {field: [] for field in fields}, cyclic))
@@ -390,6 +392,18 @@ def _encode_visual_shapes(
     return result
 
 
+def _visual_object_curves(action: bpy.types.Action, armature: bpy.types.Object, slot: ActionSlot | None) -> FCurves:
+    curves = slot_fcurves(action, slot)
+    object_rotations = object_rotation_channels(armature)
+    bone_rotations = {bone.path_from_id(rotation_channel(bone)) for bone in armature.pose.bones}
+    return {
+        (path, index): curve for (path, index), curve in curves.items()
+        if not (path.removeprefix('delta_') in ROTATION_CHANNELS and path not in object_rotations)
+        and not (path.startswith('pose.bones[') and path.rpartition('.')[2] in ROTATION_CHANNELS
+                 and path not in bone_rotations)
+    }
+
+
 def sample_visual_export(
     clip: AnimClipIR,
     action: bpy.types.Action,
@@ -406,8 +420,8 @@ def sample_visual_export(
 ) -> ExportGrid:
     """Sample all visual channels in a single traversal of the scene."""
     scene = bpy.context.scene
-    slot = object_slot_for_export(action, armature)
-    curves = slot_fcurves(action, slot)
+    slot = object_slot_for_export(action, armature, meshes=rig.meshes.values())
+    curves = _visual_object_curves(action, armature, slot)
     is_active = bool(armature.animation_data and armature.animation_data.action == action)
     bindings, shape_curves, shape_samples, shape_paths = _visual_shape_bindings(
         action, rig, include_shapes, is_active=is_active,
@@ -473,7 +487,7 @@ def export_generic_clip(
     clip = AnimClipIR(action.name, clip_type, rate)
     frame_start = export_origin(action, frame_start)
     visual = use_visual_export(evaluation_mode, armature_obj, rig, action)
-    slot = object_slot_for_export(action, armature_obj)
+    slot = object_slot_for_export(action, armature_obj, meshes=rig.meshes.values())
     if visual:
         fps = action_rate(action, None)
         validate_rate(fps)

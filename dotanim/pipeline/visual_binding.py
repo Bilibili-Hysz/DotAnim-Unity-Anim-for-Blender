@@ -12,6 +12,7 @@ from ..core.diagnostics import Message
 from ..platform.action_io import (
     active_action_slot,
     assign_action_slot,
+    is_curve_muted,
     iter_slot_fcurves,
     set_action_slot,
     supports_slotted_actions,
@@ -37,10 +38,6 @@ def visual_channels(
 ) -> set[tuple[str, int]]:
     """Collect authored and driven channels for evaluated sampling."""
     return active_driver_channels(animation).union(authored)
-
-
-def is_curve_muted(curve: bpy.types.FCurve) -> bool:
-    return bool(curve.mute or (curve.group is not None and getattr(curve.group, 'mute', False)))
 
 
 def slot_fcurves(action: bpy.types.Action | None, slot: bpy.types.ActionSlot | None) -> FCurves:

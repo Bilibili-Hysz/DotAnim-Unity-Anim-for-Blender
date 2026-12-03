@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Standalone core tests. Run with python -m unittest discover -s tests."""
 
+from io import BytesIO
+import os
 from pathlib import Path
+from stat import S_IFIFO
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from dotanim.core.codec import (
-    inspect_anim_header, parse_anim_file, parse_anim_text, parse_clip, write_anim_file, write_anim_text,
+    AnimHeaderPreview, inspect_anim_header, inspect_anim_preview, parse_anim_file, parse_anim_text, parse_clip,
+    write_anim_file, write_anim_text,
 )
 from dotanim.core.codec.yaml_lexer import parse_bool, read_bounded_text
 from dotanim.core.diagnostics import Message
@@ -96,13 +101,26 @@ class CoreRoundTrips(unittest.TestCase):
 
     def test_parse_and_preview_reject_nonregular_files_before_opening(self):
         with TemporaryDirectory(suffix='.anim') as tmp, patch.object(Path, 'open') as open_file:
-            for read in (parse_anim_file, inspect_anim_header):
+            for read in (parse_anim_file, inspect_anim_header, inspect_anim_preview):
                 with self.subTest(reader=read.__name__):
                     with self.assertRaises(ValueError) as raised:
                         read(tmp)
                     message = raised.exception.args[0]
                     self.assertIsInstance(message, Message)
                     self.assertEqual(message.template, 'AnimationClip path must be a regular file')
+            open_file.assert_not_called()
+
+    def test_preview_rejects_fifo_before_opening(self):
+        with TemporaryDirectory() as tmp, patch.object(Path, 'open') as open_file:
+            pipe = Path(tmp, 'pipe.anim')
+            if hasattr(os, 'mkfifo'):
+                os.mkfifo(pipe)
+                with self.assertRaisesRegex(ValueError, 'must be a regular file'):
+                    inspect_anim_preview(pipe)
+            else:
+                with patch.object(Path, 'stat', return_value=SimpleNamespace(st_mode=S_IFIFO)):
+                    with self.assertRaisesRegex(ValueError, 'must be a regular file'):
+                        inspect_anim_preview(pipe)
             open_file.assert_not_called()
 
     def test_parse_clip_forwards_size_limit(self):
@@ -126,6 +144,51 @@ class CoreRoundTrips(unittest.TestCase):
                     clip = AnimClipIR('Clip #1', clip_type, 24, float_tracks=tracks)
                     write_anim_file(clip, path)
                     self.assertEqual(inspect_anim_header(path), ('Clip #1', label, 24.0))
+
+    def test_small_preview_reads_complete_clip_facts(self):
+        keys = [Keyframe(.25, 0), Keyframe(1.25, 100)]
+        clip = AnimClipIR('Preview', ClipType.HUMANOID, 30, float_tracks=[
+            FloatTrack('', 'Spine Front-Back', 95, keys), FloatTrack('Face', 'blendShape.Smile', 137, keys),
+        ], events=[AnimEvent(time=.5, function_name='Step')],
+            settings=ClipSettings(start_time=.25, stop_time=1.25, loop_time=True))
+        text = write_anim_text(clip).replace('m_PPtrCurves: []', 'm_PPtrCurves:\n  - curve: []')
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'preview.anim')
+            path.write_text(text, encoding='utf-8')
+            self.assertEqual(inspect_anim_preview(path), AnimHeaderPreview(
+                'Preview', 'Humanoid', 30.0, .25, 1.25, True, True, True, 1, ('m_PPtrCurves',), True,
+            ))
+
+    def test_large_preview_reads_only_head_and_tail_even_when_tail_starts_inside_curve(self):
+        head = (
+            b'AnimationClip:\n  m_Name: Large Clip\n  m_PositionCurves:\n  - path: Hips\n'
+            b'  m_FloatCurves:\n  - attribute: blendShape.Blink\n    classID: 137\n    path: Face\n'
+            b'  m_EditorCurves:\n  - curve:\n      m_Curve:\n'
+        )
+        middle = b'      - time: 0\n        m_SampleRate: invalid\n' * 15000
+        tail = (
+            b'  m_SampleRate: 48\n  m_Legacy: 1\n  m_CompressedRotationCurves: [unsupported]\n'
+            b'  m_AnimationClipSettings:\n    m_StartTime: .5\n    m_StopTime: 2.5\n    m_LoopTime: 0\n'
+            b'  m_Events:\n  - time: 1\n    functionName: Step\n  - time: 2\n    functionName: Stop\n'
+        )
+        data = head + middle + tail
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'large.anim')
+            path.write_bytes(data)
+            stream = BytesIO(data)
+            with (
+                patch.object(Path, 'open', return_value=stream),
+                patch.object(stream, 'read', wraps=stream.read) as read,
+                patch.object(stream, 'seek', wraps=stream.seek) as seek,
+            ):
+                preview = inspect_anim_preview(path)
+            self.assertEqual([call.args for call in read.call_args_list], [(128 * 1024,), (128 * 1024,)])
+            seek.assert_called_once_with(-128 * 1024, os.SEEK_END)
+            self.assertEqual(preview, AnimHeaderPreview(
+                'Large Clip', 'Legacy', 48.0, .5, 2.5, False, True, True, 2,
+                ('m_CompressedRotationCurves',), False,
+            ))
+            self.assertEqual(preview.stop_time - preview.start_time, 2.0)
 
     def test_inspect_anim_header_without_reading_key_values(self):
         with TemporaryDirectory() as tmp:
@@ -179,9 +242,10 @@ class CoreRoundTrips(unittest.TestCase):
         )
         with TemporaryDirectory() as tmp:
             path = Path(tmp, 'preview.anim')
+            padding = b'    # Padding inside the track\n' * 10000
+            path.write_bytes(prefix + padding + b'    script:\n      fileID: 11500000\n' + padding)
+            self.assertEqual(inspect_anim_header(path), ('Preview', 'Type pending import', 24.0))
             path.write_bytes(prefix + b'    script:\n      fileID: 11500000\n')
-            with patch('dotanim.core.codec.yaml_parser._HEADER_SCAN_LIMIT', len(prefix)):
-                self.assertEqual(inspect_anim_header(path), ('Preview', 'Type pending import', 24.0))
             self.assertEqual(inspect_anim_header(path), ('Preview', 'Generic', 24.0))
 
     def test_truncated_humanoid_preview_waits_for_legacy_flag(self):
@@ -189,9 +253,14 @@ class CoreRoundTrips(unittest.TestCase):
                   b'    classID: 95\n  m_Name: Preview\n  m_SampleRate: 24\n')
         with TemporaryDirectory() as tmp:
             path = Path(tmp, 'preview.anim')
+            padding = b'  # Padding between metadata fields\n' * 9000
+            path.write_bytes(prefix + padding + b'  m_Legacy: 1\n' + padding)
+            self.assertEqual(inspect_anim_header(path), ('Preview', 'Type pending import', 24.0))
+            path.write_bytes(prefix + padding + padding + b'  m_Legacy: 1\n')
+            self.assertEqual(inspect_anim_header(path), ('Preview', 'Legacy', 24.0))
+            path.write_bytes(prefix + padding + padding + b'  m_Legacy: 0\n')
+            self.assertEqual(inspect_anim_header(path), ('Preview', 'Humanoid', 24.0))
             path.write_bytes(prefix + b'  m_Legacy: 1\n')
-            with patch('dotanim.core.codec.yaml_parser._HEADER_SCAN_LIMIT', len(prefix)):
-                self.assertEqual(inspect_anim_header(path), ('Preview', 'Type pending import', 24.0))
             self.assertEqual(inspect_anim_header(path), ('Preview', 'Legacy', 24.0))
             self.assertEqual(parse_anim_file(path).clip_type, ClipType.LEGACY)
 

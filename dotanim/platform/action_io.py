@@ -4,22 +4,25 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from math import hypot
+from math import hypot, inf
+import re
 from typing import TYPE_CHECKING, Iterator
 
 import bpy
 
 from ..core.diagnostics import Message
 from ..core.math_utils import BezierPoint
+from .lifecycle import bump_scene_epoch
 
 SUPPORTS_SLOTTED_ACTIONS = hasattr(bpy.types.Action, "slots")
 if not SUPPORTS_SLOTTED_ACTIONS:
     # Blender can expose RNA properties on instances and in bl_rna only.
     SUPPORTS_SLOTTED_ACTIONS = 'slots' in getattr(getattr(bpy.types.Action, 'bl_rna', None), 'properties', ())
 _LEGACY_KEY_ACTIONS = 'unity_anim_legacy_key_actions'
+_LEGACY_COMPANION_FLAG = '_dotanim_companion_only'
 LEGACY_SLOT_NAME = 'unity_anim_legacy_slot_name'
 
 
@@ -114,19 +117,24 @@ def iter_slot_fcurves(
         yield from channelbag_fcurves(bag)
 
 
-def action_frame_range(action: bpy.types.Action) -> tuple[float, float] | None:
-    """Return the frame bounds of populated curves across all the Action's bindings."""
+def _action_bindings(action: bpy.types.Action) -> Iterator[tuple[bpy.types.Action, ActionSlot]]:
     targets = [action]
     if SUPPORTS_SLOTTED_ACTIONS:
         # Upgraded files can retain separate companion Actions with native slots.
         targets.extend(target for target in action.get(_LEGACY_KEY_ACTIONS, {}).values() if target is not None)
-    bounds = None
-    for target in targets:
+    for target in dict.fromkeys(targets):
         for slot in iter_action_slots(target):
-            for curve in iter_slot_fcurves(target, slot):
-                if curve.keyframe_points or curve.sampled_points:
-                    start, end = curve.range()
-                    bounds = (start, end) if bounds is None else (min(bounds[0], start), max(bounds[1], end))
+            yield target, slot
+
+
+def action_frame_range(action: bpy.types.Action) -> tuple[float, float] | None:
+    """Return the frame bounds of populated curves across all the Action's bindings."""
+    bounds = None
+    for target, slot in _action_bindings(action):
+        for curve in iter_slot_fcurves(target, slot):
+            if curve.keyframe_points or curve.sampled_points:
+                start, end = curve.range()
+                bounds = (start, end) if bounds is None else (min(bounds[0], start), max(bounds[1], end))
     return bounds
 
 
@@ -201,6 +209,7 @@ def ensure_slot_channelbag(
             target = companions.get(slot_name)
             if target is None:
                 target = bpy.data.actions.new(f'{action.name} · {slot_name}')
+                target[_LEGACY_COMPANION_FLAG] = True
                 companions[slot_name] = target
         target.id_root = id_type
         target[LEGACY_SLOT_NAME] = slot_name
@@ -332,7 +341,8 @@ def assign_action_slot(datablock: bpy.types.ID, action: bpy.types.Action, slot: 
         if animation.action_slot == slot:
             return
     set_action_slot(datablock, slot)
-    if SUPPORTS_SLOTTED_ACTIONS and animation.action_slot != slot:
+    assigned = animation.action_slot == slot if SUPPORTS_SLOTTED_ACTIONS else animation.action == slot.target
+    if not assigned:
         raise ValueError(Message('The Action slot is incompatible with its target'))
 
 
@@ -352,6 +362,59 @@ def _restore_action_binding(
 def _restore_rotation_mode(target: bpy.types.Object | bpy.types.PoseBone, mode: str) -> None:
     if target.rotation_mode != mode:
         target.rotation_mode = mode
+
+
+def stage_action_binding(owner: bpy.types.ID, rollback: ExitStack, *, protect_previous: bool = False) -> None:
+    """Record an active Action binding before changing it in a transaction."""
+    if (animation := owner.animation_data) is None:
+        rollback.callback(owner.animation_data_clear)
+        return
+    previous = animation.action
+    rollback.callback(
+        _restore_action_binding, owner, previous, active_action_slot(owner),
+        getattr(animation, 'last_slot_identifier', None),
+    )
+    if protect_previous and previous is not None and previous.users <= 1 and not previous.use_fake_user:
+        rollback.callback(setattr, previous, 'use_fake_user', False)
+        previous.use_fake_user = True
+
+
+def clear_action_binding(owner: bpy.types.ID) -> None:
+    animation = owner.animation_data
+    if animation is not None and animation.action is not None:
+        animation.action = None
+        if animation.action is not None:
+            raise ValueError(Message('The Action could not be cleared from its target'))
+
+
+def assign_action_without_slot(owner: bpy.types.Object, action: bpy.types.Action) -> None:
+    """Keep a clip active for export when it has no matching OBJECT slot."""
+    animation = owner.animation_data_create()
+    animation.action = action
+    if animation.action != action:
+        raise ValueError(Message('The Action could not be assigned to its target'))
+    if SUPPORTS_SLOTTED_ACTIONS and animation.action_slot is not None:
+        animation.action_slot = None
+        if animation.action_slot is not None:
+            raise ValueError(Message('The Action slot is incompatible with its target'))
+
+
+def reset_shapekey_values(
+    keys: bpy.types.Key, *, keep: Collection[str] = (), respect_locks: bool = False,
+    rollback: ExitStack | None = None,
+) -> None:
+    """Reset unused ShapeKeys, allowing zero even when the slider excluded it."""
+    for block in keys.key_blocks:
+        if block == keys.reference_key or block.name in keep or (respect_locks and getattr(block, 'lock_shape', False)):
+            continue
+        if rollback is not None:
+            rollback.callback(setattr, block, 'value', block.value)
+        for prop, excludes_zero in (('slider_min', block.slider_min > 0), ('slider_max', block.slider_max < 0)):
+            if excludes_zero:
+                if rollback is not None:
+                    rollback.callback(setattr, block, prop, getattr(block, prop))
+                setattr(block, prop, 0.0)
+        block.value = 0.0
 
 
 @contextmanager
@@ -376,48 +439,42 @@ def staged_import_action(
     action = create_slotted_action(name)
     bindings: dict[bpy.types.ID, ActionSlot | None] = {}
     with ExitStack() as rollback:
-        rollback.callback(_remove_import_action, action)
+        rollback.callback(remove_action_and_unused_companions, action)
         for target in (armature, *armature.pose.bones):
             rollback.callback(_restore_rotation_mode, target, target.rotation_mode)
         yield action, bindings, rollback
         for owner, slot in bindings.items():
-            if (animation := owner.animation_data) is None:
-                rollback.callback(owner.animation_data_clear)
-            else:
-                rollback.callback(
-                    _restore_action_binding, owner, animation.action, active_action_slot(owner),
-                    getattr(animation, 'last_slot_identifier', None),
-                )
-                previous = animation.action
-                if previous is not None and previous.users <= 1 and not previous.use_fake_user:
-                    rollback.callback(setattr, previous, 'use_fake_user', False)
-                    previous.use_fake_user = True
+            stage_action_binding(owner, rollback, protect_previous=True)
             if slot is not None:
                 assign_action_slot(owner, action, slot)
-            elif animation is not None and animation.action is not None:
-                animation.action = None
-                if animation.action is not None:
-                    raise ValueError(Message('The Action could not be cleared from its target'))
-                if isinstance(owner, bpy.types.Key):
-                    for block in owner.key_blocks:
-                        if block == owner.reference_key or block.value == 0.0:
-                            continue
-                        rollback.callback(setattr, block, 'value', block.value)
-                        # Blender clamps assignments to the slider range.
-                        for prop, excludes_zero in (('slider_min', block.slider_min > 0),
-                                                    ('slider_max', block.slider_max < 0)):
-                            if excludes_zero:
-                                rollback.callback(setattr, block, prop, getattr(block, prop))
-                                setattr(block, prop, 0.0)
-                        block.value = 0.0
+            else:
+                clear_action_binding(owner)
+            if isinstance(owner, bpy.types.Key):
+                reset_shapekey_values(owner, keep=action_slot_keys_animated(action, owner, slot), rollback=rollback)
         rollback.pop_all()
 
 
-def _remove_import_action(action: bpy.types.Action) -> None:
-    companions = list(action.get(_LEGACY_KEY_ACTIONS, {}).values())
+def is_companion_action(action: bpy.types.Action) -> bool:
+    """Recognize tagged companions and references saved by earlier releases."""
+    return bool(action.get(_LEGACY_COMPANION_FLAG)) or any(
+        action in other.get(_LEGACY_KEY_ACTIONS, {}).values()
+        for other in bpy.data.actions if other != action
+    )
+
+
+def action_owns_key_binding(action: bpy.types.Action, keys: bpy.types.Key) -> bool:
+    """Check whether a Key is actively bound to this clip or one of its companions."""
+    animation = keys.animation_data
+    live = animation.action if animation is not None else None
+    return live is not None and (live == action or live in action.get(_LEGACY_KEY_ACTIONS, {}).values())
+
+
+def remove_action_and_unused_companions(action: bpy.types.Action) -> None:
+    companions = {companion for companion in action.get(_LEGACY_KEY_ACTIONS, {}).values()
+                  if companion is not None and companion != action}
     bpy.data.actions.remove(action)
     for companion in companions:
-        if companion is not None and not companion.users:
+        if not companion.users:
             bpy.data.actions.remove(companion)
 
 
@@ -478,6 +535,134 @@ def find_legacy_companion_key_action(
     return matches[0] if len(matches) == 1 else None
 
 
+def find_key_action_slot(action: bpy.types.Action, keys: bpy.types.Key) -> tuple[bpy.types.Action, ActionSlot | None]:
+    """Resolve the clip's KEY binding, including an upgraded companion Action."""
+    slot = find_action_slot(action, keys, 'KEY')
+    if slot is not None:
+        return (action if SUPPORTS_SLOTTED_ACTIONS else slot.target), slot
+    return find_legacy_companion_key_action(action, keys) or (action, None)
+
+
+def _shape_curves(
+    action: bpy.types.Action, keys: bpy.types.Key, slot: ActionSlot | None,
+) -> Iterator[tuple[str, bpy.types.FCurve]]:
+    if slot is None:
+        return
+    names = {block.path_from_id('value'): block.name for block in keys.key_blocks if block != keys.reference_key}
+    for curve in iter_slot_fcurves(action, slot):
+        if curve.array_index == 0 and (name := names.get(curve.data_path)) is not None:
+            yield name, curve
+
+
+def action_slot_keys_animated(action: bpy.types.Action, keys: bpy.types.Key, slot: ActionSlot | None) -> set[str]:
+    """Return ShapeKeys with populated value curves in a binding."""
+    return {name for name, curve in _shape_curves(action, keys, slot) if not curve.is_empty}
+
+
+def is_curve_muted(curve: bpy.types.FCurve) -> bool:
+    return bool(curve.mute or (curve.group is not None and getattr(curve.group, 'mute', False)))
+
+
+def set_shapekey_curves_mute(
+    action: bpy.types.Action, keys: bpy.types.Key, *, key_name: str | None = None, mute: bool,
+) -> int:
+    """Set the mute flag of ShapeKey value curves in the clip's KEY binding."""
+    target, slot = find_key_action_slot(action, keys)
+    updated = 0
+    for name, curve in _shape_curves(target, keys, slot):
+        if (key_name is None or key_name == name) and curve.mute != mute:
+            curve.mute = mute
+            updated += 1
+    if updated:
+        target.update_tag()
+        bump_scene_epoch()
+    return updated
+
+
+@dataclass(frozen=True, slots=True)
+class ActionChannelSummary:
+    has_root_transform: bool
+    bone_channels: dict[str, tuple[str, ...]]
+    bone_keyframe_count: int
+    shapekeys: tuple[tuple[str, str, int, float, float, bool], ...]
+    signature: tuple[int, ...]
+
+
+_TRANSFORM_TAGS = {
+    'location': 'Loc', 'rotation_euler': 'Rot', 'rotation_quaternion': 'Rot',
+    'rotation_axis_angle': 'Rot', 'scale': 'Scale',
+}
+_BONE_PATH = re.compile(r'pose\.bones\["((?:[^"\\]|\\.)+)"\]\.(\w+)')
+
+
+def action_channel_layout(action: bpy.types.Action) -> tuple[int, int]:
+    """Count slots and curves without visiting individual curves."""
+    slots, curves = 0, 0
+    for target, slot in _action_bindings(action):
+        slots += 1
+        curves += sum(len(channelbag_fcurves(bag)) for bag in iter_slot_channelbags(target, slot))
+    return slots, curves
+
+
+def action_channel_signature(action: bpy.types.Action) -> tuple[int, ...]:
+    """Count structural channel changes without reading key coordinates."""
+    slots, curves, points, muted = 0, 0, 0, 0
+    for target, slot in _action_bindings(action):
+        slots += 1
+        for curve in iter_slot_fcurves(target, slot):
+            curves += 1
+            points += len(curve.keyframe_points)
+            muted += is_curve_muted(curve)
+    return slots, curves, points, muted
+
+
+def _shape_curve_range(curve: bpy.types.FCurve) -> tuple[float, float]:
+    lo, hi = inf, -inf
+    for points in (curve.keyframe_points, curve.sampled_points):
+        if points:
+            coords = array('f', [0.0]) * (2 * len(points))
+            points.foreach_get('co', coords)
+            values = coords[1::2]
+            lo, hi = min(lo, min(values)), max(hi, max(values))
+    return lo, hi
+
+
+def collect_action_channel_summary(
+    action: bpy.types.Action, armature: bpy.types.Object, meshes: Mapping[str, bpy.types.Object],
+) -> ActionChannelSummary:
+    """Describe populated object, bone and ShapeKey channels for a rig."""
+    root = False
+    bones: dict[str, set[str]] = {}
+    count = 0
+    for curve in iter_slot_fcurves(action, find_action_slot(action, armature, 'OBJECT')):
+        if curve.is_empty:
+            continue
+        path = curve.data_path
+        if path.removeprefix('delta_') in _TRANSFORM_TAGS:
+            root = True
+        elif (match := _BONE_PATH.fullmatch(path)) and (tag := _TRANSFORM_TAGS.get(match[2])):
+            name = bpy.utils.unescape_identifier(match[1])
+            if name in armature.data.bones:
+                bones.setdefault(name, set()).add(tag)
+                count += len(curve.keyframe_points)
+    shapes = []
+    for mesh_name, mesh in sorted(meshes.items()):
+        if (keys := mesh.data.shape_keys) is None:
+            continue
+        rows: dict[str, tuple[int, float, float, bool]] = {}
+        target, slot = find_key_action_slot(action, keys)
+        for name, curve in _shape_curves(target, keys, slot):
+            if not (curve.keyframe_points or curve.sampled_points):
+                continue
+            size, lo, hi, muted = rows.get(name, (0, inf, -inf, True))
+            minimum, maximum = _shape_curve_range(curve)
+            rows[name] = (size + len(curve.keyframe_points), min(lo, minimum), max(hi, maximum),
+                          muted and is_curve_muted(curve))
+        shapes.extend((mesh_name, name, *row) for name, row in sorted(rows.items()))
+    return ActionChannelSummary(root, {name: tuple(sorted(tags)) for name, tags in bones.items()},
+                                count, tuple(shapes), action_channel_signature(action))
+
+
 def _slot_available_to(slot: ActionSlot, owner: bpy.types.ID) -> bool:
     users = getattr(slot, 'users', None)
     if users is None:
@@ -495,9 +680,13 @@ def _slot_paths_resolve(action: bpy.types.Action, slot: ActionSlot, owner: bpy.t
     return True
 
 
-def object_slot_for_export(action: bpy.types.Action, owner: bpy.types.Object) -> ActionSlot | None:
+def object_slot_for_export(
+    action: bpy.types.Action, owner: bpy.types.Object, *, meshes: Iterable[bpy.types.Object] = (),
+) -> ActionSlot | None:
     """Reject an Action whose OBJECT slots belong to other targets."""
     slot = find_action_slot(action, owner, 'OBJECT')
-    if slot is None and any(binding.target_id_type == 'OBJECT' for binding in iter_action_slots(action)):
+    if slot is None and any(binding.target_id_type == 'OBJECT' for binding in iter_action_slots(action)) and not any(
+        find_key_action_slot(action, keys)[1] is not None for mesh in meshes if (keys := mesh.data.shape_keys) is not None
+    ):
         raise ValueError(Message('The Action has no compatible OBJECT slot for the armature'))
     return slot

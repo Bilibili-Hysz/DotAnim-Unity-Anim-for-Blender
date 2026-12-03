@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from math import ceil, floor
 from pathlib import Path
+import re
 import warnings
 
 import bpy
@@ -14,13 +16,18 @@ from ..core.codec import parse_clip, write_anim_file
 from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR, ClipType, iter_keyframe_channels
-from ..platform.action_io import action_frame_range
+from ..platform.action_io import action_frame_range, collect_action_channel_summary
+from ..platform.lifecycle import bump_scene_epoch
 from ..platform.namespace import rig_options
+from ..platform.rig_inspector import inspect_armature
 from ..state import rig_profile
-from .clip_metadata import IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, export_clip_type
+from .clip_metadata import IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, export_clip_type, get_source_path, set_source_path
 from .generic_pipeline import export_generic_clip, import_generic_clip
 from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
-from .options import ExportOptions, ExportResult, ImportOptions, ImportResult
+from .options import BatchExportResult, ExportOptions, ExportResult, ImportOptions, ImportResult
+
+_UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_RESERVED_FILENAME = re.compile(r'(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])', re.IGNORECASE)
 
 
 def _unsupported_sections_warning(clip: AnimClipIR, path: Path) -> Message | None:
@@ -64,6 +71,7 @@ def import_anim_file(
         warnings.simplefilter('always', UserWarning)
         try:
             clip = parse_clip(path, max_bytes=options.max_bytes)
+            source = path.resolve()
             if (warning := _unsupported_sections_warning(clip, path)) is not None:
                 warnings.warn(warning, stacklevel=2)
             rate = clip.sample_rate if options.use_clip_fps else scene_fps
@@ -91,12 +99,16 @@ def import_anim_file(
                 if (bounds := action_frame_range(action)) is not None:
                     start, end = bounds
                     frame_range = (min(floor(start), clip_start), max(ceil(end), clip_end))
+            set_source_path(action, source)
+            bump_scene_epoch()
         except (OSError, ValueError, OverflowError, RuntimeError) as error:
             # Keep the exception type and text used by Blender's diagnostic reporting.
             error.warnings = _import_warnings(captured)
             error.info = info
             raise
-    return ImportResult(action, clip, frame_range, _import_warnings(captured), info)
+    channels = collect_action_channel_summary(action, armature, inspect_armature(armature).meshes)
+    return ImportResult(action, clip, frame_range, _import_warnings(captured), info,
+                        len(channels.bone_channels), len(channels.shapekeys), len(clip.events))
 
 
 def _empty_export_warning(clip: AnimClipIR, target: Path) -> Message | None:
@@ -138,10 +150,52 @@ def export_anim_file(
             )
         else:
             clip = export_generic_clip(action, armature, clip_type=clip_type, **clip_options)
+        if options.loop_mode in {'ON', 'OFF'}:
+            clip.settings.loop_time = options.loop_mode == 'ON'
         if (warning := _empty_export_warning(clip, target)) is not None:
             warnings.append(warning)
         write_anim_file(clip, target, yaml_version=options.yaml_version)
+        set_source_path(action, target.resolve())
+        bump_scene_epoch()
     except (OSError, ValueError, RuntimeError) as error:
         error.warnings = tuple(warnings)
         raise
     return ExportResult(clip, target, tuple(warnings))
+
+
+def quick_reexport_action(
+    action: bpy.types.Action, armature: bpy.types.Object, *, options: ExportOptions,
+) -> ExportResult:
+    """Export again to the Action's last saved Unity file path."""
+    target = get_source_path(action)
+    if target is None or not target.parent.is_dir():
+        raise FileNotFoundError(Message('No previous .anim path is saved on this Action'))
+    return export_anim_file(action, armature, target, options=options)
+
+
+def batch_export_actions(
+    actions: Iterable[bpy.types.Action], armature: bpy.types.Object, target_dir: Path, *, options: ExportOptions,
+) -> BatchExportResult:
+    """Export each Action to a unique filename in the chosen directory."""
+    used: set[str] = set()
+    exported, failed, messages = [], [], []
+    for action in actions:
+        name = action.name
+        stem = _UNSAFE_FILENAME_CHARS.sub('_', name).strip(' .') or 'Action'
+        if _RESERVED_FILENAME.fullmatch(stem.partition('.')[0].rstrip()):
+            stem = f'_{stem}'
+        candidate = stem
+        suffix = 2
+        while candidate.casefold() in used:
+            candidate = f'{stem}_{suffix}'
+            suffix += 1
+        used.add(candidate.casefold())
+        try:
+            result = export_anim_file(action, armature, target_dir / f'{candidate}.anim', options=options)
+        except (OSError, ValueError, RuntimeError) as error:
+            failed.append((name, str(error)))
+            messages.extend(getattr(error, 'warnings', ()))
+        else:
+            exported.append(result.path)
+            messages.extend(result.warnings)
+    return BatchExportResult(tuple(exported), tuple(failed), tuple(messages))
