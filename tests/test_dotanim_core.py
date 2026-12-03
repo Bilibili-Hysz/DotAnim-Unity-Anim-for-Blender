@@ -18,14 +18,95 @@ from dotanim.core.codec.yaml_lexer import parse_bool, read_bounded_text
 from dotanim.core.diagnostics import Message
 from dotanim.core.evaluator import evaluate_curve
 from dotanim.core.humanoid import (
-    HumanDescription, HumanLimit, SkeletonBonePose, calibrate_humanoid_rig, load_bone_map_preset,
-    parse_human_description_file, parse_human_description_text,
-    parse_human_template_file, solve_humanoid_frame_forward, solve_humanoid_frame_inverse,
+    HUD_FOOTER_TOP, HUD_HEADER_BOTTOM, HUMAN_BONES, HUMAN_BONE_PARENTS, REQUIRED_HUMAN_BONES,
+    HumanDescription, HumanLimit, SkeletonBonePose, calibrate_humanoid_rig, hit_test_header_control,
+    hit_test_silhouette_node, hud_header_controls, load_bone_map_preset, mirror_human_bone_name,
+    parse_human_description_file, parse_human_description_text, parse_human_template_file,
+    silhouette_contours, silhouette_edges, silhouette_nodes, solve_humanoid_frame_forward, solve_humanoid_frame_inverse,
     write_fbx_meta_file, write_human_template_file,
 )
 from dotanim.core.ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
 from dotanim.core.math_utils import compose_trs, quat_dot
 from dotanim.platform.i18n_catalog import lookup_translation
+
+
+class SilhouetteLayout(unittest.TestCase):
+    def test_nodes_cover_the_human_schema_and_clear_header_and_footer(self):
+        all_names = set()
+        for tab in ('BODY', 'HANDS', 'FACE'):
+            nodes = silhouette_nodes(tab)
+            names = {node.human_bone for node in nodes}
+            self.assertEqual(len(names), len(nodes))
+            all_names.update(names)
+            for node in nodes:
+                with self.subTest(tab=tab, joint=node.human_bone):
+                    self.assertEqual(node.tab, tab)
+                    self.assertEqual(node.parent_bone, HUMAN_BONE_PARENTS[node.human_bone])
+                    self.assertEqual(node.required, node.human_bone in REQUIRED_HUMAN_BONES)
+                    self.assertEqual(node.radius, .027 if node.required else .022)
+                    self.assertLess(HUD_FOOTER_TOP, node.y - node.radius)
+                    self.assertLess(node.y + node.radius, HUD_HEADER_BOTTOM)
+                    self.assertLess(0, node.x - node.radius)
+                    self.assertLess(node.x + node.radius, 1)
+                    self.assertIs(hit_test_silhouette_node(tab, node.x, node.y), node)
+        self.assertEqual(all_names, set(HUMAN_BONES))
+
+    def test_edges_connect_visible_parent_and_child_with_the_correct_weight(self):
+        for tab, weights in (('BODY', {'TRUNK', 'LIMB'}), ('HANDS', {'FINGER'}), ('FACE', {'FACE'})):
+            with self.subTest(tab=tab):
+                nodes = {node.human_bone: node for node in silhouette_nodes(tab)}
+                edges = silhouette_edges(tab)
+                self.assertEqual({edge.weight for edge in edges}, weights)
+                self.assertEqual({(edge.start, edge.end) for edge in edges}, {
+                    (nodes[node.parent_bone], node) for node in nodes.values() if node.parent_bone in nodes
+                })
+                self.assertTrue(all(edge.weight == edge.end.group for edge in edges))
+
+    def test_contours_are_closed_normalized_convex_polygons(self):
+        for tab in ('BODY', 'HANDS', 'FACE'):
+            contours = silhouette_contours(tab)
+            self.assertTrue(contours)
+            for index, polygon in enumerate(contours):
+                with self.subTest(tab=tab, contour=index):
+                    self.assertGreaterEqual(len(polygon), 4)
+                    self.assertEqual(polygon[0], polygon[-1])
+                    vertices = polygon[:-1]
+                    self.assertEqual(len(vertices), len(set(vertices)))
+                    self.assertTrue(all(0 <= x <= 1 and 0 <= y <= 1 for x, y in vertices))
+                    turns = [(b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+                             for a, b, c in zip(vertices, vertices[1:] + vertices[:1], vertices[2:] + vertices[:2])]
+                    winding = sum(turns)
+                    self.assertNotEqual(winding, 0)
+                    self.assertTrue(all(turn * winding >= -1e-10 for turn in turns))
+
+    def test_header_controls_are_individually_pickable(self):
+        controls = hud_header_controls()
+        self.assertEqual([control.control_id for control in controls], ['BODY', 'HANDS', 'FACE', 'CLOSE'])
+        self.assertEqual(controls[-1].label, '×')
+        for control in controls:
+            with self.subTest(control=control.control_id):
+                self.assertTrue(0 <= control.x0 < control.x1 <= 1)
+                self.assertTrue(HUD_HEADER_BOTTOM < control.y0 < control.y1 <= 1)
+                self.assertEqual(hit_test_header_control(control.x0, control.y0), control.control_id)
+                self.assertEqual(hit_test_header_control(control.x1, control.y1), control.control_id)
+        self.assertIsNone(hit_test_header_control(.8, .93))
+        self.assertIsNone(hit_test_header_control(.1, .5))
+
+    def test_hit_testing_accepts_unmapped_joints_and_can_filter_them(self):
+        node = next(node for node in silhouette_nodes('BODY') if node.human_bone == 'Hips')
+        self.assertIs(hit_test_silhouette_node('BODY', node.x, node.y), node)
+        self.assertIs(hit_test_silhouette_node('BODY', node.x + node.radius * .9, node.y, {'Hips': 'pelvis'}), node)
+        for mapping in ({}, {'Hips': ''}, {'Spine': 'spine'}):
+            self.assertIsNone(hit_test_silhouette_node('BODY', node.x, node.y, mapping))
+        self.assertIsNone(hit_test_silhouette_node('BODY', node.x + 2 * node.radius, node.y))
+
+    def test_mirror_swaps_sided_bones_and_retains_center_bones(self):
+        self.assertEqual(mirror_human_bone_name('LeftIndexDistal'), 'RightIndexDistal')
+        self.assertEqual(mirror_human_bone_name('RightLowerLeg'), 'LeftLowerLeg')
+        self.assertEqual(mirror_human_bone_name('UpperChest'), 'UpperChest')
+        for name in HUMAN_BONES:
+            self.assertIn(mirror_human_bone_name(name), HUMAN_BONES)
+            self.assertEqual(mirror_human_bone_name(mirror_human_bone_name(name)), name)
 
 
 class CoreRoundTrips(unittest.TestCase):

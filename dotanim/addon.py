@@ -7,9 +7,9 @@ from sys import modules
 
 import bpy
 
-from .platform import i18n, lifecycle, namespace, registry
+from .platform import gpu_hud, i18n, lifecycle, namespace, registry
 from .state import rig_profile, rig_settings, session_notice
-from .ui import common, ops_clip, ops_io, ops_mapping, panels, preferences
+from .ui import common, ops_clip, ops_hud, ops_io, ops_mapping, panels, preferences
 
 
 # Reload dependencies before the modules and packages that import their symbols.
@@ -20,10 +20,10 @@ _RELOAD_ORDER = (
     'core.codec.yaml_writer', 'core.codec', 'core.humanoid.avatar_meta',
     'core.humanoid.human_template', 'core.humanoid.bone_mapper', 'core.humanoid.calibration',
     'core.humanoid.ik_goals', 'core.humanoid.muscle_solver', 'core.humanoid.visual_pose',
-    'core.humanoid', 'core',
+    'core.humanoid.silhouette_layout', 'core.humanoid', 'core',
     'platform.action_io', 'platform.diagnostics_env', 'platform.i18n_catalog',
     'platform.lifecycle', 'platform.namespace', 'platform.registry', 'platform.rig_inspector',
-    'platform.i18n', 'platform.presets', 'platform',
+    'platform.i18n', 'platform.gpu_hud', 'platform.presets', 'platform',
     'state.rig_profile', 'state.rig_settings', 'state.session_notice', 'state',
     'pipeline.clip_metadata', 'pipeline.clip_inspector', 'pipeline.clip_switcher',
     'pipeline.curve_infinity', 'pipeline.humanoid_calibration',
@@ -31,7 +31,7 @@ _RELOAD_ORDER = (
     'pipeline.track_codec', 'pipeline.generic_pipeline', 'pipeline.humanoid_samples',
     'pipeline.humanoid_pipeline', 'pipeline.service', 'pipeline',
     'ui.common', 'ui.file_browser', 'ui.preferences', 'ui.support',
-    'ui.ops_mapping', 'ui.ops_clip', 'ui.ops_io', 'ui.panels', 'ui',
+    'ui.ops_mapping', 'ui.ops_clip', 'ui.ops_io', 'ui.ops_hud', 'ui.panels', 'ui',
 )
 
 
@@ -60,6 +60,7 @@ def _on_active_changed() -> None:
     if rig is not None:
         rig_profile.hydrate_rig_profile(rig)
         preferences.apply_new_rig_defaults(rig)
+    gpu_hud.update_status_hint(bpy.context)
 
 
 def _on_startup() -> None:
@@ -70,6 +71,7 @@ def _on_startup() -> None:
 
 
 def _on_load_post() -> None:
+    gpu_hud.disable_overlay()
     session_notice.clear_notice()
     _on_startup()
     i18n.register_translations()
@@ -86,6 +88,7 @@ CLASSES = (
     preferences.DOTANIM_AP_preferences,
     *rig_settings.CLASSES,
     *ops_mapping.CLASSES,
+    *ops_hud.CLASSES,
     *ops_clip.CLASSES,
     *ops_io.CLASSES,
     *panels.CLASSES,
@@ -101,7 +104,7 @@ _registrar = registry.Registration(
         (bpy.types.TOPBAR_MT_file_import, ops_io.draw_import_menu),
         (bpy.types.TOPBAR_MT_file_export, ops_io.draw_export_menu),
     ),
-    hooks=(_translation_hook, _lifecycle_hook),
+    hooks=(_translation_hook, _lifecycle_hook, ops_hud.install_hud_lifecycle),
 )
 
 

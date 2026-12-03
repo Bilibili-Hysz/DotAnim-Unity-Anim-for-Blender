@@ -257,6 +257,28 @@ Bone Region|骨骼区域|骨骼區域|ボーンの部位
 Bones|骨骼|骨骼|ボーン
 Body|身体|身體|体
 Hands|手部|手部|手
+Face|面部|臉部|顔
+Off|关闭|關閉|オフ
+2D Map|2D 骨骼图|2D 骨骼圖|2D ボーンマップ
+2D Map Tab|2D 骨骼图选项卡|2D 骨骼圖頁籤|2D ボーンマップのタブ
+DotAnim: Toggle 2D Humanoid Map|DotAnim：切换 2D 人形骨骼图|DotAnim：切換 2D 人形骨骼圖|DotAnim: 2D ヒューマノイドマップの表示切替
+DotAnim: 2D Humanoid Map Tab|DotAnim：2D 人形骨骼图选项卡|DotAnim：2D 人形骨骼圖頁籤|DotAnim: 2D ヒューマノイドマップのタブ
+Show or hide the current rig's 2D Humanoid map.|显示或隐藏当前骨架的 2D 人形骨骼图。|顯示或隱藏目前骨架的 2D 人形骨骼圖。|現在のリグの 2D ヒューマノイドマップを表示または非表示にします。
+Switch the 2D Humanoid map tab or hide the map.|切换 2D 人形骨骼图选项卡，或隐藏骨骼图。|切換 2D 人形骨骼圖頁籤，或隱藏骨骼圖。|2D ヒューマノイドマップのタブを切り替えるか、マップを非表示にします。
+Pick Humanoid Joint|拾取人形骨骼关节|選取人形骨骼關節|ヒューマノイドの関節を選択
+Select or bind a joint in the 2D Humanoid map.|在 2D 人形骨骼图中选择或绑定关节。|在 2D 人形骨骼圖中選取或綁定關節。|2D ヒューマノイドマップで関節を選択または割り当てます。
+Dock Corner|停靠角落|停駐角落|表示位置
+Bottom Left|左下|左下|左下
+Bottom Right|右下|右下|右下
+Top Left|左上|左上|左上
+Top Right|右上|右上|右上
+Map Scale|骨骼图缩放|骨骼圖縮放|マップの拡大率
+Map Opacity|骨骼图不透明度|骨骼圖不透明度|マップの不透明度
+Show Binding Label|显示绑定标签|顯示綁定標籤|割り当てラベルを表示
+Unmapped|未映射|未對應|未割り当て
+×|×|×|×
+{req}/{req_total} Req · {mapped}/{total}|必需 {req}/{req_total} · {mapped}/{total}|必需 {req}/{req_total} · {mapped}/{total}|必須 {req}/{req_total} · {mapped}/{total}
+Click: Select{sep}Shift/Ctrl: Multi{sep}Alt: Mirror{sep}Right-Click: Bind Active Bone|单击：选择{sep}Shift/Ctrl：多选{sep}Alt：镜像选择{sep}右键：绑定活动骨骼|點擊：選取{sep}Shift/Ctrl：多選{sep}Alt：鏡像選取{sep}右鍵：綁定作用中骨骼|クリック：選択{sep}Shift/Ctrl：複数選択{sep}Alt：ミラー選択{sep}右クリック：アクティブボーンを割り当て
 Required|必需|必要|必須
 Choose a finite event frame|请选择有限的事件帧|請選擇有限的事件影格|有限のイベントフレームを指定してください
 Choose an existing Action|请选择现有动作|請選擇現有動作|既存のアクションを選択してください

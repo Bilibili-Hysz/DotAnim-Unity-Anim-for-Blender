@@ -12,8 +12,10 @@ from ..core.ir import ClipType
 from ..pipeline.clip_inspector import clip_badge_summary, inspect_rig_clip, is_visible_rig_action
 from ..pipeline.clip_metadata import export_clip_type, get_source_path
 from ..pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY
+from ..platform.gpu_hud import is_overlay_active
 from ..platform.i18n import CONTEXT, t, tf
 from ..platform.namespace import rig_options
+from ..state.rig_settings import HUD_TAB_ITEMS
 from ..state.session_notice import get_notice
 from .common import (
     active_armature, bone_in_region, draw_properties, label_multiline, mapping_status,
@@ -90,6 +92,20 @@ class DOTANIM_UL_humanoid_bones(bpy.types.UIList):
 def _draw_wrapped(layout, context, message, *, icon='NONE'):
     label_multiline(layout, message, getattr(getattr(context, 'region', None), 'width', 300), icon=icon,
                     ui_scale=context.preferences.system.ui_scale)
+
+
+def _draw_hud_controls(layout, rig, settings):
+    active = is_overlay_active(rig.session_uid)
+    row = layout.row(align=True)
+    row.operator('dotanim.toggle_hud', text=t('2D Map'), translate=False, depress=active)
+    for tab, label, _ in HUD_TAB_ITEMS:
+        row.operator('dotanim.silhouette_tab', text=t(label), translate=False,
+                     depress=active and settings.hud_tab == tab).tab = tab
+    if active:
+        row = layout.row(align=True)
+        row.prop(settings, 'hud_dock_corner', text='')
+        row.prop(settings, 'hud_labels', text='', icon='FONT_DATA', toggle=True)
+        draw_properties(layout.row(align=True), settings, ('hud_scale', 'hud_opacity'))
 
 
 def _draw_mapping(layout, context, rig, settings):
@@ -415,6 +431,7 @@ class DOTANIM_PT_rig_setup(bpy.types.Panel):
         layout = self.layout
         rig = active_armature(context)
         settings = rig_options(rig)
+        _draw_hud_controls(layout, rig, settings)
         _draw_mapping(layout, context, rig, settings)
         files = layout.column(align=True)
         files.operator_context = 'INVOKE_DEFAULT'

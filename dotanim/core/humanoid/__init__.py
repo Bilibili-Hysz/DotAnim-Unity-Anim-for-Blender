@@ -23,7 +23,11 @@ from .muscle_solver import (
     muscle_to_angle_deg, muscles_to_bone_local_quat, posed_humanoid_world, solve_humanoid_frame_forward,
     solve_humanoid_frame_inverse,
 )
-
+from .silhouette_layout import (
+    HUD_ASPECT_RATIO, HUD_FOOTER_TOP, HUD_HEADER_BOTTOM, HudControlRect, SilhouetteEdge, SilhouetteNode,
+    hit_test_header_control, hit_test_silhouette_node, hud_header_controls, mirror_human_bone_name,
+    silhouette_contours, silhouette_edges, silhouette_nodes,
+)
 from .visual_pose import (
     compose_visual_chain_quats,
     fold_limb_twist_quats,
@@ -84,4 +88,17 @@ __all__ = [
     "fold_limb_twist_quats",
     "mat3_polar_rotation",
     "visual_rotation_quat",
+    "HUD_ASPECT_RATIO",
+    "HUD_FOOTER_TOP",
+    "HUD_HEADER_BOTTOM",
+    "HudControlRect",
+    "SilhouetteEdge",
+    "SilhouetteNode",
+    "hit_test_header_control",
+    "hit_test_silhouette_node",
+    "hud_header_controls",
+    "mirror_human_bone_name",
+    "silhouette_contours",
+    "silhouette_edges",
+    "silhouette_nodes",
 ]

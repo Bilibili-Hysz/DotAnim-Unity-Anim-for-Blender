@@ -500,7 +500,7 @@ def find_action_slot(action: bpy.types.Action, owner: bpy.types.ID, id_type: str
         if len(bound) == 1:
             return next(iter(bound))
     if SUPPORTS_SLOTTED_ACTIONS and id_type == 'OBJECT':
-        slots = [slot for slot in slots if _slot_available_to(slot, owner)]
+        slots = [slot for slot in slots if _slot_available_to(action, slot, owner)]
     named = next((slot for slot in slots if slot.name_display == owner.name), None)
     if named is not None or id_type != 'OBJECT' or len(slots) != 1:
         return named
@@ -529,7 +529,7 @@ def find_legacy_companion_key_action(
         if bpy.data.shape_keys.get(name) is None:
             matches.extend(
                 (companion, slot) for slot in companion.slots
-                if slot.target_id_type == 'KEY' and _slot_available_to(slot, keys)
+                if slot.target_id_type == 'KEY' and _slot_available_to(companion, slot, keys)
                 and _slot_paths_resolve(companion, slot, keys)
             )
     return matches[0] if len(matches) == 1 else None
@@ -663,12 +663,27 @@ def collect_action_channel_summary(
                                 count, tuple(shapes), action_channel_signature(action))
 
 
-def _slot_available_to(slot: ActionSlot, owner: bpy.types.ID) -> bool:
-    users = getattr(slot, 'users', None)
-    if users is None:
+def _slot_available_to(action: bpy.types.Action, slot: ActionSlot, owner: bpy.types.ID) -> bool:
+    """Check bindings directly to bypass Blender's native slot user cache."""
+    if slot.target_id_type == 'OBJECT':
+        candidates = bpy.data.objects
+    elif slot.target_id_type == 'KEY':
+        candidates = bpy.data.shape_keys
+    else:
         return True
-    bound = users()
-    return not bound or owner in bound
+    for candidate in candidates:
+        if candidate == owner:
+            continue
+        anim = getattr(candidate, 'animation_data', None)
+        if anim is None:
+            continue
+        if anim.action == action and active_action_slot(candidate) == slot:
+            return False
+        for track in anim.nla_tracks:
+            for strip in track.strips:
+                if strip.action == action and nla_strip_slot(strip) == slot:
+                    return False
+    return True
 
 
 def _slot_paths_resolve(action: bpy.types.Action, slot: ActionSlot, owner: bpy.types.ID) -> bool:

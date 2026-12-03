@@ -252,6 +252,21 @@ def _mirrored_bone(
     return bones.get(name[:start] + other + name[end:])
 
 
+def bind_active_bone_to_slot(armature: bpy.types.Object, human_bone: str, *, mirror: bool = False) -> str:
+    """Bind the active rig bone or its counterpart and return the chosen name."""
+    if human_bone not in HUMAN_BONES:
+        raise ValueError('Choose a Unity Humanoid slot')
+    bone = active_bone(armature)
+    if bone is None:
+        raise ValueError('Select an active rig bone first')
+    if mirror:
+        bone = _mirrored_bone(_rig_bones(armature), bone.name)
+        if bone is None:
+            raise ValueError('The active bone has no mirrored counterpart')
+    set_bone_binding(armature, human_bone, bone.name)
+    return bone.name
+
+
 class DOTANIM_OT_pick_active_bone_for_slot(_MappingCommand, bpy.types.Operator):
     """Bind the active bone, or its opposite-side counterpart with Shift."""
 
@@ -268,17 +283,7 @@ class DOTANIM_OT_pick_active_bone_for_slot(_MappingCommand, bpy.types.Operator):
         return self.execute(context)
 
     def run(self, armature: bpy.types.Object, context: bpy.types.Context) -> None:
-        if self.human_bone not in HUMAN_BONES:
-            raise ValueError('Choose a Unity Humanoid slot')
-        bone = active_bone(armature)
-        if bone is None:
-            raise ValueError('Select an active rig bone first')
-        if self.mirror:
-            bones = armature.data.edit_bones if armature.mode == 'EDIT' else armature.pose.bones
-            bone = _mirrored_bone(bones, bone.name)
-            if bone is None:
-                raise ValueError('The active bone has no mirrored counterpart')
-        set_bone_binding(armature, self.human_bone, bone.name)
+        bind_active_bone_to_slot(armature, self.human_bone, mirror=self.mirror)
         settings = rig_options(armature)
         rows = settings.bone_mappings
         current = rows.find(self.human_bone)

@@ -39,6 +39,7 @@ class RecordingLayout:
         self.searches = []
         self.lists = []
         self.operators = []
+        self.operator_options = []
 
     def row(self, *, align=False):
         return self
@@ -79,6 +80,7 @@ class RecordingLayout:
         namespace, name = idname.split('.')
         getattr(getattr(bpy.ops, namespace), name).get_rna_type()
         self.operators.append(idname)
+        self.operator_options.append((idname, options))
         return SimpleNamespace()
 
 
@@ -208,6 +210,213 @@ class Registration(unittest.TestCase):
         self.assertFalse(hasattr(bpy.types.Object, 'dotanim_rig'))
         self.assertIsNone(lifecycle.active_startup_timer())
         self.assertEqual(handlers(), [])
+
+
+class HumanoidHUD(unittest.TestCase):
+    def setUp(self):
+        dotanim.register()
+        self.addCleanup(dotanim.unregister)
+        data = bpy.data.armatures.new('HUD Armature')
+        self.addCleanup(bpy.data.armatures.remove, data)
+        self.rig = bpy.data.objects.new('HUD Rig', data)
+        context.scene.collection.objects.link(self.rig)
+        self.addCleanup(bpy.data.objects.remove, self.rig, do_unlink=True)
+        context.view_layer.objects.active = self.rig
+        self.rig.select_set(True)
+        bpy.ops.object.mode_set(mode='EDIT')
+        for index, name in enumerate(('Pelvis', 'Arm.L', 'Arm.R')):
+            bone = data.edit_bones.new(name)
+            bone.head, bone.tail = (index, 0, 0), (index, 0, 1)
+            if index:
+                bone.parent = data.edit_bones['Pelvis']
+        bpy.ops.object.mode_set(mode='OBJECT')
+        self.settings = self.rig.dotanim_rig
+
+    def invoke_picker(self, u, v, *, key='LEFTMOUSE', area_type='VIEW_3D', region_type='WINDOW', **modifiers):
+        from dotanim.platform.gpu_hud import hud_rect
+        from dotanim.ui.ops_hud import DOTANIM_OT_silhouette_picker
+
+        area = next(area for area in context.screen.areas if area.type == 'VIEW_3D')
+        region = next(region for region in area.regions if region.type == 'WINDOW')
+        left, bottom, width, height = hud_rect(
+            region, self.settings.hud_scale * (context.preferences.system.ui_scale or 1.), self.settings.hud_dock_corner,
+        )
+        event = SimpleNamespace(type=key, mouse_region_x=round(left + u * width), mouse_region_y=round(bottom + v * height),
+                                **({'shift': False, 'ctrl': False, 'alt': False} | modifiers))
+        operator = SimpleNamespace(report=lambda _level, message: self.fail(message))
+        with context.temp_override(area=area, region=region):
+            picker_context = context
+            if area_type != area.type or region_type != region.type:
+                picker_context = SimpleNamespace(active_object=self.rig, mode=context.mode,
+                                                 area=SimpleNamespace(type=area_type),
+                                                 region=SimpleNamespace(type=region_type))
+            return DOTANIM_OT_silhouette_picker.invoke(operator, picker_context, event)
+
+    def click_joint(self, human, **options):
+        from dotanim.core.humanoid import silhouette_nodes
+
+        node = next(node for node in silhouette_nodes(self.settings.hud_tab) if node.human_bone == human)
+        return self.invoke_picker(node.x, node.y, **options)
+
+    def test_overlay_defaults_and_tab_operators(self):
+        from dotanim.platform import gpu_hud
+        from dotanim.ui.ops_hud import build_hud_snapshot
+
+        self.assertFalse(gpu_hud.is_overlay_active())
+        self.assertIsNone(build_hud_snapshot(context))
+        self.assertEqual(self.settings.hud_tab, 'BODY')
+        self.assertEqual(self.settings.hud_dock_corner, 'BOTTOM_LEFT')
+        self.assertEqual(self.settings.hud_scale, 1.0)
+        self.assertAlmostEqual(self.settings.hud_opacity, .86)
+        self.assertTrue(self.settings.hud_labels)
+        for tab in ('BODY', 'HANDS', 'FACE'):
+            self.assertEqual(bpy.ops.dotanim.silhouette_tab(tab=tab), {'FINISHED'})
+            self.assertTrue(gpu_hud.is_overlay_active(self.rig.session_uid))
+            self.assertEqual(self.settings.hud_tab, tab)
+            self.assertEqual(build_hud_snapshot(context).tab, tab)
+        self.assertEqual(bpy.ops.dotanim.silhouette_tab(tab='OFF'), {'FINISHED'})
+        self.assertFalse(gpu_hud.is_overlay_active())
+        self.assertEqual(bpy.ops.dotanim.toggle_hud(), {'FINISHED'})
+        self.assertEqual(build_hud_snapshot(context).tab, 'FACE')
+        self.assertEqual(bpy.ops.dotanim.toggle_hud(), {'FINISHED'})
+        self.assertFalse(gpu_hud.is_overlay_active())
+
+    def test_header_clicks_and_viewport_pass_through(self):
+        from dotanim.core.humanoid import hud_header_controls
+        from dotanim.platform import gpu_hud
+
+        def click_control(name):
+            rect = next(control for control in hud_header_controls() if control.control_id == name)
+            return self.invoke_picker((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
+
+        self.assertEqual(click_control('HANDS'), {'PASS_THROUGH'})
+        bpy.ops.dotanim.toggle_hud()
+        self.settings.hud_dock_corner = 'TOP_RIGHT'
+        self.settings.hud_scale = 1.25
+        self.assertEqual(self.invoke_picker(-.5, .5), {'PASS_THROUGH'})
+        self.assertEqual(self.click_joint('Hips', key='RIGHTMOUSE'), {'PASS_THROUGH'})
+        self.assertEqual(self.invoke_picker(.5, .5, area_type='PROPERTIES'), {'PASS_THROUGH'})
+        self.assertEqual(self.invoke_picker(.5, .5, region_type='UI'), {'PASS_THROUGH'})
+        gpu_hud.enable_overlay(self.rig.session_uid + 1, lambda _context: None)
+        self.assertEqual(click_control('HANDS'), {'PASS_THROUGH'})
+        bpy.ops.dotanim.silhouette_tab(tab='BODY')
+        self.assertEqual(click_control('HANDS'), {'FINISHED'})
+        self.assertEqual(self.settings.hud_tab, 'HANDS')
+        self.assertEqual(click_control('CLOSE'), {'FINISHED'})
+        self.assertFalse(gpu_hud.is_overlay_active())
+
+    def test_left_click_initializes_and_syncs_unmapped_and_mapped_rows(self):
+        from dotanim.state.rig_profile import set_stored_bone_map
+        from dotanim.ui.common import active_bone, selection_bone
+        from dotanim.ui.ops_hud import build_hud_snapshot
+
+        bpy.ops.dotanim.toggle_hud()
+        self.assertFalse(self.settings.bone_mappings)
+        self.assertEqual(self.click_joint('Neck'), {'FINISHED'})
+        index = self.settings.bone_mappings.find('Neck')
+        self.assertGreaterEqual(index, 0)
+        self.assertEqual(self.settings.bone_mapping_index, index)
+        self.assertEqual(self.rig.mode, 'OBJECT')
+        set_stored_bone_map(self.rig, {'Hips': 'Pelvis', 'LeftUpperArm': 'Arm.L', 'RightUpperArm': 'Arm.R'})
+        arm = self.rig.pose.bones['Arm.L']
+        visibility = arm if hasattr(arm, 'hide') else arm.bone
+        visibility.hide = True
+        self.assertEqual(self.click_joint('LeftUpperArm'), {'FINISHED'})
+        self.assertEqual(self.rig.mode, 'POSE')
+        self.assertEqual(active_bone(self.rig).name, 'Arm.L')
+        self.assertFalse(visibility.hide)
+        self.assertTrue(selection_bone(active_bone(self.rig)).select)
+        self.assertEqual(self.settings.bone_mapping_index, self.settings.bone_mappings.find('LeftUpperArm'))
+        self.assertEqual(self.click_joint('Hips', shift=True), {'FINISHED'})
+        self.assertEqual(set(build_hud_snapshot(context).selected_bones), {'Pelvis', 'Arm.L'})
+        self.assertEqual(self.click_joint('LeftUpperArm', ctrl=True), {'FINISHED'})
+        self.assertEqual(build_hud_snapshot(context).selected_bones, ('Pelvis',))
+        self.assertEqual(self.click_joint('LeftUpperArm', alt=True), {'FINISHED'})
+        self.assertEqual(set(build_hud_snapshot(context).selected_bones), {'Arm.L', 'Arm.R'})
+        self.assertEqual(active_bone(self.rig).name, 'Arm.L')
+        self.settings.bone_mapping_index = self.settings.bone_mappings.find('Hips')
+        snapshot = build_hud_snapshot(context)
+        self.assertEqual(snapshot.active_human_bone, 'Hips')
+        self.assertEqual(snapshot.required_mapped, 3)
+        self.assertEqual(snapshot.total_mapped, 3)
+
+    def test_right_click_binds_directly_and_shift_binds_mirrored_bone(self):
+        from dotanim.ui import ops_hud
+
+        bpy.ops.dotanim.toggle_hud()
+        self.rig.data.bones.active = self.rig.data.bones['Arm.L']
+        with patch.object(ops_hud, 'bpy', SimpleNamespace()):
+            self.assertEqual(self.click_joint('LeftUpperArm', key='RIGHTMOUSE'), {'FINISHED'})
+            self.assertEqual(self.settings.bone_mapping_index, self.settings.bone_mappings.find('LeftUpperArm'))
+            self.assertEqual(self.click_joint('RightUpperArm', key='RIGHTMOUSE', shift=True), {'FINISHED'})
+        self.assertEqual(self.settings.bone_mappings['LeftUpperArm'].rig_bone, 'Arm.L')
+        self.assertEqual(self.settings.bone_mappings['RightUpperArm'].rig_bone, 'Arm.R')
+        self.assertEqual(self.settings.bone_mapping_index, self.settings.bone_mappings.find('RightUpperArm'))
+
+    def test_rig_setup_draws_with_hud_off_and_on(self):
+        from dotanim.ui.panels import DOTANIM_PT_rig_setup
+
+        for enabled in (False, True):
+            if enabled:
+                bpy.ops.dotanim.silhouette_tab(tab='HANDS')
+            layout = RecordingLayout()
+            DOTANIM_PT_rig_setup.draw(SimpleNamespace(layout=layout), context)
+            self.assertEqual(layout.operator_options[0][1]['depress'], enabled)
+            tabs = [options['depress'] for op, options in layout.operator_options if op == 'dotanim.silhouette_tab']
+            self.assertEqual(tabs, [False, enabled, False])
+            style = {name for name, _ in layout.properties if name.startswith('hud_')}
+            self.assertEqual(style, {'hud_dock_corner', 'hud_scale', 'hud_opacity', 'hud_labels'} if enabled else set())
+
+    def test_unregister_reload_and_file_load_release_hud_resources(self):
+        from dotanim.platform import gpu_hud
+
+        addon = context.window_manager.keyconfigs.addon
+
+        def keymap_items():
+            return [(keymap.name, item.type, item.value, item.any) for keymap in addon.keymaps
+                    for item in keymap.keymap_items if item.idname == 'dotanim.silhouette_picker'] if addon else []
+
+        expected = {
+            ('3D View', 'LEFTMOUSE', 'PRESS', True), ('3D View', 'RIGHTMOUSE', 'PRESS', True),
+            ('Object Mode', 'RIGHTMOUSE', 'PRESS', True), ('Pose', 'RIGHTMOUSE', 'PRESS', True),
+            ('Armature', 'RIGHTMOUSE', 'PRESS', True),
+        } if addon else set()
+        self.assertEqual(len(keymap_items()), len(expected))
+        self.assertEqual(set(keymap_items()), expected)
+        view = bpy.types.SpaceView3D
+        with patch.object(view, 'draw_handler_add', wraps=view.draw_handler_add) as add, \
+                patch.object(view, 'draw_handler_remove', wraps=view.draw_handler_remove) as remove:
+            bpy.ops.dotanim.silhouette_tab(tab='HANDS')
+            bpy.ops.dotanim.silhouette_tab(tab='FACE')
+            add.assert_called_once()
+            importlib.reload(dotanim)
+            remove.assert_called_once()
+            self.assertFalse(gpu_hud.is_overlay_active())
+            self.assertFalse(gpu_hud._hint_workspaces)
+            self.assertEqual(len(keymap_items()), len(expected))
+            bpy.ops.dotanim.toggle_hud()
+            dotanim.addon._on_load_post()
+            self.assertFalse(gpu_hud.is_overlay_active())
+            self.assertFalse(gpu_hud._hint_workspaces)
+            bpy.ops.dotanim.toggle_hud()
+            dotanim.unregister()
+            self.assertEqual(remove.call_count, 3)
+        self.assertFalse(gpu_hud.is_overlay_active())
+        self.assertFalse(gpu_hud._hint_workspaces)
+        self.assertFalse(keymap_items())
+
+    def test_offscreen_renders_all_tabs_when_gpu_is_available(self):
+        from dotanim.platform.gpu_hud import render_silhouette_offscreen
+
+        for tab in ('BODY', 'HANDS', 'FACE'):
+            rendered = render_silhouette_offscreen(tab, mapped_bones={'Hips': 'Pelvis'}, selected_bones=('Jaw',))
+            if rendered is None:
+                self.skipTest('Blender has no background GPU context')
+            with self.subTest(tab=tab):
+                width, height, pixels = rendered
+                self.assertEqual((width, height, len(pixels)), (320, 400, 320 * 400 * 4))
+                self.assertEqual(pixels[:4], bytes(4))
+                self.assertTrue(any(pixels[3::4]))
 
 
 class HeadlessPipeline(unittest.TestCase):

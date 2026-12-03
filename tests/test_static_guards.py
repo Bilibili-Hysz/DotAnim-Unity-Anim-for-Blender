@@ -56,7 +56,7 @@ class StaticGuards(unittest.TestCase):
         }
 
     def test_core_has_no_blender_imports(self):
-        blender_modules = {'bpy', 'bmesh', 'mathutils', 'gpu'}
+        blender_modules = {'bpy', 'bmesh', 'mathutils', 'gpu', 'gpu_extras', 'blf', 'bgl'}
         for path, tree in self.trees.items():
             if path.parts[0] == 'core':
                 with self.subTest(path=path):
@@ -85,7 +85,7 @@ class StaticGuards(unittest.TestCase):
     def test_dependency_layers(self):
         blender_imports = {
             'core': set(),
-            'platform': {'bpy', 'gpu'},
+            'platform': {'bpy', 'gpu', 'gpu_extras', 'blf', 'mathutils'},
             'state': {'bpy'},
             'pipeline': {'bpy', 'mathutils'},
             'ui': {'bpy'},
@@ -128,11 +128,14 @@ class StaticGuards(unittest.TestCase):
                             isinstance(item, ast.ImportFrom) and item.level for item in ast.walk(node)
                         ))
 
-    def test_gpu_is_imported_only_by_environment_diagnostics(self):
+    def test_gpu_imports_are_limited_to_diagnostics_and_hud(self):
+        allowed = {Path('platform/diagnostics_env.py'), Path('platform/gpu_hud.py')}
         for path, tree in self.trees.items():
-            if path != Path('platform/diagnostics_env.py'):
-                with self.subTest(path=path):
-                    self.assertNotIn('gpu', _imported_modules(tree))
+            with self.subTest(path=path):
+                imports = set(_imported_modules(tree))
+                self.assertNotIn('bgl', imports)
+                if path not in allowed:
+                    self.assertFalse({'gpu', 'blf', 'gpu_extras'} & imports)
 
     def test_relative_imports_do_not_import_private_members_or_reexport(self):
         for path, tree in self.trees.items():

@@ -43,6 +43,11 @@ EXPORT_LOOP_MODES = (
     ('ON', 'Loop On', 'Enable Loop Time, for example for a walk cycle'),
     ('OFF', 'Loop Off', 'Disable Loop Time, for example for a jump'),
 )
+HUD_TAB_ITEMS = (('BODY', 'Body', ''), ('HANDS', 'Hands', ''), ('FACE', 'Face', ''))
+HUD_DOCK_ITEMS = (
+    ('BOTTOM_LEFT', 'Bottom Left', ''), ('BOTTOM_RIGHT', 'Bottom Right', ''),
+    ('TOP_LEFT', 'Top Left', ''), ('TOP_RIGHT', 'Top Right', ''),
+)
 CLIP_FPS_TOOLTIP = 'ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene FPS'
 FRAME_RANGE_TOOLTIP = 'Fit the scene range to the imported clip, for example frames 1–61'
 PREFIX_TOOLTIP = 'ON: "Armature/Hips/Spine" · OFF: "Hips/Spine"'
@@ -98,6 +103,19 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         translation_context=CONTEXT, name='Bone Region', default=0,
         items=localized_enum(_choices('ALL', 'REQUIRED', 'BODY', 'HANDS')),
     )
+    hud_tab: bpy.props.EnumProperty(
+        translation_context=CONTEXT, name='2D Map Tab', default=0, items=localized_enum(HUD_TAB_ITEMS),
+    )
+    hud_dock_corner: bpy.props.EnumProperty(
+        translation_context=CONTEXT, name='Dock Corner', default=0, items=localized_enum(HUD_DOCK_ITEMS),
+    )
+    hud_scale: bpy.props.FloatProperty(
+        translation_context=CONTEXT, name='Map Scale', default=1.0, min=0.6, max=2.0, subtype='FACTOR',
+    )
+    hud_opacity: bpy.props.FloatProperty(
+        translation_context=CONTEXT, name='Map Opacity', default=0.86, min=0.25, max=1.0, subtype='FACTOR',
+    )
+    hud_labels: bpy.props.BoolProperty(translation_context=CONTEXT, name='Show Binding Label', default=True)
     clip_list_filter: bpy.props.EnumProperty(
         translation_context=CONTEXT, name='Clip Filter', default=0,
         items=localized_enum((('ALL', 'All', ''), ('IMPORTED', 'Imported (.anim)', ''))),
