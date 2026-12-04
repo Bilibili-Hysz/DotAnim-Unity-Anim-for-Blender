@@ -11,7 +11,9 @@ from io import BufferedReader, RawIOBase, StringIO, TextIOWrapper
 from math import isfinite, isnan
 from os import SEEK_END, PathLike, fstat
 from pathlib import Path
+import re
 from stat import S_ISREG
+from typing import BinaryIO
 from warnings import warn
 
 from ..diagnostics import Message
@@ -43,6 +45,13 @@ _TRACK_FIELDS = {"attribute": "attribute", "classID": "class_id", "flags": "flag
 _KEY_NUMBERS = ("value", "inSlope", "outSlope", "inWeight", "outWeight")
 _HEADER_SCAN_LIMIT = 512 * 1024
 _PREVIEW_WINDOW = 128 * 1024
+_MIDDLE_SCAN_LIMIT = 16 * 1024 * 1024
+_MIDDLE_SCAN_WINDOW = 256 * 1024
+_MIDDLE_SCAN_OVERLAP = 64
+_MIDDLE_SCALAR_WINDOW = 256
+_MIDDLE_SETTINGS_WINDOW = 4096
+_CLIP_START = re.compile(rb'(?m)^(?:\A\xef\xbb\xbf)?AnimationClip:')
+_MIDDLE_FIELD = re.compile(rb'm_(?:SampleRate|AnimationClipSettings|FloatCurves|EditorCurves):')
 _UNSUPPORTED_SECTIONS = ("m_PPtrCurves", "m_CompressedRotationCurves")
 _TIMING_FIELDS = {"start_time", "stop_time", "time"}
 _REGULAR_FILE_ERROR = 'AnimationClip path must be a regular file'
@@ -375,35 +384,162 @@ def _populated_section(value: str, lines: Lines, indent: int) -> bool:
 
 
 def _preview_tail(tail: list[str], indent: int, seen_in_head: set[str]) -> Lines | None:
+    # Skip leading entries inside a curve before looking for top-level fields.
+    nested = ' ' * (indent + 1)
+    for index, line in enumerate(tail):
+        if not line.startswith(nested):
+            tail = tail[index:]
+            break
+    else:
+        return None
     # A boundary before the first tail field or a repeated top-level key means
     # the window cannot safely supply metadata for the first AnimationClip.
     keys = {key for key, _ in mapping(Lines(tail), indent)}
     return Lines(tail) if keys and keys.isdisjoint(seen_in_head) else None
 
 
+def _preview_lines(data: bytes, *, at_eof: bool, encoding: str = 'utf-8') -> list[str]:
+    lines = data.decode(encoding, errors='replace').splitlines()
+    if not at_eof and lines and not data.endswith((b'\n', b'\r')):
+        lines.pop()
+    return lines
+
+
+def _preview_document_end(data: bytes, start: int, *, at_eof: bool) -> int:
+    while (index := data.find(b'\n---', start)) != -1:
+        start = index + 4
+        if start == len(data):
+            return index if at_eof else len(data)
+        if data[start] in b' \t\r\n\v\f-':
+            return index
+    return len(data)
+
+
+def _preview_chunk_tracks(chunk: bytes, indent: int) -> Iterable[FloatTrack]:
+    clip = _CLIP_START.search(chunk)
+    if clip is None:
+        return
+    end = min(_preview_document_end(chunk, clip.end(), at_eof=False) + 1, len(chunk))
+    offset = chunk.find(b'\n' + b' ' * indent + b'm_FloatCurves:', clip.end(), end)
+    if offset != -1:
+        lines = Lines(_preview_lines(chunk[offset + 1:end], at_eof=False))
+        first = next(mapping(lines, indent), None)
+        if first and not plain_scalar(first[1]):
+            yield from _preview_float_tracks(lines, indent, at_eof=False)
+
+
+def _preview_middle_fields(source: BinaryIO, chunk: bytes, size: int, indent: int, *,
+                           need_rate: bool, need_settings: bool,
+                           check_float_curves: bool) -> Iterator[tuple[str, str, Lines]]:
+    end = min(size, _PREVIEW_WINDOW + _MIDDLE_SCAN_LIMIT)
+    offset = min(len(chunk), end)
+    seek_needed = True
+
+    def read_more(count: int) -> bytes:
+        nonlocal offset, seek_needed
+        count = min(count, end - offset)
+        if count <= 0:
+            return b''
+        if seek_needed:
+            source.seek(offset)
+            seek_needed = False
+        block = source.read(count)
+        offset += len(block)
+        return block
+
+    prefix = b'\n' + b' ' * indent
+    float_marker = b'm_FloatCurves:'
+    editor_marker = b'm_EditorCurves:'
+    markers: dict[bytes, int] = {}
+    if need_rate:
+        markers[b'm_SampleRate:'] = _MIDDLE_SCALAR_WINDOW
+    if need_settings:
+        markers[b'm_AnimationClipSettings:'] = _MIDDLE_SETTINGS_WINDOW
+    if check_float_curves:
+        markers[float_marker] = _MIDDLE_SCALAR_WINDOW
+        markers[editor_marker] = 0
+
+    # Include the line that may have been cut off at the end of the head.
+    start = max(0, chunk.rfind(b'\n', 0, _PREVIEW_WINDOW))
+    data = chunk[start:offset]
+    cursor = 0
+    overlap = max(_MIDDLE_SCAN_OVERLAP, len(prefix) + max(map(len, markers)))
+    while data and markers:
+        document_end = _preview_document_end(data, cursor, at_eof=offset == size)
+        match = next((field for field in _MIDDLE_FIELD.finditer(data, cursor + len(prefix), document_end)
+                      if field[0] in markers and data.startswith(prefix, field.start() - len(prefix))), None)
+        if match is None:
+            if document_end < len(data) or not (block := read_more(_MIDDLE_SCAN_WINDOW)):
+                return
+            overlap_start = max(0, len(data) - overlap)
+            data = data[overlap_start:] + block
+            cursor = max(0, cursor - overlap_start)
+            continue
+
+        position = match.start() - indent
+        marker = match[0]
+        cursor = match.end()
+        width = markers.pop(marker)
+        if marker == editor_marker:
+            markers.pop(float_marker, None)
+            continue
+
+        window_end = position + width
+        if width == _MIDDLE_SCALAR_WINDOW and (newline := data.find(b'\n', cursor, window_end)) != -1:
+            window_end = newline + 1
+        if document_end == len(data) and window_end > len(data):
+            continuation = max(cursor, len(data) - 4)
+            data += read_more(window_end - len(data))
+            document_end = _preview_document_end(data, continuation, at_eof=offset == size)
+        window_end = min(window_end, document_end + 1, len(data))
+        at_eof = offset == size and window_end == len(data)
+        lines = Lines(_preview_lines(data[position:window_end], at_eof=at_eof))
+        if field := next(mapping(lines, indent), None):
+            key, value = field
+            yield key, value, lines
+
+
+_PreviewTiming = tuple[float | None, float | None, bool | None]
+
+
+def _preview_settings(lines: Lines, indent: int, timing: _PreviewTiming) -> _PreviewTiming:
+    start, stop, loop = timing
+    if lines.current and lines.current[0] > indent:
+        for field, scalar in mapping(lines, lines.current[0]):
+            if field == 'm_StartTime':
+                start = _timing_float(scalar, 'start_time')
+            elif field == 'm_StopTime':
+                stop = _timing_float(scalar, 'stop_time')
+            elif field == 'm_LoopTime':
+                loop = parse_bool(scalar)
+    return start, stop, loop
+
+
 def inspect_anim_preview(path: str | PathLike[str]) -> AnimHeaderPreview:
     """Read clip facts without decoding curve keys or traversing a large file."""
     path = Path(path)
     regular_file_size(path, error=_REGULAR_FILE_ERROR)
-    tail = None
     with path.open('rb') as source:
         if not S_ISREG(fstat(source.fileno()).st_mode):
             raise ValueError(Message(_REGULAR_FILE_ERROR))
-        chunk = source.read(_HEADER_SCAN_LIMIT + 1)
-        complete = len(chunk) <= _HEADER_SCAN_LIMIT
-        prefix = chunk if complete else chunk[:_PREVIEW_WINDOW]
-        head_lines = prefix.decode('utf-8-sig', errors='replace').splitlines()
-        if not complete and head_lines and not prefix.endswith((b'\n', b'\r')):
-            head_lines.pop()
-        head = Lines(head_lines)
-        if not complete:
-            size = source.seek(0, SEEK_END)
-            window_size = _PREVIEW_WINDOW + 1
-            if size > _PREVIEW_WINDOW:
-                source.seek(size - window_size)
-                raw = source.read(window_size)
-                tail_lines = raw[1:].decode('utf-8', errors='replace').splitlines()
-                tail = tail_lines if raw[:1] in (b'\n', b'\r') else tail_lines[1:]
+        return _read_anim_preview(source, path.stem)
+
+
+def _read_anim_preview(source: BinaryIO, name: str) -> AnimHeaderPreview:
+    chunk = source.read(_HEADER_SCAN_LIMIT + 1)
+    complete = len(chunk) <= _HEADER_SCAN_LIMIT
+    prefix = chunk if complete else chunk[:_PREVIEW_WINDOW]
+    head = Lines(_preview_lines(prefix, at_eof=complete, encoding='utf-8-sig'))
+    size = len(chunk)
+    tail = None
+    if not complete:
+        size = source.seek(0, SEEK_END)
+        window_size = _PREVIEW_WINDOW + 1
+        if size > _PREVIEW_WINDOW:
+            source.seek(size - window_size)
+            raw = source.read(window_size)
+            tail_lines = raw[1:].decode('utf-8', errors='replace').splitlines()
+            tail = tail_lines if raw[:1] in (b'\n', b'\r') else tail_lines[1:]
 
     while head.current is not None:
         if head.current[0] == 0 and head.current[1].startswith('AnimationClip:'):
@@ -412,10 +548,10 @@ def inspect_anim_preview(path: str | PathLike[str]) -> AnimHeaderPreview:
     else:
         raise ValueError('No AnimationClip mapping found in Unity YAML')
     head.advance()
-    name, rate = path.stem, None
-    start, stop, loop = None, None, None
+    rate = None
+    timing: _PreviewTiming = (None, None, None)
     legacy, legacy_seen, humanoid = False, False, False
-    transforms, blendshapes, event_count = False, False, 0
+    transforms, blendshapes, float_curves_empty, event_count = False, False, False, 0
     unsupported: dict[str, None] = {}
     if head.current is not None and head.current[0] > 0:
         indent = head.current[0]
@@ -450,22 +586,43 @@ def inspect_anim_preview(path: str | PathLike[str]) -> AnimHeaderPreview:
                             pass
                 elif key in _UNSUPPORTED_SECTIONS and _populated_section(value, lines, indent):
                     unsupported[key] = None
-                elif key == 'm_AnimationClipSettings' and lines.current and lines.current[0] > indent:
-                    for field, scalar in mapping(lines, lines.current[0]):
-                        if field == 'm_StartTime':
-                            start = _timing_float(scalar, 'start_time')
-                        elif field == 'm_StopTime':
-                            stop = _timing_float(scalar, 'stop_time')
-                        elif field == 'm_LoopTime':
-                            loop = parse_bool(scalar)
+                elif key == 'm_AnimationClipSettings':
+                    timing = _preview_settings(lines, indent, timing)
+
+        float_in_head = 'm_FloatCurves' in seen_in_head
+        curves_in_head = float_in_head or not seen_in_head.isdisjoint(TRANSFORM_SECTIONS)
+        if not complete and head.current is None and curves_in_head:
+            if float_in_head and not (humanoid or blendshapes or legacy):
+                for track in _preview_chunk_tracks(chunk, indent):
+                    humanoid = is_humanoid_float_track(track)
+                    blendshapes |= is_blendshape_float_track(track)
+                    if humanoid:
+                        break
+            need_settings = timing[:2] == (None, None)
+            if rate is None or need_settings:
+                check_float_curves = (
+                    legacy_seen and transforms and not (legacy or humanoid or blendshapes or float_in_head)
+                )
+                for key, value, lines in _preview_middle_fields(
+                    source, chunk, size, indent, need_rate=rate is None, need_settings=need_settings,
+                    check_float_curves=check_float_curves,
+                ):
+                    if key == 'm_SampleRate':
+                        rate = _sample_rate(value)
+                    elif key == 'm_AnimationClipSettings':
+                        timing = _preview_settings(lines, indent, timing)
+                    elif key == 'm_FloatCurves':
+                        float_curves_empty = ''.join(plain_scalar(value).split()) == '[]'
+                    if rate is not None and timing[:2] != (None, None):
+                        break
     if legacy:
         kind = 'Legacy'
     elif humanoid and (complete or legacy_seen):
         kind = 'Humanoid'
     else:
-        kind = 'Generic' if complete else 'Type pending import'
+        kind = 'Generic' if complete or float_curves_empty else 'Type pending import'
     return AnimHeaderPreview(
-        name, kind, rate, start, stop, loop, transforms or humanoid, blendshapes,
+        name, kind, rate, *timing, transforms or humanoid, blendshapes,
         event_count, tuple(unsupported), complete,
     )
 

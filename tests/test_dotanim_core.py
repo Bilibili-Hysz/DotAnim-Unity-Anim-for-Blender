@@ -291,6 +291,111 @@ class CoreRoundTrips(unittest.TestCase):
                     self.assertEqual((preview.name, preview.sample_rate, preview.stop_time), ('First', 24., None))
                     self.assertNotEqual(preview.clip_type, 'Legacy')
 
+    def test_large_unity_humanoid_preview_recovers_middle_timing(self):
+        keys = b'      - time: 0\n        value: 0\n' * 25_000
+        data = (
+            b'AnimationClip:\n  m_Name: Humanoid\n  m_Legacy: 0\n  m_FloatCurves:\n'
+            b'  - attribute: RootT.x\n    classID: 95\n  - curve:\n      m_Curve:\n' + keys
+            + b'    attribute: RootT.y\n    classID: 95\n  m_SampleRate: 30 # FPS\n'
+            b'  m_AnimationClipSettings:\n    m_StartTime: .25\n    m_StopTime: 13.5\n    m_LoopTime: 1\n'
+            b'  m_EditorCurves:\n  - curve:\n      m_Curve:\n' + keys
+        )
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'humanoid.anim')
+            path.write_bytes(data)
+            self.assertEqual(inspect_anim_preview(path), AnimHeaderPreview(
+                'Humanoid', 'Humanoid', 30., .25, 13.5, True, True, False, 0, (), False,
+            ))
+
+    def test_large_unity_generic_preview_recovers_split_middle_fields(self):
+        head = (b'AnimationClip:\r\n  m_Name: Generic\r\n  m_Legacy: 0\r\n'
+                b'  m_RotationCurves:\r\n  - path: Hips\r\n')
+        runtime_end = b'  m_FloatCurves: [ ] # no float tracks\r\n'
+        rate = b'  m_SampleRate: 60\r\n'
+        first_read_end = 512 * 1024 + 1 + 256 * 1024
+        rate_offset = first_read_end - 7
+        data = (head + b'    #').ljust(rate_offset - len(runtime_end) - 2, b'x') + b'\r\n' + runtime_end + rate
+        settings_start = b'  m_AnimationClipSettings:\r\n    m_StartTime: 0'
+        settings_offset = first_read_end + 256 * 1024 - len(settings_start)
+        data = (
+            (data + b'  #').ljust(settings_offset - 2, b'x') + b'\r\n' + settings_start
+            + b'\r\n    m_StopTime: 0.0001\r\n    m_LoopTime: 0\r\n'
+            b'  m_EditorCurves:\r\n  - curve:\r\n      m_Curve:\r\n'
+            + b'      - time: 0\r\n        value: 0\r\n' * 25_000
+        )
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'generic.anim')
+            path.write_bytes(data)
+            self.assertEqual(inspect_anim_preview(path), AnimHeaderPreview(
+                'Generic', 'Generic', 60., 0., .0001, False, True, False, 0, (), False,
+            ))
+
+    def test_large_preview_closes_first_float_track_using_initial_read(self):
+        track = (b'  - serializedVersion: 2\n    curve:\n      m_Curve:\n'
+                 + b'      - time: 0\n        value: 0\n' * 5_200)
+        data = (b'AnimationClip:\n  m_Name: AssetRipper\n  m_Legacy: 0\n  m_FloatCurves:\n'
+                + track + b'    attribute: RootT.x\n    classID: 95\n    path: ""\n' + track * 3
+                + b'    attribute: RootT.y\n    classID: 95\n  m_SampleRate: 30\n'
+                b'  m_AnimationClipSettings:\n    m_StartTime: 0\n    m_StopTime: 2\n    m_LoopTime: 0\n')
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'assetripper.anim')
+            path.write_bytes(data)
+            with (
+                path.open('rb') as stream,
+                patch.object(Path, 'open', return_value=stream),
+                patch.object(stream, 'read', wraps=stream.read) as read,
+                patch.object(stream, 'seek', wraps=stream.seek) as seek,
+            ):
+                preview = inspect_anim_preview(path)
+            self.assertEqual([call.args for call in read.call_args_list], [(512 * 1024 + 1,), (128 * 1024 + 1,)])
+            self.assertEqual([call.args for call in seek.call_args_list],
+                             [(0, os.SEEK_END), (len(data) - 128 * 1024 - 1,)])
+            self.assertEqual(preview, AnimHeaderPreview(
+                'AssetRipper', 'Humanoid', 30., 0., 2., False, True, False, 0, (), False,
+            ))
+
+    def test_large_preview_stops_at_middle_document_boundary(self):
+        head = b'AnimationClip:\r\n  m_Name: First\r\n  m_Legacy: 0\r\n  m_FloatCurves:\r\n'
+        second = (b'--- !u!74 &2\r\nAnimationClip:\r\n  m_FloatCurves:\r\n'
+                  b'  - attribute: RootT.x\r\n    classID: 95\r\n'
+                  b'  m_SampleRate: 60\r\n  m_AnimationClipSettings:\r\n    m_StopTime: 3\r\n    m_LoopTime: 1\r\n')
+        tail = b'  m_EditorCurves:\r\n  - curve:\r\n      m_Curve:\r\n' + b'      - time: 0\r\n' * 25_000
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'multi.anim')
+            for boundary_offset in (250 * 1024, 512 * 1024 - 1, 768 * 1024 - 1):
+                with self.subTest(boundary_offset=boundary_offset):
+                    path.write_bytes((head + b'  #').ljust(boundary_offset - 2, b'x') + b'\r\n' + second + tail)
+                    self.assertEqual(inspect_anim_preview(path), AnimHeaderPreview(
+                        'First', 'Type pending import', None, None, None, None, False, False, 0, (), False,
+                    ))
+
+    def test_large_preview_caps_streaming_before_middle_metadata(self):
+        from dotanim.core.codec import yaml_parser
+
+        head_limit, window, cap = 512 * 1024, 128 * 1024, 768 * 1024
+        head = b'AnimationClip:\n  m_Name: Capped\n  m_Legacy: 0\n  m_RotationCurves:\n  - path: Hips\n'
+        padding = b'    # padding\n' * 75_000
+        metadata = (b'  m_FloatCurves: []\n  m_SampleRate: 60\n'
+                    b'  m_AnimationClipSettings:\n    m_StartTime: 0\n    m_StopTime: 3\n    m_LoopTime: 1\n')
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'capped.anim')
+            path.write_bytes(head + padding + metadata + b'  m_EditorCurves:\n' + padding)
+            with (
+                path.open('rb') as stream,
+                patch.object(Path, 'open', return_value=stream),
+                patch.object(yaml_parser, '_MIDDLE_SCAN_LIMIT', cap),
+                patch.object(stream, 'read', wraps=stream.read) as read,
+                patch.object(stream, 'seek', wraps=stream.seek) as seek,
+            ):
+                preview = inspect_anim_preview(path)
+            self.assertEqual(seek.call_args_list[-1].args, (head_limit + 1,))
+            reads = [call.args[0] for call in read.call_args_list]
+            self.assertEqual(reads[:2], [head_limit + 1, window + 1])
+            self.assertEqual(reads[2:], [256 * 1024, window + cap - (head_limit + 1) - 256 * 1024])
+            self.assertEqual(preview, AnimHeaderPreview(
+                'Capped', 'Type pending import', None, None, None, None, True, False, 0, (), False,
+            ))
+
     def test_growing_preview_file_stays_bounded_after_descriptor_validation(self):
         from dotanim.core.codec import yaml_parser
 
