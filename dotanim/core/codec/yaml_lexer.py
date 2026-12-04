@@ -72,7 +72,12 @@ _ESCAPES = {
     "f": "\f", "r": "\r", "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\",
     "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029",
 }
-_SPECIAL_FLOATS = {".inf": inf, "+.inf": inf, "-.inf": -inf, ".nan": nan}
+_SPECIAL_FLOATS = {
+    ".inf": inf, "+.inf": inf, "-.inf": -inf, ".nan": nan,
+    "∞": inf, "+∞": inf, "-∞": -inf, "\u2212∞": -inf,
+    "1.#inf": inf, "+1.#inf": inf, "-1.#inf": -inf,
+    "1.#qnan": nan, "-1.#qnan": nan, "1.#ind": nan, "-1.#ind": nan, "1.#snan": nan, "-1.#snan": nan,
+}
 _KEYWORDS = frozenset(("y", "n", "yes", "no", "true", "false", "on", "off", "null", "~",
                        "inf", "infinity", "nan", ".inf", ".nan", "+.inf"))
 _NUMBER_OR_DATE = re.compile(
@@ -158,11 +163,13 @@ def parse_string(text: str) -> str:
 def parse_float(text: str) -> float:
     """Read decimal floats and Unity/YAML spellings for infinity and NaN."""
     text = plain_scalar(text)
-    if "." in text:
+    try:
+        return float(text)
+    except ValueError:
         special = _SPECIAL_FLOATS.get(text.lower())
         if special is not None:
             return special
-    return float(text)
+        raise
 
 
 class Lines:

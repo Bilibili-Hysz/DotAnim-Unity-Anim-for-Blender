@@ -2,6 +2,7 @@
 """Standalone core tests. Run with python -m unittest discover -s tests."""
 
 from io import BytesIO
+from math import inf, isfinite, isnan
 import os
 from pathlib import Path
 from stat import S_IFIFO
@@ -14,7 +15,7 @@ from dotanim.core.codec import (
     AnimHeaderPreview, inspect_anim_header, inspect_anim_preview, parse_anim_file, parse_anim_text, parse_clip,
     write_anim_file, write_anim_text,
 )
-from dotanim.core.codec.yaml_lexer import parse_bool, read_bounded_text
+from dotanim.core.codec.yaml_lexer import parse_bool, parse_float, parse_vector, read_bounded_text
 from dotanim.core.diagnostics import Message
 from dotanim.core.evaluator import evaluate_curve
 from dotanim.core.humanoid import (
@@ -26,7 +27,7 @@ from dotanim.core.humanoid import (
     write_fbx_meta_file, write_human_template_file,
 )
 from dotanim.core.ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
-from dotanim.core.math_utils import compose_trs, quat_dot
+from dotanim.core.math_utils import compose_trs, quat_dot, unity_keyframes_to_blender_bezier
 from dotanim.platform.i18n_catalog import lookup_translation
 
 
@@ -447,6 +448,71 @@ class CoreRoundTrips(unittest.TestCase):
                 keys = clip.float_tracks[0].keyframes if clip.float_tracks else clip.transform_tracks[0].position[0]
                 self.assertEqual(keys[0].out_slope, float(number))
                 self.assertEqual(evaluate_curve([*keys, Keyframe(1, 2)], 0.5), 1)
+
+    def test_unicode_and_legacy_infinity_float_spellings(self):
+        for token, expected in (
+            ('∞', inf), ('+∞', inf), ('-∞', -inf), ('\u2212∞', -inf), ('∞ # comment', inf),
+            ('.inf', inf), ('+.inf', inf), ('-.inf', -inf), ('.Inf', inf),
+            ('1.#INF', inf), ('+1.#INF', inf), ('-1.#INF', -inf),
+        ):
+            with self.subTest(token=token):
+                self.assertEqual(parse_float(token), expected)
+        for token in ('.nan', '.NaN', '1.#QNAN', '-1.#QNAN', '1.#IND', '-1.#IND', '1.#SNAN'):
+            with self.subTest(nan_token=token):
+                self.assertTrue(isnan(parse_float(token)))
+        self.assertEqual(parse_vector('{x: ∞, y: -∞, z: \u2212∞}', 'xyz'), (inf, -inf, -inf))
+
+        clip = parse_anim_text('''AnimationClip:
+  m_Name: AssetRipperInfinity
+  m_SampleRate: 30
+  m_PositionCurves:
+  - curve:
+      m_Curve:
+      - time: 0
+        value: {x: 0.1, y: 0.2, z: 0.3}
+        inSlope: {x: ∞, y: ∞, z: ∞}
+        outSlope: {x: 0.5, y: 0.0, z: -0.5}
+      - time: 1
+        value: {x: 0.6, y: 0.2, z: -0.2}
+        inSlope: {x: 0.5, y: 0.0, z: -0.5}
+        outSlope: {x: 0, y: 0, z: 0}
+    path: path_2033799690
+  m_FloatCurves:
+  - curve:
+      m_Curve:
+      - time: 0
+        value: 0.25
+        inSlope: ∞
+        outSlope: -∞
+      - time: 1
+        value: 0.75
+        inSlope: \u2212∞
+        outSlope: 0
+    attribute: Spine Front-Back
+    path:
+    classID: 95
+''')
+        pos_x = clip.transform_tracks[0].position[0]
+        self.assertEqual(pos_x[0].in_slope, inf)
+        self.assertAlmostEqual(evaluate_curve(pos_x, 0.5), 0.35, places=6)
+        float_keys = clip.float_tracks[0].keyframes
+        self.assertEqual((float_keys[0].in_slope, float_keys[0].out_slope, float_keys[1].in_slope), (inf, -inf, -inf))
+        self.assertEqual(evaluate_curve(float_keys, 0.5), 0.25)
+        for keys in (pos_x, float_keys):
+            for point in unity_keyframes_to_blender_bezier(keys, 30.0):
+                self.assertTrue(all(isfinite(v) for v in (
+                    point.frame, point.value, *point.handle_left, *point.handle_right,
+                )))
+        for bad_yaml in (
+            'AnimationClip:\n  m_SampleRate: ∞\n',
+            'AnimationClip:\n  m_FloatCurves:\n  - curve:\n      m_Curve:\n      - time: ∞\n        value: 0\n',
+            'AnimationClip:\n  m_FloatCurves:\n  - curve:\n      m_Curve:\n      - time: 0\n        value: ∞\n',
+            'AnimationClip:\n  m_FloatCurves:\n  - curve:\n      m_Curve:\n      - time: 0\n        value: 0\n        inWeight: ∞\n',
+            'AnimationClip:\n  m_FloatCurves:\n  - curve:\n      m_Curve:\n      - time: 0\n        value: 0\n        inSlope: 1.#QNAN\n',
+        ):
+            with self.subTest(bad_yaml=bad_yaml):
+                with self.assertRaises(ValueError):
+                    parse_anim_text(bad_yaml)
 
     def test_block_object_references_round_trip(self):
         clip = parse_anim_text('''AnimationClip:
