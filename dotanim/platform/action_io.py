@@ -228,12 +228,20 @@ def ensure_slot_channelbag(
     return slot, slot_channelbag(action, slot, ensure=True)
 
 
+def is_sampled_fcurve(channelbag: Channelbag, data_path: str, index: int) -> bool:
+    """Check whether a channel has baked samples without changing the curve."""
+    fcurve = channelbag.fcurves.find(data_path, index=index)
+    return bool(fcurve is not None and fcurve.sampled_points)
+
+
 def _reset_fcurve(
     channelbag: Channelbag, data_path: str, index: int, count: int
 ) -> bpy.types.FCurve:
     fcurve = channelbag.fcurves.find(data_path, index=index)
     if fcurve is None:
         fcurve = channelbag.fcurves.new(data_path, index=index)
+    elif fcurve.sampled_points:
+        raise ValueError(f'Cannot write keyframes to sampled F-Curve {data_path}[{index}]')
 
     keyframes = fcurve.keyframe_points
     if keyframes:
@@ -531,16 +539,52 @@ def _clip_actions(action: bpy.types.Action) -> set[bpy.types.Action]:
     return {action, *(target for target in action.get(_LEGACY_KEY_ACTIONS, {}).values() if target is not None)}
 
 
+def _action_in_id_properties(values: Iterable, action: bpy.types.Action) -> bool:
+    for value in values:
+        if isinstance(value, bpy.types.ID):
+            if value == action:
+                return True
+        elif isinstance(value, list) and _action_in_id_properties(value, action):
+            return True
+        elif hasattr(value, 'values') and _action_in_id_properties(value.values(), action):
+            return True
+    return False
+
+
+def _has_non_binding_action_reference(owner: bpy.types.ID, action: bpy.types.Action) -> bool:
+    animation = owner.animation_data
+    if animation is None or (
+        animation.action != action and not any(strip.action == action for _, strip in _action_nla_strips(owner))
+    ):
+        # The user map found a reference even though this owner has no local binding.
+        return True
+    if animation.action_tweak_storage == action or any(
+        target.id == action for curve in animation.drivers
+        for variable in curve.driver.variables for target in variable.targets
+    ):
+        return True
+    if _action_in_id_properties(owner.values(), action):
+        return True
+    if not isinstance(owner, bpy.types.Object):
+        return False
+    bones = owner.pose.bones if owner.pose is not None else ()
+    return any(
+        constraint.type == 'ACTION' and constraint.action == action
+        for target in (owner, *bones) for constraint in target.constraints
+    ) or any(_action_in_id_properties(bone.values(), action) for bone in bones)
+
+
 def other_action_users(
     action: bpy.types.Action, armature: bpy.types.Object, meshes: Iterable[bpy.types.Object] = (),
 ) -> tuple[str, ...]:
-    """List object and Key datablocks outside this rig with active or NLA bindings to the clip."""
-    excluded = {armature, *(mesh.data.shape_keys for mesh in meshes)}
+    """List datablocks that reference the clip beyond this rig's local bindings."""
+    rig_owners = {armature, *(keys for mesh in meshes if mesh.data and (keys := mesh.data.shape_keys) is not None)}
     targets = _clip_actions(action)
-    names = [owner.name for owners in (bpy.data.objects, bpy.data.shape_keys) for owner in owners
-             if owner not in excluded and (animation := owner.animation_data) is not None and (
-                 animation.action in targets or any(strip.action in targets for _, strip in _action_nla_strips(owner))
-             )]
+    user_map = bpy.data.user_map(subset=targets)
+    names = {
+        owner.name for target in targets for owner in user_map.get(target, ())
+        if owner not in targets and (owner not in rig_owners or _has_non_binding_action_reference(owner, target))
+    }
     return tuple(sorted(names, key=str.casefold))
 
 

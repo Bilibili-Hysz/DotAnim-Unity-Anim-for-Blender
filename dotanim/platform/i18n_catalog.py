@@ -36,7 +36,7 @@ Unity vector curve at {path!r} requires equal component key counts|路径 {path!
 Unity vector curve at {path!r} requires matching key times and tangent modes|路径 {path!r} 的 Unity 向量曲线要求各分量的关键帧时间和切线模式一致|路徑 {path!r} 的 Unity 向量曲線要求各分量的關鍵影格時間和切線模式一致|パス {path!r} の Unity ベクトルカーブでは、各成分のキー時刻と接線モードが一致する必要があります
 Cannot invert a singular transform|无法对奇异变换求逆|無法對奇異變換求逆|特異な変換は逆変換できません
 Unsupported Unity Euler rotation_order: {rotation_order}|不支持的 Unity 欧拉角旋转顺序：{rotation_order}|不支援的 Unity 歐拉角旋轉順序：{rotation_order}|未対応の Unity オイラー回転順序です：{rotation_order}
-Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).|变换轨道 {path!r} 的 m_RotationOrder={rotation_order} 超出范围，改用 ZXY (4)。|變換軌道 {path!r} 的 m_RotationOrder={rotation_order} 超出範圍，改用 ZXY (4)。|トランスフォームトラック {path!r} の m_RotationOrder={rotation_order} は範囲外です。ZXY (4) を使用します。
+Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).|变换轨道 {path!r} 的 m_RotationOrder={rotation_order} 超出范围，改用 ZXY（4）。|變換軌道 {path!r} 的 m_RotationOrder={rotation_order} 超出範圍，改用 ZXY (4)。|トランスフォームトラック {path!r} の m_RotationOrder={rotation_order} は範囲外です。ZXY (4) を使用します。
 FPS must be positive and value scale must be nonzero (both finite)|帧率必须为正数，值的缩放系数必须非零，且两者均须为有限值|影格速率必須為正數，值的縮放係數必須非零，且兩者皆須為有限值|FPS は正の数、値のスケール係数はゼロ以外で、いずれも有限値である必要があります
 Each Bezier point needs one keyframe type|每个贝塞尔点都必须指定一个关键帧类型|每個貝茲點都必須指定一個關鍵影格類型|各ベジェ点にキーフレームの種類が 1 つ必要です
 Calibration needs mapped Hips and unique rig bone names|校准需要映射 Hips 骨骼，且绑定的骨骼名称必须唯一|校準需要對應 Hips 骨骼，且綁定的骨骼名稱必須唯一|キャリブレーションには Hips の割り当てと重複しないリグボーン名が必要です
@@ -57,13 +57,13 @@ No usable animation after skipping unsupported sections: {sections}|跳过不支
 The clip has no usable curves, events or passthrough tracks|片段没有可用的曲线、事件或可保留的轨道|片段沒有可用的曲線、事件或可保留的軌道|クリップに使用できるカーブ、イベント、または保持できるトラックがありません
 The clip has no animation tracks or events. The existing .anim was kept.|片段没有动画轨道或事件，已保留现有的 .anim 文件。|片段沒有動畫軌道或事件，已保留現有的 .anim 檔案。|クリップにアニメーショントラックやイベントがないため、既存の .anim を保持しました。
 Exported clip contains no animation tracks or events.|导出的片段没有动画轨道或事件。|匯出的片段沒有動畫軌道或事件。|エクスポートしたクリップにアニメーショントラックやイベントはありません。
-Preserved {count} IK goal tracks; no skeletal pose curves were authored|已保留 {count} 条 IK 目标轨道，未生成骨骼姿态曲线|已保留 {count} 條 IK 目標軌道，未建立骨架姿勢曲線|IK ゴールトラックを {count} 本保持しました。骨格ポーズカーブは作成されていません
+Preserved {count} IK goal tracks; no skeletal pose curves were authored|已保留 {count} 条 IK 目标轨道，未生成骨骼姿势曲线|已保留 {count} 條 IK 目標軌道，未建立骨架姿勢曲線|IK ゴールトラックを {count} 本保持しました。骨格ポーズカーブは作成されていません
 Animation timing must be finite ({field})|动画时间参数必须为有限值（{field}）|動畫時間參數必須為有限值（{field}）|アニメーションの時間情報は有限値である必要があります（{field}）
 Animation timing is outside the supported Blender frame range|动画时间超出 Blender 支持的帧范围|動畫時間超出 Blender 支援的影格範圍|アニメーションの時間が Blender の対応フレーム範囲外です
 Animation import exceeds the sampling limit ({count} samples)|动画导入超出采样上限（{count} 个采样点）|動畫匯入超出取樣上限（{count} 個取樣點）|アニメーションのインポートがサンプリング上限（{count} サンプル）を超えました
 No template bones match the active armature ({bindings})|模板中没有与活动骨架匹配的骨骼（{bindings}）|範本中沒有與作用中骨架相符的骨骼（{bindings}）|テンプレートのどのボーンもアクティブなアーマチュアに一致しません（{bindings}）
 The Action slot does not belong to the Action|动作槽不属于该动作|動作槽不屬於該動作|アクションスロットがこのアクションに属していません
-The armature pose is unavailable in the active view layer|活动视图层中无法访问骨架姿态|作用中視圖層無法存取骨架姿勢|アクティブなビューレイヤーでアーマチュアのポーズを取得できません
+The armature pose is unavailable in the active view layer|活动视图层中无法访问骨架姿势|作用中視圖層無法存取骨架姿勢|アクティブなビューレイヤーでアーマチュアのポーズを取得できません
 The Action slot is incompatible with its target|动作槽与目标不兼容|動作槽與目標不相容|アクションスロットが対象と互換性を持ちません
 The Action could not be assigned to its target|无法将动作分配给目标|無法將動作指派給目標|アクションを対象に割り当てられませんでした
 Copy Diagnostic Info|复制诊断信息|複製診斷資訊|診断情報をコピー
@@ -91,14 +91,14 @@ Operation failed|操作失败|操作失敗|操作に失敗しました
 {operation}: {category}|{operation}：{category}|{operation}：{category}|{operation}：{category}
 Unknown|未知|未知|不明
 No Armature|无骨架|無骨架|アーマチュアなし
-Use F-Curves on clean rigs and evaluate visual motion for constraints and drivers|普通骨架使用 F 曲线，有约束或驱动器时采样求值后的动作|一般骨架使用 F 曲線，有約束或驅動器時取樣求值後的動作|通常のリグでは F カーブを使い、制約やドライバーがある場合は評価後の動きをサンプリングします
-Sample the evaluated Action, including constraints, IK and drivers|采样应用约束、IK 和驱动器后求值的动作|取樣套用約束、IK 和驅動器後求值的動作|制約、IK、ドライバーを含む評価済みのアクションをサンプリングします
-Exit NLA Tweak Mode before visual export.|请先退出 NLA 微调模式，再执行视觉导出。|請先退出 NLA 微調模式，再執行視覺匯出。|ビジュアルエクスポートの前に NLA 調整モードを終了してください。
+Use F-Curves on clean rigs and evaluate visual motion for constraints and drivers|普通骨架使用 F 曲线，有约束或驱动器时采样可视求值后的动作|一般骨架使用 F 曲線，有約束或驅動器時取樣求值後的動作|通常のリグでは F カーブを使い、制約やドライバーがある場合は評価後の動きをサンプリングします
+Sample the evaluated Action, including constraints, IK and drivers|采样经可视求值的动作，包括约束、IK 和驱动器的效果|取樣套用約束、IK 和驅動器後求值的動作|制約、IK、ドライバーを含む評価済みのアクションをサンプリングします
+Exit NLA Tweak Mode before visual export.|请先退出 NLA 微调模式，再按可视求值结果导出。|請先退出 NLA 微調模式，再執行視覺匯出。|ビジュアルエクスポートの前に NLA 調整モードを終了してください。
 Import & Export|导入和导出|匯入和匯出|インポートとエクスポート
 Humanoid Mapping|人形骨骼映射|人形骨架對應|Humanoid ボーンマッピング
 Import a Unity .anim as an Action on the active armature.|将 Unity .anim 作为动作导入活动骨架。|將 Unity .anim 作為動作匯入作用中骨架。|Unity の .anim をアクティブなアーマチュアのアクションとしてインポートします。
 Load a Humanoid mapping from a Unity template or FBX metadata.|从 Unity 模板或 FBX 元数据加载人形骨骼映射。|從 Unity 範本或 FBX 中繼資料載入人形骨架對應。|Unity テンプレートまたは FBX メタデータから Humanoid マッピングを読み込みます。
-Save FBX Metadata (.fbx.meta)|保存 FBX 元数据 (.fbx.meta)|儲存 FBX 中繼資料 (.fbx.meta)|FBX メタデータを保存 (.fbx.meta)
+Save FBX Metadata (.fbx.meta)|保存 FBX 元数据（.fbx.meta）|儲存 FBX 中繼資料 (.fbx.meta)|FBX メタデータを保存 (.fbx.meta)
 Write the active rig’s Humanoid mapping as Unity FBX metadata.|将活动骨架的人形骨骼映射写入 Unity FBX 元数据。|將作用中骨架的人形骨架對應寫入 Unity FBX 中繼資料。|アクティブなリグの Humanoid マッピングを Unity の FBX メタデータに書き出します。
 Select an FBX ModelImporter metadata file|请选择 FBX ModelImporter 元数据文件|請選擇 FBX ModelImporter 中繼資料檔案|FBX ModelImporter のメタデータファイルを選択してください
 This armature has bone constraints. F-Curve export reads direct bone keyframes only.|此骨架含有骨骼约束。F 曲线导出只读取直接设置在骨骼上的关键帧。|此骨架含有骨骼約束。F 曲線匯出只讀取直接設定於骨骼的關鍵影格。|このアーマチュアにはボーンコンストレイントがあります。F カーブのエクスポートでは、ボーンに直接設定されたキーフレームのみを読み取ります。
@@ -110,14 +110,14 @@ Legacy 2019-2021 (v6)|旧版 2019–2021（v6）|舊版 2019–2021（v6）|旧�
 Write Unity serializedVersion 7 assets without reserialization diff|写入 Unity serializedVersion 7 资产，避免重新序列化产生格式差异|寫入 Unity serializedVersion 7 資產，避免重新序列化產生格式差異|Unity serializedVersion 7 でアセットを書き出し、再シリアル化による形式の差分を防ぎます
 Write Unity 6 serializedVersion 8 assets with metaData fields|写入带有 metaData 字段的 Unity 6 serializedVersion 8 资产|寫入含有 metaData 欄位的 Unity 6 serializedVersion 8 資產|metaData フィールドを含む Unity 6 serializedVersion 8 アセットを書き出します
 Write legacy serializedVersion 6 assets for older Unity editors|为旧版 Unity 编辑器写入 serializedVersion 6 资产|為舊版 Unity 編輯器寫入 serializedVersion 6 資產|旧バージョンの Unity エディター向けに serializedVersion 6 アセットを書き出します
-Unity AnimationClip (.anim)|Unity 动画片段 (.anim)|Unity 動畫片段 (.anim)|Unity アニメーションクリップ (.anim)
+Unity AnimationClip (.anim)|Unity 动画片段（.anim）|Unity 動畫片段 (.anim)|Unity アニメーションクリップ (.anim)
 Unity AnimationClip or Avatar Mapping|Unity 动画片段或 Avatar 映射|Unity 動畫片段或 Avatar 對應|Unity アニメーションクリップまたは Avatar マッピング
 Import Unity .anim|导入 Unity .anim|匯入 Unity .anim|Unity .anim をインポート
 Export Unity .anim|导出 Unity .anim|匯出 Unity .anim|Unity .anim をエクスポート
 Auto-Map Bones|自动映射骨骼|自動對應骨骼|ボーンを自動マッピング
 Load Unity Bone Mapping|加载 Unity 骨骼映射|載入 Unity 骨骼對應|Unity ボーンマッピングを読み込む
 Import Dropped Unity Files|导入拖放的 Unity 文件|匯入拖放的 Unity 檔案|ドロップした Unity ファイルをインポート
-Save Unity Template (.ht)|保存 Unity 模板 (.ht)|儲存 Unity 範本 (.ht)|Unity テンプレートを保存 (.ht)
+Save Unity Template (.ht)|保存 Unity 模板（.ht）|儲存 Unity 範本 (.ht)|Unity テンプレートを保存 (.ht)
 Save Mapping Preset|保存映射预设|儲存對應預設|マッピングプリセットを保存
 Load Mapping Preset|加载映射预设|載入對應預設|マッピングプリセットを読み込む
 Clear Mapping|清除映射|清除對應|マッピングをクリア
@@ -141,7 +141,7 @@ Also infer bones left unmapped in Unity metadata|同时推断 Unity 元数据中
 Use Mirrored Bone|使用镜像骨骼|使用鏡像骨骼|左右対称のボーンを使う
 F-Curve Fast Path|F 曲线快速求值|F 曲線快速求值|F カーブで高速評価
 Evaluate Action F-Curves directly|直接求值动作的 F 曲线|直接求值動作的 F 曲線|アクションの F カーブを直接評価
-Visual Depsgraph (Read-Only)|可见依赖关系图（只读）|可見相依關係圖（唯讀）|依存グラフの見た目を評価（読み取り専用）
+Visual Depsgraph (Read-Only)|可视求值（只读）|可見相依關係圖（唯讀）|依存グラフの見た目を評価（読み取り専用）
 Rest Pose|静置姿势|靜置姿勢|レストポーズ
 Use the rig rest pose as Unity T-pose|将骨架静置姿势用作 Unity T 姿势|將骨架靜置姿勢用作 Unity T 姿勢|リグのレストポーズを Unity の T ポーズとして使う
 Virtual T-Pose|虚拟 T 姿势|虛擬 T 姿勢|仮想 T ポーズ
@@ -286,13 +286,13 @@ Choose an existing export folder|请选择现有导出文件夹|請選擇現有�
 Clear Invalid|清除无效映射|清除無效對應|無効な割り当てを解除
 Cleared {count} invalid bindings|已清除 {count} 个无效映射|已清除 {count} 個無效對應|無効な割り当てを {count} 件解除しました
 Click to bind the active bone. Shift+Click to bind its mirrored bone.|单击绑定活动骨骼，Shift+单击绑定镜像骨骼。|點擊綁定作用中骨骼，Shift+點擊綁定鏡像骨骼。|クリックでアクティブボーンを、Shift+クリックで反対側のボーンを割り当てます。
-Clip Content|剪辑内容|剪輯內容|クリップの内容
-Clip Filter|剪辑筛选|剪輯篩選|クリップフィルター
+Clip Content|片段内容|剪輯內容|クリップの内容
+Clip Filter|片段筛选|剪輯篩選|クリップフィルター
 Content|内容|內容|内容
 Could not enter Object Mode|无法进入物体模式|無法進入物件模式|オブジェクトモードに切り替えられませんでした
-Could not enter Pose Mode|无法进入姿态模式|無法進入姿勢模式|ポーズモードに切り替えられませんでした
-Could not open the clip folder|无法打开剪辑文件夹|無法開啟剪輯資料夾|クリップのフォルダーを開けませんでした
-Delete Clip|删除剪辑|刪除剪輯|クリップを削除
+Could not enter Pose Mode|无法进入姿势模式|無法進入姿勢模式|ポーズモードに切り替えられませんでした
+Could not open the clip folder|无法打开片段文件夹|無法開啟剪輯資料夾|クリップのフォルダーを開けませんでした
+Delete Clip|删除片段|刪除剪輯|クリップを削除
 Delete from all objects|从所有物体删除|從所有物件刪除|すべてのオブジェクトから削除
 Remove the Action {name} from this rig?|要从此骨架移除动作 {name} 吗？|要從此骨架移除動作 {name} 嗎？|このリグからアクション {name} を解除しますか？
 Action also used by {names}|动作也由 {names} 使用|動作也由 {names} 使用|このアクションは {names} でも使用されています
@@ -307,7 +307,7 @@ DotAnim: Clear Slot|DotAnim：清除槽位|DotAnim：清除欄位|DotAnim: ス�
 DotAnim: Clear Snapshot|DotAnim：清除快照|DotAnim：清除快照|DotAnim: スナップショットを消去
 DotAnim: Copy Diagnostic Info|DotAnim：复制诊断信息|DotAnim：複製診斷資訊|DotAnim: 診断情報をコピー
 DotAnim: Copy Name|DotAnim：复制名称|DotAnim：複製名稱|DotAnim: 名前をコピー
-DotAnim: Delete Clip|DotAnim：删除剪辑|DotAnim：刪除剪輯|DotAnim: クリップを削除
+DotAnim: Delete Clip|DotAnim：删除片段|DotAnim：刪除剪輯|DotAnim: クリップを削除
 DotAnim: Delete Mapping Preset|DotAnim：删除映射预设|DotAnim：刪除對應預設|DotAnim: 割り当てプリセットを削除
 DotAnim: Dismiss Notice|DotAnim：关闭通知|DotAnim：關閉通知|DotAnim: 通知を閉じる
 DotAnim: Export All to Folder|DotAnim：全部导出到文件夹|DotAnim：全部匯出到資料夾|DotAnim: すべてフォルダーにエクスポート
@@ -322,37 +322,37 @@ DotAnim: Load Mapping Preset|DotAnim：加载映射预设|DotAnim：載入對應
 DotAnim: Load Unity Bone Mapping|DotAnim：加载 Unity 骨骼映射|DotAnim：載入 Unity 骨骼對應|DotAnim: Unity ボーン割り当てを読み込む
 DotAnim: Mirror Mapping|DotAnim：镜像映射|DotAnim：鏡像對應|DotAnim: 割り当てを左右反転
 DotAnim: Mute ShapeKey Animation|DotAnim：静音形态键动画|DotAnim：靜音形態鍵動畫|DotAnim: シェイプキーアニメーションをミュート
-DotAnim: Open Clip Folder|DotAnim：打开剪辑文件夹|DotAnim：開啟剪輯資料夾|DotAnim: クリップのフォルダーを開く
+DotAnim: Open Clip Folder|DotAnim：打开片段文件夹|DotAnim：開啟剪輯資料夾|DotAnim: クリップのフォルダーを開く
 DotAnim: Pick Active Bone|DotAnim：拾取活动骨骼|DotAnim：拾取作用中骨骼|DotAnim: アクティブボーンを割り当て
 DotAnim: Preview Snapshot|DotAnim：预览快照|DotAnim：預覽快照|DotAnim: スナップショットをプレビュー
 DotAnim: Quick Re-Export|DotAnim：快速重新导出|DotAnim：快速重新匯出|DotAnim: クイック再エクスポート
 DotAnim: Reset Neutral Pose|DotAnim：重置中立姿势|DotAnim：重設中立姿勢|DotAnim: ニュートラルポーズに戻す
-DotAnim: Save FBX Metadata (.fbx.meta)|DotAnim：保存 FBX 元数据 (.fbx.meta)|DotAnim：儲存 FBX 中繼資料 (.fbx.meta)|DotAnim: FBX メタデータ (.fbx.meta) を保存
+DotAnim: Save FBX Metadata (.fbx.meta)|DotAnim：保存 FBX 元数据（.fbx.meta）|DotAnim：儲存 FBX 中繼資料 (.fbx.meta)|DotAnim: FBX メタデータ (.fbx.meta) を保存
 DotAnim: Save Mapping Preset|DotAnim：保存映射预设|DotAnim：儲存對應預設|DotAnim: 割り当てプリセットを保存
-DotAnim: Save Unity Template (.ht)|DotAnim：保存 Unity 模板 (.ht)|DotAnim：儲存 Unity 範本 (.ht)|DotAnim: Unity テンプレート (.ht) を保存
+DotAnim: Save Unity Template (.ht)|DotAnim：保存 Unity 模板（.ht）|DotAnim：儲存 Unity 範本 (.ht)|DotAnim: Unity テンプレート (.ht) を保存
 DotAnim: Select Mapped Bone|DotAnim：选择已映射骨骼|DotAnim：選取已對應骨骼|DotAnim: 割り当て済みボーンを選択
 DotAnim: Select Scene Armature|DotAnim：选择场景骨架|DotAnim：選取場景骨架|DotAnim: シーンのアーマチュアを選択
-DotAnim: Switch Clip|DotAnim：切换剪辑|DotAnim：切換剪輯|DotAnim: クリップを切り替え
+DotAnim: Switch Clip|DotAnim：切换片段|DotAnim：切換剪輯|DotAnim: クリップを切り替え
 DotAnim: Sync Scene Range|DotAnim：同步场景帧范围|DotAnim：同步場景影格範圍|DotAnim: シーンのフレーム範囲を同期
 DotAnim: Toggle Fake User|DotAnim：切换伪用户|DotAnim：切換假使用者|DotAnim: フェイクユーザーを切り替え
 Duration|时长|長度|長さ
 Events|事件|事件|イベント
 Events ({count})|事件（{count}）|事件（{count}）|イベント ({count})
 Export All…|全部导出…|全部匯出…|すべてエクスポート…
-Export Visually|按可视结果导出|依視覺結果匯出|評価後の動きでエクスポート
+Export Visually|按可视求值结果导出|依視覺結果匯出|評価後の動きでエクスポート
 Exported {exported}, failed {failed}|已导出 {exported} 个，失败 {failed} 个|已匯出 {exported} 個，失敗 {failed} 個|エクスポート {exported} 件、失敗 {failed} 件
 External Avatar loaded|已加载外部 Avatar|已載入外部 Avatar|外部アバター読み込み済み
-Fit the scene range to the imported clip, for example frames 1–61|将场景帧范围设为导入剪辑的范围，例如第 1–61 帧|將場景影格範圍設為匯入剪輯的範圍，例如第 1–61 格|シーンの範囲をインポートしたクリップに合わせます。例：1～61 フレーム
-Follow Clip Metadata|跟随剪辑元数据|依剪輯中繼資料|クリップのメタデータに従う
+Fit the scene range to the imported clip, for example frames 1–61|将场景帧范围设为导入片段的范围，例如第 1–61 帧|將場景影格範圍設為匯入剪輯的範圍，例如第 1–61 格|シーンの範囲をインポートしたクリップに合わせます。例：1～61 フレーム
+Follow Clip Metadata|跟随片段元数据|依剪輯中繼資料|クリップのメタデータに従う
 FPS|帧率|影格速率|FPS
 Frame|帧|影格|フレーム
 Frames|帧范围|影格範圍|フレーム範囲
-Imported (.anim)|已导入 (.anim)|已匯入 (.anim)|インポート済み (.anim)
+Imported (.anim)|已导入（.anim）|已匯入 (.anim)|インポート済み (.anim)
 Imported '{name}'|已导入“{name}”|已匯入「{name}」|「{name}」をインポートしました
 Imported '{name}' ({content})|已导入“{name}”（{content}）|已匯入「{name}」（{content}）|「{name}」をインポートしました（{content}）
-Include Humanoid hand and foot IK tracks, for example LeftFootT|包含 Humanoid 手脚 IK 轨道，例如 LeftFootT|包含 Humanoid 手腳 IK 軌道，例如 LeftFootT|Humanoid の手足の IK トラックを含めます。例：LeftFootT
+Include Humanoid hand and foot IK tracks, for example LeftFootT|包含人形手脚 IK 轨道，例如 LeftFootT|包含 Humanoid 手腳 IK 軌道，例如 LeftFootT|Humanoid の手足の IK トラックを含めます。例：LeftFootT
 Include facial curves, for example blendShape.Blink|包含面部曲线，例如 blendShape.Blink|包含臉部曲線，例如 blendShape.Blink|表情カーブを含めます。例：blendShape.Blink
-Include keyed translations for supported Humanoid bones, for example SpineTDOF|包含受支持的 Humanoid 骨骼位移关键帧，例如 SpineTDOF|包含支援的 Humanoid 骨骼位移關鍵影格，例如 SpineTDOF|対応する Humanoid ボーンの移動キーを含めます。例：SpineTDOF
+Include keyed translations for supported Humanoid bones, for example SpineTDOF|包含受支持的人形骨骼位移关键帧，例如 SpineTDOF|包含支援的 Humanoid 骨骼位移關鍵影格，例如 SpineTDOF|対応する Humanoid ボーンの移動キーを含めます。例：SpineTDOF
 Include transform curves, for example a keyed accessory bone|包含变换曲线，例如带关键帧的配饰骨骼|包含變換曲線，例如有關鍵影格的配件骨骼|トランスフォームカーブを含めます。例：キー付きのアクセサリーボーン
 Invalid {count}|无效 {count} 个|無效 {count} 個|無効 {count} 件
 Keep Action (Fake User)|保留动作（伪用户）|保留動作（假使用者）|アクションを保持（フェイクユーザー）
@@ -362,7 +362,7 @@ Loop|循环|循環|ループ
 Loop Time|循环时间|循環時間|ループタイム
 Loop On|循环开启|開啟循環|ループを有効化
 Loop Off|循环关闭|關閉循環|ループを無効化
-Reuse the imported Loop Time value|使用导入剪辑的循环时间设置|使用匯入剪輯的循環時間設定|インポートしたクリップのループタイム設定を使用します
+Reuse the imported Loop Time value|使用导入片段的循环时间设置|使用匯入剪輯的循環時間設定|インポートしたクリップのループタイム設定を使用します
 Enable Loop Time, for example for a walk cycle|启用循环时间，例如用于行走循环|啟用循環時間，例如用於行走循環|ループタイムを有効にします。例：歩行サイクル
 Disable Loop Time, for example for a jump|关闭循环时间，例如用于单次跳跃|關閉循環時間，例如用於單次跳躍|ループタイムを無効にします。例：単発のジャンプ
 Mapped {mapped}/{total} · Required {required}/{required_total}|已映射 {mapped}/{total} · 必需 {required}/{required_total}|已對應 {mapped}/{total} · 必要 {required}/{required_total}|割り当て済み {mapped}/{total} · 必須 {required}/{required_total}
@@ -386,10 +386,10 @@ ON: "Armature/Hips/Spine" · OFF: "Hips/Spine"|开启："Armature/Hips/Spine" ·
 ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene FPS|开启：60 FPS 下 1 秒为 60 帧 · 关闭：使用场景帧率|開啟：60 FPS 下 1 秒為 60 格 · 關閉：使用場景影格速率|オン：60 FPS の 1 秒は 60 フレーム · オフ：シーンの FPS を使用
 Presets|预设|預設|プリセット
 Preview Snapshot|预览快照|預覽快照|スナップショットをプレビュー
-Previewing {count} snapshot bones|正在预览快照中的 {count} 个骨骼|正在預覽快照中的 {count} 個骨骼|スナップショットの {count} ボーンをプレビューしました
+Previewing {count} snapshot bones|正在预览快照中的 {count} 根骨骼|正在預覽快照中的 {count} 個骨骼|スナップショットの {count} ボーンをプレビューしました
 Re-export to the last saved .anim path|重新导出到上次保存的 .anim 路径|重新匯出到上次儲存的 .anim 路徑|最後に保存した .anim パスへ再エクスポートします
 Re-exported {name}|已重新导出 {name}|已重新匯出 {name}|{name} を再エクスポートしました
-Reveal and select the mapped bone, entering Pose Mode when needed.|显示并选择已映射骨骼，必要时进入姿态模式。|顯示並選取已對應骨骼，必要時進入姿勢模式。|割り当て済みボーンを表示して選択します。必要に応じてポーズモードに切り替えます。
+Reveal and select the mapped bone, entering Pose Mode when needed.|显示并选择已映射骨骼，必要时进入姿势模式。|顯示並選取已對應骨骼，必要時進入姿勢模式。|割り当て済みボーンを表示して選択します。必要に応じてポーズモードに切り替えます。
 Rig bone {name} does not exist|骨架中不存在骨骼 {name}|骨架中不存在骨骼 {name}|リグボーン {name} がありません
 Rig bone {name} is bound to multiple slots|骨骼 {name} 已绑定到多个槽位|骨骼 {name} 已綁定到多個欄位|リグボーン {name} が複数のスロットに割り当てられています
 Rig: {name} · {type}|骨架：{name} · {type}|骨架：{name} · {type}|リグ：{name} · {type}
@@ -398,19 +398,19 @@ Search BlendShapes|搜索混合形状|搜尋混合形狀|ブレンドシェイ�
 Search Bones|搜索骨骼|搜尋骨骼|ボーンを検索
 Select '{name}'|选择“{name}”|選取「{name}」|「{name}」を選択
 Skipped|含已跳过内容|含已略過內容|一部スキップ
-Snapshot: {count} bones|快照：{count} 个骨骼|快照：{count} 個骨骼|スナップショット：{count} ボーン
+Snapshot: {count} bones|快照：{count} 根骨骼|快照：{count} 個骨骼|スナップショット：{count} ボーン
 Sync Scene Range|同步场景帧范围|同步場景影格範圍|シーンのフレーム範囲を同期
 The Action has no frame range|该动作没有帧范围|此動作沒有影格範圍|アクションにフレーム範囲がありません
 The ShapeKey no longer exists|形态键已不存在|形態鍵已不存在|シェイプキーが見つかりません
-The clip folder is unavailable|剪辑文件夹不可用|剪輯資料夾無法使用|クリップのフォルダーにアクセスできません
+The clip folder is unavailable|片段文件夹不可用|剪輯資料夾無法使用|クリップのフォルダーにアクセスできません
 The mesh has no ShapeKeys in this view layer|当前视图层中的网格没有形态键|目前視圖層中的網格沒有形態鍵|このビューレイヤーのメッシュにシェイプキーがありません
 The target object is hidden or unavailable in this view layer|目标物体在当前视图层中隐藏或不可用|目標物件在目前視圖層中隱藏或無法使用|対象オブジェクトはこのビューレイヤーで非表示か使用できません
 Type|类型|類型|タイプ
 Unmatched BlendShapes|未匹配的混合形状|未配對的混合形狀|未対応のブレンドシェイプ
 Unmatched transforms: {count}|未匹配的变换：{count}|未配對的變換：{count}|未対応のトランスフォーム：{count}
-Updates Humanoid mapping only; preserves GUID and other FBX settings|只更新 Humanoid 映射，保留 GUID 和其他 FBX 设置|只更新 Humanoid 對應，保留 GUID 和其他 FBX 設定|Humanoid の割り当てのみ更新し、GUID と他の FBX 設定は保持します
+Updates Humanoid mapping only; preserves GUID and other FBX settings|只更新人形映射，保留 GUID 和其他 FBX 设置|只更新 Humanoid 對應，保留 GUID 和其他 FBX 設定|Humanoid の割り当てのみ更新し、GUID と他の FBX 設定は保持します
 f{frame:g} · {name}|第 {frame:g} 帧 · {name}|第 {frame:g} 格 · {name}|{frame:g} フレーム · {name}
-{count} bones|{count} 个骨骼|{count} 個骨骼|{count} ボーン
+{count} bones|{count} 根骨骼|{count} 個骨骼|{count} ボーン
 {count} BlendShapes|{count} 个混合形状|{count} 個混合形狀|{count} ブレンドシェイプ
 {count} events|{count} 个事件|{count} 個事件|{count} イベント
 {duration:g} s|{duration:g} 秒|{duration:g} 秒|{duration:g} 秒
@@ -433,7 +433,7 @@ _BONES = {
 _LIMBS = {
     'Upper Leg': ('大腿', '大腿', '太もも'),
     'Lower Leg': ('小腿', '小腿', 'すね'),
-    'Foot': ('足部', '足部', '足'),
+    'Foot': ('脚', '足部', '足'),
     'Toes': ('脚趾', '腳趾', '足指'),
     'Shoulder': ('肩部', '肩部', '肩'),
     'Upper Arm': ('上臂', '上臂', '上腕'),

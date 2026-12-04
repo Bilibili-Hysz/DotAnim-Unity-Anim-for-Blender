@@ -506,6 +506,34 @@ class HeadlessPipeline(unittest.TestCase):
         curve.keyframe_points.insert(13., 3.)
         self.assertEqual(inspect_rig_clip(self.armature, action).frame_range, (1., 13.))
 
+    def test_bulk_writer_preserves_sampled_fcurve(self):
+        from dotanim.core.math_utils import BezierPoint
+        from dotanim.platform.action_io import (
+            channelbag_fcurves, ensure_slot_channelbag, is_sampled_fcurve, write_fcurve_bezier_bulk,
+        )
+
+        action = bpy.data.actions.new('Sampled Curve')
+        self.addCleanup(bpy.data.actions.remove, action)
+        _, bag = ensure_slot_channelbag(action, 'OBJECT', self.armature.name)
+        self.assertFalse(is_sampled_fcurve(bag, 'location', 0))
+        curve = channelbag_fcurves(bag).new('location', index=0)
+        curve.keyframe_points.insert(1, 2).interpolation = 'LINEAR'
+        curve.keyframe_points.insert(5, 6)
+        self.assertFalse(is_sampled_fcurve(bag, 'location', 0))
+        curve.convert_to_samples(1, 5)
+        samples = [tuple(point.co) for point in curve.sampled_points]
+        self.assertTrue(samples)
+        self.assertTrue(is_sampled_fcurve(bag, 'location', 0))
+
+        replacement = BezierPoint(1., 20., (0., 20.), (2., 20.))
+        for points in ([], [replacement]):
+            with self.subTest(point_count=len(points)):
+                with self.assertRaisesRegex(ValueError, r'Cannot write keyframes to sampled F-Curve location\[0\]'):
+                    write_fcurve_bezier_bulk(bag, 'location', 0, points)
+                self.assertFalse(curve.keyframe_points)
+                self.assertEqual([tuple(point.co) for point in curve.sampled_points], samples)
+                self.assertTrue(is_sampled_fcurve(bag, 'location', 0))
+
     def test_quick_reexport_path_and_loop_modes(self):
         from dotanim.pipeline.clip_metadata import get_source_path, set_source_path
         from dotanim.pipeline.service import quick_reexport_action
@@ -1494,6 +1522,51 @@ class ClipOperators(unittest.TestCase):
         self.assertTrue(delete_rig_action(self.arm, action, force_remove_shared=True))
         self.assertNotIn(name, bpy.data.actions)
         self.assertIsNone(other.animation_data.action)
+
+    def test_delete_clip_preserves_constraint_and_preview_action_references(self):
+        from dotanim.pipeline.clip_switcher import delete_rig_action
+        from dotanim.platform.action_io import other_action_users
+
+        self.key_location(self.spine)
+        action = self.arm.animation_data.action
+        name = action.name
+
+        def cleanup():
+            if remaining := bpy.data.actions.get(name):
+                bpy.data.actions.remove(remaining)
+
+        self.addCleanup(cleanup)
+        other = self.object('External Constraint Owner')
+        constraint = other.constraints.new('ACTION')
+        constraint.action = action
+        preview = bpy.data.actions.new('Clip Preview')
+        self.addCleanup(bpy.data.actions.remove, preview)
+        preview['preview_source'] = action
+        self.assertEqual(other_action_users(action, self.arm), (preview.name, other.name))
+
+        for owner in (self.arm, self.spine):
+            with self.subTest(owner=owner.name):
+                local = owner.constraints.new('ACTION')
+                local.action = action
+                self.assertEqual(other_action_users(action, self.arm), (preview.name, other.name, self.arm.name))
+                owner.constraints.remove(local)
+
+        self.arm['clip_reference'] = {'source': action}
+        self.assertEqual(other_action_users(action, self.arm), (preview.name, other.name, self.arm.name))
+        del self.arm['clip_reference']
+
+        self.assertFalse(delete_rig_action(self.arm, action, force_remove_shared=False))
+        self.assertIsNone(self.arm.animation_data.action)
+        self.assertEqual(bpy.data.actions.get(name), action)
+        self.assertEqual(constraint.action, action)
+        self.assertEqual(preview['preview_source'], action)
+
+        other.constraints.remove(constraint)
+        self.assertFalse(delete_rig_action(self.arm, action, force_remove_shared=False))
+        self.assertEqual(preview['preview_source'], action)
+        del preview['preview_source']
+        self.assertTrue(delete_rig_action(self.arm, action, force_remove_shared=False))
+        self.assertNotIn(name, bpy.data.actions)
 
     def test_inspector_detects_inactive_key_value_and_mute_edits_and_mesh_rename(self):
         from dotanim.pipeline.clip_inspector import inspect_rig_clip

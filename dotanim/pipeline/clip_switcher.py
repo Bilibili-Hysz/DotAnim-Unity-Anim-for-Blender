@@ -94,7 +94,6 @@ def delete_rig_action(
     """Detach the clip from this rig and return whether its Action was removed."""
     meshes = inspect_armature(armature).meshes.values()
     rig_keys = _rig_keys(meshes)
-    remove = force_remove_shared or not other_action_users(target_action, armature, meshes)
     keys_to_detach = [keys for keys in rig_keys
                       if action_owns_key_binding(target_action, keys)]
     with ExitStack() as rollback:
@@ -106,6 +105,10 @@ def delete_rig_action(
             clear_action_binding(keys)
             reset_shapekey_values(keys, rollback=rollback)
         remove_clip_nla_strips(target_action, (armature, *rig_keys))
+        remove = force_remove_shared or (
+            not other_action_users(target_action, armature, meshes)
+            and not bpy.data.user_map(subset={target_action}).get(target_action, ())
+        )
         if remove:
             remove_action_and_unused_companions(target_action)
         rollback.pop_all()
