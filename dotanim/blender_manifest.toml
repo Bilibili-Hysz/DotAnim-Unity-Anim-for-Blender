@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 schema_version = "1.0.0"
 
 id = "dotanim"
@@ -19,7 +20,7 @@ copyright = ["2026 Hysz Studio"]
 
 [permissions]
 files = "Read, write and manage .anim, .ht, .fbx.meta and JSON presets"
-clipboard = "Copy diagnostic summary on user request"
+clipboard = "Copy names and diagnostics on user request"
 
 [build]
 paths_exclude_pattern = ["__pycache__/", "*.pyc", "/.git/", "/tests/", "/docs/", "/resources/", "/*.zip", "/.pytest_cache/", ".gitignore", "/dist/", "/scripts/"]

@@ -160,7 +160,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     )
     has_translation_dof: bpy.props.BoolProperty(
         translation_context=CONTEXT,
-        name='Bone Shifts (Translate DoF)',
+        name='Export Bone Translation',
         default=False,
         description=TDOF_TOOLTIP,
         update=rig_profile.calibration_changed,

@@ -2,6 +2,7 @@
 """Import and export Unity AnimationClips through Blender's file browser."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from math import isfinite
 from pathlib import Path
 
@@ -11,13 +12,14 @@ from ..core.diagnostics import Message
 from ..core.ir import ClipType
 from ..pipeline import service
 from ..pipeline.clip_inspector import visible_rig_action_mask
-from ..pipeline.clip_metadata import export_clip_type, get_source_path
+from ..pipeline.clip_metadata import (
+    CLIP_METADATA_SCHEMA_VERSION, export_clip_type, get_source_path, get_sync_stamp, is_derived_action, read_clip_metadata_schema_version,
+)
 from ..pipeline.humanoid_calibration import MissingHumanoidHipsError
 from ..pipeline.options import ExportOptions, ExportResult, ImportOptions
 from ..platform.i18n import CONTEXT, localized_enum, t, tr
-from ..platform.action_io import authored_key_count
-from ..platform.backup_store import has_backup
-from ..platform.lifecycle import scene_epoch
+from ..platform.action_io import active_action_slot, slot_binding_key
+from ..platform.backup_store import check_external_conflict, has_backup, latest_backup
 from ..platform.namespace import CLASS_PREFIX, rig_options
 from ..state.rig_settings import (
     BLENDSHAPE_TOOLTIP, CLIP_FPS_TOOLTIP, EXPORT_CLIP_TYPES, EXPORT_EVALUATION_MODES, EXPORT_FRAME_RANGE_MODES, EXPORT_LOOP_MODES,
@@ -37,7 +39,7 @@ from .support import record_error
 
 @dataclass(frozen=True)
 class _ImportSummary:
-    scope: tuple[int, int]
+    rig_uid: int
     actions: tuple[tuple[str, int], ...]
     keys: int
 
@@ -51,20 +53,12 @@ def clear_last_import_summary() -> None:
 
 
 def _draw_import_summary(layout, rig):
-    global _last_import_summary
     summary = _last_import_summary
-    if summary is None or rig is None or summary.scope[0] != rig.session_uid:
+    if summary is None or rig is None or summary.rig_uid != rig.session_uid:
         return
-    scope = (rig.session_uid, scene_epoch())
-    if scope != summary.scope:
-        # Blender evaluates the newly bound Action after execute returns. Refresh from
-        # the same Actions on that revision without retaining RNA across undo/load.
-        actions = [bpy.data.actions.get(name) for name, _ in summary.actions]
-        if (actions[-1] != rig_action(rig) or any(action is None or action.session_uid != uid
-                for action, (_, uid) in zip(actions, summary.actions))):
-            return
-        keys = sum(authored_key_count(action) for action in actions)
-        summary = _last_import_summary = _ImportSummary(scope, summary.actions, keys)
+    action = rig_action(rig)
+    if action is None or (action.name, action.session_uid) != summary.actions[-1]:
+        return
     if len(summary.actions) == 1:
         text = tr("Imported '{name}' · {keys} keys", name=summary.actions[0][0], keys=summary.keys)
     else:
@@ -160,7 +154,7 @@ def _import_paths(
         )
     if not imported:
         return {'CANCELLED'}
-    _last_import_summary = _ImportSummary((armature.session_uid, scene_epoch()), tuple(actions), keys)
+    _last_import_summary = _ImportSummary(armature.session_uid, tuple(actions), keys)
     return {'FINISHED'}
 
 
@@ -180,8 +174,8 @@ class _ImportSettings:
         default=False, description=FRAME_RANGE_TOOLTIP,
     )
     keep_action: bpy.props.BoolProperty(
-        translation_context=CONTEXT, name='Keep Action (Fake User)', default=False,
-        description='Keep the Action in the blend file even if no object uses it',
+        translation_context=CONTEXT, name='Keep Action in File', default=False,
+        description='Enable Blender Fake User to keep the Action in the file when unused',
     )
     auto_map_unmapped: bpy.props.BoolProperty(
         translation_context=CONTEXT, name='Auto-Map on Import', default=True,
@@ -227,6 +221,13 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
         description='Save these frame settings as defaults on this armature',
     )
     metadata_preview: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        if active_armature(context) is None:
+            cls.poll_message_set(t('Select an armature'))
+            return False
+        return True
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         """Use the active rig's FPS preference when opening the file browser."""
@@ -338,7 +339,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     bl_label = 'DotAnim: Export Unity .anim'
     bl_description = __doc__
     bl_translation_context = CONTEXT
-    bl_options = {'UNDO'}
+    bl_options = set()
     filename_ext = '.anim'
 
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
@@ -377,7 +378,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         translation_context=CONTEXT, name='Start Clip at 0.0s', default=True, description=ZERO_ORIGIN_TOOLTIP,
     )
     has_translation_dof: bpy.props.BoolProperty(
-        translation_context=CONTEXT, name='Bone Shifts (Translate DoF)', default=False, description=TDOF_TOOLTIP,
+        translation_context=CONTEXT, name='Export Bone Translation', default=False, description=TDOF_TOOLTIP,
     )
     evaluation_mode: bpy.props.EnumProperty(
         translation_context=CONTEXT,
@@ -458,21 +459,59 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
     bl_description = 'Write changes back to the linked .anim file (previous file is backed up outside Assets)'
     bl_translation_context = CONTEXT
 
+    allow_overwrite_conflict: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'}, default=False)
+    _confirmed_binding = None
+    _warning = ''
+
     @classmethod
     def poll(cls, context):
         if not _poll_export(cls, context):
             return False
-        target = get_source_path(rig_action(active_armature(context)))
-        if target is None or target.is_dir() or not target.parent.is_dir():
+        rig = active_armature(context)
+        action = rig_action(rig)
+        if is_derived_action(action):
+            cls.poll_message_set(t('Choose the original Action to re-export'))
+            return False
+        if get_source_path(action, active_action_slot(rig), cached_only=True) is None:
             cls.poll_message_set(t('No previous .anim path is saved on this Action'))
             return False
         return True
 
+    def invoke(self, context, event):
+        rig = active_armature(context)
+        action, slot = rig_action(rig), active_action_slot(rig)
+        target = get_source_path(action, slot)
+        if target is None:
+            self.report({'WARNING'}, t('No previous .anim path is saved on this Action'))
+            return {'CANCELLED'}
+        try:
+            newer = read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION
+            if not newer and not check_external_conflict(target, get_sync_stamp(action, slot), verify_hash=True)[0]:
+                return self.execute(context)
+        except OSError as error:
+            _export_messages(self, (), error=error)
+            return {'CANCELLED'}
+        self._confirmed_binding = (rig.session_uid, action.session_uid, slot_binding_key(action, slot), target)
+        self._warning = ('This Action uses a newer clip metadata version' if newer else
+                         'The linked file has changed or has no verified baseline')
+        self.allow_overwrite_conflict = True
+        return context.window_manager.invoke_props_dialog(self, title=t('Quick Re-Export'), confirm_text=t('Overwrite'),
+                                                          cancel_default=True, translate=False)
+
+    def draw(self, context):
+        self.layout.label(text=t(self._warning), translate=False)
+        self.layout.label(text=tr('Overwrite {name}?', name=self._confirmed_binding[-1].name), translate=False)
+
     def execute(self, context):
         armature = active_armature(context)
+        action, slot = rig_action(armature), active_action_slot(armature)
+        if self._confirmed_binding and self._confirmed_binding != (
+            armature.session_uid, action.session_uid, slot_binding_key(action, slot), get_source_path(action, slot),
+        ):
+            return {'CANCELLED'}
         try:
-            result = service.quick_reexport_action(rig_action(armature), armature, options=_make_export_options(armature),
-                                                   scene=context.scene)
+            result = service.quick_reexport_action(action, armature, options=_make_export_options(armature),
+                                                   scene=context.scene, allow_overwrite_conflict=self.allow_overwrite_conflict)
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, getattr(error, 'warnings', ()), error=error)
             return {'CANCELLED'}
@@ -485,16 +524,44 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
     bl_label = 'DotAnim: Restore Previous Export'
     bl_description = 'Restore the previous .anim file from DotAnim backup storage outside Unity Assets'
     bl_translation_context = CONTEXT
-    bl_options = {'UNDO'}
+    bl_options = set()
+
+    _selected = None
 
     @classmethod
     def poll(cls, context):
-        action = rig_action(active_armature(context))
-        return action is not None and has_backup(get_source_path(action))
+        rig = active_armature(context)
+        action = rig_action(rig)
+        return action is not None and has_backup(get_source_path(action, active_action_slot(rig), cached_only=True), cached_only=True)
+
+    def invoke(self, context, event):
+        rig = active_armature(context)
+        target = get_source_path(rig_action(rig), active_action_slot(rig))
+        if target is None:
+            self.report({'WARNING'}, t('No previous .anim path is saved on this Action'))
+            return {'CANCELLED'}
+        try:
+            self._selected = latest_backup(target)
+        except OSError as error:
+            _export_messages(self, (), error=error)
+            return {'CANCELLED'}
+        if self._selected is None:
+            self.report({'WARNING'}, t('No matching backup is available'))
+            return {'CANCELLED'}
+        return context.window_manager.invoke_props_dialog(self, title=t('Restore Previous Export'), cancel_default=True, translate=False)
+
+    def draw(self, context):
+        entry = self._selected
+        timestamp = datetime.fromtimestamp(entry.created_ns / 1e9).astimezone().isoformat(timespec='seconds')
+        self.layout.label(text=tr('Restore {name} from {time}?', name=Path(entry.source_path).name, time=timestamp), translate=False)
+        self.layout.label(text=t('Current disk contents are saved as a recoverable backup'), translate=False)
+        self.layout.label(text=t('The Blender Action keeps its current curves'), translate=False)
 
     def execute(self, context):
+        rig = active_armature(context)
         try:
-            target = service.restore_previous_export(rig_action(active_armature(context)))
+            target = service.restore_previous_export(rig_action(rig), active_action_slot(rig),
+                                                     backup_id=self._selected.backup_id if self._selected else None)
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, (), error=error)
             return {'CANCELLED'}

@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Verify backup isolation, retention and sync stamps without a Blender runtime."""
 
+from hashlib import sha256
 import os
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -42,19 +45,24 @@ class BackupStoreTests(unittest.TestCase):
 
     def test_restore_verifies_the_bytes_before_replacing(self):
         old = self.save(b'old', 3)
-        newest = self.save(b'new', 3)
+        self.save(b'new', 3)
         self.source.write_bytes(b'changed')
         with patch.object(os, 'replace', wraps=os.replace) as replace:
             self.assertEqual(store.restore_backup(self.source, old.backup_id, root=self.root), old)
         temporary, target = replace.call_args.args
         self.assertEqual((temporary.parent, target), (self.source.parent, self.source))
         self.assertEqual(self.source.read_bytes(), b'old')
-        self.assertEqual(store.restore_backup(self.source, root=self.root), newest)
-        self.assertEqual(self.source.read_bytes(), b'new')
-        newest.path.write_bytes(b'bad')
+        displaced = store.latest_backup(self.source, root=self.root)
+        self.assertEqual(displaced.path.read_bytes(), b'changed')
+        self.assertIn(old, store.list_backups(self.source, root=self.root))
+        self.assertEqual(store.restore_backup(self.source, root=self.root), displaced)
+        self.assertEqual(self.source.read_bytes(), b'changed')
+        recoverable = store.latest_backup(self.source, root=self.root)
+        self.assertEqual(recoverable.path.read_bytes(), b'old')
+        recoverable.path.write_bytes(b'bad')
         with self.assertRaisesRegex(ValueError, 'checksum'):
-            store.restore_backup(self.source, root=self.root)
-        self.assertEqual(self.source.read_bytes(), b'new')
+            store.restore_backup(self.source, recoverable.backup_id, root=self.root)
+        self.assertEqual(self.source.read_bytes(), b'changed')
         self.assertEqual(list(self.source.parent.iterdir()), [self.source])
 
     def test_rejects_backup_storage_inside_assets(self):
@@ -70,7 +78,7 @@ class BackupStoreTests(unittest.TestCase):
         self.assertEqual(store.list_backups(self.source, root=self.root), ())
         index.unlink()
         with patch.object(Path, 'is_file', side_effect=AssertionError('unexpected disk read')):
-            self.assertTrue(store.has_backup(self.source, root=self.root))
+            self.assertTrue(store.has_backup(self.source, root=self.root, cached_only=True))
         store.clear_backup_cache()
         self.assertFalse(store.has_backup(self.source, root=self.root))
 
@@ -93,7 +101,7 @@ class BackupStoreTests(unittest.TestCase):
         self.source.write_bytes(b'first')
         stamp = store.capture_sync_stamp(self.source)
         with patch.object(store, 'file_sha256', side_effect=AssertionError('unexpected content read')):
-            self.assertEqual(store.check_external_conflict(self.source, None), (False, None))
+            self.assertEqual(store.check_external_conflict(self.source, None), (True, None))
             self.assertEqual(store.check_external_conflict(self.source, stamp), (False, stamp))
         later = stamp.mtime_ns + 2_000_000_000
         os.utime(self.source, ns=(later, later))
@@ -106,3 +114,98 @@ class BackupStoreTests(unittest.TestCase):
                          (True, store.capture_sync_stamp(self.source)))
         self.source.unlink()
         self.assertEqual(store.check_external_conflict(self.source, refreshed), (False, None))
+
+    def test_locked_commit_checks_path_and_hash_before_staging(self):
+        prior = self.save(b'prior')
+        self.source.write_bytes(b'local')
+        stamp = store.capture_sync_stamp(self.source)
+        other = self.source.with_name('other.anim')
+        other.write_bytes(b'local')
+        self.assertTrue(store.check_external_conflict(other, stamp)[0])
+        self.source.write_bytes(b'other')
+        os.utime(self.source, ns=(stamp.mtime_ns, stamp.mtime_ns))
+        self.assertFalse(store.check_external_conflict(self.source, stamp)[0])
+        self.assertTrue(store.check_external_conflict(self.source, stamp, verify_hash=True)[0])
+        for baseline in (stamp, None):
+            with self.assertRaises(store.ExternalConflictError):
+                store.commit_file_with_backup(self.source, b'export', expected_stamp=baseline,
+                                            require_stamp_match=True, root=self.root)
+        self.assertEqual(self.source.read_bytes(), b'other')
+        self.assertEqual(store.list_backups(self.source, root=self.root), (prior,))
+        result = store.commit_file_with_backup(self.source, b'export', require_stamp_match=True,
+                                              allow_overwrite_conflict=True, root=self.root)
+        self.assertEqual(result.stamp, store.capture_sync_stamp(self.source))
+        self.assertEqual(result.backup.path.read_bytes(), b'other')
+
+    def test_failed_commit_preserves_last_good_backup_and_disk(self):
+        prior = self.save(b'last good')
+        self.source.write_bytes(b'on disk')
+        real_replace = os.replace
+        for failed in (self.source, prior.path.parent / 'index.json'):
+            def replace(src, dest):
+                if dest == failed:
+                    raise PermissionError('injected failure')
+                real_replace(src, dest)
+            with patch.object(os, 'replace', side_effect=replace), self.assertRaises(PermissionError):
+                store.commit_file_with_backup(self.source, b'new', root=self.root)
+            self.assertEqual(self.source.read_bytes(), b'on disk')
+            self.assertEqual(store.list_backups(self.source, root=self.root), (prior,))
+            self.assertEqual(set(self.root.rglob('*.anim')), {prior.path})
+
+    def test_explicit_refresh_and_independent_cache_entries(self):
+        self.assertFalse(store.has_backup(self.source, root=self.root))
+        prior = self.save(b'one')
+        other = self.source.with_name('Other.anim')
+        other.write_bytes(b'two')
+        store.save_rolling_backup(other, root=self.root)
+        self.assertTrue(store.has_backup(self.source, root=self.root, cached_only=True))
+        store.clear_backup_cache()
+        index = prior.path.with_name('index.json')
+        raw = index.read_bytes()
+        index.unlink()
+        self.assertFalse(store.has_backup(self.source, root=self.root))
+        index.write_bytes(raw)
+        self.assertTrue(store.has_backup(self.source, root=self.root))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows path aliases')
+    def test_extended_alias_and_legacy_bucket(self):
+        entry = self.save(b'normal')
+        extended = Path(chr(92) * 2 + '?' + chr(92) + str(self.source))
+        self.assertEqual(store.canonical_path_str(extended), store.canonical_path_str(self.source))
+        self.assertEqual(store.latest_backup(extended, root=self.root), entry)
+        legacy = self.root / sha256(os.path.normcase(str(extended)).encode()).hexdigest()[:16]
+        entry.path.parent.rename(legacy)
+        self.assertEqual(store.latest_backup(self.source, root=self.root).path.parent, legacy)
+        with patch.object(Path, 'resolve', lambda p: p):
+            unc = Path('//server/share/Walk.anim')
+            self.assertEqual(store.canonical_path_str(Path('//?/UNC/server/share/Walk.anim')), store.canonical_path_str(unc))
+
+    def test_other_package_process_shares_default_destination_lock(self):
+        self.source.write_bytes(b'original')
+        child = """
+import sys, types
+from pathlib import Path
+package = types.ModuleType('dotanim_studio')
+package.__path__ = [str(Path('dotanim').resolve())]
+sys.modules[package.__name__] = package
+from dotanim_studio.platform import backup_store as store
+source = Path(sys.argv[1])
+stamp = store.capture_sync_stamp(source)
+print('ready', flush=True)
+try:
+    store.commit_file_with_backup(source, b'wrong', require_stamp_match=True, expected_stamp=stamp, max_backups=0)
+except store.ExternalConflictError:
+    print('conflict')
+"""
+        with store._destination_lock(self.source, None):
+            proc = subprocess.Popen([sys.executable, '-c', child, str(self.source)], stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True)
+            self.addCleanup(proc.kill)
+            self.assertEqual(proc.stdout.readline().strip(), 'ready')
+            with self.assertRaises(subprocess.TimeoutExpired):
+                proc.wait(timeout=.2)
+            self.source.write_bytes(b'changed')
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(out.strip(), 'conflict')
+        self.assertEqual(self.source.read_bytes(), b'changed')

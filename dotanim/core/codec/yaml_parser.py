@@ -7,7 +7,7 @@ transform curve encountered for that path.
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from io import BufferedReader, RawIOBase, StringIO, TextIOWrapper
+from io import BufferedReader, BytesIO, RawIOBase, StringIO, TextIOWrapper
 from math import isfinite, isnan
 from os import SEEK_END, PathLike, fstat
 from pathlib import Path
@@ -340,6 +340,26 @@ class _SizeLimitedReader(RawIOBase):
         self.size += count
         _check_size(self.size, self.limit)
         return count
+
+
+def read_anim_bytes(path: Path, *, max_bytes: int | None):
+    """Read a bounded snapshot and metadata from the same file descriptor."""
+    validate_byte_limit(max_bytes)
+    regular_file_size(path, error=_REGULAR_FILE_ERROR)
+    with path.open('rb', buffering=0) as stream:
+        info = fstat(stream.fileno())
+        if not S_ISREG(info.st_mode):
+            raise ValueError(Message(_REGULAR_FILE_ERROR))
+        if max_bytes is None:
+            return stream.read(), info
+        _check_size(info.st_size, max_bytes)
+        with BufferedReader(_SizeLimitedReader(stream, max_bytes)) as bounded:
+            return bounded.read(), info
+
+
+def parse_anim_bytes(raw: bytes) -> AnimClipIR:
+    with TextIOWrapper(BytesIO(raw), encoding='utf-8-sig') as text:
+        return _parse_lines(text)
 
 
 def parse_anim_file(path: str | PathLike[str], *, max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES) -> AnimClipIR:

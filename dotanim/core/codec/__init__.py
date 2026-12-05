@@ -8,7 +8,7 @@ from ..diagnostics import Message
 from ..ir import AnimClipIR
 from .yaml_parser import (
     DEFAULT_MAX_ANIM_BYTES, AnimHeaderPreview, inspect_anim_header, inspect_anim_preview,
-    parse_anim_file, parse_anim_text,
+    parse_anim_bytes, parse_anim_file, parse_anim_text, read_anim_bytes,
 )
 from .yaml_writer import write_anim_file, write_anim_text
 
@@ -17,9 +17,11 @@ __all__ = [
     "AnimHeaderPreview",
     "inspect_anim_header",
     "inspect_anim_preview",
+    "parse_anim_bytes",
     "parse_anim_file",
     "parse_anim_text",
     "parse_clip",
+    "read_anim_bytes",
     "write_anim_file",
     "write_anim_text",
 ]

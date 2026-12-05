@@ -9,10 +9,10 @@ import bpy
 from ..pipeline import clip_switcher
 from ..pipeline.clip_inspector import clear_inspector_cache, refresh_display_summary
 from ..pipeline.clip_metadata import get_source_path
-from ..pipeline.source_fidelity import clear_source_fidelity
+from ..pipeline.source_fidelity import SOURCE_FIDELITY_KEY, clear_source_fidelity
 from ..platform.action_io import action_frame_range, active_action_slot, other_action_users, set_shapekey_curves_mute
 from ..platform.i18n import CONTEXT, t, tr
-from ..platform.lifecycle import bump_scene_epoch
+from ..platform.lifecycle import bump_scene_epoch, mark_action_dirty
 from ..platform.rig_inspector import inspect_armature
 from .common import activate_object, active_armature, focus_rig_bone, rig_action, scene_fps, set_scene_frame_range
 
@@ -69,10 +69,21 @@ class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return rig_action(active_armature(context)) is not None
+        rig = active_armature(context)
+        action = rig_action(rig)
+        if action is None:
+            return False
+        slot = active_action_slot(rig)
+        if slot is None and hasattr(action, 'slots'):
+            cls.poll_message_set(t('Select an Action slot'))
+            return False
+        return SOURCE_FIDELITY_KEY in action
 
     def run(self, context, rig):
-        clear_source_fidelity(_named_action('', rig), active_action_slot(rig))
+        action, slot = _named_action('', rig), active_action_slot(rig)
+        if not clear_source_fidelity(action, slot):
+            raise ValueError('Select an Action slot')
+        mark_action_dirty(action, slot)
         bump_scene_epoch()
         clear_inspector_cache()
         self.report({'INFO'}, t('Cleared source snapshot; export will solve directly from Blender curves'))
@@ -147,7 +158,10 @@ class DOTANIM_OT_toggle_shapekey_mute(_ClipCommand, bpy.types.Operator):
 
     def run(self, context, rig):
         _, keys = _mesh_keys(context, self.mesh_name)
-        if set_shapekey_curves_mute(_named_action('', rig), keys, key_name=self.key_name or None, mute=self.mute):
+        action = _named_action('', rig)
+        if set_shapekey_curves_mute(action, keys, key_name=self.key_name or None, mute=self.mute):
+            mark_action_dirty(action, active_action_slot(rig))
+            bump_scene_epoch()
             context.view_layer.update()
 
 
@@ -213,7 +227,7 @@ class DOTANIM_OT_reveal_clip_folder(_ClipCommand, bpy.types.Operator):
         if self.directory:
             folder = Path(bpy.path.abspath(self.directory))
         else:
-            target = get_source_path(_named_action('', rig))
+            target = get_source_path(_named_action('', rig), active_action_slot(rig))
             folder = target.parent if target is not None else None
         if folder is None or not folder.is_dir():
             raise ValueError('The clip folder is unavailable')

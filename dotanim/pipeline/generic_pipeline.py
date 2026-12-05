@@ -136,7 +136,7 @@ def import_generic_clip(
             consumed_floats=consumed_floats, dense_rate=dense_rate,
         )
         store_clip_metadata(
-            action, clip, exclude_float_ids=consumed_floats, passthrough_transforms=unmatched_transforms
+            action, clip, slot=slot, exclude_float_ids=consumed_floats, passthrough_transforms=unmatched_transforms
         )
     return action
 
@@ -546,7 +546,7 @@ def export_generic_clip(
     restore_clip_metadata(
         action,
         clip,
-        armature=armature_obj if evaluation_mode != 'FCURVE' else None, frame_start=frame_start,
+        slot=slot, armature=armature_obj if evaluation_mode != 'FCURVE' else None, frame_start=frame_start,
         include_transforms=include_extra_transforms,
         include_blendshapes=include_blendshapes,
     )

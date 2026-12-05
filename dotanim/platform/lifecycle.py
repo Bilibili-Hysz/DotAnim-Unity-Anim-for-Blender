@@ -6,38 +6,89 @@ from contextlib import ExitStack
 
 import bpy
 
+from .action_io import active_shape_rig_bindings, companion_actions, object_slot_count, slot_binding_key
+
 _startup_timer: Callable[[], None] | None = None
 _scene_epoch: int = globals().get('_scene_epoch', 0)
 _epoch_handlers_installed = False
-_dirty_actions: set[int] = set()
-_legacy_slot_counts: dict[int, tuple[int, bool]] = {}
+_sync_states: dict[int, dict[str, str]] = {}
+_slot_counts: dict[int, tuple[int, int]] = {}
+_companion_owners: dict[int, set[int]] = {}
+_owner_companions: dict[int, set[int]] = {}
 
 
-def mark_action_synced(action: bpy.types.Action) -> None:
-    _dirty_actions.discard(action.session_uid)
+def mark_action_synced(action, slot=None) -> None:
+    states = _sync_states.setdefault(action.session_uid, {})
+    if slot is None and hasattr(action, 'slots'):
+        objects = [s for s in action.slots if s.target_id_type == 'OBJECT']
+        if len(objects) > 1:
+            return
+        slot = next(iter(objects), None)
+    states[slot_binding_key(action, slot)] = 'SYNCED'
+    index_action_bindings((action,))
 
 
-def mark_action_dirty(action: bpy.types.Action) -> None:
-    _dirty_actions.add(action.session_uid)
+def mark_action_dirty(action, slot=None) -> None:
+    states = _sync_states.setdefault(action.session_uid, {})
+    if slot is not None and slot.target_id_type == 'OBJECT':
+        states[slot_binding_key(action, slot)] = 'DIRTY'
+    else:
+        handles = [str(s.handle) for s in getattr(action, 'slots', ()) if s.target_id_type == 'OBJECT']
+        states.update(dict.fromkeys(handles or [''], 'DIRTY'))
+    for uid in _companion_owners.get(action.session_uid, ()):
+        owners = _sync_states.setdefault(uid, {})
+        owners.update(dict.fromkeys(owners or [''], 'DIRTY'))
 
 
-def is_action_dirty(action: bpy.types.Action | None) -> bool:
-    return action is not None and action.session_uid in _dirty_actions
+def action_sync_status(action, slot=None) -> str:
+    states = _sync_states.get(action.session_uid, {}) if action is not None else {}
+    if slot is None and len(states) == 1 and not has_multiple_object_slots(action, cached_only=True):
+        return next(iter(states.values()))
+    return states.get(slot_binding_key(action, slot), 'UNKNOWN')
+
+
+def is_action_dirty(action, slot=None) -> bool:
+    return action_sync_status(action, slot) == 'DIRTY'
 
 
 def clear_dirty_actions() -> None:
-    _dirty_actions.clear()
+    _sync_states.clear()
+    _companion_owners.clear()
+    _owner_companions.clear()
 
 
-def has_multiple_object_slots(action: bpy.types.Action) -> bool:
-    return _legacy_slot_counts.get(getattr(action, 'session_uid', None), (0, False))[1]
-
-
-def index_legacy_snapshot_slots(action: bpy.types.Action) -> None:
-    """Index ambiguous unqualified snapshots before the inspector draws them."""
+def has_multiple_object_slots(action, *, cached_only=False) -> bool:
     slots = getattr(action, 'slots', ())
-    multiple = len(slots) > 1 and sum(s.target_id_type == 'OBJECT' for s in slots) > 1
-    _legacy_slot_counts[action.session_uid] = len(slots), multiple
+    if len(slots) <= 1:
+        return False
+    if cached_only:
+        # Refuse an ambiguous legacy read until the next lifecycle index pass.
+        cached = _slot_counts.get(action.session_uid)
+        return not cached or cached[0] != len(slots) or cached[1] > 1
+    return object_slot_count(action) > 1
+
+
+def index_legacy_snapshot_slots(action) -> None:
+    _slot_counts[action.session_uid] = len(getattr(action, 'slots', ())), object_slot_count(action)
+
+
+def index_action_bindings(actions) -> None:
+    for action in actions:
+        index_legacy_snapshot_slots(action)
+        uid = action.session_uid
+        companions = {target.session_uid for target in companion_actions(action)}
+        for target in _owner_companions.pop(uid, set()) - companions:
+            _companion_owners[target].discard(uid)
+            if not _companion_owners[target]:
+                del _companion_owners[target]
+        if companions:
+            _owner_companions[uid] = companions
+            for target in companions:
+                _companion_owners.setdefault(target, set()).add(uid)
+            states = _sync_states.setdefault(uid, {})
+            for slot in getattr(action, 'slots', ()):
+                if slot.target_id_type == 'OBJECT':
+                    states.setdefault(str(slot.handle), 'UNKNOWN')
 
 
 def scene_epoch() -> int:
@@ -84,7 +135,7 @@ def install_lifecycle(
     @bpy.app.handlers.persistent
     def load_post(_filepath: str) -> None:
         clear_dirty_actions()
-        _legacy_slot_counts.clear()
+        _slot_counts.clear()
         bump_scene_epoch()
         # Blender clears message bus subscriptions when it loads a file.
         subscribe_active_changes()
@@ -93,7 +144,7 @@ def install_lifecycle(
     @bpy.app.handlers.persistent
     def history_post(*_args) -> None:
         bump_scene_epoch()
-        _legacy_slot_counts.clear()
+        _slot_counts.clear()
         anim = getattr(bpy.context.active_object, 'animation_data', None)
         if anim and anim.action:
             mark_action_dirty(anim.action)
@@ -108,14 +159,18 @@ def install_lifecycle(
             if isinstance(item, bpy.types.Action):
                 action = item.original
                 mark_action_dirty(action)
-                legacy = _legacy_slot_counts.get(action.session_uid)
-                count = len(getattr(action, 'slots', ()))
-                if (legacy is None and count > 1) or (legacy is not None and legacy[0] != count):
-                    index_legacy_snapshot_slots(action)
+                index_action_bindings((action,))
             elif isinstance(item, bpy.types.Key):
-                anim = item.original.animation_data
+                keys = item.original
+                anim = keys.animation_data
                 if anim and anim.action:
-                    mark_action_dirty(anim.action)
+                    bindings = (tuple(active_shape_rig_bindings(keys))
+                                if has_multiple_object_slots(anim.action) else ())
+                    if bindings:
+                        for action, slot in bindings:
+                            mark_action_dirty(action, slot)
+                    else:
+                        mark_action_dirty(anim.action)
             elif not isinstance(item, (bpy.types.Armature, bpy.types.Object)):
                 continue
             changed = True
@@ -138,7 +193,7 @@ def install_lifecycle(
 
     teardown.callback(bpy.msgbus.clear_by_owner, owner)
     teardown.callback(clear_dirty_actions)
-    teardown.callback(_legacy_slot_counts.clear)
+    teardown.callback(_slot_counts.clear)
     subscribe_active_changes()
     for handlers, callback in (
         (bpy.app.handlers.load_post, load_post),

@@ -473,7 +473,7 @@ def import_humanoid_clip(
             capture_humanoid_source_fidelity(action, slot, armature_obj, clip, calibration, slot_fcurves(action, slot),
                                              rate=rate, frame_start=frame_start)
         store_clip_metadata(
-            action, clip, exclude_float_ids=consumed_floats, passthrough_transforms=unmatched_transforms,
+            action, clip, slot=slot, exclude_float_ids=consumed_floats, passthrough_transforms=unmatched_transforms,
         )
         # Standalone Blender callers can import without registering the rig settings.
         if (assign and bone_map is None and auto_map_unmapped and not had_stored_mapping and calibration.bone_map
@@ -803,7 +803,7 @@ def export_humanoid_clip(
     clip.float_tracks.extend(motion_tracks)
     restore_clip_metadata(
         action, clip, include_transforms=include_extra_transforms,
-        armature=armature_obj if evaluation_mode != 'FCURVE' else None, frame_start=frame_start,
+        slot=slot, armature=armature_obj if evaluation_mode != 'FCURVE' else None, frame_start=frame_start,
         include_blendshapes=include_blendshapes, include_ik_goals=include_ik_goals,
         solved_ik_goals=emitted_goals | suppressed_goals, encoded_motion=encoded_motion, include_tdof=use_tdof,
         goal_source_rate=snapshot['rate'] if snapshot else read_clip_sample_rate(action),

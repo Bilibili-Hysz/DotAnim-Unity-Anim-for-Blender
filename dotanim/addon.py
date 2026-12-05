@@ -22,14 +22,15 @@ _RELOAD_ORDER = (
     'core.humanoid.human_template', 'core.humanoid.bone_mapper', 'core.humanoid.calibration',
     'core.humanoid.ik_goals', 'core.humanoid.muscle_solver', 'core.humanoid.visual_pose',
     'core.humanoid.parallel_twist', 'core.humanoid.silhouette_layout', 'core.humanoid', 'core',
-    'platform.lifecycle', 'platform.action_io', 'platform.diagnostics_env', 'platform.i18n_catalog',
+    'platform.action_io', 'platform.lifecycle', 'platform.diagnostics_env', 'platform.i18n_catalog',
     'platform.namespace', 'platform.registry', 'platform.rig_inspector',
     'platform.i18n', 'platform.gpu_hud', 'platform.presets', 'platform.backup_store', 'platform',
     'state.rig_profile', 'state.rig_settings', 'state.session_notice', 'state',
-    'pipeline.clip_metadata', 'pipeline.clip_inspector', 'pipeline.clip_switcher',
+    'pipeline.clip_metadata',
     'pipeline.curve_infinity', 'pipeline.humanoid_calibration',
     'pipeline.options', 'pipeline.visual_binding', 'pipeline.curve_import', 'pipeline.curve_export',
-    'pipeline.track_codec', 'pipeline.source_fidelity', 'pipeline.generic_pipeline', 'pipeline.humanoid_samples',
+    'pipeline.track_codec', 'pipeline.source_fidelity', 'pipeline.clip_inspector', 'pipeline.clip_switcher',
+    'pipeline.generic_pipeline', 'pipeline.humanoid_samples',
     'pipeline.humanoid_pipeline', 'pipeline.service', 'pipeline',
     'ui.common', 'ui.file_browser', 'ui.preferences', 'ui.support',
     'ui.ops_mapping', 'ui.ops_clip', 'ui.ops_io', 'ui.ops_hud', 'ui.panels', 'ui',
@@ -65,6 +66,10 @@ def _on_active_changed() -> None:
 
 
 def _on_startup() -> None:
+    if not hasattr(bpy.data, 'actions'):
+        return
+    lifecycle.index_action_bindings(bpy.data.actions)
+    source_fidelity.index_loaded_snapshot_sizes(bpy.data.actions)
     rig_profile.restore_rig_profiles(
         bpy.data.objects, legacy_settings_type=rig_settings.DOTANIM_PG_rig_settings,
     )
@@ -82,7 +87,6 @@ def _clear_session_caches() -> None:
 
 def _on_load_post() -> None:
     _clear_session_caches()
-    source_fidelity.index_loaded_snapshot_sizes(bpy.data.actions)
     gpu_hud.disable_overlay()
     session_notice.clear_notice()
     _on_startup()
@@ -91,6 +95,7 @@ def _on_load_post() -> None:
 
 def _on_history_post() -> None:
     _clear_session_caches()
+    lifecycle.index_action_bindings(bpy.data.actions)
     source_fidelity.index_loaded_snapshot_sizes(bpy.data.actions)
 
 
@@ -101,7 +106,6 @@ def _lifecycle_hook(teardown: ExitStack) -> None:
         teardown, on_active_changed=_on_active_changed, on_startup=_on_startup, on_load_post=_on_load_post,
         on_history_post=_on_history_post,
     )
-    source_fidelity.index_loaded_snapshot_sizes(bpy.data.actions)
 
 
 CLASSES = (

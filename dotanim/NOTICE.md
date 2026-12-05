@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # DotAnim notices
 
 The DotAnim Blender extension is distributed under GPL-3.0-or-later. Files

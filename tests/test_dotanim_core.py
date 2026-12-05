@@ -31,6 +31,23 @@ from dotanim.core.math_utils import compose_trs, quat_dot, unity_keyframes_to_bl
 from dotanim.platform.i18n_catalog import lookup_translation
 
 
+class QuaternionSamplingTests(unittest.TestCase):
+    def test_aligned_tangents_and_antipodal_half_turn(self):
+        from dotanim.core.evaluator import align_quaternion_keys, evaluate_quaternion_channels
+        from dotanim.core.ir import Keyframe
+        channels = [[Keyframe(0, v), Keyframe(1, -v, in_slope=-i, out_slope=i)]
+                    for i, v in enumerate((1, 0, 0, 0))]
+        aligned = align_quaternion_keys(channels)
+        for i, keys in enumerate(aligned):
+            self.assertEqual((keys[1].in_slope, keys[1].out_slope), (i, -i))
+            self.assertEqual(channels[i][1].in_slope, -i)
+        for keys in channels:
+            keys[1].in_slope = 0
+        channels[1].insert(1, Keyframe(.5, 0))
+        samples = evaluate_quaternion_channels([(keys, 2, 2) for keys in channels], [0, .25, .5, .75, 1])
+        self.assertEqual(samples, [(1., 0., 0., 0.)] * 5)
+
+
 class SilhouetteLayout(unittest.TestCase):
     def test_nodes_cover_the_human_schema_and_clear_header_and_footer(self):
         all_names = set()

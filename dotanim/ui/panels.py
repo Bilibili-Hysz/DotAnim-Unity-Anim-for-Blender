@@ -17,7 +17,7 @@ from ..platform.action_io import active_action_slot
 from ..platform.backup_store import has_backup
 from ..platform.gpu_hud import is_overlay_active
 from ..platform.i18n import CONTEXT, t, tf
-from ..platform.lifecycle import is_action_dirty
+from ..platform.lifecycle import action_sync_status, is_action_dirty, scene_epoch
 from ..platform.namespace import rig_options
 from ..state.rig_settings import HUD_TAB_ITEMS
 from ..state.session_notice import get_notice
@@ -229,11 +229,6 @@ class DOTANIM_PT_main(bpy.types.Panel):
         rig = active_armature(context)
         if rig is None:
             layout.label(translate=False, text=t('Select an armature'), icon='ARMATURE_DATA')
-            rigs = [obj for obj in context.view_layer.objects
-                    if obj.type == 'ARMATURE' and obj.visible_get() and not obj.hide_select]
-            for obj in rigs[:3]:
-                layout.operator('dotanim.select_scene_armature', text=tf("Select '{name}'", name=obj.name),
-                                translate=False).armature_name = obj.name
             _draw_notice(layout, context)
             return
         settings = rig_options(rig)
@@ -249,13 +244,13 @@ class DOTANIM_PT_main(bpy.types.Panel):
         summary.label(text=tf('Action: {name} · {frames}', name=action.name,
                               frames=_frame_range_text(bounds)) if action else t('No Action'),
                       icon='ACTION', translate=False)
-        source_path = get_source_path(action) if action else None
+        source_path = get_source_path(action, active_action_slot(rig), cached_only=True) if action else None
         if source_path:
             status = summary.row(align=True)
-            dirty = is_action_dirty(action)
-            status.alert = dirty
-            status.label(text=tf('Unsaved edits · {name}' if dirty else 'Synced · {name}', name=source_path.name),
-                         icon='INFO' if dirty else 'CHECKMARK', translate=False)
+            state = action_sync_status(action, active_action_slot(rig))
+            label = {'DIRTY': 'Unsynced edits · {name}', 'SYNCED': 'Synced · {name}', 'UNKNOWN': 'Linked · {name}'}[state]
+            status.alert = state == 'DIRTY'
+            status.label(text=tf(label, name=source_path.name), icon='CHECKMARK' if state == 'SYNCED' else 'INFO', translate=False)
         row = layout.row(align=True)
         row.operator_context = 'INVOKE_DEFAULT'
         row.operator('dotanim.import_clip', text=t('Import'), icon='IMPORT', translate=False)
@@ -278,6 +273,9 @@ class DOTANIM_PT_main(bpy.types.Panel):
         _draw_notice(layout, context)
 
 
+_clip_filters = {}
+
+
 class DOTANIM_UL_rig_clips(bpy.types.UIList):
     """Switch Actions directly from Blender's native data list."""
 
@@ -292,9 +290,16 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
         mode = rig_options(rig).clip_list_filter
         visible = display_visible_actions(rig)
         query = self.filter_name.casefold()
-        return [self.bitflag_filter_item if (not query or query in action.name.casefold())
-                and (mode != 'IMPORTED' or CLIP_TYPE_KEY in action)
-                and (visible is None or action.session_uid in visible) else 0 for action in actions], []
+        action = rig_action(rig)
+        key = (rig.session_uid, len(actions), query, mode, scene_epoch(), id(visible),
+               action.session_uid if action else None, self.bitflag_filter_item)
+        if key not in _clip_filters:
+            flags = [self.bitflag_filter_item if query in item.name.casefold()
+                     and (mode != 'IMPORTED' or CLIP_TYPE_KEY in item)
+                     and (visible is None or item.session_uid in visible) else 0 for item in actions]
+            _clip_filters.clear()
+            _clip_filters[key] = flags
+        return _clip_filters[key], []
 
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index, flt_flag):
         rig = active_armature(context)
@@ -417,7 +422,7 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
             layout.label(text=' · '.join((t(summary.clip_type), t('Loop' if summary.loop_time else 'Loop Off'),
                                          _frame_range_text(summary.frame_range),
                                          tf('{rate:g} FPS', rate=summary.fps or fps))), translate=False)
-        snapshot = inspect_source_fidelity(action, active_action_slot(rig), is_dirty=is_action_dirty(action))
+        snapshot = inspect_source_fidelity(action, active_action_slot(rig), is_dirty=is_action_dirty(action, active_action_slot(rig)), cached_only=True)
         row = layout.row(align=True)
         if snapshot.state == 'NONE':
             row.label(text=t('Source Snapshot: Curves'), translate=False)

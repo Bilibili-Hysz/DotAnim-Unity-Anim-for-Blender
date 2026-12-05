@@ -27,7 +27,21 @@ Cleared source snapshot; export will solve directly from Blender curves|已清�
 Source Snapshot: Curves|源快照：使用曲线|來源快照：使用曲線|元のスナップショット：カーブを使用
 Source Snapshot: Active ({kb:.1f} KB)|源快照：已启用（{kb:.1f} KB）|來源快照：已啟用（{kb:.1f} KB）|元のスナップショット：有効（{kb:.1f} KB）
 Source Snapshot: Partial ({kb:.1f} KB)|源快照：部分使用（{kb:.1f} KB）|來源快照：部分使用（{kb:.1f} KB）|元のスナップショット：一部を使用（{kb:.1f} KB）
-Unsaved edits · {name}|有未同步的编辑 · {name}|有未同步的編輯 · {name}|未同期の編集 · {name}
+Unsynced edits · {name}|有未同步的编辑 · {name}|有未同步的編輯 · {name}|未同期の編集 · {name}
+Linked · {name}|已关联 · {name}|已連結 · {name}|リンク済み · {name}
+Linked|已关联|已連結|リンク済み
+Overwrite|覆盖|覆寫|上書き
+Overwrite {name}?|覆盖 {name}？|覆寫 {name}？|{name} を上書きしますか？
+Quick Re-Export|快速重新导出|快速重新匯出|クイック再エクスポート
+Restore Previous Export|恢复上次导出|還原上次匯出|以前のエクスポートを復元
+Restore {name} from {time}?|将 {name} 恢复到 {time} 的版本？|將 {name} 還原到 {time} 的版本？|{name} を {time} の版に戻しますか？
+Current disk contents are saved as a recoverable backup|当前文件内容将备份，可在之后恢复|目前檔案內容將備份，可在之後還原|現在のファイル内容は復元可能なバックアップに保存されます
+The Blender Action keeps its current curves|Blender 动作将保留当前曲线|Blender 動作將保留目前曲線|Blender のアクションのカーブは保持されます
+Select an Action slot|请选择动作槽|請選擇動作槽|アクションスロットを選択してください
+Choose the original Action to re-export|请选择原始动作以重新导出|請選擇原始動作以重新匯出|元のアクションを選択して再エクスポートしてください
+This Action uses a newer clip metadata version|此动作使用更新版本的剪辑元数据|此動作使用較新版本的剪輯中繼資料|このアクションのクリップメタデータは新しいバージョンです
+The linked file has changed or has no verified baseline|关联文件已更改或缺少可验证的原始版本|連結檔案已變更或缺少可驗證的原始版本|リンク先のファイルが変更されたか、照合用の記録がありません
+Range export exceeds the limit of {count} output keys|范围导出的关键帧数超过上限 {count}|範圍匯出的關鍵幀數超過上限 {count}|範囲エクスポートのキー数が上限 {count} を超えています
 Synced · {name}|已同步 · {name}|已同步 · {name}|同期済み · {name}
 DotAnim: Restore Previous Export|DotAnim：恢复上次导出|DotAnim：還原上次匯出|DotAnim：前のエクスポートを復元
 Restore the previous .anim file from DotAnim backup storage outside Unity Assets|从 Unity Assets 外的 DotAnim 备份中恢复上一版 .anim 文件|從 Unity Assets 外的 DotAnim 備份還原上一版 .anim 檔案|Unity の Assets 外にある DotAnim のバックアップから前の .anim ファイルを復元します
@@ -394,11 +408,12 @@ Imported '{name}'|已导入“{name}”|已匯入「{name}」|「{name}」をイ
 Imported '{name}' ({content})|已导入“{name}”（{content}）|已匯入「{name}」（{content}）|「{name}」をインポートしました（{content}）
 Include Humanoid hand and foot IK tracks, for example LeftFootT|包含人形手脚 IK 轨道，例如 LeftFootT|包含 Humanoid 手腳 IK 軌道，例如 LeftFootT|Humanoid の手足の IK トラックを含めます。例：LeftFootT
 Include facial curves, for example blendShape.Blink|包含面部曲线，例如 blendShape.Blink|包含臉部曲線，例如 blendShape.Blink|表情カーブを含めます。例：blendShape.Blink
-Bone Shifts (Translate DoF)|骨骼位移（平移自由度）|骨骼位移（平移自由度）|ボーンの移動（移動の自由度）
+Export Bone Translation|导出骨骼平移|匯出骨骼平移|ボーンの移動をエクスポート
 Export bone shifts for Chest, UpperChest, Neck, Shoulders and UpperLegs (requires Translate DoF enabled on Unity Avatar)|导出胸部、上胸部、颈部、肩部和大腿的位移（需在 Unity Avatar 上启用 Translate DoF）|匯出胸部、上胸部、頸部、肩部與大腿的位移（需在 Unity Avatar 上啟用 Translate DoF）|胸、上胸、首、肩、太ももの移動をエクスポートします（Unity の Avatar で Translate DoF を有効にしてください）
 Include transform curves, for example a keyed accessory bone|包含变换曲线，例如带关键帧的配饰骨骼|包含變換曲線，例如有關鍵影格的配件骨骼|トランスフォームカーブを含めます。例：キー付きのアクセサリーボーン
 Invalid {count}|无效 {count} 个|無效 {count} 個|無効 {count} 件
-Keep Action (Fake User)|保留动作（伪用户）|保留動作（假使用者）|アクションを保持（フェイクユーザー）
+Keep Action in File|在文件中保留动作|在檔案中保留動作|アクションをファイルに保持
+Enable Blender Fake User to keep the Action in the file when unused|启用 Blender 伪用户，保留未使用的动作|啟用 Blender 假使用者，保留未使用的動作|Blender のフェイクユーザーを有効にして未使用のアクションをファイルに保持します
 Keep the Action in the blend file even if no object uses it|即使没有物体使用，也在 .blend 文件中保留该动作|即使沒有物件使用，也在 .blend 檔案中保留該動作|オブジェクトから参照されていなくても .blend ファイルにアクションを保存します
 Last Notice|最近通知|最近通知|最新の通知
 Loop|循环|循環|ループ

@@ -12,7 +12,8 @@ import bpy
 from ..core.humanoid import FINGER_BONES, REQUIRED_HUMAN_BONES
 from ..core.humanoid.bone_mapper import BoneHierarchyIssue, validate_bone_map
 from ..core.ir import ClipType
-from ..platform.i18n import t, tr
+from ..platform.lifecycle import scene_epoch
+from ..platform.i18n import current_locale, t, tr
 from ..platform.namespace import WEBSITE
 
 
@@ -137,14 +138,27 @@ def label_multiline(
         column.label(text=line, translate=False, icon=line_icon)
 
 
+_parent_maps = {}
+_mapping_status = {}
+
+
 def mapping_status(
     rig: bpy.types.Object,
     rows: bpy.types.bpy_prop_collection,
 ) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
     """Validate bindings and retain each invalid row's diagnostic messages."""
     bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
-    parents = {bone.name: bone.parent.name if bone.parent else None for bone in bones}
-    mapping = {row.human_bone: row.rig_bone for row in rows if row.rig_bone in parents}
+    key = (rig.data.as_pointer(), len(bones), rig.mode, scene_epoch(), bones.active.name if bones.active else '')
+    parents = _parent_maps.get(key)
+    if parents is None:
+        parents = {bone.name: bone.parent.name if bone.parent else None for bone in bones}
+        _parent_maps.clear()
+        _parent_maps[key] = parents
+    bindings = tuple((row.human_bone, row.rig_bone) for row in rows)
+    status_key = (key, bindings, current_locale())
+    if status_key in _mapping_status:
+        return _mapping_status[status_key]
+    mapping = {human: bone for human, bone in bindings if bone in parents}
     _, hierarchy = validate_bone_map(mapping, parents, parent_map=parents)
     invalid = {}
     for issue in hierarchy:
@@ -167,6 +181,8 @@ def mapping_status(
             if messages:
                 reasons[row.human_bone] = tuple(messages)
         states[row.human_bone] = state
+    _mapping_status.clear()
+    _mapping_status[status_key] = states, reasons
     return states, reasons
 
 

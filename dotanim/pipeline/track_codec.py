@@ -17,7 +17,7 @@ from mathutils import Euler, Matrix, Quaternion
 
 from ..core.codec.yaml_bindings import is_blendshape_float_track
 from ..core.diagnostics import Message
-from ..core.evaluator import curve_value_range, evaluate_curve
+from ..core.evaluator import align_quaternion_keys, curve_value_range, evaluate_curve
 from ..core.ir import AnimClipIR, FloatTrack, Keyframe, TransformTrack
 from ..core.math_utils import (
     Mat4,
@@ -28,12 +28,10 @@ from ..core.math_utils import (
     blender_scale_to_unity,
     compose_trs,
     decompose_trs,
-    ensure_quat_continuity,
     local_transform_to_pose_basis,
     mat4_mul,
     pose_basis_to_local_transform,
     quat_conjugate,
-    quat_dot,
     quat_mul,
     quat_normalize,
     quat_to_unity_euler,
@@ -150,21 +148,7 @@ def align_rotation_keys(channels: KeyframeChannels | None) -> KeyframeChannels |
     times = [key.time for key in channels[0]]
     if any([key.time for key in channel] != times for channel in channels[1:]):
         return channels
-    quats = [cast(Quat, tuple(key.value for key in keys)) for keys in zip(*channels, strict=True)]
-    flips = [
-        quat_dot(old, new) < 0 for old, new in zip(quats, ensure_quat_continuity(quats), strict=True)
-    ]
-    if not any(flips):
-        return channels
-    return tuple(
-        [
-            replace(key, value=-key.value, in_slope=-key.in_slope, out_slope=-key.out_slope)
-            if flip
-            else key
-            for key, flip in zip(channel, flips, strict=True)
-        ]
-        for channel in channels
-    )
+    return align_quaternion_keys(channels)
 
 
 def _sample_channels(

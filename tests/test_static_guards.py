@@ -225,6 +225,19 @@ class StaticGuards(unittest.TestCase):
                     self.assertTrue(text.strip(), key)
                     self.assertEqual(fields(text), fields(english[key]), key)
 
+    def test_audit_messages_and_manifest(self):
+        messages = ('Linked', 'Linked \u00b7 {name}', 'Unsynced edits \u00b7 {name}', 'Overwrite', 'Overwrite {name}?',
+                    'Restore {name} from {time}?', 'Select an Action slot', 'This Action uses a newer clip metadata version',
+                    'The linked file has changed or has no verified baseline', 'Keep Action in File', 'Export Bone Translation',
+                    'Current disk contents are saved as a recoverable backup', 'The Blender Action keeps its current curves')
+        for locale in ('en_US', 'zh_HANS', 'zh_HANT', 'ja_JP'):
+            self.assertTrue(all(('*', message) in TRANSLATIONS[locale] for message in messages))
+        manifest = PACKAGE / 'blender_manifest.toml'
+        self.assertIn(b'SPDX-License-Identifier:', manifest.read_bytes().splitlines()[0])
+        self.assertIn(b'SPDX-License-Identifier:', (PACKAGE / 'NOTICE.md').read_bytes().splitlines()[0])
+        self.assertEqual(tomllib.loads(manifest.read_text('utf-8'))['permissions']['clipboard'],
+                         'Copy names and diagnostics on user request')
+
     def test_minimalist_import_boundary(self):
         forbidden = re.compile(rb'core[./\\](?:curves|authoring|ecosystems)\b|\baction_nla\b|fit_tolerance|'
                                rb'curve_crop|de_casteljau|sparse_bezier|editable bezier|\.unitypackage|push_to_nla|\b(?:studio|commercial|lite|pro)\b', re.I)

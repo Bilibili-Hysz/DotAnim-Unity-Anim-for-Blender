@@ -20,6 +20,7 @@ from ..platform.action_io import (
 from ..platform.lifecycle import scene_epoch
 from ..platform.backup_store import has_backup
 from ..platform.rig_inspector import inspect_armature
+from .source_fidelity import inspect_source_fidelity
 from .clip_metadata import CLIP_TYPE_KEY, export_origin, get_source_path, read_clip_inspector_meta
 
 
@@ -108,7 +109,9 @@ def clear_inspector_cache() -> None:
 
 def refresh_display_summary(rig, action, *, scene_fps):
     summary = inspect_rig_clip(rig, action, scene_fps=scene_fps)
-    has_backup(get_source_path(action))
+    slot = find_action_slot(action, rig, 'OBJECT')
+    inspect_source_fidelity(action, slot)
+    has_backup(get_source_path(action, slot))
     key = (rig.session_uid, action.session_uid)
     _display[key] = scene_epoch(), scene_fps, summary
     _display.move_to_end(key)
@@ -199,7 +202,7 @@ def inspect_rig_clip(
     if not isfinite(origin):
         origin = 1.0
     rate = fps if fps is not None else scene_fps
-    source = get_source_path(action)
+    source = get_source_path(action, find_action_slot(action, armature, 'OBJECT'))
     summary = ClipContentSummary(
         action.name, kind.title(), fps, loop, action_frame_range(action), str(source) if source is not None else '',
         RigContentSummary(channels.has_root_transform,

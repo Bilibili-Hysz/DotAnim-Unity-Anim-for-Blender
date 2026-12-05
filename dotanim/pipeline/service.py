@@ -5,35 +5,37 @@ from __future__ import annotations
 
 import copy
 import json
+from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack, suppress
 from dataclasses import replace
 from itertools import pairwise
-from math import ceil, floor, isfinite
+from math import ceil, floor, inf, isfinite
+from operator import attrgetter
 from pathlib import Path
 import re
-from stat import S_ISREG
 import warnings
 
 import bpy
 
-from ..core.codec import parse_clip, write_anim_file
+from ..core.codec import parse_anim_bytes, read_anim_bytes, write_anim_text
 from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.diagnostics import Message
-from ..core.evaluator import evaluate_curve
+from ..core.evaluator import evaluate_curve, evaluate_quaternion_channels, stepped_interval
 from ..core.humanoid.human_trait import IK_GOALS
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, iter_keyframe_channels
-from ..core.math_utils import ensure_quat_continuity, quat_normalize
-from ..platform.action_io import action_frame_range, authored_key_count, collect_action_channel_summary
-from ..platform.backup_store import capture_sync_stamp, restore_backup, save_rolling_backup
+from ..platform.action_io import (
+    action_frame_range, active_action_slot, authored_key_count, collect_action_channel_summary, find_action_slot, object_slot_count,
+)
+from ..platform.backup_store import ExternalConflictError, capture_sync_stamp_from_bytes, commit_file_with_backup, restore_backup_with_stamp
 from ..platform.lifecycle import bump_scene_epoch, mark_action_dirty, mark_action_synced
 from ..platform.namespace import rig_options
 from ..platform.rig_inspector import inspect_armature
 from ..state import rig_profile
 from .clip_metadata import (
-    IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, export_clip_type, export_origin, get_skipped_sections, get_source_path,
-    get_sync_stamp, set_source_path, set_sync_stamp,
+    IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, ensure_clip_metadata_version, export_clip_type, export_origin, get_skipped_sections, get_source_path,
+    CLIP_METADATA_SCHEMA_VERSION, get_sync_stamp, is_derived_action, read_clip_metadata_schema_version, set_source_path, set_sync_stamp,
 )
 from .generic_pipeline import export_generic_clip, import_generic_clip
 from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
@@ -46,7 +48,7 @@ _RESERVED_FILENAME = re.compile(r'(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²�
 _MAX_PARSED_CACHE_ENTRIES = 4
 _MAX_PARSED_CACHE_BYTES = 32 * 1024 * 1024
 _PARSED_CLIP_CACHE: OrderedDict[
-    tuple[str, int, int, int | None], tuple[AnimClipIR, tuple[Message, ...]],
+    tuple[str, str, int, int | None], tuple[AnimClipIR, tuple[Message, ...]],
 ] = OrderedDict()
 
 
@@ -86,18 +88,14 @@ def _import_warnings(captured: list[warnings.WarningMessage]) -> tuple[Message, 
     ))
 
 
-def _load_clip(path: Path, *, max_bytes: int | None) -> AnimClipIR:
+def _load_clip(path: Path, *, max_bytes: int | None):
     if path.suffix.lower() != '.anim':
-        return parse_clip(path, max_bytes=max_bytes)
-    try:
-        info = path.stat()
-        resolved_path = path.resolve()
-    except OSError:
-        return parse_clip(path, max_bytes=max_bytes)
-    if not S_ISREG(info.st_mode) or not 0 < info.st_size <= _MAX_PARSED_CACHE_BYTES:
-        return parse_clip(path, max_bytes=max_bytes)
-
-    key = (str(resolved_path), info.st_mtime_ns, info.st_size, max_bytes)
+        raise ValueError(Message('Unsupported AnimationClip extension: {suffix!r}', suffix=path.suffix))
+    raw, stat = read_anim_bytes(path, max_bytes=max_bytes)
+    stamp = capture_sync_stamp_from_bytes(path, raw, stat)
+    if not 0 < len(raw) <= _MAX_PARSED_CACHE_BYTES:
+        return parse_anim_bytes(raw), stamp
+    key = (stamp.source_path, stamp.sha256, stamp.size, max_bytes)
     cached = _PARSED_CLIP_CACHE.get(key)
     if cached is not None:
         clip, messages = cached
@@ -107,7 +105,7 @@ def _load_clip(path: Path, *, max_bytes: int | None) -> AnimClipIR:
     else:
         try:
             with warnings.catch_warnings(record=True) as captured:
-                clip = parse_clip(path, max_bytes=max_bytes)
+                clip = parse_anim_bytes(raw)
         finally:
             messages = _import_warnings(captured)
             for message in messages:
@@ -118,7 +116,7 @@ def _load_clip(path: Path, *, max_bytes: int | None) -> AnimClipIR:
             _PARSED_CLIP_CACHE.popitem(last=False)
     # Keyframe fields are scalar. Copy dense channels without recursively visiting every number.
     channels = {id(keys): [replace(key) for key in keys] for keys in iter_keyframe_channels(clip)}
-    return copy.deepcopy(clip, channels)
+    return copy.deepcopy(clip, channels), stamp
 
 
 def import_anim_file(
@@ -130,7 +128,7 @@ def import_anim_file(
     with ExitStack() as rollback, warnings.catch_warnings(record=True) as captured:
         warnings.simplefilter('always', UserWarning)
         try:
-            clip = _load_clip(path, max_bytes=options.max_bytes)
+            clip, stamp = _load_clip(path, max_bytes=options.max_bytes)
             source = path.resolve()
             if (warning := _unsupported_sections_warning(clip, path)) is not None:
                 warnings.warn(warning, stacklevel=2)
@@ -161,16 +159,17 @@ def import_anim_file(
                 start, end = floor(bounds[0]), ceil(bounds[1])
                 frame_range = ((start, end) if frame_range is None else
                                (min(start, frame_range[0]), max(end, frame_range[1])))
-            set_source_path(action, source)
+            slot = active_action_slot(armature)
+            set_source_path(action, source, slot)
             if auto_mapping and not rig_profile.peek_stored_bone_map(armature):
                 rollback.enter_context(rig_profile.mapping_transaction(armature))
                 rig_profile.set_stored_bone_map(armature, auto_mapping)
             channels = collect_action_channel_summary(action, armature, inspect_armature(armature).meshes)
             key_count = authored_key_count(action)
             bump_scene_epoch()
-            set_sync_stamp(action, capture_sync_stamp(source))
+            set_sync_stamp(action, stamp, slot)
             bpy.context.view_layer.update()
-            mark_action_synced(action)
+            mark_action_synced(action, slot)
             rollback.pop_all()
         except (OSError, ValueError, OverflowError, RuntimeError) as error:
             # Keep the exception type and text used by Blender's diagnostic reporting.
@@ -181,11 +180,11 @@ def import_anim_file(
                         len(channels.bone_channels), len(channels.shapekeys), len(clip.events), key_count)
 
 
-def _empty_export_warning(clip: AnimClipIR, target: Path) -> Message | None:
+def _empty_export_warning(clip: AnimClipIR, target: Path, *, new_file=False) -> Message | None:
     if clip.events or any(iter_keyframe_channels(clip)):
         return None
     try:
-        has_content = target.stat().st_size > 0
+        has_content = not new_file and target.stat().st_size > 0
     except FileNotFoundError:
         has_content = False
     if has_content:
@@ -230,62 +229,74 @@ def _linear_sampled_keyframes(out_times: list[float], values: Iterable[float]) -
     return keys
 
 
-def _sample_quaternion_channels(
-    channels: Sequence[tuple[list[Keyframe], int, int]], times: list[float], out_times: list[float],
-) -> tuple[list[Keyframe], ...]:
-    """Sample XYZW curves with their individual infinity modes, then align in WXYZ space."""
-    samples = []
-    for t in times:
-        x, y, z, w = (evaluate_curve(keys, t, pre, post) if keys else float(i == 3)
-                      for i, (keys, pre, post) in enumerate(channels))
-        samples.append(quat_normalize((w, x, y, z)))
-    aligned = ensure_quat_continuity(samples)
-    return tuple(_linear_sampled_keyframes(out_times, (q[i] for q in aligned)) for i in (1, 2, 3, 0))
-
-
 _HUMANOID_QUATERNIONS = {'RootQ', 'MotionQ', *(f'{goal}Q' for goal in IK_GOALS)}
+_MAX_CROP_KEYS = 1_000_000
 
 
 def _sample_crop_clip_range(clip: AnimClipIR, t_start: float, t_end: float, *, zero_origin: bool) -> None:
-    times = _sample_times(t_start, t_end, clip.sample_rate)
-    out_times = [0.0 if i == 0 else t - t_start for i, t in enumerate(times)] if zero_origin else times
+    grid = _sample_times(t_start, t_end, clip.sample_rate)
+    remaining = _MAX_CROP_KEYS
+
+    def sample(channels, *, quaternion=False):
+        nonlocal remaining
+        width = len(channels) if quaternion else sum(bool(keys) for keys, _, _ in channels)
+        if not width:
+            return tuple([] for _ in channels)
+        limit = remaining // width
+        extra = set()
+        if len(grid) > limit:
+            raise ValueError(Message('Range export exceeds the limit of {count} output keys', count=_MAX_CROP_KEYS))
+        for keys, _, _ in channels:
+            for left, right in pairwise(keys):
+                if stepped_interval(left, right):
+                    extra.update(t for t in (left.time, right.time) if t_start < t < t_end)
+                    if len(extra) > limit:
+                        raise ValueError(Message('Range export exceeds the limit of {count} output keys', count=_MAX_CROP_KEYS))
+        times = sorted(extra.union(grid)) if extra else grid
+        if len(times) > limit:
+            raise ValueError(Message('Range export exceeds the limit of {count} output keys', count=_MAX_CROP_KEYS))
+        remaining -= len(times) * width
+        out_times = [t - t_start for t in times] if zero_origin else times
+        if quaternion:
+            samples = evaluate_quaternion_channels(channels, times)
+            return tuple(_linear_sampled_keyframes(out_times, component) for component in zip(*samples, strict=True))
+        result = []
+        for keys, pre, post in channels:
+            sampled = _linear_sampled_keyframes(out_times, (evaluate_curve(keys, t, pre, post) for t in times)) if keys else []
+            for i, (left, right) in enumerate(pairwise(sampled)):
+                index = bisect_right(keys, times[i], key=attrgetter('time'))
+                if 0 < index < len(keys) and stepped_interval(keys[index - 1], keys[index]):
+                    left.out_slope = right.in_slope = inf
+            result.append(sampled)
+        return tuple(result)
+
     for track in clip.transform_tracks:
         for field in ('position', 'euler', 'scale', 'rotation'):
             channels = getattr(track, field)
-            if channels is None or (field == 'rotation' and not any(channels)):
+            if channels is None or not any(channels):
                 continue
             pre, post, order = track.curve_meta(field)
-            if field == 'rotation':
-                sampled = _sample_quaternion_channels([(keys, pre, post) for keys in channels], times, out_times)
-            else:
-                sampled = tuple(_linear_sampled_keyframes(out_times, (evaluate_curve(keys, t, pre, post) for t in times))
-                                if keys else [] for keys in channels)
-            setattr(track, field, sampled)
+            setattr(track, field, sample([(keys, pre, post) for keys in channels], quaternion=field == 'rotation'))
             track.section_meta[field] = (2, 2, order)
 
-    groups: dict[str, dict[str, FloatTrack]] = {}
+    groups = {}
     for track in clip.float_tracks:
         prefix, _, axis = track.attribute.rpartition('.')
-        if not track.path and track.class_id == 95 and prefix in _HUMANOID_QUATERNIONS and axis in ('x', 'y', 'z', 'w'):
-            groups.setdefault(prefix, {})[axis] = track
-            continue
-        if not track.keyframes:
-            continue
-        track.keyframes = _linear_sampled_keyframes(out_times, (
-            evaluate_curve(track.keyframes, t, track.pre_infinity, track.post_infinity) for t in times
-        ))
-        track.pre_infinity = track.post_infinity = 2
-    for prefix, group in groups.items():
+        if is_humanoid_float_track(track) and prefix in _HUMANOID_QUATERNIONS and axis in ('x', 'y', 'z', 'w'):
+            groups.setdefault((prefix, track.class_id), {})[axis] = track
+        elif track.keyframes:
+            track.keyframes, = sample([(track.keyframes, track.pre_infinity, track.post_infinity)])
+            track.pre_infinity = track.post_infinity = 2
+    for (prefix, class_id), group in groups.items():
         if not any(track.keyframes for track in group.values()):
             continue
-        # Unity can omit identity components. Normalization can animate those components.
         for axis in 'xyzw':
             if axis not in group:
-                group[axis] = FloatTrack('', f'{prefix}.{axis}', 95)
+                group[axis] = FloatTrack('', f'{prefix}.{axis}', class_id)
                 clip.float_tracks.append(group[axis])
         tracks = [group[axis] for axis in 'xyzw']
         channels = [(track.keyframes, track.pre_infinity, track.post_infinity) for track in tracks]
-        for track, keys in zip(tracks, _sample_quaternion_channels(channels, times, out_times), strict=True):
+        for track, keys in zip(tracks, sample(channels, quaternion=True), strict=True):
             track.keyframes = keys
             track.pre_infinity = track.post_infinity = 2
 
@@ -298,7 +309,8 @@ def _sample_crop_clip_range(clip: AnimClipIR, t_start: float, t_end: float, *, z
 
 def export_anim_file(
     action: bpy.types.Action, armature: bpy.types.Object, target: Path, *, options: ExportOptions,
-    scene: bpy.types.Scene | None = None, _reserved_target: bool = False,
+    scene: bpy.types.Scene | None = None, _batch_names: set[str] | None = None,
+    require_stamp_match: bool = False, allow_overwrite_conflict: bool = False,
 ) -> ExportResult:
     """Export one Action. Failures retain any prior messages in ``warnings``."""
     rig_profile.hydrate_rig_profile(armature)
@@ -315,6 +327,16 @@ def export_anim_file(
         warn=warnings.append,
         scene=scene,
     )
+    slot = (active_action_slot(armature) if armature.animation_data and armature.animation_data.action == action
+            else find_action_slot(action, armature, 'OBJECT'))
+    if slot is None and object_slot_count(action) > 1:
+        raise ValueError(Message('Select an Action slot'))
+    future_schema = read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION
+    if future_schema:
+        warning = Message('This Action uses a newer clip metadata version')
+        if require_stamp_match and not allow_overwrite_conflict:
+            raise ExternalConflictError(warning)
+        warnings.append(warning)
     try:
         frame_range = options.frame_range
         if frame_range is None:
@@ -341,50 +363,67 @@ def export_anim_file(
             origin = export_origin(action, 1.0)
             _sample_crop_clip_range(clip, (first - origin) / clip.sample_rate, (last - origin) / clip.sample_rate,
                                     zero_origin=options.zero_origin)
-        if (warning := _empty_export_warning(clip, target)) is not None:
+        if (warning := _empty_export_warning(clip, target, new_file=_batch_names is not None)) is not None:
             warnings.append(warning)
-        backup = save_rolling_backup(target, max_backups=1) if target.is_file() and not _reserved_target else None
-        write_anim_file(clip, target, yaml_version=options.yaml_version)
-        resolved = target.resolve()
-        set_source_path(action, resolved)
-        set_sync_stamp(action, capture_sync_stamp(resolved))
+        payload = write_anim_text(clip, yaml_version=options.yaml_version).encode('utf-8')
+        if _batch_names is None:
+            result = commit_file_with_backup(target, payload, expected_stamp=get_sync_stamp(action, slot),
+                                             require_stamp_match=require_stamp_match,
+                                             allow_overwrite_conflict=allow_overwrite_conflict)
+        else:
+            target = _reserve_batch_target(target.parent, target.stem, _batch_names)
+            try:
+                reservation = capture_sync_stamp_from_bytes(target, b'', target.stat())
+                result = commit_file_with_backup(target, payload, expected_stamp=reservation,
+                                                 require_stamp_match=True, max_backups=0)
+            finally:
+                with suppress(FileNotFoundError):
+                    if target.stat().st_size == 0:
+                        target.unlink()
+        ensure_clip_metadata_version(action, slot)
+        set_source_path(action, target.resolve(), slot)
+        set_sync_stamp(action, result.stamp, slot)
         bpy.context.view_layer.update()
-        mark_action_synced(action)
+        mark_action_synced(action, slot)
         bump_scene_epoch()
     except (OSError, ValueError, RuntimeError) as error:
         error.warnings = tuple(warnings)
         raise
     key_count = sum(len(keys) for keys in iter_keyframe_channels(clip))
-    return ExportResult(clip, target, tuple(warnings), key_count=key_count, backup_saved=backup is not None)
+    return ExportResult(clip, target, tuple(warnings), key_count=key_count, backup_saved=result.backup is not None)
 
 
-def restore_previous_export(action: bpy.types.Action) -> Path:
-    target = get_source_path(action)
+def restore_previous_export(action: bpy.types.Action, slot=None, *, backup_id=None) -> Path:
+    target = get_source_path(action, slot)
     if target is None:
         raise FileNotFoundError(Message('No previous .anim path is saved on this Action'))
-    previous = get_sync_stamp(action)
-    restored = restore_backup(target)
-    set_sync_stamp(action, capture_sync_stamp(target))
+    previous = get_sync_stamp(action, slot)
+    restored, stamp = restore_backup_with_stamp(target, backup_id)
+    set_sync_stamp(action, stamp, slot)
     if previous is None or previous.sha256 != restored.sha256:
-        mark_action_dirty(action)
+        mark_action_dirty(action, slot)
     bump_scene_epoch()
     return target
 
 
 def quick_reexport_action(
     action: bpy.types.Action, armature: bpy.types.Object, *, options: ExportOptions,
-    scene: bpy.types.Scene | None = None,
+    scene: bpy.types.Scene | None = None, allow_overwrite_conflict: bool = False,
 ) -> ExportResult:
     """Export again to the Action's last saved Unity file path."""
+    if is_derived_action(action):
+        raise ValueError(Message('Choose the original Action to re-export'))
+    slot = active_action_slot(armature) if armature.animation_data and armature.animation_data.action == action else None
     if skipped := get_skipped_sections(action):
         raise ValueError(Message(
             'Cannot Quick Re-Export: original clip had skipped sections ({sections}); use Export to save a new file',
             sections=', '.join(skipped),
         ))
-    target = get_source_path(action)
+    target = get_source_path(action, slot)
     if target is None or target.is_dir() or not target.parent.is_dir():
         raise FileNotFoundError(Message('No previous .anim path is saved on this Action'))
-    return export_anim_file(action, armature, target, options=options, scene=scene)
+    return export_anim_file(action, armature, target, options=options, scene=scene, require_stamp_match=True,
+                            allow_overwrite_conflict=allow_overwrite_conflict)
 
 
 def action_filename_stem(name: str) -> str:
@@ -426,14 +465,8 @@ def batch_export_actions(
     for action in actions:
         name = action.name
         try:
-            target = _reserve_batch_target(target_dir, action_filename_stem(name), used)
-            try:
-                result = export_anim_file(action, armature, target, options=options, scene=scene, _reserved_target=True)
-            finally:
-                # The atomic writer replaces this reservation once the clip is ready.
-                with suppress(FileNotFoundError):
-                    if target.stat().st_size == 0:
-                        target.unlink()
+            target = target_dir / f'{action_filename_stem(name)}.anim'
+            result = export_anim_file(action, armature, target, options=options, scene=scene, _batch_names=used)
         except (OSError, ValueError, RuntimeError) as error:
             failed.append((name, str(error)))
             messages.extend(getattr(error, 'warnings', ()))

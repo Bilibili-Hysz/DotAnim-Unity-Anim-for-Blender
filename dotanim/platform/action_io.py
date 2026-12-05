@@ -15,7 +15,6 @@ import bpy
 
 from ..core.diagnostics import Message
 from ..core.math_utils import BezierPoint
-from .lifecycle import bump_scene_epoch
 
 SUPPORTS_SLOTTED_ACTIONS = hasattr(bpy.types.Action, "slots")
 if not SUPPORTS_SLOTTED_ACTIONS:
@@ -163,6 +162,21 @@ def set_action_slot(datablock: bpy.types.ID, slot: ActionSlot | None) -> None:
         animation.action_slot = slot
     elif slot is not None:
         animation.action = slot.target
+
+
+def slot_binding_key(action, slot) -> str:
+    """A native handle survives slot renames. Flat Actions have one binding."""
+    return str(slot.handle) if slot is not None and hasattr(action, 'slots') else ''
+
+
+def object_slot_count(action) -> int:
+    if not hasattr(action, 'slots'):
+        return 1
+    return sum(slot.target_id_type == 'OBJECT' for slot in action.slots)
+
+
+def companion_actions(action):
+    return tuple(target for target in action.get(_LEGACY_KEY_ACTIONS, {}).values() if target is not None)
 
 
 def slot_metadata_owner(action: bpy.types.Action, slot: ActionSlot) -> tuple[bpy.types.Action, str]:
@@ -614,6 +628,27 @@ def action_owns_key_binding(action: bpy.types.Action, keys: bpy.types.Key) -> bo
     return live is not None and (live == action or live in action.get(_LEGACY_KEY_ACTIONS, {}).values())
 
 
+def active_shape_rig_bindings(keys):
+    """Find active rig slots that export this Key through its mesh objects."""
+    mesh_data = keys.user
+    if mesh_data is None:
+        return
+    rigs = set()
+    for obj in bpy.data.user_map(subset={mesh_data}, value_types={'OBJECT'}).get(mesh_data, ()):
+        if obj.type != 'MESH' or obj.data != mesh_data:
+            continue
+        parent = obj.parent
+        while parent is not None:
+            if parent.type == 'ARMATURE':
+                rigs.add(parent)
+            parent = parent.parent
+        rigs.update(mod.object for mod in obj.modifiers if mod.type == 'ARMATURE' and mod.object is not None)
+    for rig in rigs:
+        anim = rig.animation_data
+        if anim and anim.action and action_owns_key_binding(anim.action, keys):
+            yield anim.action, active_action_slot(rig)
+
+
 def remove_action_and_unused_companions(action: bpy.types.Action) -> None:
     companions = {companion for companion in action.get(_LEGACY_KEY_ACTIONS, {}).values()
                   if companion is not None and companion != action}
@@ -768,7 +803,6 @@ def set_shapekey_curves_mute(
             updated += 1
     if updated:
         target.update_tag()
-        bump_scene_epoch()
     return updated
 
 

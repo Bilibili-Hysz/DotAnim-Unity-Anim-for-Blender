@@ -9,7 +9,7 @@ from math import copysign, isfinite, isinf, sqrt
 from operator import attrgetter
 
 from .ir import Keyframe
-from .math_utils import key_weight, split_bezier
+from .math_utils import ensure_quat_continuity, key_weight, quat_dot, quat_normalize, split_bezier
 
 _key_time = attrgetter("time")
 CONSTANT_INFINITY = 2
@@ -181,3 +181,38 @@ def align_keys(keys: list[Keyframe], times: list[float], pre: int, post: int) ->
         start.weighted_mode |= 2
         stop.weighted_mode |= 1
     return result
+
+
+def align_quaternion_keys(channels, infinity=None):
+    """Choose signs at authored knots before interpolating the component curves."""
+    modes = infinity or [(CONSTANT_INFINITY, CONSTANT_INFINITY)] * 4
+    times = sorted({key.time for keys in channels for key in keys})
+    flips = set()
+    previous = None
+    for time in times:
+        values = tuple(evaluate_curve(keys, time, pre, post) if keys else float(i == 3)
+                       for i, (keys, (pre, post)) in enumerate(zip(channels, modes, strict=True)))
+        # Staggered components can give a zero vector between antipodal source
+        # keys. Only an actual orientation can establish a hemisphere.
+        if not any(values):
+            continue
+        if previous is not None and quat_dot(previous, values) < 0:
+            values = tuple(-value for value in values)
+            flips.add(time)
+        previous = values
+    if not flips:
+        return channels
+    return tuple([replace(key, value=-key.value, in_slope=-key.in_slope, out_slope=-key.out_slope)
+                  if key.time in flips else key for key in keys] for keys in channels)
+
+
+def evaluate_quaternion_channels(channels, times):
+    """Evaluate four XYZW curves together, returning continuous unit XYZW samples."""
+    modes = [(pre, post) for _, pre, post in channels]
+    curves = align_quaternion_keys([keys for keys, _, _ in channels], modes)
+    samples = []
+    for time in times:
+        x, y, z, w = (evaluate_curve(keys, time, pre, post) if keys else float(i == 3)
+                      for i, (keys, (pre, post)) in enumerate(zip(curves, modes, strict=True)))
+        samples.append(quat_normalize((w, x, y, z)))
+    return [(x, y, z, w) for w, x, y, z in ensure_quat_continuity(samples)]

@@ -26,7 +26,8 @@ from ..core.ir import (
     is_valid_document_file_id, iter_keyframe_channels,
 )
 from ..core.diagnostics import Message
-from ..platform.action_io import iter_action_slots, iter_slot_fcurves
+from ..platform.action_io import iter_action_slots, iter_slot_fcurves, slot_binding_key
+from ..platform.lifecycle import has_multiple_object_slots, mark_action_dirty
 from ..platform.backup_store import SyncStamp
 
 IK_GOAL_ATTRS: frozenset[str] = frozenset(
@@ -75,8 +76,57 @@ TRANSFORM_FLOAT_ATTRS: dict[str, tuple[str, int]] = {
 }
 
 
-def get_source_path(action: bpy.types.Action) -> Path | None:
-    raw = action.get(SOURCE_PATH_KEY)
+_SLOT_BINDINGS = 'dotanim_slot_bindings'
+_SLOT_METADATA = 'dotanim_slot_clip_metadata'
+
+
+def _binding_value(action, slot, key, *, cached_only=False):
+    handle = slot_binding_key(action, slot)
+    bindings = action.get(_SLOT_BINDINGS, {})
+    if handle and handle in bindings:
+        return bindings[handle].get(key)
+    if has_multiple_object_slots(action, cached_only=cached_only) or (handle and len(bindings)):
+        return None
+    return action.get(key)
+
+
+def _set_binding_value(action, slot, key, value):
+    handle = slot_binding_key(action, slot)
+    multiple = has_multiple_object_slots(action)
+    if not handle and multiple:
+        raise ValueError(Message('Select an Action slot'))
+    if not handle and hasattr(action, 'slots'):
+        handle = next((str(s.handle) for s in action.slots if s.target_id_type == 'OBJECT'), '')
+    if handle:
+        if _SLOT_BINDINGS not in action:
+            action[_SLOT_BINDINGS] = {}
+        bindings = action[_SLOT_BINDINGS]
+        if handle not in bindings:
+            bindings[handle] = {}
+        if value is None:
+            bindings[handle].pop(key, None)
+        else:
+            bindings[handle][key] = value
+    if multiple or value is None:
+        action.pop(key, None)
+    else:
+        action[key] = value
+
+
+def clear_source_path(action):
+    for key in (SOURCE_PATH_KEY, 'dotanim_studio_source_path', SYNC_STAMP_KEY,
+                'dotanim_studio_sync_stamp', _SLOT_BINDINGS, 'dotanim_studio_slot_bindings'):
+        action.pop(key, None)
+
+
+def is_derived_action(action):
+    return ('dotanim_backup_source' in action or 'unity_anim_root_preview_source' in action or
+            any(action.get(key) for key in ('dotanim_is_backup', 'dotanim_is_preview',
+                                             'dotanim_studio_is_backup', 'dotanim_studio_is_preview')))
+
+
+def get_source_path(action: bpy.types.Action, slot=None, *, cached_only=False) -> Path | None:
+    raw = _binding_value(action, slot, SOURCE_PATH_KEY, cached_only=cached_only)
     if isinstance(raw, str) and raw and '\0' not in raw:
         path = Path(raw)
         if path.suffix.casefold() == '.anim':
@@ -84,20 +134,56 @@ def get_source_path(action: bpy.types.Action) -> Path | None:
     return None
 
 
-def set_source_path(action: bpy.types.Action, path: Path) -> None:
-    action[SOURCE_PATH_KEY] = str(path)
+def set_source_path(action: bpy.types.Action, path: Path, slot=None) -> None:
+    if get_source_path(action, slot) != path:
+        set_sync_stamp(action, None, slot)
+    _set_binding_value(action, slot, SOURCE_PATH_KEY, str(path))
 
 
-def read_clip_metadata_schema_version(action: bpy.types.Action) -> int:
-    meta = action.get(_METADATA)
+def _clip_metadata(action, slot):
+    handle = slot_binding_key(action, slot)
+    metadata = action.get(_SLOT_METADATA, {})
+    if has_multiple_object_slots(action):
+        return metadata.get(handle, {})
+    return action.get(_METADATA, metadata.get(handle, {}))
+
+
+def _schema_version(meta):
     try:
         return int(meta.get('schema_version', 0)) if hasattr(meta, 'get') else 0
     except (TypeError, ValueError, OverflowError):
         return 0
 
 
-def get_sync_stamp(action: bpy.types.Action) -> SyncStamp | None:
-    data = action.get(SYNC_STAMP_KEY)
+def read_clip_metadata_schema_version(action: bpy.types.Action, slot=None) -> int:
+    current = _schema_version(_clip_metadata(action, slot))
+    # A newer writer may only have updated the whole-Action compatibility record.
+    legacy = _schema_version(action.get(_METADATA))
+    scoped = action.get(_SLOT_METADATA, {}).get(slot_binding_key(action, slot))
+    latest = max(legacy, _schema_version(scoped))
+    return max(current, latest) if latest > CLIP_METADATA_SCHEMA_VERSION else current
+
+
+def ensure_clip_metadata_version(action, slot):
+    handle = slot_binding_key(action, slot)
+    if handle:
+        if _SLOT_METADATA not in action:
+            action[_SLOT_METADATA] = {}
+        metadata = action[_SLOT_METADATA]
+        if handle not in metadata:
+            existing = _clip_metadata(action, slot)
+            metadata[handle] = existing.to_dict() if hasattr(existing, 'to_dict') else dict(existing)
+        if 'schema_version' not in metadata[handle]:
+            metadata[handle]['schema_version'] = CLIP_METADATA_SCHEMA_VERSION
+    if not has_multiple_object_slots(action):
+        if _METADATA not in action:
+            action[_METADATA] = {}
+        if 'schema_version' not in action[_METADATA]:
+            action[_METADATA]['schema_version'] = CLIP_METADATA_SCHEMA_VERSION
+
+
+def get_sync_stamp(action: bpy.types.Action, slot=None) -> SyncStamp | None:
+    data = _binding_value(action, slot, SYNC_STAMP_KEY)
     if not hasattr(data, 'get'):
         return None
     try:
@@ -110,13 +196,11 @@ def get_sync_stamp(action: bpy.types.Action) -> SyncStamp | None:
         return None
 
 
-def set_sync_stamp(action: bpy.types.Action, stamp: SyncStamp | None) -> None:
-    if stamp is None:
-        action.pop(SYNC_STAMP_KEY, None)
-    else:
-        # Older Blender IDProperties only store 32-bit integers. Keep nanoseconds exact.
-        action[SYNC_STAMP_KEY] = dict(source_path=stamp.source_path, mtime_ns=str(stamp.mtime_ns),
-                                      size=str(stamp.size), sha256=stamp.sha256)
+def set_sync_stamp(action: bpy.types.Action, stamp: SyncStamp | None, slot=None) -> None:
+    # Older Blender IDProperties only store 32-bit integers.
+    value = None if stamp is None else dict(source_path=stamp.source_path, mtime_ns=str(stamp.mtime_ns),
+                                            size=str(stamp.size), sha256=stamp.sha256)
+    _set_binding_value(action, slot, SYNC_STAMP_KEY, value)
 
 
 def set_skipped_sections(action: bpy.types.Action, sections: Iterable[str]) -> None:
@@ -244,6 +328,7 @@ def store_clip_metadata(
     action: bpy.types.Action,
     clip: AnimClipIR,
     *,
+    slot=None,
     exclude_float_ids: set[int] | None = None,
     passthrough_transforms: list[TransformTrack | FloatTrack] | None = None,
 ) -> None:
@@ -267,7 +352,15 @@ def store_clip_metadata(
         clip_metadata['document_file_id'] = clip.document_file_id
     if source_max_time is not None:
         clip_metadata['source_max_time'] = float(source_max_time)
-    action[_METADATA] = clip_metadata
+    handle = slot_binding_key(action, slot)
+    if handle:
+        if _SLOT_METADATA not in action:
+            action[_SLOT_METADATA] = {}
+        action[_SLOT_METADATA][handle] = clip_metadata
+    if not has_multiple_object_slots(action):
+        action[_METADATA] = clip_metadata
+    action.update_tag()
+    mark_action_dirty(action, slot)
     action[_SETTINGS] = asdict(clip.settings)
     action[_EVENTS] = json.dumps([asdict(event) for event in clip.events])
     set_skipped_sections(action, clip.unsupported_sections)
@@ -316,6 +409,7 @@ def restore_clip_metadata(
     action: bpy.types.Action,
     clip: AnimClipIR,
     *,
+    slot=None,
     armature: bpy.types.Object | None = None,
     frame_start: float = 1.0,
     include_transforms: bool = True,
@@ -332,7 +426,7 @@ def restore_clip_metadata(
         _restore_transforms(action, clip)
     _restore_floats(action, clip, include_transforms, include_blendshapes, include_ik_goals, set(solved_ik_goals),
                     include_tdof, goal_source_rate)
-    _restore_settings(action, clip, set(encoded_motion).union(reencoded_motion))
+    _restore_settings(action, clip, set(encoded_motion).union(reencoded_motion), slot)
 
 
 def _stored_keys(rows):
@@ -438,8 +532,8 @@ def _restore_floats(action, clip, include_transforms, include_blendshapes, inclu
         clip.float_tracks.append(track)
 
 
-def _restore_settings(action: bpy.types.Action, clip: AnimClipIR, encoded_motion: Iterable[str]) -> None:
-    metadata = action.get(_METADATA, {})
+def _restore_settings(action: bpy.types.Action, clip: AnimClipIR, encoded_motion: Iterable[str], slot=None) -> None:
+    metadata = _clip_metadata(action, slot)
     if is_valid_document_file_id(file_id := metadata.get('document_file_id')):
         clip.document_file_id = file_id
     clip.wrap_mode = int(metadata.get('wrap_mode', clip.wrap_mode))

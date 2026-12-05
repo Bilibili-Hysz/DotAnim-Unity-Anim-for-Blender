@@ -242,6 +242,7 @@ class SourceFidelityStatus:
     size_bytes: int = 0
 
 
+_SIZE_KEY = 'dotanim_source_fidelity_sizes'
 _snapshot_sizes: dict[int, dict[str, int]] = {}
 
 
@@ -263,41 +264,65 @@ def index_loaded_snapshot_sizes(actions) -> None:
             _snapshot_sizes[action.session_uid] = {k: len(v) for k, v in encoded.items() if isinstance(v, str)}
 
 
-def inspect_source_fidelity(action, slot, *, is_dirty: bool = False) -> SourceFidelityStatus:
+def inspect_source_fidelity(action, slot, *, is_dirty=False, cached_only=False) -> SourceFidelityStatus:
     owner, handle = _storage(action, slot)
-    sizes = _snapshot_sizes.get(getattr(owner, 'session_uid', None))
+    if SOURCE_FIDELITY_KEY not in owner:
+        _snapshot_sizes.pop(owner.session_uid, None)
+        return SourceFidelityStatus('NONE')
+    sizes = owner.get(_SIZE_KEY)
     if sizes is None:
-        # Also support headless callers and snapshots attached by other scripts.
-        encoded = owner.get(SOURCE_FIDELITY_KEY)
-        if handle and hasattr(encoded, 'get'):
-            encoded = encoded.get(handle)
-        elif handle and isinstance(encoded, str) and has_multiple_object_slots(action):
-            return SourceFidelityStatus('NONE')
-        size = len(encoded) if isinstance(encoded, str) else 0
-    else:
-        size = sizes.get(handle, 0)
-        if handle and '' in sizes and not has_multiple_object_slots(action):
-            size = sizes['']
+        if owner.session_uid not in _snapshot_sizes and not cached_only:
+            index_loaded_snapshot_sizes((owner,))
+        sizes = _snapshot_sizes.get(owner.session_uid, {})
+    size = sizes.get(handle, 0)
+    if handle and '' in sizes and not has_multiple_object_slots(action, cached_only=cached_only):
+        size = sizes['']
+    if size and handle and '' not in sizes and handle not in owner[SOURCE_FIDELITY_KEY]:
+        size = 0
     if not size:
         return SourceFidelityStatus('NONE')
     return SourceFidelityStatus('PARTIAL' if is_dirty else 'ACTIVE', size)
 
 
-def clear_source_fidelity(action, slot=None) -> None:
+def _prune_snapshots(owner, slots, sizes):
+    live = {str(slot.handle) for slot in owner.slots}
+    for key in set(slots.keys()) - live:
+        del slots[key]
+        sizes.pop(key, None)
+
+
+def clear_source_fidelity(action, slot=None, *, clear_all=False) -> bool:
     owner, handle = _storage(action, slot)
-    slots = owner.get(SOURCE_FIDELITY_KEY)
-    if handle and hasattr(slots, 'keys'):
-        if handle in slots:
-            del slots[handle]
-        if (sizes := _snapshot_sizes.get(owner.session_uid)) is not None:
+    payload = owner.get(SOURCE_FIDELITY_KEY)
+    if payload is None:
+        return False
+    if hasattr(payload, 'keys') and hasattr(owner, 'slots') and not clear_all:
+        if not handle:
+            return False
+        sizes = {k: len(v) for k, v in payload.items() if isinstance(v, str)}
+        _prune_snapshots(owner, payload, sizes)
+        removed = handle in payload
+        if removed:
+            del payload[handle]
             sizes.pop(handle, None)
-        if len(slots):
-            return
+        if len(payload):
+            owner[_SIZE_KEY] = sizes
+            _snapshot_sizes[owner.session_uid] = sizes
+            owner.update_tag()
+            return removed
+    elif isinstance(payload, str) and has_multiple_object_slots(action) and not clear_all:
+        return False
     owner.pop(SOURCE_FIDELITY_KEY, None)
+    owner.pop(_SIZE_KEY, None)
+    owner.update_tag()
     _snapshot_sizes.pop(owner.session_uid, None)
+    return True
 
 
 def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, fcurves, *, rate, frame_start) -> None:
+    if slot is None and hasattr(action, 'slots') and (has_multiple_object_slots(action) or
+                                                      hasattr(action.get(SOURCE_FIDELITY_KEY), 'keys')):
+        return
     if sum(len(t.keyframes) for t in clip.float_tracks if is_humanoid_float_track(t)) > _MAX_SOURCE_FIDELITY_KEYS:
         clear_source_fidelity(action, slot)
         return
@@ -330,13 +355,16 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
     if handle:
         if not hasattr(owner.get(SOURCE_FIDELITY_KEY), 'keys'):
             owner[SOURCE_FIDELITY_KEY] = {}
-        owner[SOURCE_FIDELITY_KEY][handle] = encoded
+        slots = owner[SOURCE_FIDELITY_KEY]
+        sizes = {k: len(v) for k, v in slots.items() if isinstance(v, str)}
+        _prune_snapshots(owner, slots, sizes)
+        slots[handle] = encoded
     else:
         owner[SOURCE_FIDELITY_KEY] = encoded
-    sizes = _snapshot_sizes.setdefault(owner.session_uid, {})
-    if handle:
-        sizes.pop('', None)
+        sizes = {}
     sizes[handle] = len(encoded)
+    owner[_SIZE_KEY] = sizes
+    _snapshot_sizes[owner.session_uid] = sizes
 
 
 def _verified_payload(payload):
