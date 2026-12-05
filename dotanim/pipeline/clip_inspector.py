@@ -18,6 +18,7 @@ from ..platform.action_io import (
     supports_slotted_actions,
 )
 from ..platform.lifecycle import scene_epoch
+from ..platform.backup_store import has_backup
 from ..platform.rig_inspector import inspect_armature
 from .clip_metadata import CLIP_TYPE_KEY, export_origin, get_source_path, read_clip_inspector_meta
 
@@ -89,10 +90,74 @@ class _CacheEntry:
 
 
 _cache: OrderedDict[tuple[int, int, int], _CacheEntry] = OrderedDict()
+_display: OrderedDict[tuple[int, int], tuple[int, float, ClipContentSummary]] = OrderedDict()
+_pending: dict[tuple[int, int], tuple[str, str, float]] = {}
+_visible: dict[int, tuple[int, set[int]]] = {}
+_pending_rigs: dict[int, str] = {}
 
 
 def clear_inspector_cache() -> None:
     _cache.clear()
+    _display.clear()
+    _pending.clear()
+    _visible.clear()
+    _pending_rigs.clear()
+    if bpy.app.timers.is_registered(_refresh_display):
+        bpy.app.timers.unregister(_refresh_display)
+
+
+def refresh_display_summary(rig, action, *, scene_fps):
+    summary = inspect_rig_clip(rig, action, scene_fps=scene_fps)
+    has_backup(get_source_path(action))
+    key = (rig.session_uid, action.session_uid)
+    _display[key] = scene_epoch(), scene_fps, summary
+    _display.move_to_end(key)
+    if len(_display) > _CACHE_LIMIT:
+        _display.popitem(last=False)
+
+
+def _refresh_display():
+    for uid, name in _pending_rigs.items():
+        rig = bpy.data.objects.get(name)
+        if rig and rig.session_uid == uid:
+            actions = bpy.data.actions[:]
+            mask = visible_rig_action_mask(rig, actions)
+            _visible[uid] = scene_epoch(), {action.session_uid for action, show in zip(actions, mask) if show}
+    _pending_rigs.clear()
+    pending = _pending.copy()
+    _pending.clear()
+    for key, (rig_name, action_name, fps) in pending.items():
+        rig, action = bpy.data.objects.get(rig_name), bpy.data.actions.get(action_name)
+        if rig and action and key == (rig.session_uid, action.session_uid):
+            refresh_display_summary(rig, action, scene_fps=fps)
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+def _schedule_display_refresh():
+    if not bpy.app.timers.is_registered(_refresh_display):
+        bpy.app.timers.register(_refresh_display)
+
+
+def display_visible_actions(rig) -> set[int] | None:
+    """Keep RNA slot compatibility checks outside native UIList drawing."""
+    cached = _visible.get(rig.session_uid)
+    if cached is None or cached[0] != scene_epoch():
+        _pending_rigs[rig.session_uid] = rig.name
+        _schedule_display_refresh()
+    return cached[1] if cached else None
+
+
+def display_clip_summary(rig, action, *, scene_fps):
+    """Use the last prepared summary while the next UI revision is queued."""
+    key = (rig.session_uid, action.session_uid)
+    cached = _display.get(key)
+    if cached is None or cached[:2] != (scene_epoch(), scene_fps):
+        _pending[key] = rig.name, action.name, scene_fps
+        _schedule_display_refresh()
+    return cached[2] if cached else None
 
 
 def _event_summary(event: AnimEvent, frame: float) -> EventSummary:

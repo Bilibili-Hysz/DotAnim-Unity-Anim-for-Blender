@@ -1,5 +1,13 @@
 # DotAnim changelog
 
+## 1.7.0
+
+- Refactor the extension into dependency-ordered layers and version the clip metadata saved in `.blend` files.
+- Preserve original Humanoid keys with Exact Source (1:1) import. The Clip Inspector shows the source snapshot and can clear it for export from Blender curves.
+- Map bones with the 2D Humanoid HUD, inspect and switch rig clips, and round-trip ARP parallel forearm twist.
+- Sample the scene or preview frame range for export and optionally start the exported clip at 0.0s.
+- Quick Sync Back tracks edits, reports exported key counts, and keeps one restorable version in Blender’s extension storage outside Unity Assets.
+
 ## 1.5.4
 
 - Fix RNA property lookup when drawing Import and Export file browser options.

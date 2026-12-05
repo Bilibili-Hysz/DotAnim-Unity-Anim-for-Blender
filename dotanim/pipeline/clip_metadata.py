@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Persist Unity clip settings, events and unmatched tracks on an Action.
 
-Keep the unity_anim_* property keys for compatibility with older .blend files.
+The unity_anim_clip_* IDProperties remain compatible with .blend files since v1.5.0.
+Newer data uses dotanim_source_path, dotanim_skipped_sections, dotanim_conflicting_bone_paths,
+dotanim_source_fidelity and dotanim_sync_stamp. unity_anim_clip_metadata['schema_version']
+versions the payload. Unversioned Actions use schema 0 and acquire defaults on read.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from ..core.ir import (
 )
 from ..core.diagnostics import Message
 from ..platform.action_io import iter_action_slots, iter_slot_fcurves
+from ..platform.backup_store import SyncStamp
 
 IK_GOAL_ATTRS: frozenset[str] = frozenset(
     f"{goal}{kind}.{axis}"
@@ -38,6 +42,8 @@ CLIP_FRAME_START_KEY = "unity_anim_clip_frame_start"
 CONFLICTING_BONE_PATHS = 'dotanim_conflicting_bone_paths'
 SKIPPED_SECTIONS_KEY = 'dotanim_skipped_sections'
 SOURCE_PATH_KEY = 'dotanim_source_path'
+SYNC_STAMP_KEY = 'dotanim_sync_stamp'
+CLIP_METADATA_SCHEMA_VERSION = 1
 _SETTINGS = "unity_anim_clip_settings"
 _METADATA = "unity_anim_clip_metadata"
 BLENDSHAPE_TO_UNITY = 100.0
@@ -80,6 +86,37 @@ def get_source_path(action: bpy.types.Action) -> Path | None:
 
 def set_source_path(action: bpy.types.Action, path: Path) -> None:
     action[SOURCE_PATH_KEY] = str(path)
+
+
+def read_clip_metadata_schema_version(action: bpy.types.Action) -> int:
+    meta = action.get(_METADATA)
+    try:
+        return int(meta.get('schema_version', 0)) if hasattr(meta, 'get') else 0
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def get_sync_stamp(action: bpy.types.Action) -> SyncStamp | None:
+    data = action.get(SYNC_STAMP_KEY)
+    if not hasattr(data, 'get'):
+        return None
+    try:
+        path, digest = data['source_path'], data['sha256']
+        if (not isinstance(path, str) or not path or not isinstance(digest, str) or len(digest) != 64
+                or any(c not in '0123456789abcdef' for c in digest)):
+            return None
+        return SyncStamp(path, int(data['mtime_ns']), int(data['size']), digest)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def set_sync_stamp(action: bpy.types.Action, stamp: SyncStamp | None) -> None:
+    if stamp is None:
+        action.pop(SYNC_STAMP_KEY, None)
+    else:
+        # Older Blender IDProperties only store 32-bit integers. Keep nanoseconds exact.
+        action[SYNC_STAMP_KEY] = dict(source_path=stamp.source_path, mtime_ns=str(stamp.mtime_ns),
+                                      size=str(stamp.size), sha256=stamp.sha256)
 
 
 def set_skipped_sections(action: bpy.types.Action, sections: Iterable[str]) -> None:
@@ -215,6 +252,7 @@ def store_clip_metadata(
         default=None,
     )
     clip_metadata: dict[str, object] = {
+        'schema_version': CLIP_METADATA_SCHEMA_VERSION,
         'wrap_mode': clip.wrap_mode,
         'use_high_quality_curve': clip.use_high_quality_curve,
         'bounds': asdict(clip.bounds),

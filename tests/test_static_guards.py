@@ -112,6 +112,21 @@ class StaticGuards(unittest.TestCase):
         }
         TopologicalSorter(graph).prepare()
 
+    def test_reload_order_contains_every_adapter_dependency(self):
+        order = next(ast.literal_eval(node.value) for node in self.trees[Path('addon.py')].body
+                     if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '_RELOAD_ORDER'
+                                                             for t in node.targets))
+        names = [f'dotanim.{name}' for name in order]
+        self.assertCountEqual(names, self.modules.keys() - {'dotanim', 'dotanim.addon'})
+        layers = [LAYERS.index(name.split('.')[0]) for name in order]
+        self.assertEqual(layers, sorted(layers))
+        positions = {name: i for i, name in enumerate(names)}
+        for name in names:
+            path = self.modules[name]
+            for line, dependency in _package_imports(path, self.trees[path], self.modules):
+                with self.subTest(path=path, line=line, dependency=dependency):
+                    self.assertLess(positions[dependency], positions[name])
+
     def test_legacy_package_is_removed_and_module_names_are_public(self):
         self.assertFalse((PACKAGE / 'blender_io').exists())
         for path, source in self.sources.items():

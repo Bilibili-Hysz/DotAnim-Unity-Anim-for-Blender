@@ -15,8 +15,8 @@ EXPORT_EVALUATION_MODES = (
     ('FCURVE', 'F-Curve Fast Path', 'Evaluate Action F-Curves directly'),
     (
         'DEPSGRAPH',
-        'Visual Depsgraph (Read-Only)',
-        'Sample the evaluated Action, including constraints, IK and drivers',
+        'Sample Final Pose (Rig / Constraints)',
+        'Capture final evaluated pose including ARP, Rigify, IK constraints and drivers without modifying the rig',
     ),
 )
 EXPORT_YAML_VERSIONS = (
@@ -57,7 +57,8 @@ CLIP_FPS_TOOLTIP = 'ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene
 FRAME_RANGE_TOOLTIP = 'Fit the scene range to the imported clip, for example frames 1–61'
 PREFIX_TOOLTIP = 'ON: "Armature/Hips/Spine" · OFF: "Hips/Spine"'
 IK_TOOLTIP = 'Include Humanoid hand and foot IK tracks, for example LeftFootT'
-TDOF_TOOLTIP = 'Include keyed translations for supported Humanoid bones, for example SpineTDOF'
+TDOF_TOOLTIP = 'Export bone shifts for Chest, UpperChest, Neck, Shoulders and UpperLegs (requires Translate DoF enabled on Unity Avatar)'
+ZERO_ORIGIN_TOOLTIP = 'Shift cropped clip timing to start at 0.0s without moving the character in 3D space'
 TRANSFORM_TOOLTIP = 'Include transform curves, for example a keyed accessory bone'
 BLENDSHAPE_TOOLTIP = 'Include facial curves, for example blendShape.Blink'
 
@@ -159,7 +160,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     )
     has_translation_dof: bpy.props.BoolProperty(
         translation_context=CONTEXT,
-        name="Translate DoF",
+        name='Bone Shifts (Translate DoF)',
         default=False,
         description=TDOF_TOOLTIP,
         update=rig_profile.calibration_changed,
@@ -184,8 +185,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         items=localized_enum(EXPORT_FRAME_RANGE_MODES), default=0,
     )
     export_zero_origin: bpy.props.BoolProperty(
-        translation_context=CONTEXT, name='Start at Zero', default=True,
-        description='Shift the cropped range so it starts at zero seconds in Unity',
+        translation_context=CONTEXT, name='Start Clip at 0.0s', default=True, description=ZERO_ORIGIN_TOOLTIP,
     )
     export_include_extra_transforms: bpy.props.BoolProperty(
         translation_context=CONTEXT, name='Include Transform Animation', default=True, description=TRANSFORM_TOOLTIP,

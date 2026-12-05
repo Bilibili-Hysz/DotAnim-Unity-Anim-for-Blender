@@ -58,6 +58,8 @@ class ExportResult:
     clip: AnimClipIR
     path: Path
     warnings: tuple[Message, ...] = ()
+    key_count: int = 0
+    backup_saved: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -26,12 +26,14 @@ from ..core.humanoid.human_trait import IK_GOALS
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, iter_keyframe_channels
 from ..core.math_utils import ensure_quat_continuity, quat_normalize
 from ..platform.action_io import action_frame_range, authored_key_count, collect_action_channel_summary
-from ..platform.lifecycle import bump_scene_epoch
+from ..platform.backup_store import capture_sync_stamp, restore_backup, save_rolling_backup
+from ..platform.lifecycle import bump_scene_epoch, mark_action_dirty, mark_action_synced
 from ..platform.namespace import rig_options
 from ..platform.rig_inspector import inspect_armature
 from ..state import rig_profile
 from .clip_metadata import (
-    IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, export_clip_type, export_origin, get_skipped_sections, get_source_path, set_source_path,
+    IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, export_clip_type, export_origin, get_skipped_sections, get_source_path,
+    get_sync_stamp, set_source_path, set_sync_stamp,
 )
 from .generic_pipeline import export_generic_clip, import_generic_clip
 from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
@@ -166,6 +168,9 @@ def import_anim_file(
             channels = collect_action_channel_summary(action, armature, inspect_armature(armature).meshes)
             key_count = authored_key_count(action)
             bump_scene_epoch()
+            set_sync_stamp(action, capture_sync_stamp(source))
+            bpy.context.view_layer.update()
+            mark_action_synced(action)
             rollback.pop_all()
         except (OSError, ValueError, OverflowError, RuntimeError) as error:
             # Keep the exception type and text used by Blender's diagnostic reporting.
@@ -293,7 +298,7 @@ def _sample_crop_clip_range(clip: AnimClipIR, t_start: float, t_end: float, *, z
 
 def export_anim_file(
     action: bpy.types.Action, armature: bpy.types.Object, target: Path, *, options: ExportOptions,
-    scene: bpy.types.Scene | None = None,
+    scene: bpy.types.Scene | None = None, _reserved_target: bool = False,
 ) -> ExportResult:
     """Export one Action. Failures retain any prior messages in ``warnings``."""
     rig_profile.hydrate_rig_profile(armature)
@@ -338,13 +343,32 @@ def export_anim_file(
                                     zero_origin=options.zero_origin)
         if (warning := _empty_export_warning(clip, target)) is not None:
             warnings.append(warning)
+        backup = save_rolling_backup(target, max_backups=1) if target.is_file() and not _reserved_target else None
         write_anim_file(clip, target, yaml_version=options.yaml_version)
-        set_source_path(action, target.resolve())
+        resolved = target.resolve()
+        set_source_path(action, resolved)
+        set_sync_stamp(action, capture_sync_stamp(resolved))
+        bpy.context.view_layer.update()
+        mark_action_synced(action)
         bump_scene_epoch()
     except (OSError, ValueError, RuntimeError) as error:
         error.warnings = tuple(warnings)
         raise
-    return ExportResult(clip, target, tuple(warnings))
+    key_count = sum(len(keys) for keys in iter_keyframe_channels(clip))
+    return ExportResult(clip, target, tuple(warnings), key_count=key_count, backup_saved=backup is not None)
+
+
+def restore_previous_export(action: bpy.types.Action) -> Path:
+    target = get_source_path(action)
+    if target is None:
+        raise FileNotFoundError(Message('No previous .anim path is saved on this Action'))
+    previous = get_sync_stamp(action)
+    restored = restore_backup(target)
+    set_sync_stamp(action, capture_sync_stamp(target))
+    if previous is None or previous.sha256 != restored.sha256:
+        mark_action_dirty(action)
+    bump_scene_epoch()
+    return target
 
 
 def quick_reexport_action(
@@ -404,7 +428,7 @@ def batch_export_actions(
         try:
             target = _reserve_batch_target(target_dir, action_filename_stem(name), used)
             try:
-                result = export_anim_file(action, armature, target, options=options, scene=scene)
+                result = export_anim_file(action, armature, target, options=options, scene=scene, _reserved_target=True)
             finally:
                 # The atomic writer replaces this reservation once the clip is ready.
                 with suppress(FileNotFoundError):

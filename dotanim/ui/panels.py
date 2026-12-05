@@ -9,11 +9,15 @@ import bpy
 
 from ..core.humanoid import HUMAN_BONES, REQUIRED_HUMAN_BONES
 from ..core.ir import ClipType
-from ..pipeline.clip_inspector import clip_badge_summary, inspect_rig_clip, visible_rig_action_mask
-from ..pipeline.clip_metadata import export_clip_type, get_source_path
+from ..pipeline.clip_inspector import display_clip_summary, display_visible_actions
+from ..pipeline.clip_metadata import CLIP_TYPE_KEY, export_clip_type, get_source_path
 from ..pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY
+from ..pipeline.source_fidelity import inspect_source_fidelity
+from ..platform.action_io import active_action_slot
+from ..platform.backup_store import has_backup
 from ..platform.gpu_hud import is_overlay_active
 from ..platform.i18n import CONTEXT, t, tf
+from ..platform.lifecycle import is_action_dirty
 from ..platform.namespace import rig_options
 from ..state.rig_settings import HUD_TAB_ITEMS
 from ..state.session_notice import get_notice
@@ -240,17 +244,27 @@ class DOTANIM_PT_main(bpy.types.Panel):
             kind = tf('Auto → {type}', type=kind)
         summary = layout.box().column(align=True)
         summary.label(text=tf('Rig: {name} · {type}', name=rig.name, type=kind), icon='ARMATURE_DATA', translate=False)
-        bounds = inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene)).frame_range if action else None
+        content = display_clip_summary(rig, action, scene_fps=scene_fps(context.scene)) if action else None
+        bounds = content.frame_range if content else None
         summary.label(text=tf('Action: {name} · {frames}', name=action.name,
                               frames=_frame_range_text(bounds)) if action else t('No Action'),
                       icon='ACTION', translate=False)
+        source_path = get_source_path(action) if action else None
+        if source_path:
+            status = summary.row(align=True)
+            dirty = is_action_dirty(action)
+            status.alert = dirty
+            status.label(text=tf('Unsaved edits · {name}' if dirty else 'Synced · {name}', name=source_path.name),
+                         icon='INFO' if dirty else 'CHECKMARK', translate=False)
         row = layout.row(align=True)
         row.operator_context = 'INVOKE_DEFAULT'
         row.operator('dotanim.import_clip', text=t('Import'), icon='IMPORT', translate=False)
         row.operator('dotanim.export_clip', text=t('Export'), icon='EXPORT', translate=False)
         row.operator('dotanim.quick_reexport', text='', icon='FILE_REFRESH')
-        if action is not None and get_source_path(action) is not None:
+        if source_path:
             row.operator('dotanim.reveal_clip_folder', text='', icon='FILE_FOLDER')
+            if has_backup(source_path, cached_only=True):
+                row.operator('dotanim.restore_previous_export', text='', icon='LOOP_BACK')
         imports = layout.box()
         imports.label(text=t('Import'), translate=False)
         draw_properties(imports.row(align=True), settings, ('use_clip_fps', 'set_frame_range_on_import'))
@@ -276,8 +290,11 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
         if rig is None:
             return [0] * len(actions), []
         mode = rig_options(rig).clip_list_filter
-        visible = visible_rig_action_mask(rig, actions, filter_mode=mode, query=self.filter_name)
-        return [self.bitflag_filter_item if show else 0 for show in visible], []
+        visible = display_visible_actions(rig)
+        query = self.filter_name.casefold()
+        return [self.bitflag_filter_item if (not query or query in action.name.casefold())
+                and (mode != 'IMPORTED' or CLIP_TYPE_KEY in action)
+                and (visible is None or action.session_uid in visible) else 0 for action in actions], []
 
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index, flt_flag):
         rig = active_armature(context)
@@ -287,13 +304,13 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
         row.operator_context = 'EXEC_DEFAULT'
         row.operator('dotanim.switch_clip', text=item.name, icon='ACTION', translate=False,
                      depress=item == rig_action(rig)).action_name = item.name
-        badge = clip_badge_summary(rig, item, scene_fps=scene_fps(context.scene))
-        if badge.has_bones:
+        summary = display_clip_summary(rig, item, scene_fps=scene_fps(context.scene))
+        if summary and (summary.rig.has_root_transform or summary.rig.bones):
             row.label(text='', icon='BONE_DATA')
-        if badge.has_blendshapes:
+        if summary and summary.blendshapes:
             row.label(text='', icon='SHAPEKEY_DATA')
-        if badge.event_count:
-            row.label(text=str(badge.event_count), icon='MARKER')
+        if summary and summary.events:
+            row.label(text=str(len(summary.events)), icon='MARKER')
         row.operator('dotanim.toggle_clip_fake_user', text='',
                      icon='FAKE_USER_ON' if item.use_fake_user else 'FAKE_USER_OFF').action_name = item.name
 
@@ -395,10 +412,21 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
         if action is None:
             return
         fps = scene_fps(context.scene)
-        summary = inspect_rig_clip(rig, action, scene_fps=fps)
-        layout.label(text=' · '.join((t(summary.clip_type), t('Loop' if summary.loop_time else 'Loop Off'),
-                                     _frame_range_text(summary.frame_range),
-                                     tf('{rate:g} FPS', rate=summary.fps or fps))), translate=False)
+        summary = display_clip_summary(rig, action, scene_fps=fps)
+        if summary:
+            layout.label(text=' · '.join((t(summary.clip_type), t('Loop' if summary.loop_time else 'Loop Off'),
+                                         _frame_range_text(summary.frame_range),
+                                         tf('{rate:g} FPS', rate=summary.fps or fps))), translate=False)
+        snapshot = inspect_source_fidelity(action, active_action_slot(rig), is_dirty=is_action_dirty(action))
+        row = layout.row(align=True)
+        if snapshot.state == 'NONE':
+            row.label(text=t('Source Snapshot: Curves'), translate=False)
+        else:
+            label = 'Source Snapshot: Active ({kb:.1f} KB)' if snapshot.state == 'ACTIVE' else 'Source Snapshot: Partial ({kb:.1f} KB)'
+            row.label(text=tf(label, kb=snapshot.size_bytes / 1024), translate=False)
+            row.operator('dotanim.clear_source_snapshot', text=t('Clear'), translate=False)
+        if summary is None:
+            return
         _draw_armature(layout, settings, summary.rig)
         _draw_blendshapes(layout, settings, summary)
         if summary.events:

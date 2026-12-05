@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from array import array
 import base64
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from functools import cache
 from hashlib import sha256
 import json
@@ -23,6 +23,7 @@ from ..core.humanoid import (
 from ..core.humanoid.muscle_solver import twist_links
 from ..core.ir import FloatTrack, Keyframe
 from ..platform.action_io import iter_action_slots, slot_metadata_owner
+from ..platform.lifecycle import has_multiple_object_slots, index_legacy_snapshot_slots
 from .clip_metadata import IK_GOAL_ATTRS, MOTION_CHANNELS
 from .track_codec import rotation_channel
 
@@ -235,15 +236,65 @@ def _storage(action, slot):
     return slot_metadata_owner(action, slot) if slot is not None else (action, '')
 
 
+@dataclass(frozen=True, slots=True)
+class SourceFidelityStatus:
+    state: str
+    size_bytes: int = 0
+
+
+_snapshot_sizes: dict[int, dict[str, int]] = {}
+
+
+def clear_snapshot_size_cache() -> None:
+    _snapshot_sizes.clear()
+
+
+def index_loaded_snapshot_sizes(actions) -> None:
+    # Reading an RNA string materializes its bytes in Python. Do that once on
+    # load/undo so even a multi-megabyte legacy payload is cheap to display.
+    for action in actions:
+        if SOURCE_FIDELITY_KEY not in action:
+            continue
+        encoded = action.get(SOURCE_FIDELITY_KEY)
+        if isinstance(encoded, str):
+            _snapshot_sizes[action.session_uid] = {'': len(encoded)}
+            index_legacy_snapshot_slots(action)
+        elif hasattr(encoded, 'items'):
+            _snapshot_sizes[action.session_uid] = {k: len(v) for k, v in encoded.items() if isinstance(v, str)}
+
+
+def inspect_source_fidelity(action, slot, *, is_dirty: bool = False) -> SourceFidelityStatus:
+    owner, handle = _storage(action, slot)
+    sizes = _snapshot_sizes.get(getattr(owner, 'session_uid', None))
+    if sizes is None:
+        # Also support headless callers and snapshots attached by other scripts.
+        encoded = owner.get(SOURCE_FIDELITY_KEY)
+        if handle and hasattr(encoded, 'get'):
+            encoded = encoded.get(handle)
+        elif handle and isinstance(encoded, str) and has_multiple_object_slots(action):
+            return SourceFidelityStatus('NONE')
+        size = len(encoded) if isinstance(encoded, str) else 0
+    else:
+        size = sizes.get(handle, 0)
+        if handle and '' in sizes and not has_multiple_object_slots(action):
+            size = sizes['']
+    if not size:
+        return SourceFidelityStatus('NONE')
+    return SourceFidelityStatus('PARTIAL' if is_dirty else 'ACTIVE', size)
+
+
 def clear_source_fidelity(action, slot=None) -> None:
     owner, handle = _storage(action, slot)
     slots = owner.get(SOURCE_FIDELITY_KEY)
     if handle and hasattr(slots, 'keys'):
         if handle in slots:
             del slots[handle]
+        if (sizes := _snapshot_sizes.get(owner.session_uid)) is not None:
+            sizes.pop(handle, None)
         if len(slots):
             return
     owner.pop(SOURCE_FIDELITY_KEY, None)
+    _snapshot_sizes.pop(owner.session_uid, None)
 
 
 def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, fcurves, *, rate, frame_start) -> None:
@@ -282,6 +333,10 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
         owner[SOURCE_FIDELITY_KEY][handle] = encoded
     else:
         owner[SOURCE_FIDELITY_KEY] = encoded
+    sizes = _snapshot_sizes.setdefault(owner.session_uid, {})
+    if handle:
+        sizes.pop('', None)
+    sizes[handle] = len(encoded)
 
 
 def _verified_payload(payload):

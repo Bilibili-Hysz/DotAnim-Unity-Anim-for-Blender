@@ -31,6 +31,12 @@ from dotanim.platform import lifecycle
 from dotanim.ui import preferences  # Load preferences before registering the adapter.
 
 
+def setUpModule():
+    # Exercise Blender's extension-path boundary without writing backups to a user's profile.
+    temp = unittest.enterModuleContext(TemporaryDirectory())
+    unittest.enterModuleContext(patch.object(bpy.utils, 'extension_path_user', return_value=temp))
+
+
 class RecordingLayout:
     """Validate UI bindings with real RNA when Blender has no drawable regions."""
 
@@ -1131,6 +1137,75 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(edited[finger], source[finger])
         self.assertEqual(edited['Spine Front-Back'], source['Spine Front-Back'])
         self.assertEqual(edited['MotionT.z'], source['MotionT.z'])
+
+    def test_sync_snapshot_dirty_events_and_restore(self):
+        from dotanim.pipeline.clip_metadata import get_sync_stamp, read_clip_metadata_schema_version, restore_clip_metadata
+        from dotanim.pipeline.source_fidelity import inspect_source_fidelity
+        from dotanim.platform.action_io import active_action_slot
+        from dotanim.platform.backup_store import backup_root, capture_sync_stamp, latest_backup
+        from dotanim.state.rig_profile import set_stored_bone_map
+        from dotanim.ui.panels import DOTANIM_PT_main, DOTANIM_PT_clip_inspector
+
+        set_stored_bone_map(self.arm, {'Hips': 'Hips', 'Spine': 'Spine'})
+        folder = self.directory / 'Assets'
+        folder.mkdir()
+        path = folder / 'Walk.anim'
+        clip = AnimClipIR('Walk', ClipType.HUMANOID, 24, float_tracks=[
+            FloatTrack('', 'Spine Front-Back', 95, [Keyframe(0, .1), Keyframe(.25, .25)])])
+        write_anim_file(clip, path)
+        original = path.read_bytes()
+        self.assertEqual(bpy.ops.dotanim.import_clip(filepath=str(path), use_clip_fps=True), {'FINISHED'})
+        action = self.arm.animation_data.action
+        slot = active_action_slot(self.arm)
+        self.assertEqual(read_clip_metadata_schema_version(action), 1)
+        self.assertEqual(get_sync_stamp(action), capture_sync_stamp(path))
+        library = self.directory / 'sync-stamp.blend'
+        bpy.data.libraries.write(str(library), {action})
+        with bpy.data.libraries.load(str(library)) as (_available, requested):
+            requested.actions = [action.name]
+        saved, = requested.actions
+        self.addCleanup(bpy.data.actions.remove, saved)
+        self.assertEqual(get_sync_stamp(saved), get_sync_stamp(action))
+        self.assertEqual(read_clip_metadata_schema_version(saved), 1)
+        self.assertFalse(lifecycle.is_action_dirty(action))
+        self.scene.frame_set(3)
+        context.view_layer.update()
+        self.assertFalse(lifecycle.is_action_dirty(action))
+        status = inspect_source_fidelity(action, slot)
+        self.assertEqual(status.state, 'ACTIVE')
+        self.assertGreater(status.size_bytes, 0)
+
+        self.spine.rotation_quaternion.x += .1
+        self.spine.keyframe_insert('rotation_quaternion', index=1, frame=3)
+        context.view_layer.update()
+        self.assertTrue(lifecycle.is_action_dirty(action))
+        self.assertEqual(inspect_source_fidelity(action, slot, is_dirty=True).state, 'PARTIAL')
+        layout = RecordingLayout()
+        with (patch('dotanim.pipeline.clip_inspector.inspect_rig_clip', side_effect=AssertionError('curve scan')),
+              patch('dotanim.platform.backup_store.sha256', side_effect=AssertionError('bucket hash')),
+              patch('dotanim.platform.backup_store.file_sha256', side_effect=AssertionError('file hash')),
+              patch('dotanim.pipeline.source_fidelity.zlib.decompressobj', side_effect=AssertionError('decode'))):
+            DOTANIM_PT_main.draw(SimpleNamespace(layout=layout), context)
+            DOTANIM_PT_clip_inspector.draw(SimpleNamespace(layout=layout), context)
+        self.assertIn('Unsaved edits · Walk.anim', layout.labels)
+        self.assertIn('dotanim.clear_source_snapshot', layout.operators)
+        self.assertEqual(bpy.ops.dotanim.quick_reexport(), {'FINISHED'})
+        self.assertFalse(lifecycle.is_action_dirty(action))
+        self.assertNotEqual(path.read_bytes(), original)
+        backup = latest_backup(path)
+        self.assertTrue(backup.path.is_relative_to(backup_root()))
+        self.assertFalse(backup.path.is_relative_to(folder))
+        self.assertTrue(bpy.ops.dotanim.restore_previous_export.poll())
+        self.assertEqual(bpy.ops.dotanim.restore_previous_export(), {'FINISHED'})
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(get_sync_stamp(action), capture_sync_stamp(path))
+        self.assertEqual(list(folder.iterdir()), [path])
+
+        del action['unity_anim_clip_metadata']['schema_version']
+        self.assertEqual(read_clip_metadata_schema_version(action), 0)
+        legacy = AnimClipIR('Legacy')
+        restore_clip_metadata(action, legacy)
+        self.assertEqual(legacy.wrap_mode, clip.wrap_mode)
 
     def test_preview_auto_map_is_read_only_and_commit_is_atomic(self):
         from dotanim.pipeline import service
@@ -3356,6 +3431,32 @@ class ClipOperators(unittest.TestCase):
         self.arm.constraints.remove(constraint)
         self.arm.parent = target
         self.assert_root_motion()
+
+
+class SnapshotUndo(unittest.TestCase):
+    def test_clear_and_undo_restore_slot_payload(self):
+        from dotanim.pipeline.source_fidelity import SOURCE_FIDELITY_KEY, inspect_source_fidelity
+        from dotanim.platform.action_io import active_action_slot, assign_action_slot, ensure_slot_channelbag, slot_metadata_owner
+
+        dotanim.register()
+        self.addCleanup(dotanim.unregister)
+        data = bpy.data.armatures.new('Snapshot Undo Bones')
+        rig = bpy.data.objects.new('Snapshot Undo Rig', data)
+        context.scene.collection.objects.link(rig)
+        context.view_layer.objects.active = rig
+        action = bpy.data.actions.new('Snapshot Undo Clip')
+        slot, _ = ensure_slot_channelbag(action, 'OBJECT', rig.name)
+        assign_action_slot(rig, action, slot)
+        owner, handle = slot_metadata_owner(action, slot)
+        owner[SOURCE_FIDELITY_KEY] = {handle: 'saved payload'} if handle else 'saved payload'
+        bpy.ops.ed.undo_push(message='Before clearing')
+        self.assertEqual(bpy.ops.dotanim.clear_source_snapshot(), {'FINISHED'})
+        self.assertEqual(inspect_source_fidelity(action, slot).state, 'NONE')
+        bpy.ops.ed.undo_push(message='After clearing')
+        self.assertEqual(bpy.ops.ed.undo(), {'FINISHED'})
+        rig = context.active_object
+        action = rig.animation_data.action
+        self.assertEqual(inspect_source_fidelity(action, active_action_slot(rig)).size_bytes, len('saved payload'))
 
 
 if __name__ == '__main__':

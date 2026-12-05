@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
-import bpy
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import bpy
 
 EXTENSION_ID = "dotanim"
 DISPLAY_NAME = "DotAnim"
-VERSION = "1.5.4"
+VERSION = "1.7.0"
 WEBSITE = "https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender"
 
 # Blender identifies installed extensions by their repository-qualified module name.

@@ -13,14 +13,16 @@ from ..pipeline import service
 from ..pipeline.clip_inspector import visible_rig_action_mask
 from ..pipeline.clip_metadata import export_clip_type, get_source_path
 from ..pipeline.humanoid_calibration import MissingHumanoidHipsError
-from ..pipeline.options import ExportOptions, ImportOptions
+from ..pipeline.options import ExportOptions, ExportResult, ImportOptions
 from ..platform.i18n import CONTEXT, localized_enum, t, tr
 from ..platform.action_io import authored_key_count
+from ..platform.backup_store import has_backup
 from ..platform.lifecycle import scene_epoch
 from ..platform.namespace import CLASS_PREFIX, rig_options
 from ..state.rig_settings import (
     BLENDSHAPE_TOOLTIP, CLIP_FPS_TOOLTIP, EXPORT_CLIP_TYPES, EXPORT_EVALUATION_MODES, EXPORT_FRAME_RANGE_MODES, EXPORT_LOOP_MODES,
     EXPORT_YAML_VERSIONS, FRAME_RANGE_TOOLTIP, IK_TOOLTIP, PREFIX_TOOLTIP, TDOF_TOOLTIP, TRANSFORM_TOOLTIP,
+    ZERO_ORIGIN_TOOLTIP,
 )
 from ..state.session_notice import clear_notice, set_notice
 from .common import (
@@ -372,11 +374,10 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         items=localized_enum(EXPORT_FRAME_RANGE_MODES), default=0,
     )
     zero_origin: bpy.props.BoolProperty(
-        translation_context=CONTEXT, name='Start at Zero', default=True,
-        description='Shift the cropped range so it starts at zero seconds in Unity',
+        translation_context=CONTEXT, name='Start Clip at 0.0s', default=True, description=ZERO_ORIGIN_TOOLTIP,
     )
     has_translation_dof: bpy.props.BoolProperty(
-        translation_context=CONTEXT, name='Translate DoF', default=False, description=TDOF_TOOLTIP,
+        translation_context=CONTEXT, name='Bone Shifts (Translate DoF)', default=False, description=TDOF_TOOLTIP,
     )
     evaluation_mode: bpy.props.EnumProperty(
         translation_context=CONTEXT,
@@ -440,14 +441,21 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, getattr(error, 'warnings', ()), error=error)
             return {'CANCELLED'}
-        _export_messages(self, result.warnings)
+        _report_export(self, result)
         return {'FINISHED'}
+
+
+def _report_export(operator, result: ExportResult):
+    _export_messages(operator, result.warnings)
+    template = ('Synced {name} ({keys} keys, previous version backed up) — switch back to Unity to auto-reload'
+                if result.backup_saved else 'Exported {name} ({keys} keys) — switch back to Unity to auto-reload')
+    operator.report({'INFO'}, tr(template, name=result.path.name, keys=result.key_count))
 
 
 class DOTANIM_OT_quick_reexport(bpy.types.Operator):
     bl_idname = 'dotanim.quick_reexport'
     bl_label = 'DotAnim: Quick Re-Export'
-    bl_description = 'Re-export to the last saved .anim path'
+    bl_description = 'Write changes back to the linked .anim file (previous file is backed up outside Assets)'
     bl_translation_context = CONTEXT
 
     @classmethod
@@ -468,8 +476,29 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, getattr(error, 'warnings', ()), error=error)
             return {'CANCELLED'}
-        _export_messages(self, result.warnings)
-        self.report({'INFO'}, tr('Re-exported {name}', name=result.path.name))
+        _report_export(self, result)
+        return {'FINISHED'}
+
+
+class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
+    bl_idname = 'dotanim.restore_previous_export'
+    bl_label = 'DotAnim: Restore Previous Export'
+    bl_description = 'Restore the previous .anim file from DotAnim backup storage outside Unity Assets'
+    bl_translation_context = CONTEXT
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        action = rig_action(active_armature(context))
+        return action is not None and has_backup(get_source_path(action))
+
+    def execute(self, context):
+        try:
+            target = service.restore_previous_export(rig_action(active_armature(context)))
+        except (OSError, ValueError, RuntimeError) as error:
+            _export_messages(self, (), error=error)
+            return {'CANCELLED'}
+        self.report({'INFO'}, tr('Restored previous {name} — switch back to Unity to auto-reload', name=target.name))
         return {'FINISHED'}
 
 
@@ -634,6 +663,7 @@ CLASSES = (
     DOTANIM_OT_import_anim,
     DOTANIM_OT_export_anim,
     DOTANIM_OT_quick_reexport,
+    DOTANIM_OT_restore_previous_export,
     DOTANIM_OT_batch_export_clips,
     DOTANIM_OT_select_scene_armature,
     DOTANIM_OT_dismiss_notice,

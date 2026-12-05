@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "dotanim"
-version = "1.5.4"
+version = "1.7.0"
 name = "DotAnim"
 tagline = "Direct Unity .anim import and export without FBX round-trips"
 website = "https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender"

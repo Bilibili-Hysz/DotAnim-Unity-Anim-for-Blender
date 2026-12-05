@@ -19,8 +19,23 @@ Scene Range|场景范围|場景範圍|シーン範囲
 Export the scene start and end frames|导出场景起始帧至结束帧|匯出場景起始影格至結束影格|シーンの開始フレームから終了フレームまでをエクスポートします
 Preview Range|预览范围|預覽範圍|プレビュー範囲
 Export the preview range or fall back to the scene range|导出预览范围，未启用时使用场景范围|匯出預覽範圍，未啟用時使用場景範圍|プレビュー範囲をエクスポートし、無効ならシーン範囲を使用します
-Start at Zero|从零开始|從零開始|0 秒から開始
-Shift the cropped range so it starts at zero seconds in Unity|平移裁剪后的范围，使其在 Unity 中从零秒开始|平移裁剪後的範圍，使其在 Unity 中從零秒開始|切り出した範囲が Unity で 0 秒から始まるように時間をシフトします
+Start Clip at 0.0s|片段从 0.0 秒开始|片段從 0.0 秒開始|クリップを 0.0 秒から開始
+Shift cropped clip timing to start at 0.0s without moving the character in 3D space|将裁剪后的片段移到 0.0 秒开始，保持角色的三维位置|將裁切後的片段移到 0.0 秒開始，保持角色的三維位置|キャラクターの空間位置を保ったまま、切り出したクリップの開始時刻を 0.0 秒にします
+DotAnim: Clear Source Snapshot|DotAnim：清除源快照|DotAnim：清除來源快照|DotAnim：元のスナップショットを消去
+Discard the saved original keyframe snapshot and export directly from Blender curves|丢弃保存的原始关键帧快照，直接从 Blender 曲线导出|捨棄儲存的原始關鍵影格快照，直接從 Blender 曲線匯出|保存した元のキーフレームを破棄し、Blender のカーブから直接エクスポートします
+Cleared source snapshot; export will solve directly from Blender curves|已清除源快照，导出时将直接从 Blender 曲线求解|已清除來源快照，匯出時將直接從 Blender 曲線求解|元のスナップショットを消去しました。エクスポート時は Blender のカーブから直接計算します
+Source Snapshot: Curves|源快照：使用曲线|來源快照：使用曲線|元のスナップショット：カーブを使用
+Source Snapshot: Active ({kb:.1f} KB)|源快照：已启用（{kb:.1f} KB）|來源快照：已啟用（{kb:.1f} KB）|元のスナップショット：有効（{kb:.1f} KB）
+Source Snapshot: Partial ({kb:.1f} KB)|源快照：部分使用（{kb:.1f} KB）|來源快照：部分使用（{kb:.1f} KB）|元のスナップショット：一部を使用（{kb:.1f} KB）
+Unsaved edits · {name}|有未同步的编辑 · {name}|有未同步的編輯 · {name}|未同期の編集 · {name}
+Synced · {name}|已同步 · {name}|已同步 · {name}|同期済み · {name}
+DotAnim: Restore Previous Export|DotAnim：恢复上次导出|DotAnim：還原上次匯出|DotAnim：前のエクスポートを復元
+Restore the previous .anim file from DotAnim backup storage outside Unity Assets|从 Unity Assets 外的 DotAnim 备份中恢复上一版 .anim 文件|從 Unity Assets 外的 DotAnim 備份還原上一版 .anim 檔案|Unity の Assets 外にある DotAnim のバックアップから前の .anim ファイルを復元します
+Restored previous {name} — switch back to Unity to auto-reload|已恢复上一版 {name}，切换回 Unity 即可自动重新加载|已還原上一版 {name}，切換回 Unity 即可自動重新載入|前の {name} を復元しました。Unity に戻ると自動で再読み込みします
+Could not access the backup folder|无法访问备份文件夹|無法存取備份資料夾|バックアップフォルダーにアクセスできません
+Backup storage must be outside Unity Assets and the clip folder|备份必须存储在 Unity Assets 和片段文件夹之外|備份必須儲存在 Unity Assets 與片段資料夾以外|バックアップは Unity の Assets とクリップのフォルダーの外に保存してください
+No matching backup is available|找不到匹配的备份|找不到相符的備份|該当するバックアップがありません
+Backup checksum verification failed|备份校验和验证失败|備份校驗碼驗證失敗|バックアップのチェックサムが一致しません
 Preview Range is disabled. Exporting the Scene Range.|预览范围未启用，将导出场景范围。|預覽範圍未啟用，將匯出場景範圍。|プレビュー範囲が無効のため、シーン範囲をエクスポートします。
 Export frame range must be finite and in chronological order|导出帧范围必须为有限值且按时间顺序排列|匯出影格範圍必須為有限值且依時間順序排列|エクスポートするフレーム範囲には有限の値を時系列順に指定してください
 Unknown frame range mode {mode!r}|未知的帧范围模式 {mode!r}|未知的影格範圍模式 {mode!r}|不明なフレーム範囲モード {mode!r}
@@ -119,7 +134,7 @@ Operation failed|操作失败|操作失敗|操作に失敗しました
 Unknown|未知|未知|不明
 No Armature|无骨架|無骨架|アーマチュアなし
 Use F-Curves on clean rigs and evaluate visual motion for constraints and drivers|普通骨架使用 F 曲线，有约束或驱动器时采样可视求值后的动作|一般骨架使用 F 曲線，有約束或驅動器時取樣求值後的動作|通常のリグでは F カーブを使い、制約やドライバーがある場合は評価後の動きをサンプリングします
-Sample the evaluated Action, including constraints, IK and drivers|采样经可视求值的动作，包括约束、IK 和驱动器的效果|取樣套用約束、IK 和驅動器後求值的動作|制約、IK、ドライバーを含む評価済みのアクションをサンプリングします
+Capture final evaluated pose including ARP, Rigify, IK constraints and drivers without modifying the rig|采样包含 ARP、Rigify、IK 约束和驱动器效果的最终姿态，保持绑定不变|取樣包含 ARP、Rigify、IK 約束和驅動器效果的最終姿勢，保持綁定不變|リグを変更せずに、ARP、Rigify、IK 制約、ドライバーを適用した最終ポーズを記録します
 Exit NLA Tweak Mode before visual export.|请先退出 NLA 微调模式，再按可视求值结果导出。|請先退出 NLA 微調模式，再執行視覺匯出。|ビジュアルエクスポートの前に NLA 調整モードを終了してください。
 Import & Export|导入和导出|匯入和匯出|インポートとエクスポート
 Humanoid Mapping|人形骨骼映射|人形骨架對應|Humanoid ボーンマッピング
@@ -168,7 +183,7 @@ Also infer bones left unmapped in Unity metadata|同时推断 Unity 元数据中
 Use Mirrored Bone|使用镜像骨骼|使用鏡像骨骼|左右対称のボーンを使う
 F-Curve Fast Path|F 曲线快速求值|F 曲線快速求值|F カーブで高速評価
 Evaluate Action F-Curves directly|直接求值动作的 F 曲线|直接求值動作的 F 曲線|アクションの F カーブを直接評価
-Visual Depsgraph (Read-Only)|可视求值（只读）|可見相依關係圖（唯讀）|依存グラフの見た目を評価（読み取り専用）
+Sample Final Pose (Rig / Constraints)|采样最终姿态（绑定 / 约束）|取樣最終姿勢（綁定 / 約束）|最終ポーズをサンプリング（リグ / 制約）
 Rest Pose|静置姿势|靜置姿勢|レストポーズ
 Use the rig rest pose as Unity T-pose|将骨架静置姿势用作 Unity T 姿势|將骨架靜置姿勢用作 Unity T 姿勢|リグのレストポーズを Unity の T ポーズとして使う
 Virtual T-Pose|虚拟 T 姿势|虛擬 T 姿勢|仮想 T ポーズ
@@ -379,7 +394,8 @@ Imported '{name}'|已导入“{name}”|已匯入「{name}」|「{name}」をイ
 Imported '{name}' ({content})|已导入“{name}”（{content}）|已匯入「{name}」（{content}）|「{name}」をインポートしました（{content}）
 Include Humanoid hand and foot IK tracks, for example LeftFootT|包含人形手脚 IK 轨道，例如 LeftFootT|包含 Humanoid 手腳 IK 軌道，例如 LeftFootT|Humanoid の手足の IK トラックを含めます。例：LeftFootT
 Include facial curves, for example blendShape.Blink|包含面部曲线，例如 blendShape.Blink|包含臉部曲線，例如 blendShape.Blink|表情カーブを含めます。例：blendShape.Blink
-Include keyed translations for supported Humanoid bones, for example SpineTDOF|包含受支持的人形骨骼位移关键帧，例如 SpineTDOF|包含支援的 Humanoid 骨骼位移關鍵影格，例如 SpineTDOF|対応する Humanoid ボーンの移動キーを含めます。例：SpineTDOF
+Bone Shifts (Translate DoF)|骨骼位移（平移自由度）|骨骼位移（平移自由度）|ボーンの移動（移動の自由度）
+Export bone shifts for Chest, UpperChest, Neck, Shoulders and UpperLegs (requires Translate DoF enabled on Unity Avatar)|导出胸部、上胸部、颈部、肩部和大腿的位移（需在 Unity Avatar 上启用 Translate DoF）|匯出胸部、上胸部、頸部、肩部與大腿的位移（需在 Unity Avatar 上啟用 Translate DoF）|胸、上胸、首、肩、太ももの移動をエクスポートします（Unity の Avatar で Translate DoF を有効にしてください）
 Include transform curves, for example a keyed accessory bone|包含变换曲线，例如带关键帧的配饰骨骼|包含變換曲線，例如有關鍵影格的配件骨骼|トランスフォームカーブを含めます。例：キー付きのアクセサリーボーン
 Invalid {count}|无效 {count} 个|無效 {count} 個|無効 {count} 件
 Keep Action (Fake User)|保留动作（伪用户）|保留動作（假使用者）|アクションを保持（フェイクユーザー）
@@ -414,8 +430,9 @@ ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene FPS|开启：60 FPS
 Presets|预设|預設|プリセット
 Preview Snapshot|预览快照|預覽快照|スナップショットをプレビュー
 Previewing {count} snapshot bones|正在预览快照中的 {count} 根骨骼|正在預覽快照中的 {count} 個骨骼|スナップショットの {count} ボーンをプレビューしました
-Re-export to the last saved .anim path|重新导出到上次保存的 .anim 路径|重新匯出到上次儲存的 .anim 路徑|最後に保存した .anim パスへ再エクスポートします
-Re-exported {name}|已重新导出 {name}|已重新匯出 {name}|{name} を再エクスポートしました
+Write changes back to the linked .anim file (previous file is backed up outside Assets)|将更改写回关联的 .anim 文件（上一版备份在 Assets 之外）|將變更寫回連結的 .anim 檔案（上一版備份在 Assets 以外）|変更をリンク先の .anim ファイルに書き戻します（前のファイルは Assets の外にバックアップします）
+Synced {name} ({keys} keys, previous version backed up) — switch back to Unity to auto-reload|已同步 {name}（{keys} 个关键帧，上一版已备份），切换回 Unity 即可自动重新加载|已同步 {name}（{keys} 個關鍵影格，上一版已備份），切換回 Unity 即可自動重新載入|{name} を同期しました（キー {keys} 個、前の版をバックアップ済み）。Unity に戻ると自動で再読み込みします
+Exported {name} ({keys} keys) — switch back to Unity to auto-reload|已导出 {name}（{keys} 个关键帧），切换回 Unity 即可自动重新加载|已匯出 {name}（{keys} 個關鍵影格），切換回 Unity 即可自動重新載入|{name} をエクスポートしました（キー {keys} 個）。Unity に戻ると自動で再読み込みします
 Reveal and select the mapped bone, entering Pose Mode when needed.|显示并选择已映射骨骼，必要时进入姿势模式。|顯示並選取已對應骨骼，必要時進入姿勢模式。|割り当て済みボーンを表示して選択します。必要に応じてポーズモードに切り替えます。
 Rig bone {name} does not exist|骨架中不存在骨骼 {name}|骨架中不存在骨骼 {name}|リグボーン {name} がありません
 Rig bone {name} is bound to multiple slots|骨骼 {name} 已绑定到多个槽位|骨骼 {name} 已綁定到多個欄位|リグボーン {name} が複数のスロットに割り当てられています

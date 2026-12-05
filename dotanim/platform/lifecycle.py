@@ -9,6 +9,35 @@ import bpy
 _startup_timer: Callable[[], None] | None = None
 _scene_epoch: int = globals().get('_scene_epoch', 0)
 _epoch_handlers_installed = False
+_dirty_actions: set[int] = set()
+_legacy_slot_counts: dict[int, tuple[int, bool]] = {}
+
+
+def mark_action_synced(action: bpy.types.Action) -> None:
+    _dirty_actions.discard(action.session_uid)
+
+
+def mark_action_dirty(action: bpy.types.Action) -> None:
+    _dirty_actions.add(action.session_uid)
+
+
+def is_action_dirty(action: bpy.types.Action | None) -> bool:
+    return action is not None and action.session_uid in _dirty_actions
+
+
+def clear_dirty_actions() -> None:
+    _dirty_actions.clear()
+
+
+def has_multiple_object_slots(action: bpy.types.Action) -> bool:
+    return _legacy_slot_counts.get(getattr(action, 'session_uid', None), (0, False))[1]
+
+
+def index_legacy_snapshot_slots(action: bpy.types.Action) -> None:
+    """Index ambiguous unqualified snapshots before the inspector draws them."""
+    slots = getattr(action, 'slots', ())
+    multiple = len(slots) > 1 and sum(s.target_id_type == 'OBJECT' for s in slots) > 1
+    _legacy_slot_counts[action.session_uid] = len(slots), multiple
 
 
 def scene_epoch() -> int:
@@ -54,6 +83,8 @@ def install_lifecycle(
 
     @bpy.app.handlers.persistent
     def load_post(_filepath: str) -> None:
+        clear_dirty_actions()
+        _legacy_slot_counts.clear()
         bump_scene_epoch()
         # Blender clears message bus subscriptions when it loads a file.
         subscribe_active_changes()
@@ -62,13 +93,33 @@ def install_lifecycle(
     @bpy.app.handlers.persistent
     def history_post(*_args) -> None:
         bump_scene_epoch()
+        _legacy_slot_counts.clear()
+        anim = getattr(bpy.context.active_object, 'animation_data', None)
+        if anim and anim.action:
+            mark_action_dirty(anim.action)
         if on_history_post is not None:
             on_history_post()
 
     @bpy.app.handlers.persistent
     def depsgraph_post(_scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph) -> None:
-        if any(isinstance(update.id, (bpy.types.Action, bpy.types.Armature, bpy.types.Key, bpy.types.Object))
-               for update in depsgraph.updates):
+        changed = False
+        for update in depsgraph.updates:
+            item = update.id
+            if isinstance(item, bpy.types.Action):
+                action = item.original
+                mark_action_dirty(action)
+                legacy = _legacy_slot_counts.get(action.session_uid)
+                count = len(getattr(action, 'slots', ()))
+                if (legacy is None and count > 1) or (legacy is not None and legacy[0] != count):
+                    index_legacy_snapshot_slots(action)
+            elif isinstance(item, bpy.types.Key):
+                anim = item.original.animation_data
+                if anim and anim.action:
+                    mark_action_dirty(anim.action)
+            elif not isinstance(item, (bpy.types.Armature, bpy.types.Object)):
+                continue
+            changed = True
+        if changed:
             bump_scene_epoch()
 
     def startup_timer() -> None:
@@ -86,6 +137,8 @@ def install_lifecycle(
         bump_scene_epoch()
 
     teardown.callback(bpy.msgbus.clear_by_owner, owner)
+    teardown.callback(clear_dirty_actions)
+    teardown.callback(_legacy_slot_counts.clear)
     subscribe_active_changes()
     for handlers, callback in (
         (bpy.app.handlers.load_post, load_post),

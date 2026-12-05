@@ -7,8 +7,8 @@ from sys import modules
 
 import bpy
 
-from .pipeline import clip_inspector, service
-from .platform import gpu_hud, i18n, lifecycle, namespace, registry
+from .pipeline import clip_inspector, service, source_fidelity
+from .platform import backup_store, gpu_hud, i18n, lifecycle, namespace, registry
 from .state import rig_profile, rig_settings, session_notice
 from .ui import common, ops_clip, ops_hud, ops_io, ops_mapping, panels, preferences
 
@@ -22,9 +22,9 @@ _RELOAD_ORDER = (
     'core.humanoid.human_template', 'core.humanoid.bone_mapper', 'core.humanoid.calibration',
     'core.humanoid.ik_goals', 'core.humanoid.muscle_solver', 'core.humanoid.visual_pose',
     'core.humanoid.parallel_twist', 'core.humanoid.silhouette_layout', 'core.humanoid', 'core',
-    'platform.action_io', 'platform.diagnostics_env', 'platform.i18n_catalog',
-    'platform.lifecycle', 'platform.namespace', 'platform.registry', 'platform.rig_inspector',
-    'platform.i18n', 'platform.gpu_hud', 'platform.presets', 'platform',
+    'platform.lifecycle', 'platform.action_io', 'platform.diagnostics_env', 'platform.i18n_catalog',
+    'platform.namespace', 'platform.registry', 'platform.rig_inspector',
+    'platform.i18n', 'platform.gpu_hud', 'platform.presets', 'platform.backup_store', 'platform',
     'state.rig_profile', 'state.rig_settings', 'state.session_notice', 'state',
     'pipeline.clip_metadata', 'pipeline.clip_inspector', 'pipeline.clip_switcher',
     'pipeline.curve_infinity', 'pipeline.humanoid_calibration',
@@ -72,6 +72,8 @@ def _on_startup() -> None:
 
 
 def _clear_session_caches() -> None:
+    backup_store.clear_backup_cache()
+    source_fidelity.clear_snapshot_size_cache()
     service.clear_parsed_clip_cache()
     ops_io.clear_last_import_summary()
     clip_inspector.clear_inspector_cache()
@@ -80,10 +82,16 @@ def _clear_session_caches() -> None:
 
 def _on_load_post() -> None:
     _clear_session_caches()
+    source_fidelity.index_loaded_snapshot_sizes(bpy.data.actions)
     gpu_hud.disable_overlay()
     session_notice.clear_notice()
     _on_startup()
     i18n.register_translations()
+
+
+def _on_history_post() -> None:
+    _clear_session_caches()
+    source_fidelity.index_loaded_snapshot_sizes(bpy.data.actions)
 
 
 def _lifecycle_hook(teardown: ExitStack) -> None:
@@ -91,8 +99,9 @@ def _lifecycle_hook(teardown: ExitStack) -> None:
     teardown.callback(session_notice.clear_notice)
     lifecycle.install_lifecycle(
         teardown, on_active_changed=_on_active_changed, on_startup=_on_startup, on_load_post=_on_load_post,
-        on_history_post=_clear_session_caches,
+        on_history_post=_on_history_post,
     )
+    source_fidelity.index_loaded_snapshot_sizes(bpy.data.actions)
 
 
 CLASSES = (

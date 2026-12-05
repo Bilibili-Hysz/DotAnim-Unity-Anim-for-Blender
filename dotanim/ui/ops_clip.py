@@ -7,11 +7,14 @@ from pathlib import Path
 import bpy
 
 from ..pipeline import clip_switcher
+from ..pipeline.clip_inspector import clear_inspector_cache, refresh_display_summary
 from ..pipeline.clip_metadata import get_source_path
-from ..platform.action_io import action_frame_range, other_action_users, set_shapekey_curves_mute
+from ..pipeline.source_fidelity import clear_source_fidelity
+from ..platform.action_io import action_frame_range, active_action_slot, other_action_users, set_shapekey_curves_mute
 from ..platform.i18n import CONTEXT, t, tr
+from ..platform.lifecycle import bump_scene_epoch
 from ..platform.rig_inspector import inspect_armature
-from .common import activate_object, active_armature, focus_rig_bone, rig_action, set_scene_frame_range
+from .common import activate_object, active_armature, focus_rig_bone, rig_action, scene_fps, set_scene_frame_range
 
 
 class _ClipCommand:
@@ -55,6 +58,24 @@ class DOTANIM_OT_switch_clip(_ClipCommand, bpy.types.Operator):
     def run(self, context, rig):
         clip_switcher.switch_rig_action(rig, _named_action(self.action_name, rig), scene=context.scene,
                                         sync_scene_range=self.sync_scene_range)
+        refresh_display_summary(rig, rig_action(rig), scene_fps=scene_fps(context.scene))
+
+
+class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
+    bl_idname = 'dotanim.clear_source_snapshot'
+    bl_label = 'DotAnim: Clear Source Snapshot'
+    bl_description = 'Discard the saved original keyframe snapshot and export directly from Blender curves'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return rig_action(active_armature(context)) is not None
+
+    def run(self, context, rig):
+        clear_source_fidelity(_named_action('', rig), active_action_slot(rig))
+        bump_scene_epoch()
+        clear_inspector_cache()
+        self.report({'INFO'}, t('Cleared source snapshot; export will solve directly from Blender curves'))
 
 
 class DOTANIM_OT_delete_clip(_ClipCommand, bpy.types.Operator):
@@ -201,6 +222,7 @@ class DOTANIM_OT_reveal_clip_folder(_ClipCommand, bpy.types.Operator):
 
 
 CLASSES = (
+    DOTANIM_OT_clear_source_snapshot,
     DOTANIM_OT_switch_clip,
     DOTANIM_OT_delete_clip,
     DOTANIM_OT_sync_scene_range,
