@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 from bisect import bisect_left
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence, Set
 from dataclasses import dataclass
 from itertools import pairwise
 from math import ceil, floor, isfinite
@@ -16,14 +16,15 @@ from ..core.diagnostics import Message
 from ..core.ir import Keyframe
 from ..core.math_utils import (
     Quat,
+    blender_bezier_to_unity_keyframes,
     split_bezier,
     cubic_bezier_controls,
     ensure_quat_continuity,
     quat_dot,
 )
-from .clip_metadata import BLENDSHAPE_TO_UNITY
 from .curve_import import KeyframeChannels
-from ..platform.action_io import action_has_multiple_layers
+from .curve_infinity import curve_infinity
+from ..platform.action_io import action_has_multiple_layers, read_fcurve_bezier
 
 _MAX_EXPORT_SAMPLES = 100_000
 
@@ -34,7 +35,8 @@ def _check_sample_count(count: float) -> None:
                                  count=_MAX_EXPORT_SAMPLES))
 
 
-def _sample_frames(key_frames: set[float]) -> list[float]:
+def sample_frames(key_frames: set[float]) -> list[float]:
+    """Include integer frames inside the supplied knots, checking the budget before allocation."""
     if not key_frames:
         return []
     if not all(isfinite(frame) for frame in key_frames):
@@ -50,7 +52,7 @@ def quat_to_xyzw(quat: Quat) -> Quat:
     return quat[1], quat[2], quat[3], quat[0]
 
 
-def _curve_frames(curve: bpy.types.FCurve) -> set[float]:
+def curve_frames(curve: bpy.types.FCurve) -> set[float]:
     points = curve.keyframe_points if curve.keyframe_points else curve.sampled_points
     return {point.co[0] for point in points}
 
@@ -194,7 +196,7 @@ class ExportGrid:
         force_cubic: bool = False,
     ) -> 'ExportGrid':
         curves = list(curves)
-        frames = _sample_frames({f for c in curves for f in _curve_frames(c)})
+        frames = sample_frames({f for c in curves for f in curve_frames(c)})
         # Check segment-start keys rather than trailing endpoints so a single final
         # BEZIER key doesn't push an otherwise linear action onto the probe path.
         cubic = force_cubic or any(
@@ -208,11 +210,19 @@ class ExportGrid:
             for a, b in pairwise(c.keyframe_points)
             if a.interpolation == 'CONSTANT' and a.co.y != b.co.y
         }
+        if cubic:
+            frames = _refine_cubic_frames(curves, frames, jumps, eval_quat)
+        return cls.from_knots(frames, jumps, cubic=cubic)
+
+    @classmethod
+    def from_knots(cls, frames: list[float], jumps: Set[float], *, cubic: bool) -> 'ExportGrid':
+        """Build interpolation probes between the supplied sorted output knots."""
+        _check_sample_count(len(frames))
+        if not all(isfinite(frame) for frame in frames):
+            raise ValueError(Message('Animation timing must be finite ({field})', field='frame'))
         probes: list[float] = []
         pre_jump_probe: dict[int, int] = {}
         if len(frames) >= 2 and (cubic or jumps):
-            if cubic:
-                frames = _refine_cubic_frames(curves, frames, jumps, eval_quat)
             _check_sample_count(3 * (len(frames) - 1) + 1 + len(jumps))
             for a, b in pairwise(frames):
                 probes.extend((a, a + (b - a) / 3.0, b - (b - a) / 3.0))
@@ -359,10 +369,20 @@ def encode_vector(
     return tuple(encode_scalar(grid, values, rate, start) for values in channels)
 
 
-def encode_shape(curve: bpy.types.FCurve, rate: float, start: float) -> list[Keyframe]:
-    """Sample a ShapeKey curve with interpolation Unity cannot transfer directly."""
-    frames = _sample_frames(_curve_frames(curve))
-    values = tuple(curve.evaluate(frame) * BLENDSHAPE_TO_UNITY for frame in frames)
+def encode_scalar_fcurve(curve: bpy.types.FCurve, rate: float, start: float, scale: float = 1.0,
+                         frame_range: tuple[float, float] | None = None, *, bake_modifiers: bool = False) -> list[Keyframe]:
+    """Transfer scalar handles, or bake evaluated samples for other Blender representations."""
+    transfer = (not any(m.is_valid and not m.mute for m in curve.modifiers) if bake_modifiers
+                else curve_infinity(curve) is not None)
+    if (curve.keyframe_points and not curve.sampled_points and transfer
+            and all(key.interpolation in {'BEZIER', 'LINEAR', 'CONSTANT'} for key in curve.keyframe_points)):
+        return blender_bezier_to_unity_keyframes(read_fcurve_bezier(curve), rate, start, scale)
+    knots = curve_frames(curve)
+    if frame_range is not None:
+        first, last = frame_range
+        knots = {t for t in knots if first <= t <= last} | {first, last}
+    frames = sample_frames(knots)
+    values = tuple(curve.evaluate(frame) / scale for frame in frames)
     return _linear_keys(frames, values, rate, start)
 
 
@@ -383,6 +403,28 @@ def warn_fcurve(
         emit_warning(Message('Action has multiple layers. F-Curve export reads the primary layer.'))
 
 
+def strip_knot_frames(strip: bpy.types.NlaStrip, knots: Iterable[float],
+                     bounds: tuple[float, float] | None) -> set[float]:
+    """Map Action knots through a trimmed, scaled, reversed or repeated NLA strip."""
+    first, last = strip.frame_start, strip.frame_end
+    if bounds:
+        first, last = max(first, bounds[0]), min(last, bounds[1])
+    a, b = strip.action_frame_start, strip.action_frame_end
+    period = (b - a) * strip.scale
+    frames = set()
+    if last < first or period <= 0 or strip.use_animated_time:
+        return frames
+    for knot in knots:
+        if a <= knot <= b:
+            initial = strip.frame_start + (b - knot if strip.use_reverse else knot - a) * strip.scale
+            low = max(0, ceil((first - initial) / period))
+            high = min(ceil(strip.repeat) - 1, floor((last - initial) / period))
+            _check_sample_count(high - low + 1)
+            frames.update(initial + i * period for i in range(low, high + 1))
+            _check_sample_count(len(frames))
+    return frames
+
+
 def visual_grid(
     curves: list[bpy.types.FCurve],
     scene: bpy.types.Scene,
@@ -390,9 +432,18 @@ def visual_grid(
     rate: float,
     *,
     cycle_bounds: Iterable[float] = (),
+    extra_frames: Iterable[float] = (),
+    extra_jumps: Iterable[float] = (),
+    frame_range: tuple[float, float] | None = None,
 ) -> ExportGrid:
     ranges = [curve.range() for curve in curves if curve.keyframe_points or curve.sampled_points]
-    if ranges:
+    frames = set(extra_frames)
+    if frames:
+        ranges.append((min(frames), max(frames)))
+    if frame_range is not None:
+        first, last = frame_range
+        frames = {frame for frame in frames if first <= frame <= last}
+    elif ranges:
         first = min(start for start, _ in ranges)
         last = max(end for _, end in ranges)
     else:
@@ -407,8 +458,11 @@ def visual_grid(
         for a, b in pairwise(fc.keyframe_points)
         if first < b.co.x <= last and a.interpolation == 'CONSTANT' and a.co.y != b.co.y
     }
+    jumps.update(frame for frame in extra_jumps if first < frame <= last)
     _check_sample_count(len(jumps))
-    frames = {first, last, *jumps, *cycle_bounds, *(t for t in ticks if t < last - 1e-8)}
+    frames.update(t for curve in curves for t in curve_frames(curve) if first <= t <= last)
+    frames.update(t for t in cycle_bounds if first <= t <= last)
+    frames.update((first, last, *jumps, *(t for t in ticks if t < last - 1e-8)))
     _check_sample_count(3 * (len(frames) - 1) + 1 + len(jumps))
     frames = sorted(frames)
     probes = [frame for a, b in pairwise(frames) for frame in (a, a + (b - a) / 3.0, b - (b - a) / 3.0)]

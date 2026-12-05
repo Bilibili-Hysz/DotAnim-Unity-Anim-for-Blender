@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import cast
 
 import bpy
+from mathutils import Euler, Quaternion
 
 from ..core.humanoid import (
     IK_GOALS,
@@ -27,10 +28,12 @@ from ..core.math_utils import (
     Vec3,
     blender_pos_to_unity,
     blender_quat_to_unity,
+    ensure_quat_continuity, mat4_inv_trs, quat_conjugate, unity_pos_to_blender, unity_quat_to_blender,
     quat_dot,
     quat_mul,
     quat_normalize,
 )
+from .curve_import import rotation_from_quat, target_rotation_channel
 from .curve_export import ExportGrid, encode_scalar, encode_vector
 from .track_codec import (
     ROTATION_CHANNELS,
@@ -64,6 +67,7 @@ def human_motion(
     fcurves: FCurves,
     extra: set[str],
     translated: set[str],
+    *, keyed_export: bool = False,
 ) -> dict[str, BoneMotion]:
     motion = {}
     for name, human in calibration.rig_to_human.items():
@@ -74,10 +78,10 @@ def human_motion(
         rotation = bone_channels(bone, channel, ROTATION_CHANNELS[channel], fcurves)
         location = (
             bone_channels(bone, "location", 3, fcurves)
-            if human == "Hips" or human in translated
+            if keyed_export or human == "Hips" or human in translated
             else (None,) * 3
         )
-        if any(rotation) or any(location):
+        if keyed_export or any(rotation) or any(location):
             motion[name] = BoneMotion(
                 channel,
                 rotation,
@@ -94,17 +98,20 @@ def sample_local_pose(
     calibration: HumanoidCalibration,
     local_rest: dict[str, Mat4],
     frame: float,
+    *, rotation_bones: set[str] | None = None, location_bones: set[str] | None = None,
 ) -> dict[str, tuple[Vec3 | None, Quat]]:
     local = {}
     for name, moved in motion.items():
-        rotation_values = evaluate_channels(moved.rotation, moved.rotation_default, frame)
-        quat = basis_rotation(armature_obj.pose.bones[name], moved.rotation_mode, rotation_values)
-        rest = calibration.bones[calibration.rig_to_human[name]].rest_local_q
+        rotation = calibration.bones[calibration.rig_to_human[name]].rest_local_q
+        if rotation_bones is None or name in rotation_bones:
+            values = evaluate_channels(moved.rotation, moved.rotation_default, frame)
+            quat = basis_rotation(armature_obj.pose.bones[name], moved.rotation_mode, values)
+            rotation = quat_normalize(quat_mul(rotation, blender_quat_to_unity(quat)))
         local_position = None
-        if any(moved.location):
+        if (any(moved.location) if location_bones is None else name in location_bones):
             position = cast(Vec3, evaluate_channels(moved.location, moved.location_default, frame))
             local_position = transform_position(local_rest[name], blender_pos_to_unity(position))
-        local[name] = local_position, quat_normalize(quat_mul(rest, blender_quat_to_unity(quat)))
+        local[name] = local_position, rotation
     return local
 
 
@@ -132,7 +139,10 @@ class HumanoidSamples:
         include_ik_goals: bool,
         *,
         visual: bool = False,
+        use_tdof: bool = True,
+        groups: set[str] | None = None,
     ) -> None:
+        self.groups = groups
         self.calibration = calibration
         self.muscles = {
             spec.name: array('d') for spec in MUSCLES if calibration.bone_map.get(spec.bone) in names
@@ -140,17 +150,18 @@ class HumanoidSamples:
         self.muscles.update(
             (name, array('d'))
             for name, human in TDOF_CHANNELS.items()
-            if calibration.bone_map.get(human) in locations
+            if use_tdof and calibration.bone_map.get(human) in locations
         )
         moving = calibration.bones.keys() if visual else _moving_human_bones(calibration, names)
         self.goals = {
             human: tuple(array('d') for _ in range(7))
             for human in IK_GOALS
-            if include_ik_goals and human in moving
+            if include_ik_goals and (human in moving if groups is None else f'ik_goal:{human}' in groups)
         }
         self.translation = tuple(array('d') for _ in ROOT_T)
         self.rotation = tuple(array('d') for _ in ROOT_Q)
-        self.root_moved = self.root_turned = False
+        self.root_moved = groups is not None and 'root_t' in groups
+        self.root_turned = groups is not None and 'root_q' in groups
         self.rest = solve_humanoid_frame_inverse({}, calibration)[1:] if visual else None
 
     def append(
@@ -231,9 +242,40 @@ def encode_humanoid_curves(
     if samples.goals:
         moving = _moving_human_bones(calibration, names)
         for human, channels in samples.goals.items():
-            if human in moving and channels[0]:
+            if (samples.groups is not None or human in moving) and channels[0]:
                 tracks.extend(vector([f'{human}T.{axis}' for axis in 'xyz'], channels[:3]))
                 tracks.extend(
                     vector([f'{human}Q.{axis}' for axis in 'xyzw'], channels[3:], rotation=True)
                 )
     return tracks
+
+
+def local_pose_channels(armature, calibration, rest, poses, *, names=None, locations=None, references=None):
+    """Convert solved Unity local transforms into continuous Blender basis channels."""
+    for name in poses[0] if names is None else names:
+        bone = armature.pose.bones[name]
+        channel, order = target_rotation_channel(bone.rotation_mode)
+        rest_bone = calibration.bones[calibration.rig_to_human[name]]
+        inverse_q = quat_conjugate(rest_bone.rest_local_q)
+        joints = [pose.get(name, (None, rest_bone.rest_local_q)) for pose in poses]
+        rotations = ensure_quat_continuity([unity_quat_to_blender(quat_mul(inverse_q, q)) for _, q in joints])
+        reference = references.get(name) if references else None
+        yield bone.path_from_id(channel), _rotation_values(rotations, channel, order, reference)
+        if (name in locations if locations is not None else joints[0][0] is not None):
+            inverse = mat4_inv_trs(rest[name])
+            yield bone.path_from_id('location'), [unity_pos_to_blender(transform_position(inverse, pos or rest_bone.rest_local_pos))
+                                                  for pos, _ in joints]
+
+
+def _rotation_values(rotations: list[Quat], channel: str, order: str,
+                     reference: tuple[float, ...] | None = None) -> list[tuple[float, ...]]:
+    if channel == 'rotation_quaternion' and reference and quat_dot(rotations[0], reference) < 0.:
+        return [tuple(-component for component in q) for q in rotations]
+    if channel != 'rotation_euler':
+        return [rotation_from_quat(q, channel, order) for q in rotations]
+    previous = Euler(reference, order) if reference else Quaternion(rotations[0]).to_euler(order)
+    values = []
+    for q in rotations:
+        previous = Quaternion(q).to_euler(order, previous)
+        values.append(tuple(previous))
+    return values

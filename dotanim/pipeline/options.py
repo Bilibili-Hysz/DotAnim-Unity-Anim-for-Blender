@@ -20,6 +20,7 @@ class ImportOptions:
     set_frame_range: bool = False
     keep_actions: bool = False
     max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES
+    auto_map_unmapped: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,7 @@ class ImportResult:
     bone_count: int = 0
     blendshape_count: int = 0
     event_count: int = 0
+    key_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

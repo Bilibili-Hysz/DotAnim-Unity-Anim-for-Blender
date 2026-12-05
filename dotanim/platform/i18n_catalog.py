@@ -11,6 +11,20 @@ TranslationCatalog = Mapping[str, Mapping[tuple[str, str], str]]
 
 # English | Simplified Chinese | Traditional Chinese | Japanese
 _ROWS = """\
+Auto-Map on Import|导入时自动映射|匯入時自動對應|インポート時に自動割り当て
+Automatically detect and save Humanoid bone bindings when the active armature has no mapping|当活动骨架没有映射时，自动检测并保存 Humanoid 骨骼绑定|當作用中骨架沒有對應時，自動偵測並儲存 Humanoid 骨骼綁定|アクティブなアーマチュアに割り当てがない場合、Humanoid ボーンの割り当てを自動検出して保存します
+Auto-map will bind {count} Humanoid bones on import|导入时将自动绑定 {count} 个 Humanoid 骨骼|匯入時將自動綁定 {count} 個 Humanoid 骨骼|インポート時に {count} 本の Humanoid ボーンを自動で割り当てます
+Auto-map is off; map Hips before importing|自动映射已关闭，请在导入前映射 Hips|自動對應已關閉，請在匯入前對應 Hips|自動割り当てはオフです。インポート前に Hips を割り当ててください
+Save as Rig Default|保存为骨架默认设置|儲存為骨架預設值|リグの既定値として保存
+Save these frame settings as defaults on this armature|将这些帧设置保存为此骨架的默认设置|將這些影格設定儲存為此骨架的預設值|このフレーム設定をアーマチュアの既定値として保存します
+Multiple files selected: Fake User is enabled automatically|已选择多个文件，将自动启用伪用户|已選取多個檔案，將自動啟用偽使用者|複数のファイルが選択されているため、フェイクユーザーを自動で有効にします
+Imported '{name}' · {keys} keys|已导入“{name}” · {keys} 个关键帧|已匯入「{name}」 · {keys} 個關鍵影格|「{name}」をインポート · キー {keys} 個
+Imported {count} clips · {keys} keys|已导入 {count} 个片段 · {keys} 个关键帧|已匯入 {count} 個片段 · {keys} 個關鍵影格|クリップ {count} 件をインポート · キー {keys} 個
+Skipped malformed passthrough data in {key}|已跳过 {key} 中格式错误的透传数据|已略過 {key} 中格式錯誤的直通資料|{key} の形式が不正なパススルーデータをスキップしました
+Mapped bone scale requires visual Humanoid evaluation.|映射骨骼的缩放需要使用 Humanoid 可视求值。|對應骨骼的縮放需要使用 Humanoid 視覺求值。|割り当てたボーンのスケールには Humanoid のビジュアル評価が必要です。
+Cannot Quick Re-Export: original clip had skipped sections ({sections}); use Export to save a new file|无法快速重新导出：原片段有已跳过的区段（{sections}），请使用“导出”保存新文件|無法快速重新匯出：原片段有已略過的區段（{sections}），請使用「匯出」儲存新檔案|元のクリップにスキップしたセクション（{sections}）があるためクイック再エクスポートできません。「エクスポート」で新しいファイルに保存してください
+Skipped conflicting transform path '{incoming}' for bone '{bone}' (already bound to '{existing}')|骨骼“{bone}”已绑定到“{existing}”，已跳过冲突的变换路径“{incoming}”|骨骼「{bone}」已綁定至「{existing}」，已略過衝突的變換路徑「{incoming}」|ボーン「{bone}」は「{existing}」に割り当て済みのため、競合するトランスフォームパス「{incoming}」をスキップしました
+Shared ShapeKey {name}: kept {first} and preserved {other} as passthrough|共享形态键 {name}：采用 {first}，并将 {other} 保留为透传数据|共用形態鍵 {name}：採用 {first}，並將 {other} 保留為直通資料|共有シェイプキー {name} には {first} を使用し、{other} はパススルーデータとして保持しました
 Unity keyframes require time and value|Unity 关键帧必须包含时间和值|Unity 關鍵影格必須包含時間和值|Unity のキーフレームには時刻と値が必要です
 Unity AnimationClip serializedVersion must be an integer, got {value!r}|Unity AnimationClip 的 serializedVersion 必须为整数，实际为 {value!r}|Unity AnimationClip 的 serializedVersion 必須為整數，實際為 {value!r}|Unity AnimationClip の serializedVersion は整数である必要があります。指定値は {value!r} です
 Unknown Unity AnimationClip serializedVersion {version}. Defaulting to 7.|未知的 Unity AnimationClip serializedVersion {version}，使用默认版本 7。|未知的 Unity AnimationClip serializedVersion {version}，使用預設版本 7。|不明な Unity AnimationClip serializedVersion {version} です。既定のバージョン 7 を使用します。

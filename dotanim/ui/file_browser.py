@@ -12,9 +12,23 @@ from pathlib import Path
 import bpy
 
 from ..core.codec import inspect_anim_preview
+from ..core.humanoid import auto_map_humanoid_bones
+from ..pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY, stored_avatar_description
 from ..platform.i18n import t, tf
-from ..platform.namespace import rig_options
-from .common import active_armature, label_multiline, mapping_status, scene_fps
+from ..state import rig_profile
+from .common import active_armature, label_multiline, scene_fps
+
+
+def _probe_auto_map_count(rig, signature) -> int:
+    parents = {name: parent for name, parent, _ in signature}
+    deform_bones = {name for name, _, deform in signature if deform} or None
+    try:
+        description = stored_avatar_description(rig, include_pending=True)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return 0
+    mapping = auto_map_humanoid_bones(parents, parent_map=parents, deform_bones=deform_bones,
+                                     human_description=description)
+    return len(mapping) if 'Hips' in mapping else 0
 
 
 class FilePicker:
@@ -72,6 +86,22 @@ class ImportFilePicker(FilePicker):
         changed = stamp != new_stamp or self.metadata_preview != summary
         if self.metadata_preview != summary:
             self.metadata_preview = summary
+        probe = getattr(self, '_auto_map_probe', None)
+        rig = active_armature(context) if data is not None and data.clip_type == 'Humanoid' else None
+        if rig is None or rig_profile.peek_stored_bone_map(rig):
+            self._auto_map_probe = None
+            return changed or probe is not None
+        bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
+        signature = tuple((bone.name, next((parent.name for parent in bone.parent_recursive if parent.length > 0),
+                                           None), bone.use_deform) for bone in bones if bone.length > 0)
+        has_avatar = AVATAR_DESCRIPTION_KEY in rig
+        avatar = rig.get(AVATAR_DESCRIPTION_KEY)
+        probe_key = (rig.session_uid, rig.mode, signature, has_avatar,
+                     avatar.to_dict() if hasattr(avatar, 'to_dict') else avatar,
+                     rig_profile.peek_calibration_source(rig) if has_avatar else None)
+        if probe is None or probe[0] != probe_key:
+            self._auto_map_probe = probe_key, _probe_auto_map_count(rig, signature)
+            changed = True
         return changed
 
     def draw_preview(self, context: bpy.types.Context) -> None:
@@ -122,11 +152,21 @@ class ImportFilePicker(FilePicker):
             split.label(text=value, translate=False)
         rig = active_armature(context)
         if preview.clip_type == 'Humanoid' and rig is not None:
-            states, _ = mapping_status(rig, rig_options(rig).bone_mappings)
-            if states.get('Hips') != 'MAPPED':
-                warning = self.layout.row()
-                warning.alert = True
-                label_multiline(warning, 'Armature has no Humanoid mapping', context.region.width, icon='ERROR',
+            bindings = rig_profile.peek_stored_bone_map(rig)
+            bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
+            hips = bindings.get('Hips')
+            if not hips or bones.get(hips) is None or tuple(bindings.values()).count(hips) > 1:
+                probe = getattr(self, '_auto_map_probe', None)
+                auto_map_count = probe[1] if probe and probe[0][:2] == (rig.session_uid, rig.mode) and not bindings else 0
+                notice = self.layout.row()
+                if getattr(self, 'auto_map_unmapped', True) and auto_map_count:
+                    text, icon = tf('Auto-map will bind {count} Humanoid bones on import', count=auto_map_count), 'INFO'
+                else:
+                    notice.alert = True
+                    text = ('Armature has no Humanoid mapping' if self.auto_map_unmapped
+                            else 'Auto-map is off; map Hips before importing')
+                    icon = 'ERROR'
+                label_multiline(notice, text, context.region.width, icon=icon,
                                 ui_scale=context.preferences.system.ui_scale)
 
 

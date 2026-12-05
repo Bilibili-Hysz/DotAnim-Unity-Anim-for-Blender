@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Import and export Unity AnimationClips through Blender's file browser."""
 
+from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 
@@ -11,8 +12,11 @@ from ..core.ir import ClipType
 from ..pipeline import service
 from ..pipeline.clip_inspector import visible_rig_action_mask
 from ..pipeline.clip_metadata import export_clip_type, get_source_path
+from ..pipeline.humanoid_calibration import MissingHumanoidHipsError
 from ..pipeline.options import ExportOptions, ImportOptions
 from ..platform.i18n import CONTEXT, localized_enum, t, tr
+from ..platform.action_io import authored_key_count
+from ..platform.lifecycle import scene_epoch
 from ..platform.namespace import CLASS_PREFIX, rig_options
 from ..state.rig_settings import (
     BLENDSHAPE_TOOLTIP, CLIP_FPS_TOOLTIP, EXPORT_CLIP_TYPES, EXPORT_EVALUATION_MODES, EXPORT_LOOP_MODES,
@@ -25,8 +29,45 @@ from .common import (
 )
 from .file_browser import ImportFilePicker, SaveFilePicker, selected_paths
 from .ops_mapping import MappingOperator, load_avatar_mapping
-from .preferences import apply_new_rig_defaults
+from .preferences import apply_new_rig_defaults, import_frame_defaults
 from .support import record_error
+
+
+@dataclass(frozen=True)
+class _ImportSummary:
+    scope: tuple[int, int]
+    actions: tuple[tuple[str, int], ...]
+    keys: int
+
+
+_last_import_summary: _ImportSummary | None = None
+
+
+def clear_last_import_summary() -> None:
+    global _last_import_summary
+    _last_import_summary = None
+
+
+def _draw_import_summary(layout, rig):
+    global _last_import_summary
+    summary = _last_import_summary
+    if summary is None or rig is None or summary.scope[0] != rig.session_uid:
+        return
+    scope = (rig.session_uid, scene_epoch())
+    if scope != summary.scope:
+        # Blender evaluates the newly bound Action after execute returns. Refresh from
+        # the same Actions on that revision without retaining RNA across undo/load.
+        actions = [bpy.data.actions.get(name) for name, _ in summary.actions]
+        if (actions[-1] != rig_action(rig) or any(action is None or action.session_uid != uid
+                for action, (_, uid) in zip(actions, summary.actions))):
+            return
+        keys = sum(authored_key_count(action) for action in actions)
+        summary = _last_import_summary = _ImportSummary(scope, summary.actions, keys)
+    if len(summary.actions) == 1:
+        text = tr("Imported '{name}' · {keys} keys", name=summary.actions[0][0], keys=summary.keys)
+    else:
+        text = tr('Imported {count} clips · {keys} keys', count=len(summary.actions), keys=summary.keys)
+    layout.box().label(text=text, icon='ACTION', translate=False)
 
 
 def _report_messages(
@@ -48,7 +89,10 @@ def _import_paths(
     frame_start: float = 1.0,
     set_frame_range: bool = False,
     keep_actions: bool = False,
+    auto_map_unmapped: bool = True,
 ) -> set[str]:
+    global _last_import_summary
+    clear_last_import_summary()
     if not paths or not isfinite(frame_start):
         operator.report({'WARNING'}, tr('Select Unity .anim files and a finite start frame'))
         return {'CANCELLED'}
@@ -60,8 +104,10 @@ def _import_paths(
     multiple = len(paths) > 1
     options = ImportOptions(
         use_clip_fps=use_clip_fps, frame_start=frame_start,
-        set_frame_range=set_frame_range, keep_actions=keep_actions or multiple,
+        set_frame_range=set_frame_range, keep_actions=keep_actions or multiple, auto_map_unmapped=auto_map_unmapped,
     )
+    actions = []
+    keys = 0
     imported = 0
     ranges = []
     notice = None
@@ -83,6 +129,8 @@ def _import_paths(
                 operator.report({'INFO'}, message)
             if result.frame_range is not None:
                 ranges.append(result.frame_range)
+            actions.append((result.action.name, result.action.session_uid))
+            keys += result.key_count
             imported += 1
         except (OSError, ValueError, OverflowError, RuntimeError) as error:
             _report_messages(operator, getattr(error, 'warnings', ()), getattr(error, 'info', ()))
@@ -90,7 +138,7 @@ def _import_paths(
             level = {'WARNING'} if multiple else {'ERROR'}
             message = tr('{name}: {error}', name=path.name, error=tr(error))
             operator.report(level, message)
-            if str(error) == 'Humanoid sync requires Hips mapped to an existing rig bone':
+            if isinstance(error, MissingHumanoidHipsError):
                 notice = ('ERROR', message, 'dotanim.auto_map_bones', 'Auto-Map')
             elif notice is None or notice[0] != 'ERROR':
                 notice = ('ERROR', message, '', '')
@@ -108,25 +156,13 @@ def _import_paths(
                 failed=len(paths) - imported,
             ),
         )
-    return {'FINISHED'} if imported else {'CANCELLED'}
+    if not imported:
+        return {'CANCELLED'}
+    _last_import_summary = _ImportSummary((armature.session_uid, scene_epoch()), tuple(actions), keys)
+    return {'FINISHED'}
 
 
-class DOTANIM_OT_import_anim(ImportFilePicker, bpy.types.Operator):
-    """Import a Unity .anim as an Action on the active armature."""
-
-    bl_idname = "dotanim.import_clip"
-    bl_label = 'DotAnim: Import Unity .anim'
-    bl_description = __doc__
-    bl_translation_context = CONTEXT
-    bl_options = {'REGISTER', 'UNDO'}
-
-    filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
-    directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
-    files: bpy.props.CollectionProperty(
-        type=bpy.types.OperatorFileListElement,
-        options={'HIDDEN', 'SKIP_SAVE'},
-    )
-    filter_glob: bpy.props.StringProperty(default='*.anim', options={'HIDDEN'})
+class _ImportSettings:
     use_clip_fps: bpy.props.BoolProperty(
         translation_context=CONTEXT,
         name='Use Clip FPS',
@@ -145,46 +181,88 @@ class DOTANIM_OT_import_anim(ImportFilePicker, bpy.types.Operator):
         translation_context=CONTEXT, name='Keep Action (Fake User)', default=False,
         description='Keep the Action in the blend file even if no object uses it',
     )
+    auto_map_unmapped: bpy.props.BoolProperty(
+        translation_context=CONTEXT, name='Auto-Map on Import', default=True,
+        description='Automatically detect and save Humanoid bone bindings when the active armature has no mapping',
+    )
+
+    def _read_frame_preferences(self, rig):
+        if rig is not None:
+            for name, value in import_frame_defaults(rig).items():
+                if not self.properties.is_property_set(name, ghost=False):
+                    setattr(self, name, value)
+
+    def _draw_options(self, multiple=False):
+        draw_properties(self.layout, self, ('use_clip_fps', 'frame_start', 'set_frame_range'))
+        row = self.layout.row()
+        row.enabled = not multiple
+        draw_properties(row, self, ('keep_action',))
+        draw_properties(self.layout, self, ('auto_map_unmapped',))
+        if multiple:
+            self.layout.label(text=t('Multiple files selected: Fake User is enabled automatically'),
+                              icon='INFO', translate=False)
+
+
+class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operator):
+    """Import a Unity .anim as an Action on the active armature."""
+
+    bl_idname = "dotanim.import_clip"
+    bl_label = 'DotAnim: Import Unity .anim'
+    bl_description = __doc__
+    bl_translation_context = CONTEXT
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
+    directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
+    files: bpy.props.CollectionProperty(
+        type=bpy.types.OperatorFileListElement,
+        options={'HIDDEN', 'SKIP_SAVE'},
+    )
+    filter_glob: bpy.props.StringProperty(default='*.anim', options={'HIDDEN'})
+    _in_file_browser = False
+    save_as_rig_default: bpy.props.BoolProperty(
+        translation_context=CONTEXT, name='Save as Rig Default', default=False, options={'SKIP_SAVE'},
+        description='Save these frame settings as defaults on this armature',
+    )
     metadata_preview: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         """Use the active rig's FPS preference when opening the file browser."""
-        if self.files:
+        self._read_frame_preferences(active_armature(context))
+        if self.files or (self.properties.is_property_set('filepath') and self.filepath):
             return self.execute(context)
-        armature = active_armature(context)
-        if armature is not None:
-            for name, value in self._frame_preferences(armature).items():
-                setattr(self, name, value)
-        return super().invoke(context, event)
-
-    def _frame_preferences(self, armature):
-        apply_new_rig_defaults(armature)
-        settings = rig_options(armature)
-        return {
-            name: getattr(self, name) if self.properties.is_property_set(name, ghost=False) else getattr(settings, setting)
-            for name, setting in (
-                ('use_clip_fps', 'use_clip_fps'), ('set_frame_range', 'set_frame_range_on_import'),
-            )
-        }
+        self._in_file_browser = True
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
 
     def draw(self, context: bpy.types.Context) -> None:
-        """Show the clip preview and frame settings."""
-        self.draw_preview(context)
-        draw_properties(self.layout, self, ('use_clip_fps', 'frame_start', 'set_frame_range', 'keep_action'))
+        if self._in_file_browser:
+            self.draw_preview(context)
+        else:
+            _draw_import_summary(self.layout, active_armature(context))
+        self._draw_options(len(self.files) > 1)
+        if self._in_file_browser:
+            draw_properties(self.layout, self, ('save_as_rig_default',))
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         """Import the selected Unity clips as Actions."""
+        self._in_file_browser = False
         if not self.filepath and not self.files:
+            clear_last_import_summary()
             self.report({'WARNING'}, tr('Select a Unity .anim file to import'))
             return {'CANCELLED'}
         armature = active_armature(context)
-        frames = self._frame_preferences(armature) if armature is not None else {
-            'use_clip_fps': self.use_clip_fps, 'set_frame_range': self.set_frame_range,
-        }
-        return _import_paths(
+        self._read_frame_preferences(armature)
+        result = _import_paths(
             self, context, armature, selected_paths(self.filepath, self.directory, self.files),
-            frame_start=self.frame_start, keep_actions=self.keep_action, **frames,
+            frame_start=self.frame_start, keep_actions=self.keep_action, auto_map_unmapped=self.auto_map_unmapped,
+            use_clip_fps=self.use_clip_fps, set_frame_range=self.set_frame_range,
         )
+        if result == {'FINISHED'} and self.save_as_rig_default:
+            settings = rig_options(armature)
+            settings.use_clip_fps = self.use_clip_fps
+            settings.set_frame_range_on_import = self.set_frame_range
+        return result
 
 
 _EXPORT_OPTIONS = {
@@ -256,7 +334,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     bl_label = 'DotAnim: Export Unity .anim'
     bl_description = __doc__
     bl_translation_context = CONTEXT
-    bl_options = {'REGISTER', 'PRESET'}
+    bl_options = {'UNDO'}
     filename_ext = '.anim'
 
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
@@ -444,7 +522,7 @@ class DOTANIM_OT_dismiss_notice(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class DOTANIM_OT_import_drop_dispatch(MappingOperator, bpy.types.Operator):
+class DOTANIM_OT_import_drop_dispatch(_ImportSettings, MappingOperator, bpy.types.Operator):
     """Apply dropped avatar bindings before importing dropped clips."""
 
     bl_idname = "dotanim.import_drop_dispatch"
@@ -460,6 +538,10 @@ class DOTANIM_OT_import_drop_dispatch(MappingOperator, bpy.types.Operator):
         options={'HIDDEN', 'SKIP_SAVE'},
     )
 
+    def draw(self, context):
+        _draw_import_summary(self.layout, active_armature(context))
+        self._draw_options(sum(item.name.lower().endswith('.anim') for item in self.files) > 1)
+
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         """Apply dropped files without opening the browser again."""
         return self.execute(context)
@@ -467,8 +549,9 @@ class DOTANIM_OT_import_drop_dispatch(MappingOperator, bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         """Load dropped mappings first, then import the clips on the same rig."""
         rig = active_armature(context)
-        apply_new_rig_defaults(rig)
-        settings = rig_options(rig)
+        apply_new_rig_defaults(rig, include_frames=False)
+        self._read_frame_preferences(rig)
+        clear_last_import_summary()
         directory = Path(bpy.path.abspath(self.directory))
         paths = list(dict.fromkeys(directory / item.name for item in self.files if item.name))
         if not paths and self.filepath:
@@ -490,9 +573,9 @@ class DOTANIM_OT_import_drop_dispatch(MappingOperator, bpy.types.Operator):
                 context,
                 rig,
                 clips,
-                use_clip_fps=settings.use_clip_fps,
-                set_frame_range=settings.set_frame_range_on_import,
-                keep_actions=mapped,
+                use_clip_fps=self.use_clip_fps, frame_start=self.frame_start,
+                set_frame_range=self.set_frame_range, auto_map_unmapped=self.auto_map_unmapped,
+                keep_actions=self.keep_action or mapped,
             )
             if imported == {'FINISHED'}:
                 return imported

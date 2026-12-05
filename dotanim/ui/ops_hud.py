@@ -2,7 +2,6 @@
 """Connect the Humanoid map to rig settings and handle viewport clicks."""
 
 from contextlib import ExitStack
-from functools import lru_cache
 
 import bpy
 
@@ -23,10 +22,11 @@ _HINT = 'Click: Select{sep}Shift/Ctrl: Multi{sep}Alt: Mirror{sep}Right-Click: Bi
 _HUD_MODES = {'OBJECT', 'POSE', 'EDIT_ARMATURE'}
 
 
-@lru_cache(maxsize=8)
-def _cached_mapping_states(rig, mapping, revision, locale) -> tuple[tuple[str, str], ...]:
-    # Mapping edits, rig data changes and undo all invalidate validation.
-    return tuple(mapping_status(rig, rig_options(rig).bone_mappings)[0].items())
+_cached_mapping_states = {}
+
+
+def clear_hud_mapping_cache() -> None:
+    _cached_mapping_states.clear()
 
 
 def build_hud_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
@@ -42,7 +42,12 @@ def build_hud_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
     if rig.mode == 'EDIT':
         states = tuple(mapping_status(rig, rows)[0].items())
     else:
-        states = _cached_mapping_states(rig, bindings, scene_epoch(), locale)
+        key = (rig.session_uid, bindings, scene_epoch(), locale)
+        if key not in _cached_mapping_states:
+            # The overlay displays one rig at a time. Keep only its current revision.
+            clear_hud_mapping_cache()
+            _cached_mapping_states[key] = tuple(mapping_status(rig, rows)[0].items())
+        states = _cached_mapping_states[key]
     bone = active_bone(rig)
     active = bone.name if bone else ''
     index = settings.bone_mapping_index
@@ -201,7 +206,6 @@ def install_hud_lifecycle(teardown: ExitStack) -> None:
     """Install the click keymap and register cleanup for the overlay session."""
     manager = bpy.context.window_manager
     addon = manager.keyconfigs.addon if manager is not None else None
-    teardown.callback(_cached_mapping_states.cache_clear)
     teardown.callback(gpu_hud.disable_overlay)
     if addon is not None:
         # Blender dispatches mode keymaps ahead of 3D View. Let the HUD handle

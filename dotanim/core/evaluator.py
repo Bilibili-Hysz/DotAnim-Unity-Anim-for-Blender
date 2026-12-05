@@ -3,12 +3,13 @@
 
 from bisect import bisect_right
 from collections.abc import Iterator
+from dataclasses import replace
 from itertools import pairwise
 from math import copysign, isfinite, isinf, sqrt
 from operator import attrgetter
 
 from .ir import Keyframe
-from .math_utils import key_weight
+from .math_utils import key_weight, split_bezier
 
 _key_time = attrgetter("time")
 CONSTANT_INFINITY = 2
@@ -135,3 +136,48 @@ def evaluate_curve(
     parameter = bezier_parameter(fraction, outgoing, 1 - incoming)
     return _bezier(left.value, left.value + span * outgoing * left.out_slope,
                    right.value - span * incoming * right.in_slope, right.value, parameter)
+
+
+def align_keys(keys: list[Keyframe], times: list[float], pre: int, post: int) -> list[Keyframe]:
+    """Subdivide weighted cubic segments at the requested ordered knot times."""
+    if [key.time for key in keys] == times:
+        return list(keys)
+    key_times = [key.time for key in keys]
+    result = []
+    for time in times:
+        index = bisect_right(key_times, time)
+        if index and key_times[index - 1] == time:
+            result.append(replace(keys[index - 1]))
+        else:
+            result.append(Keyframe(time, evaluate_curve(keys, time, pre, post)))
+    for start, stop in pairwise(result):
+        segment = bisect_right(key_times, start.time)
+        if not 0 < segment < len(keys) or keys[segment].time < stop.time:
+            start.out_slope = stop.in_slope = (stop.value - start.value) / (stop.time - start.time)
+            start.weighted_mode &= ~2
+            stop.weighted_mode &= ~1
+            continue
+        left, right = keys[segment - 1:segment + 1]
+        if start.time == left.time and stop.time == right.time:
+            continue
+        if stepped_interval(left, right):
+            start.out_slope = stop.in_slope = float('inf')
+            continue
+        span = right.time - left.time
+        outgoing, incoming = key_weight(left, 2), 1 - key_weight(right, 1)
+        first = bezier_parameter((start.time - left.time) / span, outgoing, incoming)
+        last = bezier_parameter((stop.time - left.time) / span, outgoing, incoming)
+        dx_left, dx_right = span * outgoing, span * key_weight(right, 1)
+        handles = ((left.time, left.value), (left.time + dx_left, left.value + dx_left * left.out_slope),
+                   (right.time - dx_right, right.value - dx_right * right.in_slope), (right.time, right.value))
+        controls, _ = split_bezier(handles, last)
+        _, controls = split_bezier(controls, first / last if last else 0.)
+        width = stop.time - start.time
+        before, after = controls[1], controls[2]
+        outgoing, incoming = before[0] - start.time, stop.time - after[0]
+        start.out_weight, stop.in_weight = outgoing / width, incoming / width
+        start.out_slope = (before[1] - start.value) / outgoing if outgoing else 0.0
+        stop.in_slope = (stop.value - after[1]) / incoming if incoming else 0.0
+        start.weighted_mode |= 2
+        stop.weighted_mode |= 1
+    return result

@@ -3,16 +3,18 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from math import ceil, floor, isfinite, nextafter
+from operator import attrgetter
 from struct import pack, unpack
 
 import bpy
 from mathutils import Euler, Quaternion
 
-from ..core.evaluator import CYCLE_INFINITY, PING_PONG_INFINITY, stepped_interval
+from ..core.evaluator import CYCLE_INFINITY, PING_PONG_INFINITY, evaluate_curve, stepped_interval
 from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR, FloatTrack, Keyframe, iter_keyframe_channels
 from ..core.math_utils import (
@@ -23,6 +25,7 @@ from ..core.math_utils import (
     quat_dot,
     unity_keyframes_to_blender_bezier,
 )
+from ..core.evaluator import align_keys
 from .clip_metadata import BLENDSHAPE_FROM_UNITY
 from .curve_infinity import CLAMPED, Infinity, apply_curve_infinity
 from ..platform.action_io import write_fcurve_bezier_bulk
@@ -30,6 +33,21 @@ from ..platform.action_io import write_fcurve_bezier_bulk
 KeyframeChannels = tuple[list[Keyframe], ...]
 _MAX_IMPORT_SAMPLES = 100_000
 _MAX_FLOAT_FRAME = float.fromhex('0x1.fffffep127')
+_KEY_TIME = attrgetter('time')
+
+
+def editable_value(keys: list[Keyframe], time: float, pre: int, post: int, rate: float) -> float:
+    """At interior probes for another channel's arch, interpolate dense flat tangents linearly."""
+    if keys[0].time <= time <= keys[-1].time:
+        index = bisect_right(keys, time, key=_KEY_TIME)
+        left = keys[index - 1]
+        if time == left.time:
+            return left.value
+        right = keys[index]
+        span = right.time - left.time
+        if left.out_slope == right.in_slope == 0 and span * rate <= 1.5:
+            return left.value + (time - left.time) / span * (right.value - left.value)
+    return evaluate_curve(keys, time, pre, post)
 
 
 def _validate_frame(frame: float) -> None:
@@ -125,6 +143,26 @@ def _align_pose(
     return pose
 
 
+def _append_linear_pose(
+    curves: dict[str, list[list[BezierPoint]]], a: float, b: float,
+    end: PoseChannels, before: PoseChannels, *, held: bool,
+) -> None:
+    guard = _float_frame(b - min(0.0005, (b - a) / 4.0)) if before is not end else b
+    for path, components in curves.items():
+        for points, left_limit, value in zip(components, before[path], end[path], strict=True):
+            points[-1].interpolation = 'LINEAR'
+            if held and abs(left_limit - points[-1].value) < 1e-12:
+                points[-1].interpolation = 'CONSTANT'
+            elif abs(left_limit - value) > 1e-10:
+                if a < guard < b:
+                    point = (guard, left_limit)
+                    points.append(BezierPoint(*point, point, point, 'CONSTANT'))
+                else:
+                    points[-1].interpolation = 'CONSTANT'
+            point = (b, value)
+            points.append(BezierPoint(*point, point, point, 'LINEAR'))
+
+
 def _write_import_curves(
     bag: bpy.types.ActionChannelbag,
     channels: Iterable[list[Keyframe]],
@@ -133,16 +171,18 @@ def _write_import_curves(
     sample: Callable[[float], PoseChannels],
     *,
     dense_rate: float | None = None,
+    include_integer_ticks: bool = True,
+    linear_samples: bool = False,
     euler_order: str = 'XYZ',
     euler_orders: dict[str, str] | None = None,
     infinity: Infinity = CLAMPED,
     extra_times: Iterable[float] = (),
     extra_jumps: Iterable[float] = (),
 ) -> None:
-    """Fit transformed components together, sharing each FK evaluation across the Action."""
-    # Sample Unity Hermite curves in pose space and subdivide each Bezier fit to tolerance.
+    """Sample transformed components together, sharing each FK evaluation across the Action."""
     source = set(extra_times)
     holds = []
+    arches = set()
     jumps = set(extra_jumps)
     for keys in channels:
         source.update(key.time for key in keys)
@@ -151,6 +191,10 @@ def _write_import_curves(
                 holds.append((left.time, right.time))
                 if left.value != right.value:
                     jumps.add(right.time)
+            elif linear_samples and (left.out_slope or right.in_slope):
+                middle = (left.time + right.time) / 2
+                if abs(evaluate_curve([left, right], middle) - (left.value + right.value) / 2) > 1e-5:
+                    arches.add((left.time, right.time))
     if not source:
         return
     _check_sample_count(len(source))
@@ -160,29 +204,35 @@ def _write_import_curves(
         source.update(tick / dense_rate for tick in ticks)
     _validate_frame(start + first * rate)
     _validate_frame(start + last * rate)
-    frames = {_float_frame(start + t * rate) for t in source}
     grid = [(start + t * rate, t) for t in source]
-    grid.extend(
-        (frame, (frame - start) / rate)
-        for frame in _bounded_ticks(min(frames), max(frames), reserved=len(grid))
-    )
+    if include_integer_ticks:
+        grid.extend(
+            (frame, (frame - start) / rate)
+            for frame in _bounded_ticks(_float_frame(start + first * rate), _float_frame(start + last * rate),
+                                         reserved=len(grid))
+        )
     # A serialized n/fps and an integer frame can coincide at Blender's
     # precision. Keep both sides of merged source knots for exact jump limits.
     knots = []
     for raw_frame, t in sorted(grid):
         frame = _float_frame(raw_frame)
-        if knots and frame - knots[-1][0] <= max(1e-5, abs(frame) * 1e-7):
+        merge_tolerance = max(1e-5, abs(frame) * 1e-7) if include_integer_ticks else 0.0
+        if knots and frame - knots[-1][0] <= merge_tolerance:
             prev, low, _, jump = knots.pop()
             knots.append((frame if frame.is_integer() else prev, low, t, jump or t in jumps))
         else:
             knots.append((frame, t, t, t in jumps))
     holds.sort()
     hold_index, hold_end = 0, float('-inf')
+    pending_arches = iter(sorted(arches))
+    arch = next(pending_arches, None)
+    arch_end = float('-inf')
     first_frame, _, first_time, _ = knots[0]
     previous = sample(first_time)
     evaluations = 0
+    interpolation = 'LINEAR' if linear_samples else 'BEZIER'
     curves = {
-        path: [[BezierPoint(first_frame, v, (first_frame, v), (first_frame, v))] for v in values]
+        path: [[BezierPoint(first_frame, v, (first_frame, v), (first_frame, v), interpolation)] for v in values]
         for path, values in previous.items()
     }
 
@@ -206,29 +256,42 @@ def _write_import_curves(
         two = _align_pose(sample(tb - dt / 3.0), mid, euler_order, euler_orders)
         _align_pose(before, two, euler_order, euler_orders)
         _align_pose(end, before, euler_order, euler_orders)
-        quarter = _align_pose(sample(ta + dt / 4.0), one, euler_order, euler_orders)
+        middle = (a + b) / 2.0
+        can_split = depth < 8 and _float_frame(a) < _float_frame(middle) < _float_frame(b)
         # Quaternion normalization, IK and weighted Unity handles can turn a
         # scalar cubic into a non-cubic pose channel. Refine such intervals.
-        controls = {}
-        for path, values in initial.items():
-            controls[path] = [
+        controls = {
+            path: [
                 cubic_bezier_controls(*v)
                 for v in zip(values, one[path], two[path], before[path], strict=True)
             ]
-            if depth < 8 and any(
+            for path, values in initial.items()
+        }
+        if can_split:
+            split = any(
                 abs((v + 3.0 * (h1 + h2) + w) / 8.0 - m) > 1e-5
-                or abs((27.0 * v + 27.0 * h1 + 9.0 * h2 + w) / 64.0 - q) > 1e-5
-                for v, (h1, h2), w, m, q in zip(
-                    values, controls[path], before[path], mid[path], quarter[path], strict=True
+                for path, values in initial.items()
+                for v, (h1, h2), w, m in zip(values, controls[path], before[path], mid[path], strict=True)
+            )
+            if not split and b - a > 1.5:
+                quarter = _align_pose(sample(ta + dt / 4.0), one, euler_order, euler_orders)
+                three_quarters = _align_pose(sample(tb - dt / 4.0), two, euler_order, euler_orders)
+                split = any(
+                    abs((27.0 * v + 27.0 * h1 + 9.0 * h2 + w) / 64.0 - q) > 1e-5
+                    or abs((v + 9.0 * h1 + 27.0 * h2 + 27.0 * w) / 64.0 - r) > 1e-5
+                    for path, values in initial.items()
+                    for v, (h1, h2), w, q, r in zip(
+                        values, controls[path], before[path], quarter[path], three_quarters[path], strict=True
+                    )
                 )
-            ):
-                middle = (a + b) / 2.0
+            if split:
                 tm = ta + dt / 2.0
                 fit(a, middle, ta, tm, initial, mid, mid, held, depth + 1)
                 fit(middle, b, tm, tb, mid, end, before, held, depth + 1)
                 return
         for path, components in curves.items():
             for i, points in enumerate(components):
+                points[-1].interpolation = 'BEZIER'
                 _append_import_segment(points, b, controls[path][i], before[path][i], end[path][i], held)
 
     for (a, _, ta, _), (b, low, tb, jump) in pairwise(knots):
@@ -237,7 +300,17 @@ def _write_import_curves(
             hold_index += 1
         end = sample(tb)
         before = sample(nextafter(low, ta)) if jump else end
-        fit(a, b, ta, low, previous, end, before, ta < hold_end)
+        held = ta < hold_end
+        while arch is not None and arch[0] <= ta:
+            arch_end = max(arch_end, arch[1])
+            arch = next(pending_arches, None)
+        if linear_samples and ta >= arch_end:
+            _align_pose(before, previous, euler_order, euler_orders)
+            if jump:
+                _align_pose(end, before, euler_order, euler_orders)
+            _append_linear_pose(curves, a, b, end, before, held=held)
+        else:
+            fit(a, b, ta, low, previous, end, before, held)
         previous = end
     for path, components in curves.items():
         for index, points in enumerate(components):
@@ -260,8 +333,13 @@ def write_pose(
     *,
     euler_orders: dict[str, str],
     dense_rate: float | None = None,
+    include_integer_ticks: bool = True,
+    linear_samples: bool = False,
+    extra_times: Iterable[float] = (),
+    extra_jumps: Iterable[float] = (),
+    infinity: Infinity = CLAMPED,
 ) -> None:
-    """Fit synchronized pose channels while keeping cached samples reusable."""
+    """Write synchronized pose channels while keeping cached samples reusable."""
     _write_import_curves(
         bag,
         channels,
@@ -269,7 +347,12 @@ def write_pose(
         start,
         lambda time: sample(time).copy(),
         dense_rate=dense_rate,
+        include_integer_ticks=include_integer_ticks,
+        linear_samples=linear_samples,
         euler_orders=euler_orders,
+        extra_times=extra_times,
+        extra_jumps=extra_jumps,
+        infinity=infinity,
     )
 
 
@@ -281,12 +364,19 @@ def write_transform(
     sample: Callable[[float], PoseChannels],
     rotation: TransformRotation,
     clip_bounds: tuple[float, float],
+    *,
+    dense_rate: float | None = None,
+    include_integer_ticks: bool = True,
+    linear_samples: bool = False,
+    coupled: bool = False,
 ) -> None:
     """Write a transform's position, rotation and scale samples."""
     orders = {rotation.path: rotation.euler_order} if rotation.euler_order else {}
-    if all(infinity == CLAMPED for _, infinity in sections.values()):
+    if (include_integer_ticks or coupled) and all(infinity == CLAMPED for _, infinity in sections.values()):
         channels = [keys for group, _ in sections.values() for keys in group]
-        write_pose(bag, channels, rate, start, sample, euler_orders=orders)
+        write_pose(bag, channels, rate, start, lambda t: {p: v for p, v in sample(t).items() if p in sections},
+                   euler_orders=orders, dense_rate=dense_rate,
+                   include_integer_ticks=include_integer_ticks, linear_samples=linear_samples)
         return
     for path, (channels, infinity) in sections.items():
         # A Cycles modifier has one period per F-Curve. Coordinate conversion
@@ -297,17 +387,19 @@ def write_transform(
         if infinity != CLAMPED and len(ranges) > 1:
             first = min(clip_bounds[0], *(a for a, _ in ranges))
             last = max(clip_bounds[1], *(b for _, b in ranges))
-            times, jumps = _wrapped_knots(channels, infinity, first, last, rate)
+            times, jumps = wrapped_knots(channels, infinity, first, last, rate)
             infinity = CLAMPED
         _write_import_curves(
             bag, channels, rate, start, lambda time: {path: sample(time)[path]},
-            euler_orders=orders, infinity=infinity, extra_times=times, extra_jumps=jumps,
+            euler_orders=orders, infinity=infinity, extra_times=times, extra_jumps=jumps, dense_rate=dense_rate,
+            include_integer_ticks=include_integer_ticks, linear_samples=linear_samples,
         )
 
 
-def _wrapped_knots(
+def wrapped_knots(
     channels: KeyframeChannels, infinity: Infinity, first: float, last: float, rate: float,
 ) -> tuple[set[float], set[float]]:
+    """Return the knots and discontinuities for source periods repeated within the clip."""
     times, jumps = {first, last}, set()
     for keys in channels:
         if len(keys) < 2 or (span := keys[-1].time - keys[0].time) <= 0:
@@ -342,16 +434,34 @@ def _wrapped_knots(
     return times, jumps
 
 
-def write_shape(
-    bag: bpy.types.ActionChannelbag,
-    path: str,
-    track: FloatTrack,
-    rate: float,
-    start: float,
+def write_scalar(
+    bag: bpy.types.ActionChannelbag, path: str, index: int, keys: list[Keyframe], rate: float, start: float,
+    infinity: Infinity, *, scale: float = 1.0, offset: float = 0.0, dense_rate: float | None = None,
 ) -> None:
-    points = unity_keyframes_to_blender_bezier(track.keyframes, rate, start, BLENDSHAPE_FROM_UNITY)
-    curve = write_fcurve_bezier_bulk(bag, path, 0, points)
-    apply_curve_infinity(curve, (track.pre_infinity, track.post_infinity))
+    if dense_rate and dense_rate > 0:
+        times = {k.time for k in keys}
+        ticks = _bounded_ticks(keys[0].time * dense_rate, keys[-1].time * dense_rate, reserved=len(keys))
+        # Prefer serialized source knots when they share a Blender float frame with a tick.
+        occupied = {_float_frame(start + t * rate) for t in times}
+        for tick in ticks:
+            time = tick / dense_rate
+            if _float_frame(start + time * rate) not in occupied:
+                times.add(time)
+        keys = align_keys(keys, sorted(times), *infinity)
+    points = unity_keyframes_to_blender_bezier(keys, rate, start, scale)
+    if offset:
+        for point in points:
+            point.value += offset
+            point.handle_left = point.handle_left[0], point.handle_left[1] + offset
+            point.handle_right = point.handle_right[0], point.handle_right[1] + offset
+    curve = write_fcurve_bezier_bulk(bag, path, index, points)
+    apply_curve_infinity(curve, infinity)
+
+
+def write_shape(bag: bpy.types.ActionChannelbag, path: str, track: FloatTrack, rate: float, start: float,
+                *, dense_rate: float | None = None) -> None:
+    write_scalar(bag, path, 0, track.keyframes, rate, start, (track.pre_infinity, track.post_infinity),
+                 scale=BLENDSHAPE_FROM_UNITY, dense_rate=dense_rate)
 
 
 def target_rotation_channel(mode: str) -> tuple[str, str]:

@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+import copy
 import json
+from collections import OrderedDict
 from collections.abc import Iterable
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import replace
 from math import ceil, floor
 from pathlib import Path
 import re
+from stat import S_ISREG
 import warnings
 
 import bpy
@@ -18,18 +21,32 @@ from ..core.codec import parse_clip, write_anim_file
 from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR, ClipType, iter_keyframe_channels
-from ..platform.action_io import action_frame_range, collect_action_channel_summary
+from ..platform.action_io import action_frame_range, authored_key_count, collect_action_channel_summary
 from ..platform.lifecycle import bump_scene_epoch
 from ..platform.namespace import rig_options
 from ..platform.rig_inspector import inspect_armature
 from ..state import rig_profile
-from .clip_metadata import IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, export_clip_type, get_source_path, set_source_path
+from .clip_metadata import (
+    IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, export_clip_type, get_skipped_sections, get_source_path, set_source_path,
+)
 from .generic_pipeline import export_generic_clip, import_generic_clip
 from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
 from .options import BatchExportResult, ExportOptions, ExportResult, ImportOptions, ImportResult
 
 _UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED_FILENAME = re.compile(r'(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])', re.IGNORECASE)
+
+
+_MAX_PARSED_CACHE_ENTRIES = 4
+_MAX_PARSED_CACHE_BYTES = 32 * 1024 * 1024
+_PARSED_CLIP_CACHE: OrderedDict[
+    tuple[str, int, int, int | None], tuple[AnimClipIR, tuple[Message, ...]],
+] = OrderedDict()
+
+
+def clear_parsed_clip_cache() -> None:
+    """Release parsed clips from the current session."""
+    _PARSED_CLIP_CACHE.clear()
 
 
 def _unsupported_sections_warning(clip: AnimClipIR, path: Path) -> Message | None:
@@ -63,16 +80,51 @@ def _import_warnings(captured: list[warnings.WarningMessage]) -> tuple[Message, 
     ))
 
 
+def _load_clip(path: Path, *, max_bytes: int | None) -> AnimClipIR:
+    if path.suffix.lower() != '.anim':
+        return parse_clip(path, max_bytes=max_bytes)
+    try:
+        info = path.stat()
+        resolved_path = path.resolve()
+    except OSError:
+        return parse_clip(path, max_bytes=max_bytes)
+    if not S_ISREG(info.st_mode) or not 0 < info.st_size <= _MAX_PARSED_CACHE_BYTES:
+        return parse_clip(path, max_bytes=max_bytes)
+
+    key = (str(resolved_path), info.st_mtime_ns, info.st_size, max_bytes)
+    cached = _PARSED_CLIP_CACHE.get(key)
+    if cached is not None:
+        clip, messages = cached
+        _PARSED_CLIP_CACHE.move_to_end(key)
+        for message in copy.deepcopy(messages):
+            warnings.warn(message, stacklevel=2)
+    else:
+        try:
+            with warnings.catch_warnings(record=True) as captured:
+                clip = parse_clip(path, max_bytes=max_bytes)
+        finally:
+            messages = _import_warnings(captured)
+            for message in messages:
+                warnings.warn(message, stacklevel=2)
+        _PARSED_CLIP_CACHE[key] = clip, copy.deepcopy(messages)
+        while (len(_PARSED_CLIP_CACHE) > _MAX_PARSED_CACHE_ENTRIES
+               or sum(entry[2] for entry in _PARSED_CLIP_CACHE) > _MAX_PARSED_CACHE_BYTES):
+            _PARSED_CLIP_CACHE.popitem(last=False)
+    # Keyframe fields are scalar. Copy dense channels without recursively visiting every number.
+    channels = {id(keys): [replace(key) for key in keys] for keys in iter_keyframe_channels(clip)}
+    return copy.deepcopy(clip, channels)
+
+
 def import_anim_file(
     path: Path, armature: bpy.types.Object, *, scene_fps: float, options: ImportOptions,
 ) -> ImportResult:
     """Import one clip. Failures retain any prior messages in ``warnings`` and ``info``."""
     info: tuple[Message, ...] = ()
     frame_range = None
-    with warnings.catch_warnings(record=True) as captured:
+    with ExitStack() as rollback, warnings.catch_warnings(record=True) as captured:
         warnings.simplefilter('always', UserWarning)
         try:
-            clip = parse_clip(path, max_bytes=options.max_bytes)
+            clip = _load_clip(path, max_bytes=options.max_bytes)
             source = path.resolve()
             if (warning := _unsupported_sections_warning(clip, path)) is not None:
                 warnings.warn(warning, stacklevel=2)
@@ -80,20 +132,23 @@ def import_anim_file(
             if options.set_frame_range and clip.settings.stop_time >= clip.settings.start_time:
                 frame_range = (floor(options.frame_start + clip.settings.start_time * rate),
                                ceil(options.frame_start + clip.settings.stop_time * rate))
+            import_options = dict(fps=rate, frame_start=options.frame_start, exact_source=True,
+                                  rotation_mode='KEEP', transaction=rollback)
+            auto_mapping = {}
             if clip.clip_type is ClipType.HUMANOID:
                 settings = rig_options(armature)
                 action = import_humanoid_clip(
                     clip,
                     armature,
-                    fps=rate,
-                    frame_start=options.frame_start,
+                    auto_map_unmapped=options.auto_map_unmapped, auto_map_out=auto_mapping,
                     auto_tpose=getattr(settings, 'auto_tpose', True),
                     has_translation_dof=getattr(settings, 'has_translation_dof', False),
+                    **import_options,
                 )
                 if (message := _passthrough_goals_info(clip, action)) is not None:
                     info = (message,)
             else:
-                action = import_generic_clip(clip, armature, fps=rate, frame_start=options.frame_start)
+                action = import_generic_clip(clip, armature, **import_options)
             if options.keep_actions:
                 action.use_fake_user = True
             if options.set_frame_range and (bounds := action_frame_range(action)) is not None:
@@ -101,15 +156,20 @@ def import_anim_file(
                 frame_range = ((start, end) if frame_range is None else
                                (min(start, frame_range[0]), max(end, frame_range[1])))
             set_source_path(action, source)
+            if auto_mapping and not rig_profile.peek_stored_bone_map(armature):
+                rollback.enter_context(rig_profile.mapping_transaction(armature))
+                rig_profile.set_stored_bone_map(armature, auto_mapping)
+            channels = collect_action_channel_summary(action, armature, inspect_armature(armature).meshes)
+            key_count = authored_key_count(action)
             bump_scene_epoch()
+            rollback.pop_all()
         except (OSError, ValueError, OverflowError, RuntimeError) as error:
             # Keep the exception type and text used by Blender's diagnostic reporting.
             error.warnings = _import_warnings(captured)
             error.info = info
             raise
-    channels = collect_action_channel_summary(action, armature, inspect_armature(armature).meshes)
     return ImportResult(action, clip, frame_range, _import_warnings(captured), info,
-                        len(channels.bone_channels), len(channels.shapekeys), len(clip.events))
+                        len(channels.bone_channels), len(channels.shapekeys), len(clip.events), key_count)
 
 
 def _empty_export_warning(clip: AnimClipIR, target: Path) -> Message | None:
@@ -169,6 +229,11 @@ def quick_reexport_action(
     action: bpy.types.Action, armature: bpy.types.Object, *, options: ExportOptions,
 ) -> ExportResult:
     """Export again to the Action's last saved Unity file path."""
+    if skipped := get_skipped_sections(action):
+        raise ValueError(Message(
+            'Cannot Quick Re-Export: original clip had skipped sections ({sections}); use Export to save a new file',
+            sections=', '.join(skipped),
+        ))
     target = get_source_path(action)
     if target is None or target.is_dir() or not target.parent.is_dir():
         raise FileNotFoundError(Message('No previous .anim path is saved on this Action'))

@@ -1,0 +1,356 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Local inverse-solver dependencies and per-slot Exact Source track snapshots."""
+
+from __future__ import annotations
+
+from array import array
+import base64
+from dataclasses import fields
+from functools import cache
+from hashlib import sha256
+import json
+from math import isfinite
+from operator import attrgetter
+from struct import pack
+import sys
+from typing import TYPE_CHECKING
+import zlib
+
+from ..core.codec.yaml_bindings import is_humanoid_float_track
+from ..core.humanoid import (
+    HUMAN_BONE_DEFAULT_MASS, IK_GOALS, MUSCLE_BY_NAME, TDOF_BONES, TDOF_CHANNELS, BoneCalibration, HumanoidCalibration,
+)
+from ..core.humanoid.muscle_solver import twist_links
+from ..core.ir import FloatTrack, Keyframe
+from ..platform.action_io import iter_action_slots, slot_metadata_owner
+from .clip_metadata import IK_GOAL_ATTRS, MOTION_CHANNELS
+from .track_codec import rotation_channel
+
+if TYPE_CHECKING:
+    import bpy
+    from .visual_binding import FCurves
+
+SOURCE_FIDELITY_KEY = 'dotanim_source_fidelity'
+_MAX_SOURCE_FIDELITY_BYTES = 4 * 1024 * 1024
+_MAX_SOURCE_FIDELITY_EXPANDED_BYTES = 16 * 1024 * 1024
+_MAX_SOURCE_FIDELITY_KEYS = 200_000
+_CHECKSUM_PREFIX = b'{"sha256":"'
+_CHECKSUM_END = b'",'
+_CHECKSUM_HEADER_SIZE = len(_CHECKSUM_PREFIX) + 64 + len(_CHECKSUM_END)
+BODY_MASS_BONES = frozenset(HUMAN_BONE_DEFAULT_MASS)
+BODY_ORIENTATION_BONES = frozenset(('Hips', 'Spine', 'Chest', 'UpperChest', 'LeftShoulder', 'RightShoulder',
+                                    'LeftUpperArm', 'RightUpperArm', 'LeftUpperLeg', 'RightUpperLeg'))
+_ROOT_FIELDS = attrgetter('hips_parent_q', 'hips_parent_pos', 'hips_tpose_q', 'hips_rest_rot_unity',
+                          'hips_rest_pos_unity', 'body_rest_q')
+_GLOBAL_FIELDS = attrgetter('human_scale', 'has_translation_dof', 'upper_arm_twist', 'lower_arm_twist',
+                            'upper_leg_twist', 'lower_leg_twist')
+_BONE_FIELDS = attrgetter(*(f.name for f in fields(BoneCalibration)))
+_KEY_FIELDS = attrgetter(*(f.name for f in fields(Keyframe)))
+_TRACK_FIELDS = tuple(f.name for f in fields(FloatTrack) if f.name != 'keyframes')
+
+
+def _mapped(humans, calibration):
+    return frozenset(calibration.bone_map[h] for h in humans if h in calibration.bone_map)
+
+
+def bone_tdof_dependency_bones(human_bone: str, calibration: HumanoidCalibration) -> frozenset[str]:
+    return _mapped((human_bone,), calibration)
+
+
+def bone_muscle_dependency_bones(human_bone: str, calibration: HumanoidCalibration) -> frozenset[str]:
+    return _with_twist_parents({human_bone}, calibration)
+
+
+def _with_twist_parents(humans, calibration):
+    links = twist_links(calibration)
+    closure = set(humans)
+    while True:
+        previous = len(closure)
+        for parent, (child, share) in links.items():
+            if child in closure and share < 1.0:
+                closure.add(parent)
+            if parent in closure and share == 0.0:
+                closure.add(child)
+        if len(closure) == previous:
+            return _mapped(closure, calibration)
+
+
+def root_q_dependency_bones(calibration: HumanoidCalibration) -> frozenset[str]:
+    return _with_twist_parents(BODY_ORIENTATION_BONES, calibration)
+
+
+def root_t_dependency_bones(calibration: HumanoidCalibration) -> frozenset[str]:
+    return _mapped(BODY_MASS_BONES, calibration)
+
+
+def ik_goal_dependency_bones(goal_human: str, calibration: HumanoidCalibration) -> frozenset[str]:
+    chain = set()
+    while goal_human in calibration.bones and goal_human not in chain:
+        chain.add(goal_human)
+        goal_human = calibration.bones[goal_human].parent_human_bone
+    return root_t_dependency_bones(calibration) | root_q_dependency_bones(calibration) | _with_twist_parents(chain, calibration)
+
+
+def humanoid_dependencies(calibration):
+    groups = {'root_t': root_t_dependency_bones(calibration), 'root_q': root_q_dependency_bones(calibration)}
+    groups.update(('ik_goal:' + h, ik_goal_dependency_bones(h, calibration)) for h in IK_GOALS)
+    groups.update(('bone:' + h, bone_muscle_dependency_bones(h, calibration)) for h in sorted(calibration.bones))
+    groups.update(('tdof:' + h, bone_tdof_dependency_bones(h, calibration)) for h in TDOF_BONES if h in calibration.bones)
+    return groups
+
+
+def _canonical(value):
+    if isinstance(value, float):
+        return pack('<d', 0.0 if value == 0.0 else value).hex()
+    if isinstance(value, (list, tuple)):
+        return tuple(map(_canonical, value))
+    return value
+
+
+def _bytes(value):
+    return json.dumps(_canonical(value), separators=(',', ':')).encode('ascii')
+
+
+def calibration_group_digest(dep_rig_bones: frozenset[str], calibration: HumanoidCalibration, *,
+                             include_root_frame: bool = False) -> str:
+    records = []
+    links = twist_links(calibration)
+    for name in sorted(dep_rig_bones):
+        human = calibration.rig_to_human[name]
+        bone = calibration.bones[human]
+        parent = calibration.bones.get(bone.parent_human_bone)
+        # TDOF uses the parent's post frame. Chest and Head may contain folded source tracks.
+        parent_frame = parent.post_q if parent and human in TDOF_BONES else None
+        folded = {'Chest': 'UpperChest', 'Head': 'Neck'}.get(human)
+        records.append((name, human, _BONE_FIELDS(bone), parent_frame, folded in calibration.bones, links.get(human)))
+    return sha256(_bytes((_GLOBAL_FIELDS(calibration), _ROOT_FIELDS(calibration) if include_root_frame else None,
+                          records))).hexdigest()
+
+
+def _modifier_state(modifier):
+    values = []
+    for prop in modifier.bl_rna.properties:
+        name = prop.identifier
+        if prop.type == 'POINTER' or name in {'active', 'show_expanded'}:
+            continue
+        value = getattr(modifier, name)
+        if prop.type == 'COLLECTION':
+            value = tuple(_modifier_state(point) for point in value)
+        elif getattr(prop, 'is_array', False):
+            value = tuple(value)
+        values.append((name, value))
+    return values
+
+
+def _curve_digest(curve):
+    keys, samples = curve.keyframe_points, curve.sampled_points
+    digest = sha256(_bytes((curve.mute, curve.extrapolation, curve.auto_smoothing,
+                            [_modifier_state(m) for m in curve.modifiers], len(keys), len(samples))))
+    for points, props, kind, width in (
+        (samples, ('co',), 'f', 2), (keys, ('co', 'handle_left', 'handle_right'), 'f', 2),
+        (keys, ('interpolation', 'handle_left_type', 'handle_right_type', 'easing'), 'i', 1),
+        (keys, ('amplitude', 'back', 'period'), 'f', 1),
+    ):
+        if points:
+            buffer = array(kind, [0]) * (len(points) * width)
+            for prop in props:
+                points.foreach_get(prop, buffer)
+                if sys.byteorder != 'little':
+                    buffer.byteswap()
+                digest.update(buffer)
+    return digest.hexdigest()
+
+
+def _bone_digest(armature, name, fcurves, curve_digest, *, rotation=True, location=True):
+    bone = armature.pose.bones[name]
+    props = ([rotation_channel(bone)] if rotation else []) + (['location'] if location else [])
+    # Neutral unanimated scale retains the digest of flat Actions saved before scale tracking.
+    if tuple(bone.scale) != (1., 1., 1.) or any((bone.path_from_id('scale'), i) in fcurves for i in range(3)):
+        props.append('scale')
+    components = []
+    for prop in props:
+        path = bone.path_from_id(prop)
+        for index, value in enumerate(getattr(bone, prop)):
+            curve = fcurves.get((path, index))
+            components.append(curve_digest(curve) if curve is not None else value)
+    return sha256(_bytes((name, bone.rotation_mode, props, components))).hexdigest()
+
+
+def _group_digest(deps, bone_digest):
+    return sha256(''.join(bone_digest(name) for name in sorted(deps)).encode('ascii')).hexdigest()
+
+
+def fcurve_group_digest(armature: bpy.types.Object, dep_rig_bones: frozenset[str], fcurves: FCurves, *,
+                        include_location: bool = True) -> str:
+    return _group_digest(dep_rig_bones, lambda name: _bone_digest(armature, name, fcurves, _curve_digest, location=include_location))
+
+
+def group_fingerprints(armature, calibration, fcurves, dependencies):
+    # Overlapping body and IK groups share the expensive bulk RNA reads for this invocation only.
+    curve_digest = cache(_curve_digest)
+
+    @cache
+    def bone_digest(name, rotation, location):
+        return _bone_digest(armature, name, fcurves, curve_digest, rotation=rotation, location=location)
+
+    @cache
+    def cal_digest(deps, root):
+        return calibration_group_digest(deps, calibration, include_root_frame=root)
+
+    result = {}
+    for group, deps in dependencies.items():
+        root = group.startswith(('root_', 'ik_goal:'))
+        rotation, location = not group.startswith('tdof:'), not group.startswith('bone:')
+        result[group] = (cal_digest(deps, root),
+                         _group_digest(deps, lambda name: bone_digest(name, rotation, location)))
+    return result
+
+
+def _source_group(attribute, calibration):
+    if muscle := MUSCLE_BY_NAME.get(attribute):
+        human = muscle.bone
+        if human not in calibration.bones:
+            human = {'UpperChest': 'Chest', 'Neck': 'Head'}.get(human)
+        return 'bone:' + human if human in calibration.bones else None
+    if attribute in TDOF_CHANNELS:
+        return 'tdof:' + TDOF_CHANNELS[attribute]
+    if attribute in IK_GOAL_ATTRS:
+        return 'ik_goal:' + attribute[:-3]
+    if attribute.startswith('RootT.'):
+        return 'root_t'
+    if attribute.startswith('RootQ.'):
+        return 'root_q'
+    if attribute.startswith(('MotionT.', 'MotionQ.')):
+        return attribute
+    return None
+
+
+def motion_curve_digest(attribute, fcurves):
+    prefix, axis = attribute.split('.')
+    curve = fcurves.get((f'["unity_anim_{prefix}"]', MOTION_CHANNELS[prefix].index(axis)))
+    return _curve_digest(curve) if curve is not None else None
+
+
+def _storage(action, slot):
+    return slot_metadata_owner(action, slot) if slot is not None else (action, '')
+
+
+def clear_source_fidelity(action, slot=None) -> None:
+    owner, handle = _storage(action, slot)
+    slots = owner.get(SOURCE_FIDELITY_KEY)
+    if handle and hasattr(slots, 'keys'):
+        if handle in slots:
+            del slots[handle]
+        if len(slots):
+            return
+    owner.pop(SOURCE_FIDELITY_KEY, None)
+
+
+def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, fcurves, *, rate, frame_start) -> None:
+    if sum(len(t.keyframes) for t in clip.float_tracks if is_humanoid_float_track(t)) > _MAX_SOURCE_FIDELITY_KEYS:
+        clear_source_fidelity(action, slot)
+        return
+    dependencies = humanoid_dependencies(calibration)
+    fingerprints = group_fingerprints(armature, calibration, fcurves, dependencies)
+    groups = {name: dict(cal_digest=cal, fc_digest=fc, present=False, tracks=[]) for name, (cal, fc) in fingerprints.items()}
+    for track in clip.float_tracks:
+        if not track.keyframes or not is_humanoid_float_track(track):
+            continue
+        group = _source_group(track.attribute, calibration)
+        if group == track.attribute:
+            groups[group] = dict(cal_digest=None, fc_digest=motion_curve_digest(group, fcurves), present=False, tracks=[])
+        if group in groups:
+            record = {name: getattr(track, name) for name in _TRACK_FIELDS}
+            record['keyframes'] = [_KEY_FIELDS(key) for key in track.keyframes]
+            groups[group]['tracks'].append(record)
+            groups[group]['present'] = True
+    raw = json.dumps(dict(version=1, rate=rate, frame_start=frame_start, groups=groups), separators=(',', ':')).encode('ascii')
+    if len(raw) + _CHECKSUM_HEADER_SIZE - 1 > _MAX_SOURCE_FIDELITY_EXPANDED_BYTES:
+        clear_source_fidelity(action, slot)
+        return
+    header = _CHECKSUM_PREFIX + sha256(raw).hexdigest().encode('ascii') + _CHECKSUM_END
+    compressor = zlib.compressobj(level=6)
+    payload = compressor.compress(header) + compressor.compress(memoryview(raw)[1:]) + compressor.flush()
+    if len(payload) > _MAX_SOURCE_FIDELITY_BYTES:
+        clear_source_fidelity(action, slot)
+        return
+    owner, handle = _storage(action, slot)
+    encoded = base64.b85encode(payload).decode('ascii')
+    if handle:
+        if not hasattr(owner.get(SOURCE_FIDELITY_KEY), 'keys'):
+            owner[SOURCE_FIDELITY_KEY] = {}
+        owner[SOURCE_FIDELITY_KEY][handle] = encoded
+    else:
+        owner[SOURCE_FIDELITY_KEY] = encoded
+
+
+def _verified_payload(payload):
+    decoder = zlib.decompressobj()
+    header = decoder.decompress(payload, _CHECKSUM_HEADER_SIZE)
+    if not header.startswith(_CHECKSUM_PREFIX) or not header.endswith(_CHECKSUM_END):
+        return None
+    digest = sha256(b'{')
+    raw = bytearray(header)
+    while not decoder.eof:
+        remaining = _MAX_SOURCE_FIDELITY_EXPANDED_BYTES - len(raw)
+        if remaining < 0:
+            return None
+        chunk = decoder.decompress(decoder.unconsumed_tail, min(remaining + 1, 64 * 1024))
+        if len(chunk) > remaining or (not chunk and not decoder.eof):
+            return None
+        digest.update(chunk)
+        raw.extend(chunk)
+    if decoder.unused_data or header != _CHECKSUM_PREFIX + digest.hexdigest().encode('ascii') + _CHECKSUM_END:
+        return None
+    return raw
+
+
+def _decode_snapshot(raw):
+    try:
+        data = json.loads(raw)
+    except RecursionError as error:
+        raise ValueError('Invalid snapshot nesting') from error
+    if not isinstance(data, dict) or data['version'] != 1 or not isinstance(data['groups'], dict):
+        return None
+    if not all(type(data[key]) in (float, int) and abs(data[key]) <= sys.float_info.max and isfinite(data[key]) for key in ('rate', 'frame_start')):
+        return None
+    total_keys = 0
+    for group in data['groups'].values():
+        if not isinstance(group, dict) or not isinstance(group['tracks'], list) or group['present'] is not bool(group['tracks']):
+            return None
+        if not all(group[key] is None or isinstance(group[key], str) for key in ('cal_digest', 'fc_digest')):
+            return None
+        tracks = []
+        for row in group['tracks']:
+            track = FloatTrack(**row)
+            if not all(isinstance(v, str) for v in (track.attribute, track.path, track.script)):
+                return None
+            if not is_humanoid_float_track(track) or not isinstance(track.keyframes, list) or not track.keyframes:
+                return None
+            total_keys += len(track.keyframes)
+            if total_keys > _MAX_SOURCE_FIDELITY_KEYS:
+                return None
+            if not all(isinstance(k, list) and len(k) == 8 and all(isinstance(v, (float, int)) for v in k)
+                       for k in track.keyframes):
+                return None
+            track.keyframes = [Keyframe(*k) for k in track.keyframes]
+            tracks.append(track)
+        group['tracks'] = tracks
+    return data
+
+
+def load_humanoid_source_fidelity(action, slot) -> dict | None:
+    owner, handle = _storage(action, slot)
+    encoded = owner.get(SOURCE_FIDELITY_KEY)
+    if handle and hasattr(encoded, 'get'):
+        encoded = encoded.get(handle)
+    elif handle and isinstance(encoded, str) and sum(s.target_id_type == 'OBJECT' for s in iter_action_slots(action)) > 1:
+        return None
+    if not isinstance(encoded, str) or len(encoded) > (_MAX_SOURCE_FIDELITY_BYTES * 5 + 3) // 4:
+        return None
+    try:
+        payload = base64.b85decode(encoded)
+        raw = _verified_payload(payload)
+        return _decode_snapshot(raw) if raw is not None else None
+    except (KeyError, TypeError, ValueError, zlib.error):
+        return None

@@ -210,6 +210,21 @@ class StaticGuards(unittest.TestCase):
                     self.assertTrue(text.strip(), key)
                     self.assertEqual(fields(text), fields(english[key]), key)
 
+    def test_minimalist_import_boundary(self):
+        forbidden = re.compile(rb'core[./\\](?:curves|authoring|ecosystems)\b|\baction_nla\b|fit_tolerance|'
+                               rb'editable bezier|\.unitypackage|push_to_nla|\b(?:studio|commercial|lite|pro)\b', re.I)
+        for path, source in self.sources.items():
+            with self.subTest(path=path):
+                self.assertIsNone(forbidden.search(source))
+                self.assertFalse({'curves', 'authoring', 'ecosystems'} & set(path.parts))
+        from dotanim.core.evaluator import align_keys
+        self.assertTrue(callable(align_keys))
+        order = next(ast.literal_eval(node.value) for node in self.trees[Path('addon.py')].body
+                     if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '_RELOAD_ORDER'
+                                                             for t in node.targets))
+        self.assertLess(order.index('pipeline.track_codec'), order.index('pipeline.source_fidelity'))
+        self.assertLess(order.index('pipeline.source_fidelity'), order.index('pipeline.humanoid_pipeline'))
+
     def test_extension_has_no_multi_edition_terms(self):
         forbidden = re.compile(rb'dotanim_pro|_edition|\bis_pro\b|workspace_yielded', re.IGNORECASE)
         for path in PACKAGE.rglob('*'):

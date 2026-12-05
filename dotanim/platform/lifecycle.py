@@ -39,6 +39,7 @@ def install_lifecycle(
     on_active_changed: Callable[[], None],
     on_startup: Callable[[], None],
     on_load_post: Callable[[], None],
+    on_history_post: Callable[[], None] | None = None,
 ) -> None:
     """Install callbacks and release them with the owning registration."""
     global _startup_timer, _epoch_handlers_installed
@@ -61,6 +62,8 @@ def install_lifecycle(
     @bpy.app.handlers.persistent
     def history_post(*_args) -> None:
         bump_scene_epoch()
+        if on_history_post is not None:
+            on_history_post()
 
     @bpy.app.handlers.persistent
     def depsgraph_post(_scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph) -> None:

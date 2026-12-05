@@ -155,18 +155,31 @@ def _object_mode_for_sampling(armature: bpy.types.Object) -> Iterator[None]:
             set_mode('EDIT')
 
 
+def _sampling_view_layer(scene: bpy.types.Scene, armature: bpy.types.Object) -> bpy.types.ViewLayer:
+    context = bpy.context
+    view_layer = context.view_layer if scene == context.scene else None
+    if view_layer is None or armature.name not in view_layer.objects:
+        view_layer = next((layer for layer in scene.view_layers if armature.name in layer.objects), None)
+    if view_layer is None:
+        raise ValueError(Message('The armature pose is unavailable in the active view layer'))
+    return view_layer
+
+
 @contextmanager
 def visual_evaluation(
     scene: bpy.types.Scene,
     armature: bpy.types.Object,
     bindings: dict[bpy.types.ID, tuple[bpy.types.Action | None, bpy.types.ActionSlot | None]],
-) -> Iterator[None]:
+) -> Iterator[bpy.types.Depsgraph]:
+    """Bind and sample in a view layer of the selected scene, restoring its time on exit."""
+    context = bpy.context
+    view_layer = _sampling_view_layer(scene, armature)
     current, subframe = scene.frame_current, scene.frame_subframe
     if any(
         owner.animation_data and owner.animation_data.use_tweak_mode for owner in bindings
     ):
         raise ValueError(Message('Exit NLA Tweak Mode before visual export.'))
-    with ExitStack() as stack:
+    with context.temp_override(scene=scene, view_layer=view_layer), ExitStack() as stack:
         stack.enter_context(_object_mode_for_sampling(armature))
         stack.callback(scene.frame_set, current, subframe=subframe)
         for owner, (action, slot) in bindings.items():
@@ -182,4 +195,4 @@ def visual_evaluation(
                         stack.callback(setattr, curve, 'mute', False)
                         curve.mute = True
             stack.enter_context(_visual_binding(owner, action, slot))
-        yield
+        yield context.evaluated_depsgraph_get()

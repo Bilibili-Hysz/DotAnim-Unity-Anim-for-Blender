@@ -11,7 +11,7 @@ import bpy
 
 from ..core.diagnostics import Message
 from ..core.humanoid import HUMAN_BONES
-from ..platform.namespace import rig_options
+from ..platform.namespace import RIG_PROPERTY, rig_options
 
 MANUAL_SNAPSHOT_MODE = 2
 PROFILE_KEY = 'dotanim_rig_profile_v1'
@@ -157,6 +157,64 @@ def _is_finite_number(value: object) -> bool:
         return False
 
 
+def _read_profile(armature: bpy.types.Object, raw: object) -> tuple[dict, bool]:
+    try:
+        profile = loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        profile = None
+    if isinstance(profile, dict):
+        return profile, False
+    return _legacy_profile(armature), True
+
+
+def _profile_bone_map(mapping: object) -> dict[str, str]:
+    if not isinstance(mapping, dict):
+        return {}
+    return {human: bone for human, bone in mapping.items()
+            if human in HUMAN_BONES and _is_utf8_string(bone) and bone}
+
+
+def _peek_pending_profile(armature: bpy.types.Object, settings: bpy.types.PropertyGroup | None) -> dict:
+    if _restoring_profile.active or not getattr(armature, 'is_editable', armature.library is None):
+        return {}
+    raw = armature.get(PROFILE_KEY)
+    if (raw is None and _LEGACY_PROPERTY not in armature
+            or settings is not None and raw is not None and raw == settings.get(_LOADED_PROFILE)):
+        return {}
+    return _read_profile(armature, raw)[0]
+
+
+def peek_stored_bone_map(armature: bpy.types.Object) -> dict[str, str]:
+    """Read the current mapping or a pending saved profile without hydrating RNA."""
+    # Blender 4.x allocates IDProperty storage when an unset RNA pointer is read.
+    settings = rig_options(armature) if armature.is_property_set(RIG_PROPERTY) else None
+    if settings is not None and (mapping := _bone_map(settings)):
+        return mapping
+    return _profile_bone_map(_peek_pending_profile(armature, settings).get('bone_map'))
+
+
+def peek_calibration_source(armature: bpy.types.Object) -> str | None:
+    """Read the calibration mode that would be used after profile hydration."""
+    settings = rig_options(armature) if armature.is_property_set(RIG_PROPERTY) else None
+    mode = pending_calibration_profile(armature, settings).get('calibration_source')
+    if any(mode == identifier for identifier, _, _ in CALIBRATION_SOURCES):
+        return mode
+    return settings.calibration_source if settings is not None else None
+
+
+def pending_calibration_profile(armature, settings):
+    """Read calibration fields awaiting hydration without changing the rig's RNA."""
+    return {} if settings and _bone_map(settings) else _peek_pending_profile(armature, settings)
+
+
+def profile_snapshot(profile):
+    snapshots = profile.get('tpose_snapshot')
+    if isinstance(snapshots, dict):
+        return {name: matrix for name, matrix in snapshots.items() if _is_utf8_string(name) and name
+                and isinstance(matrix, list) and len(matrix) == 16 and all(_is_finite_number(v) for v in matrix)}
+    return None
+
+
 def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = False) -> bool:
     """Initialize the settings from a shared or legacy profile and report whether it loaded."""
     settings = rig_options(armature)
@@ -173,26 +231,11 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
         return False
     if len(settings.bone_mappings) and any(row.rig_bone for row in settings.bone_mappings):
         return False
-    try:
-        profile = loads(raw) if isinstance(raw, str) else None
-    except ValueError:
-        profile = None
-    migrated = not isinstance(profile, dict)
-    if migrated:
-        profile = _legacy_profile(armature)
+    profile, migrated = _read_profile(armature, raw)
     if not profile:
         return False
 
-    snapshots = profile.get('tpose_snapshot')
-    valid_snapshots = None
-    if isinstance(snapshots, dict):
-        valid_snapshots = {
-            name: matrix
-            for name, matrix in snapshots.items()
-            if _is_utf8_string(name) and name
-            and isinstance(matrix, list) and len(matrix) == 16
-            and all(_is_finite_number(value) for value in matrix)
-        }
+    valid_snapshots = profile_snapshot(profile)
 
     with _restoring_profile.hold():
         mapping = profile.get('bone_map')
@@ -334,7 +377,7 @@ def mapping_transaction(armature: bpy.types.Object, *property_keys: str) -> Iter
     tdof = settings.has_translation_dof, settings.is_property_set('has_translation_dof')
     try:
         yield
-    except (TypeError, ValueError, KeyError, OverflowError, RuntimeError) as error:
+    except (OSError, TypeError, ValueError, KeyError, OverflowError, RuntimeError) as error:
         with _restoring_profile.hold():
             if _mapping_rows(settings) != rows:
                 _write_mapping_rows(settings, rows)
@@ -357,7 +400,7 @@ def mapping_transaction(armature: bpy.types.Object, *property_keys: str) -> Iter
                 for key, value in previous.items():
                     if current.get(key) != value:
                         owner[key] = value
-        if isinstance(error, ValueError):
+        if isinstance(error, (ValueError, OSError)):
             raise
         raise ValueError(str(error)) from error
 

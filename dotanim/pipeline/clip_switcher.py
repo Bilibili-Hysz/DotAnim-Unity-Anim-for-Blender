@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from math import ceil, floor
 
 import bpy
@@ -15,7 +15,7 @@ from ..platform.action_io import (
     action_frame_range, action_owns_key_binding, action_slot_animated_bone_components, action_slot_keys_animated,
     active_action_slot, assign_action_slot, assign_action_without_slot, clear_action_binding, ensure_armature_pose,
     find_key_action_slot, object_slot_for_export, other_action_users, record_key_slot_owner,
-    remove_action_and_unused_companions, remove_clip_nla_strips, reset_shapekey_values, stage_action_binding,
+    remove_action_and_unused_companions, remove_clip_nla_strips, reset_shapekey_values, stage_action_binding, staged_import_action,
 )
 from ..platform.lifecycle import bump_scene_epoch
 from ..platform.namespace import rig_options
@@ -48,6 +48,30 @@ def _rig_keys(meshes: Iterable[bpy.types.Object]) -> dict[bpy.types.Key, None]:
     return dict.fromkeys(keys for mesh in meshes if (keys := mesh.data.shape_keys) is not None)
 
 
+@contextmanager
+def import_action_bindings(name: str, armature: bpy.types.Object, transaction: ExitStack | None):
+    """Keep Action creation, pose edits and binding changes reversible until the file commits."""
+    with ExitStack() if transaction is None else nullcontext(transaction) as rollback:
+        bindings = {}
+        # The kernel can stage an unbound Action. Adopt its creation and rotation-mode
+        # callbacks, then bind through the file transaction after the curves are ready.
+        with staged_import_action(name, armature) as (action, _, creation):
+            rollback.callback(creation.pop_all().close)
+            yield action, bindings, rollback
+        for owner, slot in bindings.items():
+            if owner == armature:
+                _reset_pose_channels(armature, action_slot_animated_bone_components(action, slot), rollback)
+            stage_action_binding(owner, rollback, protect_previous=True)
+            if slot is None:
+                clear_action_binding(owner)
+            else:
+                assign_action_slot(owner, action, slot, rollback=rollback)
+            if isinstance(owner, bpy.types.Key):
+                reset_shapekey_values(owner, keep=action_slot_keys_animated(action, owner, slot), rollback=rollback)
+        if transaction is None:
+            rollback.pop_all()
+
+
 def _set_scene_range(scene: bpy.types.Scene, start: int, end: int) -> tuple[int, int]:
     scene.frame_start = start
     scene.frame_end = end
@@ -57,10 +81,11 @@ def _set_scene_range(scene: bpy.types.Scene, start: int, end: int) -> tuple[int,
 def switch_rig_action(
     armature: bpy.types.Object, target_action: bpy.types.Action, *, scene: bpy.types.Scene | None = None,
     sync_scene_range: bool = False, protect_previous: bool = True,
+    sync_shapekeys: bool = True, meshes: Iterable[bpy.types.Object] | None = None,
 ) -> tuple[int, int] | None:
     """Switch object and ShapeKey bindings as one operation."""
     ensure_armature_pose(armature)
-    meshes = inspect_armature(armature).meshes.values()
+    meshes = tuple(meshes) if meshes is not None else inspect_armature(armature).meshes.values()
     slot = object_slot_for_export(target_action, armature, meshes=meshes)
     previous = armature.animation_data.action if armature.animation_data else None
     frame_range = None
@@ -71,7 +96,7 @@ def switch_rig_action(
             assign_action_without_slot(armature, target_action)
         else:
             assign_action_slot(armature, target_action, slot)
-        for keys in _rig_keys(meshes):
+        for keys in _rig_keys(meshes) if sync_shapekeys else ():
             if (previous is not None and action_owns_key_binding(previous, keys)
                     and (previous_slot := active_action_slot(keys)) is not None):
                 record_key_slot_owner(keys, keys.animation_data.action, previous_slot, rollback=rollback)

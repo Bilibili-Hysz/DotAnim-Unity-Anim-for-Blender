@@ -7,6 +7,7 @@ from sys import modules
 
 import bpy
 
+from .pipeline import clip_inspector, service
 from .platform import gpu_hud, i18n, lifecycle, namespace, registry
 from .state import rig_profile, rig_settings, session_notice
 from .ui import common, ops_clip, ops_hud, ops_io, ops_mapping, panels, preferences
@@ -28,7 +29,7 @@ _RELOAD_ORDER = (
     'pipeline.clip_metadata', 'pipeline.clip_inspector', 'pipeline.clip_switcher',
     'pipeline.curve_infinity', 'pipeline.humanoid_calibration',
     'pipeline.options', 'pipeline.visual_binding', 'pipeline.curve_import', 'pipeline.curve_export',
-    'pipeline.track_codec', 'pipeline.generic_pipeline', 'pipeline.humanoid_samples',
+    'pipeline.track_codec', 'pipeline.source_fidelity', 'pipeline.generic_pipeline', 'pipeline.humanoid_samples',
     'pipeline.humanoid_pipeline', 'pipeline.service', 'pipeline',
     'ui.common', 'ui.file_browser', 'ui.preferences', 'ui.support',
     'ui.ops_mapping', 'ui.ops_clip', 'ui.ops_io', 'ui.ops_hud', 'ui.panels', 'ui',
@@ -70,7 +71,15 @@ def _on_startup() -> None:
     _on_active_changed()
 
 
+def _clear_session_caches() -> None:
+    service.clear_parsed_clip_cache()
+    ops_io.clear_last_import_summary()
+    clip_inspector.clear_inspector_cache()
+    ops_hud.clear_hud_mapping_cache()
+
+
 def _on_load_post() -> None:
+    _clear_session_caches()
     gpu_hud.disable_overlay()
     session_notice.clear_notice()
     _on_startup()
@@ -78,9 +87,11 @@ def _on_load_post() -> None:
 
 
 def _lifecycle_hook(teardown: ExitStack) -> None:
+    teardown.callback(_clear_session_caches)
     teardown.callback(session_notice.clear_notice)
     lifecycle.install_lifecycle(
         teardown, on_active_changed=_on_active_changed, on_startup=_on_startup, on_load_post=_on_load_post,
+        on_history_post=_clear_session_caches,
     )
 
 
@@ -117,7 +128,11 @@ def register() -> None:
 
 def unregister() -> None:
     """Release DotAnim's Blender resources."""
-    _registrar.unregister()
+    if _registrar.registered:
+        _registrar.unregister()
+    else:
+        # Headless callers may have used the pipeline before registering the UI.
+        _clear_session_caches()
     session_notice.clear_notice()
 
 

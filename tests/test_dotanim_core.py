@@ -17,7 +17,7 @@ from dotanim.core.codec import (
 )
 from dotanim.core.codec.yaml_lexer import parse_bool, parse_float, parse_vector, read_bounded_text
 from dotanim.core.diagnostics import Message
-from dotanim.core.evaluator import bezier_parameter, evaluate_curve
+from dotanim.core.evaluator import align_keys, bezier_parameter, evaluate_curve
 from dotanim.core.humanoid import (
     HUD_FOOTER_TOP, HUD_HEADER_BOTTOM, HUMAN_BONES, HUMAN_BONE_PARENTS, REQUIRED_HUMAN_BONES,
     HumanDescription, HumanLimit, SkeletonBonePose, calibrate_humanoid_rig, hit_test_header_control,
@@ -741,6 +741,23 @@ class CoreRoundTrips(unittest.TestCase):
                     self.assertNotEqual(localized, message)
                     for value in message.values.values():
                         self.assertIn(str(value), localized)
+
+    def test_align_keys_preserves_weighted_cubic_and_knot_derivatives(self):
+        keys = [Keyframe(0., -1., out_slope=4., weighted_mode=2, out_weight=.65),
+                Keyframe(2., 2., in_slope=-3., weighted_mode=1, in_weight=.18)]
+        times = [0., .23, .71, 1.8, 2.]
+        aligned = align_keys(keys, times, 2, 2)
+        self.assertEqual([key.time for key in aligned], times)
+        for i in range(101):
+            time = i / 50
+            self.assertAlmostEqual(evaluate_curve(aligned, time), evaluate_curve(keys, time), places=12)
+        for key in aligned[1:-1]:
+            h = 1e-6
+            slope = (evaluate_curve(keys, key.time + h) - evaluate_curve(keys, key.time - h)) / (2 * h)
+            self.assertAlmostEqual(key.in_slope, slope, places=8)
+            self.assertAlmostEqual(key.out_slope, slope, places=8)
+            self.assertEqual(key.weighted_mode, 3)
+        self.assertEqual((keys[0].out_weight, keys[1].in_weight), (.65, .18))
 
     def test_curve_infinity(self):
         keys = [Keyframe(0, 0, out_slope=4), Keyframe(1, 4, in_slope=4)]

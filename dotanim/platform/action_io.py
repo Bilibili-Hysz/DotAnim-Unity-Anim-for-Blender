@@ -129,6 +129,12 @@ def _action_bindings(action: bpy.types.Action) -> Iterator[tuple[bpy.types.Actio
             yield target, slot
 
 
+def authored_key_count(action: bpy.types.Action) -> int:
+    """Count authored keys in every slot, including legacy companion Actions."""
+    return sum(len(curve.keyframe_points) for target, slot in _action_bindings(action)
+               for curve in iter_slot_fcurves(target, slot))
+
+
 def action_frame_range(action: bpy.types.Action) -> tuple[float, float] | None:
     """Return the frame bounds of populated curves across all the Action's bindings."""
     bounds = None

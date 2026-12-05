@@ -4,16 +4,18 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
-from contextlib import ExitStack
-from dataclasses import dataclass, replace
-from functools import lru_cache
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass, field, replace
+from functools import cache, lru_cache
+from itertools import pairwise
 from typing import cast
 
 import bpy
 from mathutils import Matrix
 
 from ..core.humanoid import (
+    BONE_MUSCLES,
     IK_GOALS,
     MUSCLE_BY_NAME,
     TDOF_BONES,
@@ -25,7 +27,9 @@ from ..core.humanoid import (
 )
 from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.diagnostics import Message
+from ..core.evaluator import CYCLE_INFINITY, PING_PONG_INFINITY, curve_value_range
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, TransformTrack
+from ..core.humanoid.body_frame import HUMAN_BONE_DEFAULT_MASS
 from ..core.humanoid.calibration import rotate_vector
 from ..core.humanoid.muscle_solver import twist_links
 from ..core.humanoid.sampling import sample_human_track
@@ -43,30 +47,33 @@ from ..core.math_utils import (
     quat_normalize,
     unity_pos_to_blender,
     unity_quat_to_blender,
-    unity_keyframes_to_blender_bezier,
-    blender_bezier_to_unity_keyframes,
 )
 from ..platform.action_io import (
+    action_frame_range,
     ensure_armature_pose,
-    staged_import_action,
     ensure_slot_channelbag,
+    nla_strip_slot,
     object_slot_for_export,
-    read_fcurve_bezier,
-    write_fcurve_bezier_bulk,
 )
+from ..platform.namespace import rig_options
+from ..state import rig_profile
 from .clip_metadata import (
     CLIP_FRAME_START_KEY,
     CLIP_SAMPLE_RATE_KEY,
     CLIP_TYPE_KEY,
+    IK_GOAL_ATTRS,
     MOTION_CHANNELS,
-    export_origin,
+    clip_timing_range, export_origin, read_clip_sample_rate,
     restore_clip_metadata,
     store_clip_metadata,
 )
-from .curve_export import ExportGrid, encode_scalar, warn_fcurve
+from .clip_switcher import import_action_bindings
+from .curve_export import ExportGrid, curve_frames, encode_scalar, encode_scalar_fcurve, sample_frames, warn_fcurve
 from .curve_import import (
-    PoseChannels, rotation_from_quat, target_rotation_channel, validate_import_timing, write_pose,
+    PoseChannels, rotation_from_quat, target_rotation_channel, validate_import_timing, wrapped_knots, write_pose,
+    editable_value, write_scalar,
 )
+from .curve_infinity import CLAMPED, Infinity, curve_infinity
 from .track_codec import (
     BONE_CHANNELS, OBJECT_DELTA_CHANNELS,
     align_rotation_keys, export_blendshapes, export_extra_transforms, mat4_from_bpy,
@@ -75,13 +82,16 @@ from .track_codec import (
 from .humanoid_calibration import calibrate_rig, transform_position
 from .humanoid_samples import (
     HumanoidSamples,
-    BoneMotion,
     LocalPose,
     ROOT_Q,
     ROOT_T,
     encode_humanoid_curves,
     human_motion,
     sample_local_pose,
+)
+from .source_fidelity import (
+    capture_humanoid_source_fidelity, group_fingerprints, humanoid_dependencies, load_humanoid_source_fidelity,
+    motion_curve_digest,
 )
 from .visual_binding import FCurves, active_driver_channels, slot_fcurves
 from .generic_pipeline import (
@@ -97,6 +107,8 @@ from ..platform.rig_inspector import RigInfo, inspect_armature
 _EXTRA_MAPPED = "unity_anim_clip_extra_mapped"
 _TRANSLATED = "unity_anim_clip_translated_human_bones"
 _IDENTITY = (1.0, 0.0, 0.0, 0.0)
+_WRAPPED_INFINITY = CYCLE_INFINITY | PING_PONG_INFINITY
+_PoseGrid = tuple[tuple[float, ...], Infinity, frozenset[float]]
 
 
 def _align_humanoid_rotations(tracks: dict[str, FloatTrack]) -> None:
@@ -135,7 +147,7 @@ def _driven_bones(tracks: dict[str, FloatTrack], calibration: HumanoidCalibratio
                 and side + source in driven
                 and (
                     bone.center_deg[0]
-                    or (track and any(abs(key.value) > 1e-6 for key in track.keyframes))
+                    or (track and max(map(abs, curve_value_range(track.keyframes))) > 1e-6)
                 )
             ):
                 driven.add(side + child)
@@ -212,6 +224,72 @@ def _prepare_humanoid_pose(
     return _HumanoidPoseImport(calibration, local_rest, driven, translations, tracks)
 
 
+def _humanoid_source_groups(
+    pose_import: _HumanoidPoseImport, rate: float,
+) -> tuple[dict[_PoseGrid, tuple[set[str], list[str]]], set[str], dict[str, str]]:
+    """Group outputs on the same authored knots, including local solver dependencies."""
+    calibration = pose_import.calibration
+    tracks = pose_import.tracks
+    links = twist_links(calibration)
+    parent_twist = {child: source for source, (child, share) in links.items() if share < 1.0}
+    by_human: dict[str, set[str]] = {}
+    for name in tracks:
+        muscle = MUSCLE_BY_NAME.get(name)
+        human = muscle.bone if muscle else TDOF_CHANNELS.get(name)
+        if human is not None:
+            by_human.setdefault(human, set()).add(name)
+    for target, source in (('Chest', 'UpperChest'), ('Head', 'Neck')):
+        if source not in calibration.bones:
+            by_human.setdefault(target, set()).update(by_human.get(source, ()))
+    for child, source in parent_twist.items():
+        twist = BONE_MUSCLES[source][0]
+        if twist and twist.name in tracks:
+            by_human.setdefault(child, set()).add(twist.name)
+
+    body_humans = calibration.bones.keys() & HUMAN_BONE_DEFAULT_MASS.keys()
+    for human in tuple(body_humans):
+        while (parent := calibration.bones[human].parent_human_bone) in calibration.bones and parent not in body_humans:
+            body_humans.add(parent)
+            human = parent
+    hips_tracks = {name for name in tracks if is_humanoid_root(name)}
+    hips_tracks.update(name for human in body_humans for name in by_human.get(human, ()))
+    outputs = pose_import.outputs
+    hips_solve_bones = {calibration.bones[human].rig_bone for human in body_humans} & outputs
+
+    track_times = {name: {key.time for key in track.keyframes} for name, track in tracks.items()}
+    first_time = min(min(times) for times in track_times.values())
+    last_time = max(max(times) for times in track_times.values())
+    groups: dict[_PoseGrid, tuple[set[str], list[str]]] = {}
+    for bone in sorted(outputs):
+        human = calibration.rig_to_human[bone]
+        names = hips_tracks if human == 'Hips' else by_human.get(human, ())
+        times = {time for name in names for time in track_times[name]} or {first_time}
+        periods = {
+            (track.keyframes[0].time, track.keyframes[-1].time, (track.pre_infinity, track.post_infinity))
+            for track in (tracks[name] for name in names)
+        }
+        infinity, jumps = CLAMPED, set()
+        if len(periods) == 1:
+            _, _, infinity = next(iter(periods))
+        else:
+            # Each Blender curve supports one repeat period. Expand mixed periods only within the source span.
+            for name in names:
+                track = tracks[name]
+                first, last = track.keyframes[0].time, track.keyframes[-1].time
+                pre, post = track.pre_infinity, track.post_infinity
+                start = first_time if pre in _WRAPPED_INFINITY else first
+                stop = last_time if post in _WRAPPED_INFINITY else last
+                if start < first or stop > last:
+                    repeated, discontinuities = wrapped_knots((track.keyframes,), (pre, post), start, stop, rate)
+                    times.update(repeated)
+                    jumps.update(discontinuities)
+        grid = tuple(sorted(times)), infinity, frozenset(jumps)
+        group_tracks, group_bones = groups.setdefault(grid, (set(), []))
+        group_tracks.update(names)
+        group_bones.append(bone)
+    return groups, hips_solve_bones, parent_twist
+
+
 def _import_humanoid_curves(
     pose_import: _HumanoidPoseImport,
     armature_obj: bpy.types.Object,
@@ -221,6 +299,9 @@ def _import_humanoid_curves(
     dense_rate: float | None,
     *,
     assign: bool,
+    rotation_mode: str | None,
+    exact_source: bool,
+    linear_samples: bool,
 ) -> None:
     if not pose_import.outputs or not pose_import.tracks:
         return
@@ -231,7 +312,7 @@ def _import_humanoid_curves(
     euler_orders = {}
     for name in sorted(pose_import.outputs):
         bone = armature_obj.pose.bones[name]
-        mode = 'QUATERNION' if assign else bone.rotation_mode
+        mode = bone.rotation_mode if not assign or rotation_mode == 'KEEP' else rotation_mode or 'QUATERNION'
         channel, order = target_rotation_channel(mode)
         rotation_path = None
         if name in pose_import.rotations:
@@ -242,15 +323,10 @@ def _import_humanoid_curves(
                 euler_orders[rotation_path] = order
         paths[name] = (rotation_path, bone.path_from_id('location'), channel, order)
 
-    @lru_cache(maxsize=512)
-    def sample_pose(time: float) -> PoseChannels:
-        values = {
-            name: sample_human_track(track, time, dense_rate)
-            for name, track in pose_import.tracks.items()
-        }
-        solved = pose_import.solve(values)
+    def _format_pose(solved: LocalPose, names: Sequence[str]) -> PoseChannels:
         pose: PoseChannels = {}
-        for name, (rotation_path, location_path, channel, order) in paths.items():
+        for name in names:
+            rotation_path, location_path, channel, order = paths[name]
             rest_q = bones[name].rest_local_q
             position, quat = solved.get(name, (None, rest_q))
             if rotation_path is not None:
@@ -260,10 +336,62 @@ def _import_humanoid_curves(
                 pose[location_path] = unity_pos_to_blender(transform_position(inverse_rest[name], position))
         return pose
 
-    write_pose(
-        bag, [track.keyframes for track in pose_import.tracks.values()], rate, start, sample_pose,
-        dense_rate=dense_rate, euler_orders=euler_orders,
-    )
+    if exact_source and dense_rate is None:
+        groups, hips_solve_bones, parent_twist = _humanoid_source_groups(pose_import, rate)
+        hips_rig = calibration.bone_map['Hips']
+        outputs = pose_import.outputs
+        # Hips compensation already solves the body on its own knots and probes.
+        # Reuse those local transforms when a limb requests exactly the same time.
+        body_frames: dict[float, LocalPose] = {}
+        body_frame_limit = 65536 // max(1, len(hips_solve_bones))
+        for (times, infinity, jumps), (group_tracks, names) in sorted(
+            groups.items(), key=lambda item: hips_rig not in item[1][1],
+        ):
+            includes_hips = hips_rig in names
+            track_items = tuple((name, pose_import.tracks[name]) for name in sorted(group_tracks))
+            solve_bones = set(names)
+            if includes_hips:
+                solve_bones.update(hips_solve_bones)
+            # Carry comes from the parent's twist channel. Match the full import's
+            # active selection so a resting parent doesn't introduce new carry.
+            solve_bones.update({
+                calibration.bone_map[parent]
+                for name in solve_bones
+                if (parent := parent_twist.get(calibration.rig_to_human[name])) in calibration.bone_map
+            } & outputs)
+
+            @lru_cache(maxsize=64)
+            def sample_group(time: float) -> PoseChannels:
+                if time in body_frames and all(name in body_frames[time] for name in names):
+                    return _format_pose(body_frames[time], names)
+                values = {name: sample_human_track(track, time) for name, track in track_items}
+                solved = _solve_humanoid_pose(values, calibration, solve_bones, include_root=includes_hips)
+                if includes_hips and len(body_frames) < body_frame_limit:
+                    body_frames[time] = solved
+                return _format_pose(solved, names)
+
+            write_pose(
+                bag, [track.keyframes for _, track in track_items], rate, start, sample_group,
+                euler_orders=euler_orders, include_integer_ticks=False, extra_times=times,
+                extra_jumps=jumps, infinity=infinity,
+            )
+    else:
+        names = tuple(paths)
+
+        @lru_cache(maxsize=1024)
+        def sample_pose(time: float) -> PoseChannels:
+            values = {
+                name: (editable_value(track.keyframes, time, track.pre_infinity, track.post_infinity, rate)
+                       if linear_samples else sample_human_track(track, time, dense_rate))
+                for name, track in pose_import.tracks.items()
+            }
+            return _format_pose(pose_import.solve(values), names)
+
+        write_pose(
+            bag, [track.keyframes for track in pose_import.tracks.values()], rate, start, sample_pose,
+            dense_rate=dense_rate, euler_orders=euler_orders, include_integer_ticks=not exact_source,
+            linear_samples=linear_samples,
+        )
 
 
 def import_humanoid_clip(
@@ -278,8 +406,15 @@ def import_humanoid_clip(
     action_name: str | None = None,
     assign: bool = True,
     has_translation_dof: bool = False,
+    rotation_mode: str | None = 'KEEP',
+    dense_rate: float | None = None,
+    exact_source: bool = True,
+    linear_samples: bool = False,
+    auto_map_unmapped: bool = True,
+    auto_map_out: dict[str, str] | None = None,
+    transaction: ExitStack | None = None,
 ) -> bpy.types.Action:
-    """Import driven human bones, hybrid transforms and BlendShapes into one Action."""
+    """Import one Action, optionally returning inferred bindings for the caller to save."""
     if clip.clip_type is not ClipType.HUMANOID:
         raise ValueError('Expected a Humanoid clip')
     rate = clip.sample_rate if fps is None else fps
@@ -287,51 +422,74 @@ def import_humanoid_clip(
     validate_import_timing(clip, rate, frame_start)
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj)
-    calibration, local_rest = calibrate_rig(rig, armature_obj, bone_map, human_description, auto_tpose)
+    had_stored_mapping = bool(rig_profile.get_stored_bone_map(armature_obj))
+    calibration, local_rest = calibrate_rig(
+        rig, armature_obj, bone_map, human_description, auto_tpose, auto_map_unmapped=auto_map_unmapped,
+    )
     calibration.has_translation_dof |= has_translation_dof
     pose = _prepare_humanoid_pose(clip, calibration, local_rest)
     explicit = {
         track.attribute: track for track in clip.float_tracks
         if track.keyframes and is_humanoid_float_track(track)
     }
-    with staged_import_action(action_name or clip.name, armature_obj) as (action, bindings, rollback):
-        action[CLIP_SAMPLE_RATE_KEY] = rate
-        action[CLIP_FRAME_START_KEY] = frame_start
-        action[CLIP_TYPE_KEY] = ClipType.HUMANOID.value
-        translated = {TDOF_CHANNELS[name] for name in explicit.keys() & TDOF_CHANNELS.keys()}
-        if calibration.has_translation_dof:
-            translated.update(human for human in TDOF_BONES if calibration.bone_map.get(human) in pose.outputs)
-        if translated:
-            action[_TRANSLATED] = dict.fromkeys(translated, True)
-        slot, bag = ensure_slot_channelbag(action, 'OBJECT', armature_obj.name)
-        if assign:
-            bindings[armature_obj] = slot
-        consumed = _import_motion_curves(armature_obj, bag, explicit, rate, frame_start, rollback)
-        dense_rate = None if clip.use_high_quality_curve else clip.sample_rate
-        _import_humanoid_curves(
-            pose, armature_obj, bag, rate, frame_start, dense_rate, assign=assign,
-        )
-        consumed_floats = {id(explicit[name]) for name in consumed | pose.tracks.keys()}
-        unmatched_transforms: list[TransformTrack] = []
-        extra = import_extra_transforms(
-            clip, armature_obj, rig, bag, rate, frame_start, exclude=pose.outputs, assign=assign,
-            consumed_floats=consumed_floats, unmatched_transforms=unmatched_transforms,
-        )
-        if mapped_extras := extra.intersection(calibration.rig_to_human):
-            action[_EXTRA_MAPPED] = dict.fromkeys(mapped_extras, True)
-        import_blendshapes(
-            clip, rig, action, rate, frame_start, bindings if assign else None, rollback,
-            consumed_floats=consumed_floats,
-        )
+    with ExitStack() if transaction is None else nullcontext(transaction) as rollback:
+        with import_action_bindings(action_name or clip.name, armature_obj, rollback) as (action, bindings, _):
+            action[CLIP_SAMPLE_RATE_KEY] = rate
+            action[CLIP_FRAME_START_KEY] = frame_start
+            action[CLIP_TYPE_KEY] = ClipType.HUMANOID.value
+            translated = {TDOF_CHANNELS[name] for name in explicit.keys() & TDOF_CHANNELS.keys()}
+            if calibration.has_translation_dof:
+                translated.update(human for human in TDOF_BONES if calibration.bone_map.get(human) in pose.outputs)
+            if translated:
+                action[_TRANSLATED] = dict.fromkeys(translated, True)
+            slot, bag = ensure_slot_channelbag(action, 'OBJECT', armature_obj.name)
+            if assign:
+                bindings[armature_obj] = slot
+            consumed = _import_motion_curves(armature_obj, bag, explicit, rate, frame_start, rollback, dense_rate)
+            scalar_dense_rate = dense_rate
+            if dense_rate is None and not exact_source and not linear_samples and not clip.use_high_quality_curve:
+                dense_rate = clip.sample_rate
+            _import_humanoid_curves(
+                pose, armature_obj, bag, rate, frame_start, dense_rate, assign=assign, rotation_mode=rotation_mode,
+                exact_source=exact_source, linear_samples=linear_samples,
+            )
+            consumed_floats = {id(explicit[name]) for name in consumed | pose.tracks.keys()}
+            unmatched_transforms: list[TransformTrack | FloatTrack] = []
+            extra = import_extra_transforms(
+                clip, armature_obj, rig, bag, rate, frame_start, exclude=pose.outputs, assign=assign,
+                consumed_floats=consumed_floats, unmatched_transforms=unmatched_transforms, action=action,
+                rotation_mode=rotation_mode, dense_rate=dense_rate,
+                include_integer_ticks=not exact_source, linear_samples=linear_samples,
+            )
+            if mapped_extras := extra.intersection(calibration.rig_to_human):
+                action[_EXTRA_MAPPED] = dict.fromkeys(mapped_extras, True)
+            import_blendshapes(
+                clip, rig, action, rate, frame_start, bindings if assign else None, rollback,
+                consumed_floats=consumed_floats, dense_rate=scalar_dense_rate,
+            )
+        # Binding resets unkeyed pose components. Fingerprint the live defaults after that reset.
+        if exact_source and dense_rate is None and not linear_samples:
+            capture_humanoid_source_fidelity(action, slot, armature_obj, clip, calibration, slot_fcurves(action, slot),
+                                             rate=rate, frame_start=frame_start)
         store_clip_metadata(
             action, clip, exclude_float_ids=consumed_floats, passthrough_transforms=unmatched_transforms,
         )
+        # Standalone Blender callers can import without registering the rig settings.
+        if (assign and bone_map is None and auto_map_unmapped and not had_stored_mapping and calibration.bone_map
+                and rig_options(armature_obj) is not None):
+            if auto_map_out is None:
+                rollback.enter_context(rig_profile.mapping_transaction(armature_obj))
+                rig_profile.set_stored_bone_map(armature_obj, calibration.bone_map)
+            else:
+                auto_map_out.update(calibration.bone_map)
+        if transaction is None:
+            rollback.pop_all()
     return action
 
 
 def _import_motion_curves(
     armature: bpy.types.Object, bag: bpy.types.ActionChannelbag, explicit: dict[str, FloatTrack],
-    rate: float, start: float, rollback: ExitStack,
+    rate: float, start: float, rollback: ExitStack, dense_rate: float | None,
 ) -> set[str]:
     consumed = set()
     for prefix, axes in MOTION_CHANNELS.items():
@@ -348,8 +506,9 @@ def _import_motion_curves(
         for index, keys in enumerate(channels):
             if keys:
                 consumed.add(names[index])
-                points = unity_keyframes_to_blender_bezier(keys, rate, start)
-                write_fcurve_bezier_bulk(bag, f'["{prop}"]', index, points)
+                track = explicit[names[index]]
+                write_scalar(bag, f'["{prop}"]', index, keys, rate, start, (track.pre_infinity, track.post_infinity),
+                             dense_rate=dense_rate)
     return consumed
 
 
@@ -400,23 +559,70 @@ def _visual_world_pose(
 def _visual_local_pose(
     arm: bpy.types.Object, object_delta: Matrix | None, calibration: HumanoidCalibration,
     translated: set[str], extra: set[str], fold_limb_twist: bool, helpers: dict[str, tuple[str, str]], *,
-    include_ik_goals: bool = True,
+    include_ik_goals: bool = True, rebalance_parallel_twist: bool = True, scaled_pose: bool = False,
+    resolve_limb_rotations: Callable | None = None,
 ) -> tuple[LocalPose, dict[str, tuple[Vec3, Quat]] | None]:
     mapped, serial, parent_rotation = _visual_world_pose(arm, object_delta, calibration, helpers, fold_limb_twist)
-    effective = resolve_effective_limb_rotations(
-        calibration, {human: q for human, (_, q) in mapped.items()},
-        serial_helpers_unity=serial, fold_limb_twist=fold_limb_twist,
-    )
+    rotations = {human: q for human, (_, q) in mapped.items()}
+    if resolve_limb_rotations is None:
+        effective = resolve_effective_limb_rotations(calibration, rotations, serial_helpers_unity=serial,
+                                                     fold_limb_twist=fold_limb_twist)
+    else:
+        effective = resolve_limb_rotations(
+            calibration, rotations, serial_helpers_unity=serial, non_mapped_parent_unity=parent_rotation,
+            fold_limb_twist=fold_limb_twist, rebalance_parallel_twist=rebalance_parallel_twist,
+        )
     return _visual_pose_to_local(
         arm, calibration, translated, extra, fold_limb_twist, helpers, mapped, effective,
-        parent_rotation, include_ik_goals,
+        parent_rotation, include_ik_goals, scaled_pose,
     )
+
+
+def _visual_twist_helpers(calibration: HumanoidCalibration, armature: bpy.types.Object) -> dict[str, tuple[str, str]]:
+    return {
+        child: (parent, helper.name)
+        for parent, (child, _) in twist_links(calibration).items()
+        if (helper := armature.pose.bones[calibration.bone_map[child]].parent) is not None
+        and helper.name != calibration.bone_map[parent]
+    }
+
+
+def evaluated_local_pose_sampler(armature, calibration, *, rebalance_parallel_twist=True,
+                                 resolve_limb_rotations: Callable | None = None):
+    """Prepare time-independent topology for evaluated armature-local pose sampling."""
+    translated = set(TDOF_BONES)
+    helpers = _visual_twist_helpers(calibration, armature)
+
+    def sample(evaluated, object_delta):
+        local, _ = _visual_local_pose(evaluated, object_delta, calibration, translated, set(), True, helpers,
+                                      include_ik_goals=False, rebalance_parallel_twist=rebalance_parallel_twist,
+                                      resolve_limb_rotations=resolve_limb_rotations)
+        return local
+
+    return sample
+
+
+def capture_humanoid_pose(
+    evaluated: bpy.types.Object, calibration: HumanoidCalibration, *, rate: float, include_ik_goals: bool,
+    resolve_limb_rotations: Callable | None = None,
+) -> list[FloatTrack]:
+    """Encode one evaluated armature-local HumanPose, including neutral mapped channels."""
+    translated = set(TDOF_BONES) if calibration.has_translation_dof else set()
+    names = set(calibration.rig_to_human)
+    locations = {calibration.bone_map[human] for human in translated & calibration.bones.keys()}
+    locations.add(calibration.bone_map['Hips'])
+    local, goals = _visual_local_pose(evaluated, None, calibration, translated, set(), True,
+                                      _visual_twist_helpers(calibration, evaluated), include_ik_goals=include_ik_goals,
+                                      resolve_limb_rotations=resolve_limb_rotations)
+    samples = HumanoidSamples(calibration, names, locations, include_ik_goals)
+    samples.append(local, goals)
+    return encode_humanoid_curves(samples, names, locations, ExportGrid([0.0], [0.0], {}, 1), rate, 0.0)
 
 
 def _visual_pose_to_local(
     arm: bpy.types.Object, calibration: HumanoidCalibration, translated: set[str], extra: set[str],
     fold_limb_twist: bool, helpers: dict[str, tuple[str, str]], mapped: dict[str, tuple[Vec3, Quat]],
-    effective: dict[str, Quat], parent_rotation: Callable[[str], Quat], include_ik_goals: bool,
+    effective: dict[str, Quat], parent_rotation: Callable[[str], Quat], include_ik_goals: bool, scaled_pose: bool,
 ) -> tuple[LocalPose, dict[str, tuple[Vec3, Quat]] | None]:
     local = {}
     for human, bone in calibration.bones.items():
@@ -432,7 +638,15 @@ def _visual_pose_to_local(
             parent_q = quat_mul(effective[bone.parent_human_bone], bone.parent_rest_offset_q)
             if human in helpers and not fold_limb_twist:
                 parent_q = parent_rotation(human)
-            if human in translated:
+            if scaled_pose:
+                # Recover translation in the inverse solver's unscaled parent frame.
+                # Inverting the scaled Blender matrix would remove the inherited stretch.
+                parent_pos = mapped[bone.parent_human_bone][0]
+                rest_offset = rotate_vector(effective[bone.parent_human_bone], bone.ancestor_offset)
+                shift = tuple(v - p - r for v, p, r in zip(mapped[human][0], parent_pos, rest_offset))
+                local_shift = rotate_vector(quat_conjugate(parent_q), shift)
+                position = tuple(r + d for r, d in zip(bone.rest_local_pos, local_shift))
+            elif human in translated:
                 position = blender_pos_to_unity(
                     tuple(pb.parent.matrix.inverted_safe() @ pb.matrix.translation)
                 )
@@ -453,21 +667,35 @@ _VisualMotion = dict[tuple[str, int], list[float]]
 def _encode_motion_tracks(
     visual_motion: _VisualMotion,
     fcurves: FCurves,
-    grid: ExportGrid,
+    grid: ExportGrid | None,
     rate: float,
     start: float,
-) -> list[FloatTrack]:
+    frame_range: tuple[float, float] | None = None,
+    *, action: bpy.types.Action, scene: bpy.types.Scene, source_groups: dict,
+) -> tuple[list[FloatTrack], set[str]]:
     tracks = []
+    encoded = set()
     for prefix, axes in MOTION_CHANNELS.items():
         for index, axis in enumerate(axes):
+            attribute = f'{prefix}.{axis}'
+            record = source_groups.get(attribute)
+            if record and record['fc_digest'] == motion_curve_digest(attribute, fcurves):
+                tracks.extend(record['tracks'])
+                continue
+            infinity = CLAMPED
             if (prefix, index) in visual_motion:
                 keys = encode_scalar(grid, visual_motion[prefix, index], rate, start)
             elif curve := fcurves.get((f'["unity_anim_{prefix}"]', index)):
-                keys = blender_bezier_to_unity_keyframes(read_fcurve_bezier(curve), rate, start)
+                bounds = frame_range
+                if bounds is None and not (curve.keyframe_points or curve.sampled_points):
+                    bounds = action_frame_range(action) or clip_timing_range(action) or (scene.frame_start, scene.frame_end)
+                keys = encode_scalar_fcurve(curve, rate, start, frame_range=bounds, bake_modifiers=True)
+                infinity = curve_infinity(curve) or CLAMPED
             else:
                 continue
-            tracks.append(FloatTrack('', f'{prefix}.{axis}', 95, keys))
-    return tracks
+            encoded.add(attribute)
+            tracks.append(FloatTrack('', attribute, 95, keys, *infinity))
+    return tracks, encoded
 
 
 def export_humanoid_clip(
@@ -487,50 +715,82 @@ def export_humanoid_clip(
     has_translation_dof: bool = False,
     warn: Callable[[Message], None] | None = None,
     evaluation_mode: str = 'AUTO',
+    visual_frame_range: tuple[float, float] | None = None,
     fold_limb_twist: bool = True,
+    rebalance_parallel_twist: bool = True,
+    resolve_limb_rotations: Callable | None = None,
+    combine_strips: Sequence = (),
     translation_dof_override: bool | None = None,
+    scene: bpy.types.Scene | None = None,
 ) -> AnimClipIR:
     """Export a single Action as muscle and root curves, plus optional hybrid tracks."""
-    rate = action_rate(action, sample_rate)
+    scene = scene or bpy.context.scene
+    rate = action_rate(action, sample_rate, scene=scene)
     validate_rate(rate)
     frame_start = export_origin(action, frame_start)
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj)
     calibration, local_rest = calibrate_rig(rig, armature_obj, bone_map, human_description, auto_tpose)
-    fcurves = slot_fcurves(action, object_slot_for_export(action, armature_obj, meshes=rig.meshes.values()))
+    slot = object_slot_for_export(action, armature_obj, meshes=rig.meshes.values())
+    fcurves = slot_fcurves(action, slot)
+    base_curves = {binding: curve for strip in combine_strips if evaluation_mode != 'FCURVE'
+                   for binding, curve in slot_fcurves(strip.action, nla_strip_slot(strip)).items()}
     extra = set(action.get(_EXTRA_MAPPED, ()))
     translated = set(action.get(_TRANSLATED, ()))
-    use_tdof = has_translation_dof or calibration.has_translation_dof
+    calibration.has_translation_dof |= has_translation_dof
     if translation_dof_override is not None:
-        use_tdof = translation_dof_override
-    if use_tdof:
+        calibration.has_translation_dof = translation_dof_override
+    use_tdof = calibration.has_translation_dof or (translation_dof_override is None and bool(translated))
+    if calibration.has_translation_dof:
         translated.update(TDOF_BONES)
     if 'UpperChest' in translated and 'UpperChest' not in calibration.bones:
         translated.discard('UpperChest')
         (warn or logging.getLogger(__name__).warning)(
             Message('{name}: UpperChest is unmapped; omitting UpperChestTDOF channels', name=action.name)
         )
-    motion = human_motion(armature_obj, calibration, fcurves, extra, translated)
-    locations = {name for name, moved in motion.items() if any(moved.location)}
-    pose = _HumanoidExportPose(calibration, extra, translated, set(motion), locations, include_ik_goals)
     clip = AnimClipIR(action.name, ClipType.HUMANOID, rate)
+    channels = base_curves | fcurves
+    animated_paths = {path for path, _ in channels.keys() | active_driver_channels(armature_obj.animation_data)}
+    scaled = {bone.name for bone in armature_obj.pose.bones if bone.name in calibration.rig_to_human
+              and (any(abs(s - 1.) > 1e-5 for s in bone.scale) or bone.path_from_id('scale') in animated_paths)}
     visual = use_visual_export(evaluation_mode, armature_obj, rig, action) or (
-        evaluation_mode == 'AUTO' and _has_armature_object_motion(armature_obj, fcurves)
+        evaluation_mode == 'AUTO' and (bool(combine_strips) or bool(scaled) or _has_armature_object_motion(armature_obj, fcurves))
     )
+    motion = human_motion(armature_obj, calibration, channels, extra, translated, keyed_export=not visual)
+    locations = {name for name, moved in motion.items() if any(moved.location)}
+    names = {name for name, moved in motion.items() if any(moved.rotation)} | locations
+    if visual:
+        names.update(scaled)
+    elif scaled:
+        (warn or logging.getLogger(__name__).warning)(Message('Mapped bone scale requires visual Humanoid evaluation.'))
+    pose = _HumanoidExportPose(calibration, extra, translated, names, locations, include_ik_goals, use_tdof, bool(scaled))
+    source_groups = {}
+    suppressed_goals = set()
+    snapshot = None
+    grid = None
     visual_motion: _VisualMotion = {}
     if visual:
-        rate = action_rate(action, None)
+        rate = action_rate(action, None, scene=scene)
         validate_rate(rate)
         grid, samples, visual_motion = _sample_visual_humanoid(
             clip, action, armature_obj, rig, pose, fcurves, rate, frame_start,
             include_armature_prefix=include_armature_prefix,
             include_extra_transforms=include_extra_transforms, include_blendshapes=include_blendshapes,
             include_live_shapekeys=include_live_shapekeys,
-            fold_limb_twist=fold_limb_twist,
+            fold_limb_twist=fold_limb_twist, rebalance_parallel_twist=rebalance_parallel_twist,
+            resolve_limb_rotations=resolve_limb_rotations,
+            visual_frame_range=visual_frame_range, combined_motion=base_curves.keys(), scene=scene,
         )
+        human_tracks = encode_humanoid_curves(samples, pose.names, pose.locations, grid, rate, frame_start)
     else:
         warn_fcurve(armature_obj, action, warn)
-        grid, samples = _sample_keyed_humanoid(armature_obj, pose, motion, local_rest)
+        snapshot = load_humanoid_source_fidelity(action, slot) if not combine_strips else None
+        if snapshot and abs(snapshot['rate'] - rate) <= 1e-9 and abs(snapshot['frame_start'] - frame_start) <= 1e-9:
+            source_groups = snapshot['groups']
+        human_tracks, suppressed_goals = _sample_keyed_humanoid(
+            armature_obj, pose, motion, local_rest, fcurves, source_groups, rate, frame_start,
+            original_groups=snapshot['groups'] if snapshot else {}, use_tdof=use_tdof, action=action, scene=scene,
+        )
         if include_extra_transforms:
             clip.transform_tracks = export_extra_transforms(
                 rig, armature_obj, fcurves, rate, frame_start, include_armature_prefix,
@@ -542,15 +802,21 @@ def export_humanoid_clip(
                 rig, action, rate, frame_start, is_active=is_active,
                 include_live_shapekeys=include_live_shapekeys,
             ))
-    human_tracks = encode_humanoid_curves(
-        samples, pose.names, pose.locations, grid, rate, frame_start,
-    )
     clip.float_tracks[:0] = human_tracks
-    clip.float_tracks.extend(_encode_motion_tracks(visual_motion, fcurves, grid, rate, frame_start))
+    emitted_goals = {t.attribute[:-3] for t in human_tracks if t.attribute in IK_GOAL_ATTRS}
+    motion_tracks, encoded_motion = _encode_motion_tracks(visual_motion, fcurves, grid, rate, frame_start,
+                                                         visual_frame_range if visual else None, action=action,
+                                                         scene=scene, source_groups=source_groups)
+    clip.float_tracks.extend(motion_tracks)
     restore_clip_metadata(
         action, clip, include_transforms=include_extra_transforms,
+        armature=armature_obj if evaluation_mode != 'FCURVE' else None, frame_start=frame_start,
         include_blendshapes=include_blendshapes, include_ik_goals=include_ik_goals,
+        solved_ik_goals=emitted_goals | suppressed_goals, encoded_motion=encoded_motion, include_tdof=use_tdof,
+        goal_source_rate=snapshot['rate'] if snapshot else read_clip_sample_rate(action),
     )
+    if not visual:
+        clip.float_tracks.sort(key=_track_order)
     return clip
 
 
@@ -562,6 +828,8 @@ class _HumanoidExportPose:
     names: set[str]
     locations: set[str]
     include_ik_goals: bool
+    use_tdof: bool
+    scaled: bool
 
     @property
     def mapped(self) -> set[str]:
@@ -581,22 +849,20 @@ def _sample_visual_humanoid(
     clip: AnimClipIR, action: bpy.types.Action, armature: bpy.types.Object, rig: RigInfo,
     pose: _HumanoidExportPose, fcurves: FCurves, fps: float, start: float, *,
     include_armature_prefix: bool, include_extra_transforms: bool, include_blendshapes: bool,
-    fold_limb_twist: bool, include_live_shapekeys: bool,
+    fold_limb_twist: bool, rebalance_parallel_twist: bool, include_live_shapekeys: bool,
+    visual_frame_range: tuple[float, float] | None,
+    combined_motion: Iterable[tuple[str, int]], scene: bpy.types.Scene,
+    resolve_limb_rotations: Callable | None = None,
 ) -> tuple[ExportGrid, HumanoidSamples, _VisualMotion]:
     calibration = pose.calibration
     visual_locations = {name for name in pose.mapped if calibration.rig_to_human[name] in pose.translated}
     samples = HumanoidSamples(
         calibration, pose.mapped, pose.locations | visual_locations, pose.include_ik_goals,
-        visual=True,
+        visual=True, use_tdof=pose.use_tdof,
     )
     links = twist_links(calibration)
-    helpers = {
-        child: (parent, helper.name)
-        for parent, (child, _) in links.items()
-        if (helper := armature.pose.bones[calibration.bone_map[child]].parent) is not None
-        and helper.name != calibration.bone_map[parent]
-    }
-    blended = active_driver_channels(armature.animation_data)
+    helpers = _visual_twist_helpers(calibration, armature)
+    blended = active_driver_channels(armature.animation_data).union(combined_motion)
     visual_motion: _VisualMotion = {}
     for prefix, axes in MOTION_CHANNELS.items():
         prop = 'unity_anim_' + prefix
@@ -607,18 +873,22 @@ def _sample_visual_humanoid(
     reference: Mat4 | None = None
     reference_inverse: Matrix | None = None
 
-    def sample(evaluated: bpy.types.Object) -> None:
+    def set_reference(evaluated: bpy.types.Object) -> None:
         nonlocal reference, reference_inverse
+        reference = mat4_from_bpy(evaluated.matrix_world)
+        reference_inverse = evaluated.matrix_world.inverted_safe()
+
+    def sample(evaluated: bpy.types.Object) -> None:
         # Calibration is armature-local. Express all bones and IK goals in the first
         # sampled armature frame: W(first)^-1 @ W(t) @ pose, exactly pose for static rigs.
         world = mat4_from_bpy(evaluated.matrix_world)
         if reference_inverse is None:
-            reference = world
-            reference_inverse = evaluated.matrix_world.inverted_safe()
+            set_reference(evaluated)
         delta = None if world == reference else reference_inverse @ evaluated.matrix_world
         local, goals = _visual_local_pose(
             evaluated, delta, calibration, pose.translated, pose.extra, fold_limb_twist, helpers,
-            include_ik_goals=pose.include_ik_goals,
+            include_ik_goals=pose.include_ik_goals, rebalance_parallel_twist=rebalance_parallel_twist, scaled_pose=pose.scaled,
+            resolve_limb_rotations=resolve_limb_rotations,
         )
         pose.append_visual(samples, local, goals)
         for (prefix, index), values in visual_motion.items():
@@ -627,7 +897,8 @@ def _sample_visual_humanoid(
     grid = sample_visual_export(
         clip, action, armature, rig, include_armature_prefix, include_extra_transforms,
         include_blendshapes, frame_start=start, fps=fps, exclude=pose.mapped,
-        sample_human=sample, include_live_shapekeys=include_live_shapekeys,
+        sample_human=sample, set_human_reference=set_reference, include_live_shapekeys=include_live_shapekeys,
+        visual_frame_range=visual_frame_range, scene=scene,
     )
     # Unity distributes twist downstream, so include the child's residual rotation.
     for parent, (child, share) in links.items():
@@ -637,17 +908,117 @@ def _sample_visual_humanoid(
     return grid, samples, visual_motion
 
 
+def _track_order(track: FloatTrack):
+    attr = track.attribute
+    if is_humanoid_float_track(track):
+        if attr in ROOT_T:
+            return 0, ROOT_T.index(attr)
+        if attr in ROOT_Q:
+            return 1, ROOT_Q.index(attr)
+        if attr[:-3] in IK_GOALS:
+            return 2, (IK_GOALS.index(attr[:-3]), 'TQ'.index(attr[-3]), 'xyzw'.index(attr[-1]))
+        if attr in MUSCLE_BY_NAME:
+            return 3, MUSCLE_BY_NAME[attr].index
+        if attr in TDOF_CHANNELS:
+            return 4, attr
+        if attr.startswith(('MotionT.', 'MotionQ.')):
+            return 6, (attr[:7] == 'MotionQ', 'xyzw'.index(attr[-1]))
+    return 5, (track.path, attr)
+
+
+@dataclass(slots=True)
+class _KeyedBatch:
+    groups: set[str] = field(default_factory=set)
+    rotation_bones: set[str] = field(default_factory=set)
+    location_bones: set[str] = field(default_factory=set)
+    cubic: bool = False
+
+
 def _sample_keyed_humanoid(
-    armature: bpy.types.Object, pose: _HumanoidExportPose, motion: dict[str, BoneMotion],
-    local_rest: dict[str, Mat4],
-) -> tuple[ExportGrid, HumanoidSamples]:
-    grid = ExportGrid.from_curves(
-        curve for moved in motion.values() for curve in (*moved.rotation, *moved.location)
-        if curve is not None
-    )
-    samples = HumanoidSamples(
-        pose.calibration, pose.names, pose.locations, pose.include_ik_goals,
-    )
-    for frame in grid.probes:
-        samples.append(sample_local_pose(armature, motion, pose.calibration, local_rest, frame))
-    return grid, samples
+    armature, pose, motion, local_rest, fcurves, source_groups, rate, start, *, original_groups, use_tdof, action, scene,
+) -> tuple[list[FloatTrack], set[str]]:
+    calibration = pose.calibration
+    dependencies = humanoid_dependencies(calibration)
+    fingerprints = group_fingerprints(armature, calibration, fcurves, dependencies) if source_groups else {}
+    tracks = []
+    batches = {}
+    suppressed_goals = set()
+
+    @cache
+    def modifier_frames():
+        bounds = (tuple(action.frame_range) if action.use_frame_range else action_frame_range(action))
+        return sample_frames(set(bounds or clip_timing_range(action) or (scene.frame_start, scene.frame_end)))
+
+    @cache
+    def curve_knots(curve):
+        jumps = set()
+        cubic = False
+        for a, b in pairwise(curve.keyframe_points):
+            if a.interpolation == 'CONSTANT' and a.co.y != b.co.y:
+                jumps.add(b.co.x)
+            cubic |= a.interpolation not in {'LINEAR', 'CONSTANT'}
+        knots = curve_frames(curve)
+        if any(not m.mute and m.type != 'CYCLES' for m in curve.modifiers):
+            knots.update(modifier_frames())
+        return knots, jumps, cubic
+
+    @cache
+    def schedule(curves):
+        times, jumps = set(), set()
+        cubic = False
+        for curve in curves:
+            knots, steps, curved = curve_knots(curve)
+            cubic |= curved
+            times.update(knots)
+            jumps.update(steps)
+        return (frozenset(times or {start}), frozenset(jumps)), cubic
+
+    for group, deps in dependencies.items():
+        kind, _, human = group.partition(':')
+        if kind == 'tdof' and not use_tdof:
+            continue
+        if kind == 'ik_goal' and (not pose.include_ik_goals or human not in calibration.bones):
+            continue
+        record = source_groups.get(group)
+        if record and fingerprints[group] == (record['cal_digest'], record['fc_digest']):
+            tracks.extend(record['tracks'])
+            if kind == 'ik_goal' and not record['present']:
+                suppressed_goals.add(human)
+            continue
+        if human and calibration.bone_map.get(human) in pose.extra:
+            continue
+        rotations = deps & motion.keys() if kind != 'tdof' else set()
+        locations = deps & motion.keys() if kind != 'bone' else set()
+        curves = frozenset(c for name in rotations for c in motion[name].rotation if c is not None)
+        curves |= frozenset(c for name in locations for c in motion[name].location if c is not None)
+        changed_pose = record and record['fc_digest'] != fingerprints[group][1]
+        if not curves and not changed_pose:
+            continue
+        if kind == 'bone' and not any(BONE_MUSCLES.get(human, ())):
+            continue
+        # Identical schedules share both probes and inverse solves, even for distinct curves.
+        knots, cubic = schedule(curves)
+        batch = batches.setdefault(knots, _KeyedBatch())
+        batch.groups.add(group)
+        batch.rotation_bones.update(rotations)
+        batch.location_bones.update(locations)
+        batch.cubic |= cubic
+
+    for (frames, jumps), batch in batches.items():
+        grid = ExportGrid.from_knots(sorted(frames), jumps, cubic=batch.cubic)
+        muscles = {calibration.bone_map[g[5:]] for g in batch.groups if g.startswith('bone:')}
+        locations = {calibration.bone_map[g[5:]] for g in batch.groups if g.startswith('tdof:')}
+        samples = HumanoidSamples(calibration, muscles, locations, pose.include_ik_goals, groups=batch.groups)
+        local_motion = {name: motion[name] for name in batch.rotation_bones | batch.location_bones}
+        for frame in grid.probes:
+            samples.append(sample_local_pose(armature, local_motion, calibration, local_rest, frame,
+                                             rotation_bones=batch.rotation_bones, location_bones=batch.location_bones))
+        for track in encode_humanoid_curves(samples, muscles, locations, grid, rate, start):
+            spec = MUSCLE_BY_NAME.get(track.attribute)
+            if spec and original_groups:
+                original = original_groups.get('bone:' + spec.bone, {}).get('tracks', ())
+                if (all(t.attribute != track.attribute for t in original)
+                        and all(abs(v) <= 1e-7 for v in samples.muscles[track.attribute])):
+                    continue
+            tracks.append(track)
+    return tracks, suppressed_goals
