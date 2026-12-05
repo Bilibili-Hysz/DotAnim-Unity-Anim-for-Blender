@@ -43,6 +43,11 @@ EXPORT_LOOP_MODES = (
     ('ON', 'Loop On', 'Enable Loop Time, for example for a walk cycle'),
     ('OFF', 'Loop Off', 'Disable Loop Time, for example for a jump'),
 )
+EXPORT_FRAME_RANGE_MODES = (
+    ('ACTION', 'Action Range', 'Export the full Action range'),
+    ('SCENE', 'Scene Range', 'Export the scene start and end frames'),
+    ('PREVIEW', 'Preview Range', 'Export the preview range or fall back to the scene range'),
+)
 HUD_TAB_ITEMS = (('BODY', 'Body', ''), ('HANDS', 'Hands', ''), ('FACE', 'Face', ''))
 HUD_DOCK_ITEMS = (
     ('BOTTOM_LEFT', 'Bottom Left', ''), ('BOTTOM_RIGHT', 'Bottom Right', ''),
@@ -173,6 +178,14 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     )
     export_loop_mode: bpy.props.EnumProperty(
         translation_context=CONTEXT, name='Loop Time', items=localized_enum(EXPORT_LOOP_MODES), default=0,
+    )
+    export_frame_range_mode: bpy.props.EnumProperty(
+        translation_context=CONTEXT, name='Export Frame Range', description='Choose which Blender frames to export',
+        items=localized_enum(EXPORT_FRAME_RANGE_MODES), default=0,
+    )
+    export_zero_origin: bpy.props.BoolProperty(
+        translation_context=CONTEXT, name='Start at Zero', default=True,
+        description='Shift the cropped range so it starts at zero seconds in Unity',
     )
     export_include_extra_transforms: bpy.props.BoolProperty(
         translation_context=CONTEXT, name='Include Transform Animation', default=True, description=TRANSFORM_TOOLTIP,

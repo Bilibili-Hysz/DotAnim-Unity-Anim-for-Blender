@@ -19,7 +19,7 @@ from ..platform.action_io import authored_key_count
 from ..platform.lifecycle import scene_epoch
 from ..platform.namespace import CLASS_PREFIX, rig_options
 from ..state.rig_settings import (
-    BLENDSHAPE_TOOLTIP, CLIP_FPS_TOOLTIP, EXPORT_CLIP_TYPES, EXPORT_EVALUATION_MODES, EXPORT_LOOP_MODES,
+    BLENDSHAPE_TOOLTIP, CLIP_FPS_TOOLTIP, EXPORT_CLIP_TYPES, EXPORT_EVALUATION_MODES, EXPORT_FRAME_RANGE_MODES, EXPORT_LOOP_MODES,
     EXPORT_YAML_VERSIONS, FRAME_RANGE_TOOLTIP, IK_TOOLTIP, PREFIX_TOOLTIP, TDOF_TOOLTIP, TRANSFORM_TOOLTIP,
 )
 from ..state.session_notice import clear_notice, set_notice
@@ -270,6 +270,8 @@ _EXPORT_OPTIONS = {
     'yaml_version': 'export_yaml_version',
     'loop_mode': 'export_loop_mode',
     'evaluation_mode': 'export_evaluation_mode',
+    'frame_range_mode': 'export_frame_range_mode',
+    'zero_origin': 'export_zero_origin',
     'include_extra_transforms': 'export_include_extra_transforms',
     'include_blendshapes': 'export_include_blendshapes',
     'include_armature_prefix': 'export_include_armature_prefix',
@@ -365,6 +367,14 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     loop_mode: bpy.props.EnumProperty(
         translation_context=CONTEXT, name='Loop Time', items=localized_enum(EXPORT_LOOP_MODES), default=0,
     )
+    frame_range_mode: bpy.props.EnumProperty(
+        translation_context=CONTEXT, name='Export Frame Range', description='Choose which Blender frames to export',
+        items=localized_enum(EXPORT_FRAME_RANGE_MODES), default=0,
+    )
+    zero_origin: bpy.props.BoolProperty(
+        translation_context=CONTEXT, name='Start at Zero', default=True,
+        description='Shift the cropped range so it starts at zero seconds in Unity',
+    )
     has_translation_dof: bpy.props.BoolProperty(
         translation_context=CONTEXT, name='Translate DoF', default=False, description=TDOF_TOOLTIP,
     )
@@ -407,6 +417,8 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         armature = active_armature(context)
         clip_type = export_clip_type(rig_action(armature), None, override=self.clip_type)
         for name in _EXPORT_OPTIONS:
+            if name == 'zero_origin' and self.frame_range_mode == 'ACTION':
+                continue
             if name in {'include_ik_goals', 'has_translation_dof'} and clip_type is not ClipType.HUMANOID:
                 continue
             if name == 'include_extra_transforms':
@@ -423,7 +435,8 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
             return {'CANCELLED'}
         target = Path(self._save_filepath(bpy.path.abspath(self.filepath))).absolute()
         try:
-            result = service.export_anim_file(action, armature, target, options=_make_export_options(armature, self))
+            result = service.export_anim_file(action, armature, target, options=_make_export_options(armature, self),
+                                              scene=context.scene)
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, getattr(error, 'warnings', ()), error=error)
             return {'CANCELLED'}
@@ -450,7 +463,8 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
     def execute(self, context):
         armature = active_armature(context)
         try:
-            result = service.quick_reexport_action(rig_action(armature), armature, options=_make_export_options(armature))
+            result = service.quick_reexport_action(rig_action(armature), armature, options=_make_export_options(armature),
+                                                   scene=context.scene)
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, getattr(error, 'warnings', ()), error=error)
             return {'CANCELLED'}
@@ -482,7 +496,7 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
         candidates = bpy.data.actions[:]
         visible = visible_rig_action_mask(rig, candidates, filter_mode=mode)
         actions = [action for action, show in zip(candidates, visible, strict=True) if show]
-        result = service.batch_export_actions(actions, rig, target, options=options)
+        result = service.batch_export_actions(actions, rig, target, options=options, scene=context.scene)
         _export_messages(self, result.warnings)
         for name, error in result.failed:
             self.report({'WARNING'}, tr('{name}: {error}', name=name, error=tr(error)))

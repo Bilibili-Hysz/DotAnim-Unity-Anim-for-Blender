@@ -257,6 +257,9 @@ class DOTANIM_PT_main(bpy.types.Panel):
         exports = layout.box()
         exports.label(text=t('Export'), translate=False)
         draw_properties(exports, settings, ('export_clip_type', 'export_evaluation_mode', 'export_loop_mode'))
+        draw_properties(exports, settings, ('export_frame_range_mode',))
+        if settings.export_frame_range_mode != 'ACTION':
+            draw_properties(exports, settings, ('export_zero_origin',))
         _draw_advanced(exports, settings, clip_type)
         _draw_notice(layout, context)
 

@@ -23,6 +23,9 @@ from .muscle_solver import (
     muscle_to_angle_deg, muscles_to_bone_local_quat, posed_humanoid_world, solve_humanoid_frame_forward,
     solve_humanoid_frame_inverse,
 )
+from .parallel_twist import (
+    ForearmTwistMetrics, measure_parallel_twist_error, rebalance_parallel_distal_twist, resolve_effective_limb_rotations,
+)
 from .silhouette_layout import (
     HUD_ASPECT_RATIO, HUD_FOOTER_TOP, HUD_HEADER_BOTTOM, HudControlRect, SilhouetteEdge, SilhouetteNode,
     hit_test_header_control, hit_test_silhouette_node, hud_header_controls, mirror_human_bone_name,
@@ -86,6 +89,10 @@ __all__ = [
     "ik_goal_tq_to_world",
     "compose_visual_chain_quats",
     "fold_limb_twist_quats",
+    "ForearmTwistMetrics",
+    "measure_parallel_twist_error",
+    "rebalance_parallel_distal_twist",
+    "resolve_effective_limb_rotations",
     "mat3_polar_rotation",
     "visual_rotation_quat",
     "HUD_ASPECT_RATIO",

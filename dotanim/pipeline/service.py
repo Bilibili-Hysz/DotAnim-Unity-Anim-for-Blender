@@ -6,10 +6,11 @@ from __future__ import annotations
 import copy
 import json
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import replace
-from math import ceil, floor
+from itertools import pairwise
+from math import ceil, floor, isfinite
 from pathlib import Path
 import re
 from stat import S_ISREG
@@ -20,14 +21,17 @@ import bpy
 from ..core.codec import parse_clip, write_anim_file
 from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.diagnostics import Message
-from ..core.ir import AnimClipIR, ClipType, iter_keyframe_channels
+from ..core.evaluator import evaluate_curve
+from ..core.humanoid.human_trait import IK_GOALS
+from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, iter_keyframe_channels
+from ..core.math_utils import ensure_quat_continuity, quat_normalize
 from ..platform.action_io import action_frame_range, authored_key_count, collect_action_channel_summary
 from ..platform.lifecycle import bump_scene_epoch
 from ..platform.namespace import rig_options
 from ..platform.rig_inspector import inspect_armature
 from ..state import rig_profile
 from .clip_metadata import (
-    IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, export_clip_type, get_skipped_sections, get_source_path, set_source_path,
+    IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, export_clip_type, export_origin, get_skipped_sections, get_source_path, set_source_path,
 )
 from .generic_pipeline import export_generic_clip, import_generic_clip
 from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
@@ -184,14 +188,119 @@ def _empty_export_warning(clip: AnimClipIR, target: Path) -> Message | None:
     return Message('Exported clip contains no animation tracks or events.')
 
 
+def _resolve_export_frame_range(
+    mode: str, scene: bpy.types.Scene, warn: Callable[[Message], None],
+) -> tuple[float, float] | None:
+    if mode == 'ACTION':
+        return None
+    if mode == 'PREVIEW':
+        if scene.use_preview_range:
+            return float(scene.frame_preview_start), float(scene.frame_preview_end)
+        warn(Message('Preview Range is disabled. Exporting the Scene Range.'))
+    elif mode != 'SCENE':
+        raise ValueError(Message('Unknown frame range mode {mode!r}', mode=mode))
+    return float(scene.frame_start), float(scene.frame_end)
+
+
+def _sample_times(t_start: float, t_end: float, rate: float) -> list[float]:
+    if t_end - t_start <= 1e-9:
+        return [t_start]
+    limit = 100_000
+    steps = floor(min((t_end - t_start) * rate + 1e-9, limit))
+    append_end = t_end - (t_start + steps / rate) > 1e-6
+    if steps + 1 + append_end > limit:
+        raise ValueError(Message('Animation export exceeds the sampling limit ({count} samples)', count=limit))
+    times = [t_start + i / rate for i in range(steps + 1)]
+    if append_end:
+        times.append(t_end)
+    else:
+        times[-1] = t_end
+    return times
+
+
+def _linear_sampled_keyframes(out_times: list[float], values: Iterable[float]) -> list[Keyframe]:
+    keys = [Keyframe(t, value) for t, value in zip(out_times, values, strict=True)]
+    for left, right in pairwise(keys):
+        left.out_slope = right.in_slope = (right.value - left.value) / (right.time - left.time)
+    return keys
+
+
+def _sample_quaternion_channels(
+    channels: Sequence[tuple[list[Keyframe], int, int]], times: list[float], out_times: list[float],
+) -> tuple[list[Keyframe], ...]:
+    """Sample XYZW curves with their individual infinity modes, then align in WXYZ space."""
+    samples = []
+    for t in times:
+        x, y, z, w = (evaluate_curve(keys, t, pre, post) if keys else float(i == 3)
+                      for i, (keys, pre, post) in enumerate(channels))
+        samples.append(quat_normalize((w, x, y, z)))
+    aligned = ensure_quat_continuity(samples)
+    return tuple(_linear_sampled_keyframes(out_times, (q[i] for q in aligned)) for i in (1, 2, 3, 0))
+
+
+_HUMANOID_QUATERNIONS = {'RootQ', 'MotionQ', *(f'{goal}Q' for goal in IK_GOALS)}
+
+
+def _sample_crop_clip_range(clip: AnimClipIR, t_start: float, t_end: float, *, zero_origin: bool) -> None:
+    times = _sample_times(t_start, t_end, clip.sample_rate)
+    out_times = [0.0 if i == 0 else t - t_start for i, t in enumerate(times)] if zero_origin else times
+    for track in clip.transform_tracks:
+        for field in ('position', 'euler', 'scale', 'rotation'):
+            channels = getattr(track, field)
+            if channels is None or (field == 'rotation' and not any(channels)):
+                continue
+            pre, post, order = track.curve_meta(field)
+            if field == 'rotation':
+                sampled = _sample_quaternion_channels([(keys, pre, post) for keys in channels], times, out_times)
+            else:
+                sampled = tuple(_linear_sampled_keyframes(out_times, (evaluate_curve(keys, t, pre, post) for t in times))
+                                if keys else [] for keys in channels)
+            setattr(track, field, sampled)
+            track.section_meta[field] = (2, 2, order)
+
+    groups: dict[str, dict[str, FloatTrack]] = {}
+    for track in clip.float_tracks:
+        prefix, _, axis = track.attribute.rpartition('.')
+        if not track.path and track.class_id == 95 and prefix in _HUMANOID_QUATERNIONS and axis in ('x', 'y', 'z', 'w'):
+            groups.setdefault(prefix, {})[axis] = track
+            continue
+        if not track.keyframes:
+            continue
+        track.keyframes = _linear_sampled_keyframes(out_times, (
+            evaluate_curve(track.keyframes, t, track.pre_infinity, track.post_infinity) for t in times
+        ))
+        track.pre_infinity = track.post_infinity = 2
+    for prefix, group in groups.items():
+        if not any(track.keyframes for track in group.values()):
+            continue
+        # Unity can omit identity components. Normalization can animate those components.
+        for axis in 'xyzw':
+            if axis not in group:
+                group[axis] = FloatTrack('', f'{prefix}.{axis}', 95)
+                clip.float_tracks.append(group[axis])
+        tracks = [group[axis] for axis in 'xyzw']
+        channels = [(track.keyframes, track.pre_infinity, track.post_infinity) for track in tracks]
+        for track, keys in zip(tracks, _sample_quaternion_channels(channels, times, out_times), strict=True):
+            track.keyframes = keys
+            track.pre_infinity = track.post_infinity = 2
+
+    offset = t_start if zero_origin else 0.0
+    clip.events = [replace(event, time=min(t_end, max(t_start, event.time)) - offset) for event in clip.events
+                   if t_start - 1e-6 <= event.time <= t_end + 1e-6]
+    clip.settings.start_time = 0.0 if zero_origin else t_start
+    clip.settings.stop_time = max(0.0, t_end - t_start) if zero_origin else t_end
+
+
 def export_anim_file(
     action: bpy.types.Action, armature: bpy.types.Object, target: Path, *, options: ExportOptions,
+    scene: bpy.types.Scene | None = None,
 ) -> ExportResult:
     """Export one Action. Failures retain any prior messages in ``warnings``."""
     rig_profile.hydrate_rig_profile(armature)
     settings = rig_options(armature)
     clip_type = export_clip_type(action, settings, override=options.clip_type)
     warnings: list[Message] = []
+    scene = scene or bpy.context.scene
     clip_options = dict(
         include_extra_transforms=options.include_extra_transforms,
         include_blendshapes=options.include_blendshapes,
@@ -199,8 +308,17 @@ def export_anim_file(
         include_armature_prefix=options.include_armature_prefix,
         evaluation_mode=options.evaluation_mode,
         warn=warnings.append,
+        scene=scene,
     )
     try:
+        frame_range = options.frame_range
+        if frame_range is None:
+            frame_range = _resolve_export_frame_range(options.frame_range_mode, scene, warnings.append)
+        if frame_range is not None:
+            first, last = frame_range
+            if not (isfinite(first) and isfinite(last) and first <= last):
+                raise ValueError(Message('Export frame range must be finite and in chronological order'))
+            clip_options['visual_frame_range'] = frame_range
         if clip_type is ClipType.HUMANOID:
             clip = export_humanoid_clip(
                 action,
@@ -214,6 +332,10 @@ def export_anim_file(
             clip = export_generic_clip(action, armature, clip_type=clip_type, **clip_options)
         if options.loop_mode in {'ON', 'OFF'}:
             clip.settings.loop_time = options.loop_mode == 'ON'
+        if frame_range is not None:
+            origin = export_origin(action, 1.0)
+            _sample_crop_clip_range(clip, (first - origin) / clip.sample_rate, (last - origin) / clip.sample_rate,
+                                    zero_origin=options.zero_origin)
         if (warning := _empty_export_warning(clip, target)) is not None:
             warnings.append(warning)
         write_anim_file(clip, target, yaml_version=options.yaml_version)
@@ -227,6 +349,7 @@ def export_anim_file(
 
 def quick_reexport_action(
     action: bpy.types.Action, armature: bpy.types.Object, *, options: ExportOptions,
+    scene: bpy.types.Scene | None = None,
 ) -> ExportResult:
     """Export again to the Action's last saved Unity file path."""
     if skipped := get_skipped_sections(action):
@@ -237,7 +360,7 @@ def quick_reexport_action(
     target = get_source_path(action)
     if target is None or target.is_dir() or not target.parent.is_dir():
         raise FileNotFoundError(Message('No previous .anim path is saved on this Action'))
-    return export_anim_file(action, armature, target, options=options)
+    return export_anim_file(action, armature, target, options=options, scene=scene)
 
 
 def action_filename_stem(name: str) -> str:
@@ -267,6 +390,7 @@ def _reserve_batch_target(target_dir: Path, stem: str, used: set[str]) -> Path:
 
 def batch_export_actions(
     actions: Iterable[bpy.types.Action], armature: bpy.types.Object, target_dir: Path, *, options: ExportOptions,
+    scene: bpy.types.Scene | None = None,
 ) -> BatchExportResult:
     """Export each Action to a unique filename in the chosen directory."""
     try:
@@ -280,7 +404,7 @@ def batch_export_actions(
         try:
             target = _reserve_batch_target(target_dir, action_filename_stem(name), used)
             try:
-                result = export_anim_file(action, armature, target, options=options)
+                result = export_anim_file(action, armature, target, options=options, scene=scene)
             finally:
                 # The atomic writer replaces this reservation once the clip is ready.
                 with suppress(FileNotFoundError):

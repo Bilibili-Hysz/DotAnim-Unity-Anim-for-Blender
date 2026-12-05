@@ -11,6 +11,19 @@ TranslationCatalog = Mapping[str, Mapping[tuple[str, str], str]]
 
 # English | Simplified Chinese | Traditional Chinese | Japanese
 _ROWS = """\
+Export Frame Range|导出帧范围|匯出影格範圍|エクスポートするフレーム範囲
+Choose which Blender frames to export|选择要导出的 Blender 帧|選擇要匯出的 Blender 影格|エクスポートする Blender のフレームを選択します
+Action Range|动作范围|動作範圍|アクション範囲
+Export the full Action range|导出完整的动作范围|匯出完整的動作範圍|アクションの全範囲をエクスポートします
+Scene Range|场景范围|場景範圍|シーン範囲
+Export the scene start and end frames|导出场景起始帧至结束帧|匯出場景起始影格至結束影格|シーンの開始フレームから終了フレームまでをエクスポートします
+Preview Range|预览范围|預覽範圍|プレビュー範囲
+Export the preview range or fall back to the scene range|导出预览范围，未启用时使用场景范围|匯出預覽範圍，未啟用時使用場景範圍|プレビュー範囲をエクスポートし、無効ならシーン範囲を使用します
+Start at Zero|从零开始|從零開始|0 秒から開始
+Shift the cropped range so it starts at zero seconds in Unity|平移裁剪后的范围，使其在 Unity 中从零秒开始|平移裁剪後的範圍，使其在 Unity 中從零秒開始|切り出した範囲が Unity で 0 秒から始まるように時間をシフトします
+Preview Range is disabled. Exporting the Scene Range.|预览范围未启用，将导出场景范围。|預覽範圍未啟用，將匯出場景範圍。|プレビュー範囲が無効のため、シーン範囲をエクスポートします。
+Export frame range must be finite and in chronological order|导出帧范围必须为有限值且按时间顺序排列|匯出影格範圍必須為有限值且依時間順序排列|エクスポートするフレーム範囲には有限の値を時系列順に指定してください
+Unknown frame range mode {mode!r}|未知的帧范围模式 {mode!r}|未知的影格範圍模式 {mode!r}|不明なフレーム範囲モード {mode!r}
 Auto-Map on Import|导入时自动映射|匯入時自動對應|インポート時に自動割り当て
 Automatically detect and save Humanoid bone bindings when the active armature has no mapping|当活动骨架没有映射时，自动检测并保存 Humanoid 骨骼绑定|當作用中骨架沒有對應時，自動偵測並儲存 Humanoid 骨骼綁定|アクティブなアーマチュアに割り当てがない場合、Humanoid ボーンの割り当てを自動検出して保存します
 Auto-map will bind {count} Humanoid bones on import|导入时将自动绑定 {count} 个 Humanoid 骨骼|匯入時將自動綁定 {count} 個 Humanoid 骨骼|インポート時に {count} 本の Humanoid ボーンを自動で割り当てます

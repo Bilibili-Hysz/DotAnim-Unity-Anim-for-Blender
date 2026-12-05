@@ -35,6 +35,9 @@ class ExportOptions:
     clip_type: str | None = None
     has_translation_dof: bool | None = None
     include_live_shapekeys: bool = True
+    frame_range_mode: str = 'ACTION'
+    zero_origin: bool = True
+    frame_range: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -11,7 +11,7 @@
 ## 安装与快速上手
 
 1. 通过 **GitHub Releases 离线包** 或 **Blender 4.2+ 远程扩展源** 安装：
-   - **离线安装包**：从 [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) 下载 `dotanim-1.5.3.zip`（**无需解压**），在 Blender 4.2+ 中打开 **编辑 → 偏好设置 → 获取扩展** → 右上角菜单 → **从磁盘安装**。
+   - **离线安装包**：从 [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) 下载 `dotanim-<version>.zip`（**无需解压**），在 Blender 4.2+ 中打开 **编辑 → 偏好设置 → 获取扩展** → 右上角菜单 → **从磁盘安装**。
    - **远程扩展源（可选，支持 Blender 内在线更新）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`（在 **获取扩展 → 仓库 → + → 添加远程仓库** 中添加）。
 2. 选中任意骨架，打开 3D 视图侧边栏（`N` 键）中的 **DotAnim** 标签页即可使用。
 3. 在扩展偏好设置中可跟随 Blender 语言，或实时切换 **简体中文**、**繁體中文**、**English** 与 **日本語**（仅作用于本扩展界面，不改动 Blender 全局语言设置）。

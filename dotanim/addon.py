@@ -21,7 +21,7 @@ _RELOAD_ORDER = (
     'core.codec.yaml_writer', 'core.codec', 'core.humanoid.avatar_meta',
     'core.humanoid.human_template', 'core.humanoid.bone_mapper', 'core.humanoid.calibration',
     'core.humanoid.ik_goals', 'core.humanoid.muscle_solver', 'core.humanoid.visual_pose',
-    'core.humanoid.silhouette_layout', 'core.humanoid', 'core',
+    'core.humanoid.parallel_twist', 'core.humanoid.silhouette_layout', 'core.humanoid', 'core',
     'platform.action_io', 'platform.diagnostics_env', 'platform.i18n_catalog',
     'platform.lifecycle', 'platform.namespace', 'platform.registry', 'platform.rig_inspector',
     'platform.i18n', 'platform.gpu_hud', 'platform.presets', 'platform',

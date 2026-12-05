@@ -33,7 +33,8 @@ from ..core.humanoid.body_frame import HUMAN_BONE_DEFAULT_MASS
 from ..core.humanoid.calibration import rotate_vector
 from ..core.humanoid.muscle_solver import twist_links
 from ..core.humanoid.sampling import sample_human_track
-from ..core.humanoid.visual_pose import resolve_effective_limb_rotations, visual_rotation_quat
+from ..core.humanoid.parallel_twist import resolve_effective_limb_rotations
+from ..core.humanoid.visual_pose import visual_rotation_quat
 from ..core.math_utils import (
     Mat4,
     Quat,
@@ -560,18 +561,14 @@ def _visual_local_pose(
     arm: bpy.types.Object, object_delta: Matrix | None, calibration: HumanoidCalibration,
     translated: set[str], extra: set[str], fold_limb_twist: bool, helpers: dict[str, tuple[str, str]], *,
     include_ik_goals: bool = True, rebalance_parallel_twist: bool = True, scaled_pose: bool = False,
-    resolve_limb_rotations: Callable | None = None,
 ) -> tuple[LocalPose, dict[str, tuple[Vec3, Quat]] | None]:
     mapped, serial, parent_rotation = _visual_world_pose(arm, object_delta, calibration, helpers, fold_limb_twist)
     rotations = {human: q for human, (_, q) in mapped.items()}
-    if resolve_limb_rotations is None:
-        effective = resolve_effective_limb_rotations(calibration, rotations, serial_helpers_unity=serial,
-                                                     fold_limb_twist=fold_limb_twist)
-    else:
-        effective = resolve_limb_rotations(
-            calibration, rotations, serial_helpers_unity=serial, non_mapped_parent_unity=parent_rotation,
-            fold_limb_twist=fold_limb_twist, rebalance_parallel_twist=rebalance_parallel_twist,
-        )
+    effective = resolve_effective_limb_rotations(
+        calibration, rotations, serial_helpers_unity=serial,
+        non_mapped_parent_unity=parent_rotation,
+        fold_limb_twist=fold_limb_twist, rebalance_parallel_twist=rebalance_parallel_twist,
+    )
     return _visual_pose_to_local(
         arm, calibration, translated, extra, fold_limb_twist, helpers, mapped, effective,
         parent_rotation, include_ik_goals, scaled_pose,
@@ -587,16 +584,14 @@ def _visual_twist_helpers(calibration: HumanoidCalibration, armature: bpy.types.
     }
 
 
-def evaluated_local_pose_sampler(armature, calibration, *, rebalance_parallel_twist=True,
-                                 resolve_limb_rotations: Callable | None = None):
+def evaluated_local_pose_sampler(armature, calibration, *, rebalance_parallel_twist: bool = True):
     """Prepare time-independent topology for evaluated armature-local pose sampling."""
     translated = set(TDOF_BONES)
     helpers = _visual_twist_helpers(calibration, armature)
 
     def sample(evaluated, object_delta):
         local, _ = _visual_local_pose(evaluated, object_delta, calibration, translated, set(), True, helpers,
-                                      include_ik_goals=False, rebalance_parallel_twist=rebalance_parallel_twist,
-                                      resolve_limb_rotations=resolve_limb_rotations)
+                                      include_ik_goals=False, rebalance_parallel_twist=rebalance_parallel_twist)
         return local
 
     return sample
@@ -604,7 +599,7 @@ def evaluated_local_pose_sampler(armature, calibration, *, rebalance_parallel_tw
 
 def capture_humanoid_pose(
     evaluated: bpy.types.Object, calibration: HumanoidCalibration, *, rate: float, include_ik_goals: bool,
-    resolve_limb_rotations: Callable | None = None,
+    rebalance_parallel_twist: bool = True,
 ) -> list[FloatTrack]:
     """Encode one evaluated armature-local HumanPose, including neutral mapped channels."""
     translated = set(TDOF_BONES) if calibration.has_translation_dof else set()
@@ -613,7 +608,7 @@ def capture_humanoid_pose(
     locations.add(calibration.bone_map['Hips'])
     local, goals = _visual_local_pose(evaluated, None, calibration, translated, set(), True,
                                       _visual_twist_helpers(calibration, evaluated), include_ik_goals=include_ik_goals,
-                                      resolve_limb_rotations=resolve_limb_rotations)
+                                      rebalance_parallel_twist=rebalance_parallel_twist)
     samples = HumanoidSamples(calibration, names, locations, include_ik_goals)
     samples.append(local, goals)
     return encode_humanoid_curves(samples, names, locations, ExportGrid([0.0], [0.0], {}, 1), rate, 0.0)
@@ -718,7 +713,6 @@ def export_humanoid_clip(
     visual_frame_range: tuple[float, float] | None = None,
     fold_limb_twist: bool = True,
     rebalance_parallel_twist: bool = True,
-    resolve_limb_rotations: Callable | None = None,
     combine_strips: Sequence = (),
     translation_dof_override: bool | None = None,
     scene: bpy.types.Scene | None = None,
@@ -778,7 +772,6 @@ def export_humanoid_clip(
             include_extra_transforms=include_extra_transforms, include_blendshapes=include_blendshapes,
             include_live_shapekeys=include_live_shapekeys,
             fold_limb_twist=fold_limb_twist, rebalance_parallel_twist=rebalance_parallel_twist,
-            resolve_limb_rotations=resolve_limb_rotations,
             visual_frame_range=visual_frame_range, combined_motion=base_curves.keys(), scene=scene,
         )
         human_tracks = encode_humanoid_curves(samples, pose.names, pose.locations, grid, rate, frame_start)
@@ -849,10 +842,9 @@ def _sample_visual_humanoid(
     clip: AnimClipIR, action: bpy.types.Action, armature: bpy.types.Object, rig: RigInfo,
     pose: _HumanoidExportPose, fcurves: FCurves, fps: float, start: float, *,
     include_armature_prefix: bool, include_extra_transforms: bool, include_blendshapes: bool,
-    fold_limb_twist: bool, rebalance_parallel_twist: bool, include_live_shapekeys: bool,
+    fold_limb_twist: bool, include_live_shapekeys: bool, rebalance_parallel_twist: bool = True,
     visual_frame_range: tuple[float, float] | None,
     combined_motion: Iterable[tuple[str, int]], scene: bpy.types.Scene,
-    resolve_limb_rotations: Callable | None = None,
 ) -> tuple[ExportGrid, HumanoidSamples, _VisualMotion]:
     calibration = pose.calibration
     visual_locations = {name for name in pose.mapped if calibration.rig_to_human[name] in pose.translated}
@@ -888,7 +880,6 @@ def _sample_visual_humanoid(
         local, goals = _visual_local_pose(
             evaluated, delta, calibration, pose.translated, pose.extra, fold_limb_twist, helpers,
             include_ik_goals=pose.include_ik_goals, rebalance_parallel_twist=rebalance_parallel_twist, scaled_pose=pose.scaled,
-            resolve_limb_rotations=resolve_limb_rotations,
         )
         pose.append_visual(samples, local, goals)
         for (prefix, index), values in visual_motion.items():

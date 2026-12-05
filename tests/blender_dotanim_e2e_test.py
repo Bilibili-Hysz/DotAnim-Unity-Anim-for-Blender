@@ -3,7 +3,7 @@
 
 import importlib
 import json
-from math import cos, pi, sin
+from math import atan2, cos, degrees, hypot, pi, radians, sin
 from os import utime
 from pathlib import Path
 import sys
@@ -447,6 +447,55 @@ class HeadlessPipeline(unittest.TestCase):
         self.assertEqual(result.frame_range, (100, 172))
         self.assertEqual(result.clip.events, clip.events)
 
+    def test_fractional_range_quaternions_infinity_and_events(self):
+        from dotanim.pipeline.service import _sample_crop_clip_range
+
+        def roll(v):
+            return [Keyframe(0., v, out_slope=float('inf')), Keyframe(.5, -v)]
+
+        rotations = tuple(roll(v) for v in (0., .6, 0., .8))
+        scalar = [Keyframe(0., 1., out_slope=.6, weighted_mode=2, out_weight=.7), Keyframe(.4, 3.)]
+        transform = TransformTrack('Bone', rotation=rotations, position=(scalar, scalar, scalar),
+                                   section_meta={'position': (3, 4, 1), 'rotation': (2, 2, 3)})
+        tracks = [FloatTrack('', f'{name}.{axis}', 95, roll(value * 3))
+                  for name in ('RootQ', 'MotionQ', 'LeftFootQ', 'RightFootQ', 'LeftHandQ', 'RightHandQ')
+                  for axis, value in zip('xyzw', (0., .6, 0., .8), strict=True)]
+        other = [FloatTrack('Bone', 'LeftFootQ.y', 95, scalar, 3, 4), FloatTrack('', 'RootQ.y', 114, scalar, 3, 4)]
+        clip = AnimClipIR('Fractional', sample_rate=2., transform_tracks=[transform], float_tracks=tracks + other,
+                          events=[AnimEvent(t) for t in (-.01, -.5e-6, .7500005, .76)])
+        _sample_crop_clip_range(clip, 0., .75, zero_origin=False)
+        self.assertEqual([e.time for e in clip.events], [0., .75])
+        self.assertEqual(transform.section_meta, {'position': (2, 2, 1), 'rotation': (2, 2, 3)})
+        for index, value in enumerate((0., .6, 0., .8)):
+            channels = [transform.rotation[index]] + [track.keyframes for track in tracks[index::4]]
+            for keys in channels:
+                self.assertEqual([k.time for k in keys], [0., .5, .75])
+                for key in keys:
+                    self.assertAlmostEqual(key.value, value)
+        for keys in [*transform.position, *(track.keyframes for track in other)]:
+            for key in keys:
+                self.assertEqual((key.weighted_mode, key.in_weight, key.out_weight), (0, 1/3, 1/3))
+                self.assertAlmostEqual(key.value, evaluate_curve(scalar, key.time, 3, 4))
+            self.assertEqual((keys[0].in_slope, keys[-1].out_slope), (0., 0.))
+            for a, b in zip(keys, keys[1:]):
+                self.assertEqual(a.out_slope, b.in_slope)
+                self.assertAlmostEqual(a.out_slope, (b.value - a.value) / (b.time - a.time))
+        self.assertTrue(all(t.pre_infinity == t.post_infinity == 2 for t in clip.float_tracks))
+
+    def test_explicit_export_range_validation_and_sample_limit(self):
+        action = bpy.data.actions.new('Bounds')
+        self.addCleanup(bpy.data.actions.remove, action)
+        for bounds in ((float('nan'), 1.), (0., float('inf')), (2., 1.)):
+            with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, 'finite and in chronological order'):
+                export_anim_file(action, self.armature, self.target, options=ExportOptions(frame_range=bounds))
+        with self.assertRaisesRegex(ValueError, "Unknown frame range mode 'INVALID'"):
+            export_anim_file(action, self.armature, self.target, options=ExportOptions(frame_range_mode='INVALID'))
+        with self.assertRaisesRegex(ValueError, 'sampling limit .*100000'):
+            export_anim_file(action, self.armature, self.target, options=ExportOptions(frame_range=(1., 100000.5)))
+        result = export_anim_file(action, self.armature, self.target, options=ExportOptions(
+            frame_range_mode='INVALID', frame_range=(2.5, 2.5), zero_origin=True))
+        self.assertEqual((result.clip.settings.start_time, result.clip.settings.stop_time), (0., 0.))
+
     def test_invalid_sample_rate_fails_with_either_fps_source(self):
         self.source.write_text('AnimationClip:\n  m_SampleRate: -5\n', encoding='utf-8')
         for use_clip_fps in (False, True):
@@ -787,10 +836,10 @@ class ClipOperators(unittest.TestCase):
              ('use_clip_fps', 'frame_start', 'set_frame_range', 'keep_action', 'auto_map_unmapped',
               'save_as_rig_default'), 'Clip preview'),
             (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {'clip_type': 'HUMANOID'},
-             ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'include_extra_transforms',
+             ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'frame_range_mode', 'include_extra_transforms',
               'include_blendshapes', 'include_armature_prefix', 'include_ik_goals', 'has_translation_dof'), None),
-            (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {'clip_type': 'GENERIC'},
-             ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'include_extra_transforms',
+            (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {'clip_type': 'GENERIC', 'frame_range_mode': 'SCENE'},
+             ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'frame_range_mode', 'zero_origin', 'include_extra_transforms',
               'include_blendshapes', 'include_armature_prefix'), None),
             (DOTANIM_OT_delete_mapping_preset, bpy.ops.dotanim.delete_mapping_preset,
              {'filepath': str(self.directory / 'example.json')}, (), 'example.json'),
@@ -3050,6 +3099,130 @@ class ClipOperators(unittest.TestCase):
                 rotation = tracks['Hips'].rotation
                 dot = sum(axis[0].value * axis[-1].value for axis in rotation)
                 self.assertLess(abs(dot), 0.9999)
+
+    def test_visual_parallel_forearm_wrist_roundtrip(self):
+        from mathutils import Quaternion
+        from dotanim.pipeline.humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
+
+        bpy.ops.object.mode_set(mode='EDIT')
+        bones = self.arm.data.edit_bones
+        for name, parent, start, end in (
+            ('arm.l', 'Spine', .15, .45), ('forearm.l', 'arm.l', .45, .75),
+            ('forearm_twist.l', 'arm.l', .45, .75), ('hand.l', 'forearm.l', .75, .87),
+        ):
+            bone = bones.new(name)
+            bone.parent = bones[parent]
+            bone.head, bone.tail = (start, 0., 1.5), (end, 0., 1.5)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        mapping = {'Hips': 'Hips', 'Spine': 'Spine', 'LeftUpperArm': 'arm.l',
+                   'LeftLowerArm': 'forearm.l', 'LeftHand': 'hand.l'}
+        hand = self.arm.pose.bones['hand.l']
+        for frame, angle in ((1, 0), (9, 72)):
+            for bone in (hand, self.arm.pose.bones['forearm_twist.l']):
+                bone.rotation_quaternion = Quaternion((0, 1, 0), radians(angle))
+                bone.keyframe_insert(data_path='rotation_quaternion', frame=frame)
+        self.scene.frame_set(9)
+        wrist = hand.matrix.to_quaternion()
+        action = self.arm.animation_data.action
+        options = dict(bone_map=mapping, auto_tpose=False, evaluation_mode='DEPSGRAPH',
+                       include_extra_transforms=False, include_ik_goals=False)
+        clips = [export_humanoid_clip(action, self.arm, **options, rebalance_parallel_twist=False),
+                 export_humanoid_clip(action, self.arm, **options)]
+        errors = []
+        for clip in clips:
+            import_humanoid_clip(clip, self.arm, bone_map=mapping, auto_tpose=False)
+            self.scene.frame_set(9)
+            diff = wrist.rotation_difference(hand.matrix.to_quaternion())
+            errors.append(degrees(2 * atan2(hypot(diff.x, diff.y, diff.z), abs(diff.w))))
+        self.assertGreater(errors[0], 20.)
+        self.assertLess(errors[1], .05)
+
+    def check_sampled_frame_ranges(self, kind):
+        from dotanim.core.ir import iter_keyframe_channels
+        from dotanim.pipeline.clip_metadata import store_clip_metadata
+        from dotanim.pipeline.generic_pipeline import export_generic_clip, import_generic_clip
+        from dotanim.pipeline.humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+
+        scene = self.scene
+        scene.render.fps = 30
+        for prop in ('use_preview_range', 'frame_preview_end', 'frame_preview_start', 'frame_end', 'frame_start'):
+            self.addCleanup(setattr, scene, prop, getattr(scene, prop))
+        scene.frame_start, scene.frame_end = 10, 20
+        hips = self.arm.pose.bones['Hips']
+        for frame, value in ((1, -.4), (16, .8), (30, -.2)):
+            hips.location.x = value
+            hips.keyframe_insert(data_path='location', index=0, frame=frame)
+        action = self.arm.animation_data.action
+        for curve in iter_slot_fcurves(action, active_action_slot(self.arm)):
+            for key in curve.keyframe_points:
+                key.interpolation = 'LINEAR'
+        events = [AnimEvent((f - 1) / 30, f'Event{f}') for f in (5, 15, 25)]
+        source_keys = [Keyframe(t, v, -.25, .75, 17, 3, .2, .4) for t, v in ((0., 0.), (.47, .8), (29/30, 1.))]
+        custom = FloatTrack('Accessory', 'weight', 114, source_keys, 3, 4)
+        store_clip_metadata(action, AnimClipIR('Range', kind, 30, float_tracks=[custom], events=events))
+        expected = {}
+        for frame in range(10, 21):
+            scene.frame_set(frame)
+            expected[frame] = hips.matrix.translation.copy()
+
+        def export(mode, *, zero=True, evaluation='FCURVE'):
+            target = self.directory / 'range.anim'
+            result = export_anim_file(action, self.arm, target, scene=scene, options=ExportOptions(
+                frame_range_mode=mode, zero_origin=zero, evaluation_mode=evaluation, clip_type=kind.name,
+                include_armature_prefix=False, include_ik_goals=False,
+            ))
+            return parse_anim_file(target), result.warnings
+
+        human = kind == ClipType.HUMANOID
+        baseline = (export_humanoid_clip(action, self.arm, evaluation_mode='FCURVE', include_armature_prefix=False,
+                                         include_ik_goals=False) if human else
+                    export_generic_clip(action, self.arm, evaluation_mode='FCURVE', include_armature_prefix=False))
+        baseline_file = self.directory / 'full.anim'
+        write_anim_file(baseline, baseline_file)
+        baseline = parse_anim_file(baseline_file)
+        for zero in (False, True):
+            full, warnings = export('ACTION', zero=zero)
+            self.assertFalse(warnings)
+            self.assertEqual(full, baseline)
+            self.assertEqual(next(t for t in full.float_tracks if t.path == 'Accessory'), custom)
+
+        for evaluation, mode, preview, zero, first, last in (
+            ('FCURVE', 'SCENE', False, True, 10, 20), ('FCURVE', 'SCENE', False, False, 10, 20),
+            ('DEPSGRAPH', 'SCENE', False, True, 10, 20), ('DEPSGRAPH', 'PREVIEW', True, True, 12, 18),
+            ('FCURVE', 'PREVIEW', False, True, 10, 20),
+        ):
+            with self.subTest(kind=kind, evaluation=evaluation, mode=mode, preview=preview, zero=zero):
+                scene.use_preview_range = preview
+                if preview:
+                    scene.frame_preview_start, scene.frame_preview_end = first, last
+                self.arm.animation_data.action = action
+                clip, warnings = export(mode, zero=zero, evaluation=evaluation)
+                fallback = 'Preview Range is disabled. Exporting the Scene Range.'
+                self.assertEqual(tuple(map(str, warnings)), (fallback,) if mode == 'PREVIEW' and not preview else ())
+                origin = first if zero else 1
+                self.assertAlmostEqual(clip.settings.start_time, (first - origin) / 30)
+                self.assertAlmostEqual(clip.settings.stop_time, (last - origin) / 30)
+                event, = clip.events
+                self.assertEqual(event.function_name, 'Event15')
+                self.assertAlmostEqual(event.time, (15 - origin) / 30)
+                channels = list(iter_keyframe_channels(clip))
+                self.assertTrue(channels)
+                for keys in channels:
+                    self.assertEqual(len(keys), last - first + 1)
+                    for frame, key in zip(range(first, last + 1), keys, strict=True):
+                        self.assertAlmostEqual(key.time, (frame - origin) / 30)
+                restore = import_humanoid_clip if human else import_generic_clip
+                restore(clip, self.arm, frame_start=origin)
+                for frame in range(first, last + 1):
+                    scene.frame_set(frame)
+                    self.assertLess((hips.matrix.translation - expected[frame]).length, 2e-5, frame)
+
+    def test_generic_sampled_frame_ranges(self):
+        self.check_sampled_frame_ranges(ClipType.GENERIC)
+
+    def test_humanoid_sampled_frame_ranges(self):
+        self.check_sampled_frame_ranges(ClipType.HUMANOID)
 
     def test_static_humanoid_placement(self):
         self.arm.dotanim_rig.export_clip_type = 'HUMANOID'
