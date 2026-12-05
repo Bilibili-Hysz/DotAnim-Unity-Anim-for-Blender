@@ -282,14 +282,36 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
 
 def _parse_lines(source: Iterable[str]) -> AnimClipIR:
     lines = Lines(source)
+    documents = 0
+    anchor = None
     while lines.current is not None:
         indent, content = lines.current
         lines.advance()
-        if indent == 0 and content.startswith("AnimationClip:"):
-            if lines.current is None or lines.current[0] == 0:
-                return AnimClipIR("")
-            return _read_clip(lines, lines.current[0])
-    raise ValueError("No AnimationClip mapping found in Unity YAML")
+        if indent != 0:
+            continue
+        if content.startswith('---'):
+            documents += 1
+            anchor = re.search(r'(?<!\S)&([A-Za-z0-9_-]+)(?=\s|$)', plain_scalar(content))
+        elif content.startswith('AnimationClip:'):
+            break
+        elif documents == 0 and not content.startswith(('%', '...')):
+            documents = 1  # The first YAML document may omit its separator.
+    else:
+        raise ValueError("No AnimationClip mapping found in Unity YAML")
+
+    clip = _read_clip(lines, lines.current[0]) if lines.current and lines.current[0] else AnimClipIR('')
+    if anchor is not None:
+        clip.document_file_id = anchor[1]
+    clip.has_multiple_documents = documents > 1
+    while lines.current is not None:
+        indent, content = lines.current
+        if indent == 0 and content.startswith('---'):
+            clip.has_multiple_documents = True
+            break
+        lines.advance()
+    if clip.has_multiple_documents:
+        clip.unsupported_sections += ('multiple_yaml_documents',)
+    return clip
 
 
 def parse_anim_text(text: str) -> AnimClipIR:

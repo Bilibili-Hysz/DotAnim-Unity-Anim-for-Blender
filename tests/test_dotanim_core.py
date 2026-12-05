@@ -17,7 +17,7 @@ from dotanim.core.codec import (
 )
 from dotanim.core.codec.yaml_lexer import parse_bool, parse_float, parse_vector, read_bounded_text
 from dotanim.core.diagnostics import Message
-from dotanim.core.evaluator import evaluate_curve
+from dotanim.core.evaluator import bezier_parameter, evaluate_curve
 from dotanim.core.humanoid import (
     HUD_FOOTER_TOP, HUD_HEADER_BOTTOM, HUMAN_BONES, HUMAN_BONE_PARENTS, REQUIRED_HUMAN_BONES,
     HumanDescription, HumanLimit, SkeletonBonePose, calibrate_humanoid_rig, hit_test_header_control,
@@ -111,6 +111,50 @@ class SilhouetteLayout(unittest.TestCase):
 
 
 class CoreRoundTrips(unittest.TestCase):
+    def test_clip_document_identity_and_siblings(self):
+        sibling = '--- !u!1 &other\nGameObject:\n  m_Name: Other\n'
+        header = '--- !u!74 &7412345 stripped\nAnimationClip:\n'
+        fields = '  m_Name: First\n  m_PPtrCurves: [{}]\n'
+        cases = (
+            ('single', header + fields, '7412345', 'First', False),
+            ('before', sibling + header + fields, '7412345', 'First', True),
+            ('after', header + fields + sibling, '7412345', 'First', True),
+            ('both', sibling + header + fields + sibling, '7412345', 'First', True),
+            ('empty first clip', header + '---\nAnimationClip:\n  m_Name: Second\n', '7412345', '', True),
+            ('plain separator', sibling + '--- # &ignored\nAnimationClip:\n', '7400000', '', True),
+            ('implicit first document', 'GameObject: {}\n' + header, '7412345', '', True),
+            ('implicit clip', 'AnimationClip:\n  # ---\n  m_Name: First\n', '7400000', 'First', False),
+            ('symbolic anchor', '--- !u!74 &clip_A-1\nAnimationClip:\n', 'clip_A-1', '', False),
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory, 'clip.anim')
+            for label, text, file_id, name, multiple in cases:
+                with self.subTest(case=label):
+                    path.write_text(text, encoding='utf-8')
+                    sections = ('m_PPtrCurves',) if fields in text else ()
+                    if multiple:
+                        sections += ('multiple_yaml_documents',)
+                    for clip in (parse_anim_text(text), parse_anim_file(path)):
+                        self.assertEqual(clip.name, name)
+                        self.assertEqual(clip.document_file_id, file_id)
+                        self.assertIs(clip.has_multiple_documents, multiple)
+                        self.assertEqual(clip.unsupported_sections, sections)
+                        self.assertIn(f'\n--- !u!74 &{file_id}\n', write_anim_text(clip))
+
+    def test_writer_defaults_invalid_document_anchors(self):
+        for invalid in ('', 'bad anchor', 'bad\n---', None, 7412345):
+            with self.subTest(invalid=invalid):
+                clip = AnimClipIR('Clip', document_file_id=invalid)
+                self.assertIn('\n--- !u!74 &7400000\n', write_anim_text(clip))
+
+    def test_bezier_parameter_inverts_normalized_control_times(self):
+        for outgoing, incoming in ((1/3, 2/3), (.98, .03), (.001, .06), (0., 1.)):
+            for parameter in (0., .001, .13, .5, .79, .999, 1.):
+                with self.subTest(controls=(outgoing, incoming), parameter=parameter):
+                    other = 1 - parameter
+                    time = 3 * other**2 * parameter * outgoing + 3 * other * parameter**2 * incoming + parameter**3
+                    self.assertAlmostEqual(bezier_parameter(time, outgoing, incoming), parameter, places=12)
+
     def test_yaml_versions(self):
         keys = [Keyframe(0, 0, out_slope=2), Keyframe(1, 2, in_slope=2)]
         for version in (6, 7, 8):

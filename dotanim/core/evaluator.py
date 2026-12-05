@@ -67,7 +67,11 @@ def curve_value_range(keyframes: list[Keyframe]) -> tuple[float, float]:
     return low, high
 
 
-def _bezier_parameter(time: float, outgoing: float, incoming: float) -> float:
+def bezier_parameter(time: float, outgoing: float, incoming: float) -> float:
+    """Invert normalized time on a cubic Bézier with time controls (0, outgoing, incoming, 1).
+
+    All inputs lie in [0, 1]. For Unity keys, incoming is one minus the right key's in-weight.
+    """
     low, high, parameter = 0.0, 1.0, time
     for _ in range(48):
         error = _bezier(0, outgoing, incoming, 1, parameter) - time
@@ -128,6 +132,6 @@ def evaluate_curve(
 
     outgoing = key_weight(left, 2)
     incoming = key_weight(right, 1)
-    parameter = _bezier_parameter(fraction, outgoing, 1 - incoming)
+    parameter = bezier_parameter(fraction, outgoing, 1 - incoming)
     return _bezier(left.value, left.value + span * outgoing * left.out_slope,
                    right.value - span * incoming * right.in_slope, right.value, parameter)

@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import chain
+import re
 
 
 class ClipType(str, Enum):
@@ -143,6 +144,13 @@ class AnimClipIR:
     events: list[AnimEvent] = field(default_factory=list)
     unsupported_sections: tuple[str, ...] = field(default=(), compare=False)
     yaml_version: int = 7
+    document_file_id: str = field(default="7400000", compare=False)
+    has_multiple_documents: bool = field(default=False, compare=False)
+
+
+def is_valid_document_file_id(value: object) -> bool:
+    """Check whether a value can be emitted as a Unity YAML document anchor."""
+    return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]+', value) is not None
 
 
 def iter_keyframe_channels(clip: AnimClipIR) -> Iterator[list[Keyframe]]:

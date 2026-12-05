@@ -12,7 +12,7 @@ from mathutils import Matrix
 
 from ..core.diagnostics import Message
 from ..platform.action_io import (
-    action_frame_range, action_owns_key_binding, action_slot_animated_bone_channels, action_slot_keys_animated,
+    action_frame_range, action_owns_key_binding, action_slot_animated_bone_components, action_slot_keys_animated,
     active_action_slot, assign_action_slot, assign_action_without_slot, clear_action_binding, ensure_armature_pose,
     find_key_action_slot, object_slot_for_export, other_action_users, record_key_slot_owner,
     remove_action_and_unused_companions, remove_clip_nla_strips, reset_shapekey_values, stage_action_binding,
@@ -23,22 +23,25 @@ from ..platform.rig_inspector import inspect_armature
 from .clip_inspector import clear_inspector_cache
 
 _NEUTRAL_POSE_CHANNELS = (
-    ('location', 'location', (0.0, 0.0, 0.0)),
-    ('rotation', 'rotation_quaternion', (1.0, 0.0, 0.0, 0.0)),
-    ('rotation', 'rotation_euler', (0.0, 0.0, 0.0)),
-    ('rotation', 'rotation_axis_angle', (0.0, 0.0, 1.0, 0.0)),
-    ('scale', 'scale', (1.0, 1.0, 1.0)),
+    ('location', (0.0, 0.0, 0.0)),
+    ('rotation_quaternion', (1.0, 0.0, 0.0, 0.0)),
+    ('rotation_euler', (0.0, 0.0, 0.0)),
+    ('rotation_axis_angle', (0.0, 0.0, 1.0, 0.0)),
+    ('scale', (1.0, 1.0, 1.0)),
 )
 
 
 def _reset_pose_channels(armature, animated, rollback=None):
     for bone in armature.pose.bones:
-        keep = animated.get(bone.name, ())
-        for group, prop, neutral in _NEUTRAL_POSE_CHANNELS:
-            if group not in keep and (previous := tuple(getattr(bone, prop))) != neutral:
+        properties = animated.get(bone.name, {})
+        for prop, neutral in _NEUTRAL_POSE_CHANNELS:
+            previous = tuple(getattr(bone, prop))
+            keep = properties.get(prop, ())
+            target = tuple(previous[i] if i in keep else value for i, value in enumerate(neutral)) if keep else neutral
+            if previous != target:
                 if rollback is not None:
                     rollback.callback(setattr, bone, prop, previous)
-                setattr(bone, prop, neutral)
+                setattr(bone, prop, target)
 
 
 def _rig_keys(meshes: Iterable[bpy.types.Object]) -> dict[bpy.types.Key, None]:
@@ -62,7 +65,7 @@ def switch_rig_action(
     previous = armature.animation_data.action if armature.animation_data else None
     frame_range = None
     with ExitStack() as rollback:
-        _reset_pose_channels(armature, action_slot_animated_bone_channels(target_action, slot), rollback)
+        _reset_pose_channels(armature, action_slot_animated_bone_components(target_action, slot), rollback)
         stage_action_binding(armature, rollback, protect_previous=protect_previous)
         if slot is None:
             assign_action_without_slot(armature, target_action)

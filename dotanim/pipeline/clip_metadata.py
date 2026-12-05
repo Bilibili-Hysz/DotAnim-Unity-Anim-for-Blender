@@ -16,7 +16,7 @@ import bpy
 from ..core.codec.yaml_bindings import is_blendshape_float_track, is_empty_script_ref, is_humanoid_float_track
 from ..core.ir import (
     AnimClipIR, AnimEvent, ClipBounds, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack,
-    iter_keyframe_channels,
+    is_valid_document_file_id, iter_keyframe_channels,
 )
 from ..core.diagnostics import Message
 from ..platform.action_io import iter_action_slots, iter_slot_fcurves
@@ -183,6 +183,8 @@ def store_clip_metadata(
             if _is_motion_track(track)
         },
     }
+    if is_valid_document_file_id(clip.document_file_id):
+        clip_metadata['document_file_id'] = clip.document_file_id
     if source_max_time is not None:
         clip_metadata['source_max_time'] = float(source_max_time)
     action[_METADATA] = clip_metadata
@@ -308,6 +310,9 @@ def _restore_floats(
 
 def _restore_settings(action: bpy.types.Action, clip: AnimClipIR) -> None:
     metadata = action.get(_METADATA, {})
+    file_id = metadata.get('document_file_id')
+    if is_valid_document_file_id(file_id):
+        clip.document_file_id = file_id
     clip.wrap_mode = int(metadata.get('wrap_mode', clip.wrap_mode))
     clip.use_high_quality_curve = bool(
         metadata.get('use_high_quality_curve', clip.use_high_quality_curve)

@@ -1307,6 +1307,105 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual([event.frame for event in summary.events], [35.])
         self.assertEqual([event.frame for event in inspect_rig_clip(self.arm, action, scene_fps=48.).events], [53.])
 
+    def test_active_and_nla_bindings_isolate_compatible_rigs(self):
+        from dotanim.platform.action_io import (
+            active_action_slot, find_action_slot, index_slot_bindings, supports_slotted_actions,
+        )
+
+        other = self.object('Compatible Rig', self.arm.data)
+        self.key_location(self.spine)
+        anim = self.arm.animation_data
+        action, slot = anim.action, active_action_slot(self.arm)
+        action.use_fake_user = True
+        self.addCleanup(bpy.data.actions.remove, action)
+        other.path_resolve(self.spine.path_from_id('location'))
+
+        def check(available):
+            for bindings in (None, index_slot_bindings()):
+                self.assertIsNotNone(find_action_slot(action, self.arm, 'OBJECT', bindings=bindings))
+                self.assertEqual(find_action_slot(action, other, 'OBJECT', bindings=bindings) is not None, available)
+
+        check(False)
+        track = anim.nla_tracks.new()
+        strip = track.strips.new('Stashed clip', 1, action)
+        if supports_slotted_actions():
+            strip.action_slot = slot
+        anim.action = None
+        check(False)
+        anim.nla_tracks.remove(track)
+        check(True)
+
+    def test_switch_resets_unkeyed_components_and_inactive_rotations(self):
+        from dotanim.pipeline.clip_switcher import switch_rig_action
+        from dotanim.platform.action_io import (
+            action_slot_animated_bone_channels, action_slot_animated_bone_components,
+            channelbag_fcurves, ensure_slot_channelbag,
+        )
+
+        self.key_location(self.spine)
+        target = bpy.data.actions.new('Partial pose')
+        self.addCleanup(bpy.data.actions.remove, target)
+        slot, bag = ensure_slot_channelbag(target, 'OBJECT', self.arm.name)
+        curves = channelbag_fcurves(bag)
+        location = self.spine.path_from_id('location')
+        curves.new(location, index=0).keyframe_points.insert(1, 1.)
+        muted = curves.new(location, index=1)
+        muted.keyframe_points.insert(1, 2.)
+        muted.mute = True
+        curves.new(location, index=2)  # An empty curve drives no component.
+        curves.new(self.spine.path_from_id('rotation_euler'), index=1).keyframe_points.insert(1, .5)
+        self.assertEqual(action_slot_animated_bone_components(target, slot),
+                         {'Spine': {'location': {0}, 'rotation_euler': {1}}})
+        self.assertEqual(action_slot_animated_bone_channels(target, slot), {'Spine': {'location', 'rotation'}})
+
+        self.spine.rotation_mode = 'XYZ'
+        self.spine.location = (1., 2., 3.)
+        self.spine.rotation_quaternion = (.5, .5, .5, .5)
+        self.spine.rotation_axis_angle = (1., 0., 0., 1.)
+        self.spine.rotation_euler = (.25, .5, .75)
+        switch_rig_action(self.arm, target)
+        self.assertEqual(tuple(self.spine.location), (1., 0., 0.))
+        self.assertEqual(tuple(self.spine.rotation_euler), (0., .5, 0.))
+        self.assertEqual(tuple(self.spine.rotation_quaternion), (1., 0., 0., 0.))
+        self.assertEqual(tuple(self.spine.rotation_axis_angle), (0., 0., 1., 0.))
+
+    def test_lightweight_signature_skips_shapekey_value_reads(self):
+        from dotanim.platform import action_io
+
+        face, smile = self.make_face()
+        smile.keyframe_insert(data_path='value', frame=1)
+        keys = face.data.shape_keys
+        action = keys.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, action)
+        curve, = action_io.iter_slot_fcurves(action, action_io.active_action_slot(keys))
+        full = action_io.action_channel_signature(action)
+        with patch.object(action_io, '_shape_curve_range', side_effect=AssertionError('Unexpected range scan')):
+            light = action_io.action_channel_signature(action, include_shapekey_ranges=False)
+            curve.keyframe_points[0].co.y = .75
+            curve.update()
+            self.assertEqual(action_io.action_channel_signature(action, include_shapekey_ranges=False), light)
+        self.assertNotEqual(action_io.action_channel_signature(action), full)
+
+    def test_action_metadata_round_trips_document_file_id(self):
+        from dotanim.pipeline.clip_metadata import restore_clip_metadata, store_clip_metadata
+
+        action = bpy.data.actions.new('Clip metadata')
+        self.addCleanup(bpy.data.actions.remove, action)
+        clip = AnimClipIR('Unity clip', events=[AnimEvent()], document_file_id='7412345')
+        store_clip_metadata(action, clip)
+        restored = AnimClipIR('Export')
+        restore_clip_metadata(action, restored)
+        self.assertEqual(restored.document_file_id, '7412345')
+        clip.document_file_id = 'bad anchor'
+        store_clip_metadata(action, clip)
+        self.assertNotIn('document_file_id', action['unity_anim_clip_metadata'])
+        for stored in ({}, {'document_file_id': 123}, {'document_file_id': 'bad anchor'}):
+            with self.subTest(stored=stored):
+                action['unity_anim_clip_metadata'] = stored
+                restored = AnimClipIR('Export')
+                restore_clip_metadata(action, restored)
+                self.assertEqual(restored.document_file_id, '7400000')
+
     def test_switch_protects_independent_face_action_and_resets_unkeyed_pose(self):
         from dotanim.pipeline import clip_switcher
         from dotanim.platform.action_io import channelbag_fcurves, ensure_slot_channelbag

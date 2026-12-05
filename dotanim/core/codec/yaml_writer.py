@@ -11,23 +11,11 @@ from tempfile import NamedTemporaryFile
 from typing import TextIO
 
 from ..diagnostics import Message
-from ..ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
+from ..ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack, is_valid_document_file_id
 from .yaml_bindings import TRANSFORM_BINDINGS, binding_hash, float_binding
 from .yaml_lexer import (
     CLIP_FIELDS, CURVE_FIELDS, EVENT_FIELDS, RAW_REFERENCE_FIELDS, SETTINGS_FIELDS, TRANSFORM_SECTIONS, format_scalar,
 )
-
-_HEADER = (
-    "%YAML 1.1\n"
-    "%TAG !u! tag:unity3d.com,2011:\n"
-    "--- !u!74 &7400000\n"
-    "AnimationClip:\n"
-    "  m_ObjectHideFlags: 0\n"
-    "  m_CorrespondingSourceObject: {fileID: 0}\n"
-    "  m_PrefabInstance: {fileID: 0}\n"
-    "  m_PrefabAsset: {fileID: 0}\n"
-)
-
 
 def _vector(axes: str, values: tuple[float, ...]) -> str:
     return "{" + ", ".join(f"{axis}: {format_scalar(value)}" for axis, value in zip(axes, values, strict=True)) + "}"
@@ -130,7 +118,17 @@ def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> No
             track_end = max(key.time for key in keys)
             latest_key = track_end if latest_key is None else max(latest_key, track_end)
 
-    target.write(_HEADER)
+    file_id = clip.document_file_id if is_valid_document_file_id(clip.document_file_id) else '7400000'
+    target.write(
+        "%YAML 1.1\n"
+        "%TAG !u! tag:unity3d.com,2011:\n"
+        f"--- !u!74 &{file_id}\n"
+        "AnimationClip:\n"
+        "  m_ObjectHideFlags: 0\n"
+        "  m_CorrespondingSourceObject: {fileID: 0}\n"
+        "  m_PrefabInstance: {fileID: 0}\n"
+        "  m_PrefabAsset: {fileID: 0}\n"
+    )
     emit_clip_field("m_Name")
     target.write(f"  serializedVersion: {version}\n  m_Legacy: {int(clip.clip_type is ClipType.LEGACY)}\n")
     emit_clip_field("m_Compressed")
