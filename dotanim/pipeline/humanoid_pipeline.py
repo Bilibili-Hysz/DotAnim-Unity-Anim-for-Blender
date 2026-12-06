@@ -667,6 +667,7 @@ def _encode_motion_tracks(
     start: float,
     frame_range: tuple[float, float] | None = None,
     *, action: bpy.types.Action, scene: bpy.types.Scene, source_groups: dict,
+    passthrough_out: set[tuple[int, str, str]] | None,
 ) -> tuple[list[FloatTrack], set[str]]:
     tracks = []
     encoded = set()
@@ -676,6 +677,8 @@ def _encode_motion_tracks(
             record = source_groups.get(attribute)
             if record and record['fc_digest'] == motion_curve_digest(attribute, fcurves):
                 tracks.extend(record['tracks'])
+                if passthrough_out is not None:
+                    passthrough_out.update((track.class_id, track.path, track.attribute) for track in record['tracks'])
                 continue
             infinity = CLAMPED
             if (prefix, index) in visual_motion:
@@ -716,8 +719,9 @@ def export_humanoid_clip(
     combine_strips: Sequence = (),
     translation_dof_override: bool | None = None,
     scene: bpy.types.Scene | None = None,
+    passthrough_out: set[tuple[int, str, str]] | None = None,
 ) -> AnimClipIR:
-    """Export a single Action as muscle and root curves, plus optional hybrid tracks."""
+    """Export an Action and optionally collect binding keys from the source fidelity snapshot."""
     scene = scene or bpy.context.scene
     rate = action_rate(action, sample_rate, scene=scene)
     validate_rate(rate)
@@ -783,6 +787,7 @@ def export_humanoid_clip(
         human_tracks, suppressed_goals = _sample_keyed_humanoid(
             armature_obj, pose, motion, local_rest, fcurves, source_groups, rate, frame_start,
             original_groups=snapshot['groups'] if snapshot else {}, use_tdof=use_tdof, action=action, scene=scene,
+            passthrough_out=passthrough_out,
         )
         if include_extra_transforms:
             clip.transform_tracks = export_extra_transforms(
@@ -799,7 +804,8 @@ def export_humanoid_clip(
     emitted_goals = {t.attribute[:-3] for t in human_tracks if t.attribute in IK_GOAL_ATTRS}
     motion_tracks, encoded_motion = _encode_motion_tracks(visual_motion, fcurves, grid, rate, frame_start,
                                                          visual_frame_range if visual else None, action=action,
-                                                         scene=scene, source_groups=source_groups)
+                                                         scene=scene, source_groups=source_groups,
+                                                         passthrough_out=passthrough_out)
     clip.float_tracks.extend(motion_tracks)
     restore_clip_metadata(
         action, clip, include_transforms=include_extra_transforms,
@@ -927,6 +933,7 @@ class _KeyedBatch:
 
 def _sample_keyed_humanoid(
     armature, pose, motion, local_rest, fcurves, source_groups, rate, start, *, original_groups, use_tdof, action, scene,
+    passthrough_out: set[tuple[int, str, str]] | None,
 ) -> tuple[list[FloatTrack], set[str]]:
     calibration = pose.calibration
     dependencies = humanoid_dependencies(calibration)
@@ -973,6 +980,8 @@ def _sample_keyed_humanoid(
         record = source_groups.get(group)
         if record and fingerprints[group] == (record['cal_digest'], record['fc_digest']):
             tracks.extend(record['tracks'])
+            if passthrough_out is not None:
+                passthrough_out.update((track.class_id, track.path, track.attribute) for track in record['tracks'])
             if kind == 'ik_goal' and not record['present']:
                 suppressed_goals.add(human)
             continue

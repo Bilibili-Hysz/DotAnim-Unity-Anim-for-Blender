@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from math import isfinite
+from os.path import join
 from pathlib import Path
 
 import bpy
@@ -20,6 +21,7 @@ from ..pipeline.options import ExportOptions, ExportResult, ImportOptions
 from ..platform.i18n import CONTEXT, localized_enum, t, tr
 from ..platform.action_io import active_action_slot, slot_binding_key
 from ..platform.backup_store import check_external_conflict, has_backup, latest_backup
+from ..platform.lifecycle import preferred_io_directory, remember_io_directory
 from ..platform.namespace import CLASS_PREFIX, rig_options
 from ..state.rig_settings import (
     BLENDSHAPE_TOOLTIP, CLIP_FPS_TOOLTIP, EXPORT_CLIP_TYPES, EXPORT_EVALUATION_MODES, EXPORT_FRAME_RANGE_MODES, EXPORT_LOOP_MODES,
@@ -104,7 +106,7 @@ def _import_paths(
     )
     actions = []
     keys = 0
-    imported = 0
+    imported_paths = []
     ranges = []
     notice = None
     for path in paths:
@@ -127,7 +129,7 @@ def _import_paths(
                 ranges.append(result.frame_range)
             actions.append((result.action.name, result.action.session_uid))
             keys += result.key_count
-            imported += 1
+            imported_paths.append(path)
         except (OSError, ValueError, OverflowError, RuntimeError) as error:
             _report_messages(operator, getattr(error, 'warnings', ()), getattr(error, 'info', ()))
             record_error('Import', error)
@@ -148,12 +150,13 @@ def _import_paths(
             {'INFO'},
             tr(
                 'Imported {imported}, failed {failed}',
-                imported=imported,
-                failed=len(paths) - imported,
+                imported=len(imported_paths),
+                failed=len(paths) - len(imported_paths),
             ),
         )
-    if not imported:
+    if not imported_paths:
         return {'CANCELLED'}
+    remember_io_directory(imported_paths[0].parent)
     _last_import_summary = _ImportSummary(armature.session_uid, tuple(actions), keys)
     return {'FINISHED'}
 
@@ -231,9 +234,14 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         """Use the active rig's FPS preference when opening the file browser."""
-        self._read_frame_preferences(active_armature(context))
-        if self.files or (self.properties.is_property_set('filepath') and self.filepath):
+        armature = active_armature(context)
+        self._read_frame_preferences(armature)
+        if self.files or (self.properties.is_property_set('filepath', ghost=False) and self.filepath):
             return self.execute(context)
+        action = rig_action(armature)
+        source_path = get_source_path(action, active_action_slot(armature)) if action is not None else None
+        if (folder := preferred_io_directory(source_path)) is not None:
+            self.directory = self.filepath = join(folder, '')
         self._in_file_browser = True
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
@@ -409,7 +417,9 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
                     setattr(self, name, value)
             action = rig_action(armature)
             if not explicit_path and action is not None:
-                self.filepath = f'{service.action_filename_stem(action.name)}.anim'
+                filename = f'{service.action_filename_stem(action.name)}.anim'
+                folder = preferred_io_directory(get_source_path(action, active_action_slot(armature)))
+                self.filepath = str(folder / filename) if folder is not None else filename
                 context.window_manager.fileselect_add(self)
                 return {'RUNNING_MODAL'}
         return super().invoke(context, event)
@@ -442,6 +452,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, getattr(error, 'warnings', ()), error=error)
             return {'CANCELLED'}
+        remember_io_directory(target.parent)
         _report_export(self, result)
         return {'FINISHED'}
 
@@ -515,6 +526,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, getattr(error, 'warnings', ()), error=error)
             return {'CANCELLED'}
+        remember_io_directory(result.path.parent)
         _report_export(self, result)
         return {'FINISHED'}
 
@@ -576,8 +588,13 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
     directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'SKIP_SAVE'})
 
     def invoke(self, context, event):
-        if self.directory:
+        if self.properties.is_property_set('directory', ghost=False) and self.directory:
             return self.execute(context)
+        rig = active_armature(context)
+        action = rig_action(rig)
+        source_path = get_source_path(action, active_action_slot(rig)) if action is not None else None
+        if (folder := preferred_io_directory(source_path)) is not None:
+            self.directory = join(folder, '')
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
@@ -598,7 +615,10 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
             self.report({'WARNING'}, tr('{name}: {error}', name=name, error=tr(error)))
         self.report({'INFO'}, tr('Exported {exported}, failed {failed}',
                                  exported=len(result.exported), failed=len(result.failed)))
-        return {'FINISHED'} if result.exported else {'CANCELLED'}
+        if not result.exported:
+            return {'CANCELLED'}
+        remember_io_directory(target)
+        return {'FINISHED'}
 
 
 class DOTANIM_OT_select_scene_armature(bpy.types.Operator):

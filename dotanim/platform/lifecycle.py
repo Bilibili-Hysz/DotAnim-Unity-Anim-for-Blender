@@ -3,6 +3,7 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack
+from pathlib import Path
 
 import bpy
 
@@ -15,6 +16,34 @@ _sync_states: dict[int, dict[str, str]] = {}
 _slot_counts: dict[int, tuple[int, int]] = {}
 _companion_owners: dict[int, set[int]] = {}
 _owner_companions: dict[int, set[int]] = {}
+_io_directory: Path | None = None
+
+
+def remember_io_directory(path: Path | str | None) -> None:
+    """Remember the directory used for the most recent clip I/O."""
+    global _io_directory
+    if path:
+        target = Path(path)
+        if not target.is_dir():
+            target = target.parent
+        _io_directory = target.resolve() if target.exists() else target
+
+
+def last_io_directory() -> Path | None:
+    """Return the remembered directory while it is available."""
+    return _io_directory if _io_directory is not None and _io_directory.is_dir() else None
+
+
+def clear_io_directory() -> None:
+    global _io_directory
+    _io_directory = None
+
+
+def preferred_io_directory(source_path: str | Path | None = None) -> Path | None:
+    """Prefer the linked clip's directory, then the last directory used in this file."""
+    if source_path and (parent := Path(source_path).parent).is_dir():
+        return parent
+    return last_io_directory()
 
 
 def mark_action_synced(action, slot=None) -> None:
@@ -134,6 +163,7 @@ def install_lifecycle(
 
     @bpy.app.handlers.persistent
     def load_post(_filepath: str) -> None:
+        clear_io_directory()
         clear_dirty_actions()
         _slot_counts.clear()
         bump_scene_epoch()
@@ -192,6 +222,7 @@ def install_lifecycle(
         bump_scene_epoch()
 
     teardown.callback(bpy.msgbus.clear_by_owner, owner)
+    teardown.callback(clear_io_directory)
     teardown.callback(clear_dirty_actions)
     teardown.callback(_slot_counts.clear)
     subscribe_active_changes()

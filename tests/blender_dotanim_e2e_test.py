@@ -4,7 +4,7 @@
 import importlib
 import json
 from math import atan2, cos, degrees, hypot, pi, radians, sin
-from os import utime
+from os import sep, utime
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -102,6 +102,22 @@ def draw_with_layout(owner_type, layout):
 
 
 class Registration(unittest.TestCase):
+    def test_io_directory_prefers_existing_source_parent(self):
+        folder = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.addCleanup(lifecycle.clear_io_directory)
+        remembered = folder / 'remembered'
+        linked = folder / 'linked'
+        remembered.mkdir()
+        linked.mkdir()
+        lifecycle.remember_io_directory(str(remembered / 'last.anim'))
+        lifecycle.remember_io_directory(None)
+        self.assertEqual(lifecycle.last_io_directory(), remembered)
+        self.assertEqual(lifecycle.preferred_io_directory(linked / 'clip.anim'), linked)
+        self.assertEqual(lifecycle.preferred_io_directory(folder / 'missing' / 'clip.anim'), remembered)
+        remembered.rmdir()
+        self.assertIsNone(lifecycle.last_io_directory())
+        self.assertIsNone(lifecycle.preferred_io_directory())
+
     def test_real_enable_reload_undo_and_disable(self):
         import addon_utils
         self.addCleanup(lambda: addon_utils.disable('dotanim') if addon_utils.check('dotanim')[1] else None)
@@ -179,9 +195,11 @@ class Registration(unittest.TestCase):
                                       for items, old in zip(lists, before, strict=True))
         revision = lifecycle.scene_epoch()
         for callback in (load, undo, redo):
+            lifecycle.remember_io_directory(Path(__file__))
             callback('')
             revision += 1
             self.assertEqual(lifecycle.scene_epoch(), revision)
+            self.assertEqual(lifecycle.last_io_directory(), None if callback is load else Path(__file__).resolve().parent)
         depsgraph(context.scene, SimpleNamespace(updates=[SimpleNamespace(id=context.scene)]))
         self.assertEqual(lifecycle.scene_epoch(), revision)
         action = bpy.data.actions.new('Epoch Action')
@@ -189,6 +207,7 @@ class Registration(unittest.TestCase):
         depsgraph(context.scene, SimpleNamespace(updates=[SimpleNamespace(id=action), SimpleNamespace(id=action)]))
         self.assertEqual(lifecycle.scene_epoch(), revision + 1)
         dotanim.unregister()
+        self.assertIsNone(lifecycle.last_io_directory())
         self.assertEqual(tuple(tuple(items) for items in lists), before)
 
     def test_reload_and_unregister(self):
@@ -1192,6 +1211,39 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(edited['Spine Front-Back'], source['Spine Front-Back'])
         self.assertEqual(edited['MotionT.z'], source['MotionT.z'])
 
+    def test_humanoid_passthrough_reports_only_validated_snapshot_tracks(self):
+        from dotanim.pipeline.humanoid_pipeline import export_humanoid_clip
+        from dotanim.state.rig_profile import set_stored_bone_map
+
+        set_stored_bone_map(self.arm, {'Hips': 'Hips', 'Spine': 'Spine'})
+        self.arm.dotanim_rig.auto_tpose = False
+        keys = [Keyframe(0, .1), Keyframe(.25, .3)]
+        muscle, translation, rotation = 'Spine Front-Back', 'MotionT.z', 'MotionQ.w'
+        self.import_clip(AnimClipIR('Passthrough', ClipType.HUMANOID, 24, float_tracks=[
+            FloatTrack('', name, 95, keys) for name in (muscle, translation, rotation)
+        ] + [FloatTrack('Other', 'enabled', 114, keys), FloatTrack('Face', 'blendShape.Smile', 137, keys)]))
+        source = {t.attribute: t for t in parse_anim_file(self.directory / 'input.anim').float_tracks}
+        action = self.arm.animation_data.action
+        options = dict(auto_tpose=False, evaluation_mode='FCURVE')
+
+        passthrough = set()
+        clip = export_humanoid_clip(action, self.arm, passthrough_out=passthrough, **options)
+        self.assertEqual({t.attribute: t for t in clip.float_tracks}, source)
+        self.assertEqual(passthrough, {(95, '', name) for name in (muscle, translation, rotation)})
+        self.assertEqual(export_humanoid_clip(action, self.arm, **options), clip)
+
+        self.spine.rotation_quaternion.x += .1
+        self.spine.keyframe_insert('rotation_quaternion', index=1, frame=3)
+        self.arm['unity_anim_MotionT'][2] = .75
+        self.arm.keyframe_insert('["unity_anim_MotionT"]', index=2, frame=3)
+        passthrough.clear()
+        clip = export_humanoid_clip(action, self.arm, passthrough_out=passthrough, **options)
+        self.assertEqual(passthrough, {(95, '', rotation)})
+        edited = {t.attribute: t for t in clip.float_tracks}
+        self.assertNotEqual(edited[muscle], source[muscle])
+        self.assertNotEqual(edited[translation], source[translation])
+        self.assertEqual(edited[rotation], source[rotation])
+
     def test_two_native_rigs_quick_write_only_their_bound_file(self):
         from dotanim.pipeline import clip_metadata as meta, service
         from dotanim.platform import action_io, backup_store
@@ -1567,6 +1619,63 @@ class ClipOperators(unittest.TestCase):
             self.assertFalse(service._PARSED_CLIP_CACHE)
             self.assertIsNone(ops_io._last_import_summary)
 
+    def test_import_and_export_browser_directories_follow_clip_and_session(self):
+        from dotanim.pipeline import service
+        from dotanim.pipeline.clip_metadata import get_source_path
+        from dotanim.platform.action_io import active_action_slot
+        from dotanim.ui import ops_io
+
+        self.addCleanup(lifecycle.clear_io_directory)
+        folder_a, folder_b = (self.directory.resolve() / name for name in ('folder_a', 'folder_b'))
+        folder_a.mkdir()
+        folder_b.mkdir()
+        source = folder_a / 'clip.anim'
+        position = tuple([Keyframe(0, 0), Keyframe(1, value)] for value in (1, 0, 0))
+        write_anim_file(AnimClipIR('Browser Clip', transform_tracks=[TransformTrack('Spine', position=position)]), source)
+        self.assertEqual(bpy.ops.dotanim.import_clip(filepath=str(source)), {'FINISHED'})
+        action = self.arm.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, action)
+        self.assertEqual(lifecycle.last_io_directory(), folder_a)
+
+        def browser_defaults(operator, operator_type, *fields):
+            opened = []
+            invoke = operator_type.invoke
+
+            def execute(owner, current):
+                def fileselect_add(picker):
+                    opened.append(tuple(getattr(picker, field) for field in fields))
+
+                manager = SimpleNamespace(fileselect_add=fileselect_add)
+                invoke_context = SimpleNamespace(active_object=current.active_object, window_manager=manager)
+                self.assertEqual(invoke(owner, invoke_context, None), {'RUNNING_MODAL'})
+                return {'FINISHED'}
+
+            with patch.object(operator_type, 'execute', execute):
+                self.assertEqual(operator(), {'FINISHED'})
+            defaults, = opened
+            return defaults
+
+        filename = f'{service.action_filename_stem(action.name)}.anim'
+        self.assertEqual(browser_defaults(bpy.ops.dotanim.export_clip, ops_io.DOTANIM_OT_export_anim, 'filepath'),
+                         (str(folder_a / filename),))
+        self.assertEqual(browser_defaults(bpy.ops.dotanim.batch_export_clips, ops_io.DOTANIM_OT_batch_export_clips,
+                                          'directory'), (str(folder_a) + sep,))
+        self.assertEqual(browser_defaults(bpy.ops.dotanim.import_clip, ops_io.DOTANIM_OT_import_anim,
+                                          'directory', 'filepath'), (str(folder_a) + sep,) * 2)
+
+        target = folder_b / 'out.anim'
+        self.assertEqual(bpy.ops.dotanim.export_clip(filepath=str(target)), {'FINISHED'})
+        self.assertTrue(target.is_file())
+        self.assertEqual(lifecycle.last_io_directory(), folder_b)
+        self.arm.animation_data.action = None
+        self.key_location(self.spine)
+        fresh = self.arm.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, fresh)
+        self.assertIsNone(get_source_path(fresh, active_action_slot(self.arm)))
+        filename = f'{service.action_filename_stem(fresh.name)}.anim'
+        self.assertEqual(browser_defaults(bpy.ops.dotanim.export_clip, ops_io.DOTANIM_OT_export_anim, 'filepath'),
+                         (str(folder_b / filename),))
+
     def test_export_filename_and_per_file_options(self):
         from dotanim.ui.ops_io import DOTANIM_OT_export_anim
 
@@ -1703,16 +1812,19 @@ class ClipOperators(unittest.TestCase):
         action = self.arm.animation_data.action
         path = get_source_path(action)
         self.arm.dotanim_rig.export_loop_mode = 'ON'
+        target = self.directory.resolve() / 'batch'
+        target.mkdir()
+        lifecycle.remember_io_directory(target)
         self.assertTrue(bpy.ops.dotanim.quick_reexport.poll())
         self.assertEqual(bpy.ops.dotanim.quick_reexport(), {'FINISHED'})
+        self.assertEqual(lifecycle.last_io_directory(), path.parent)
         self.assertTrue(parse_anim_file(path).settings.loop_time)
         unrelated = create_slotted_action('Batch Unimported')
         self.addCleanup(bpy.data.actions.remove, unrelated)
-        target = self.directory / 'batch'
-        target.mkdir()
         self.arm.dotanim_rig.clip_list_filter = 'IMPORTED'
         with patch.object(ops_io, 'bpy', wraps=bpy, data=SimpleNamespace(actions=[action, unrelated])):
             self.assertEqual(bpy.ops.dotanim.batch_export_clips(directory=str(target)), {'FINISHED'})
+        self.assertEqual(lifecycle.last_io_directory(), target)
         self.assertEqual([file.name for file in target.iterdir()], ['Batch Operator Clip.anim'])
         self.assertTrue(parse_anim_file(target / 'Batch Operator Clip.anim').settings.loop_time)
 
