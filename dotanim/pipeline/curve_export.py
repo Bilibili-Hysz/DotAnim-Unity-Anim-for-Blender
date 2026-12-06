@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from math import ceil, floor, isfinite
 from struct import pack, unpack
@@ -18,7 +18,6 @@ from ..core.ir import Keyframe
 from ..core.math_utils import (
     Quat,
     blender_bezier_to_unity_keyframes,
-    split_bezier,
     cubic_bezier_controls,
     ensure_quat_continuity,
     quat_dot,
@@ -105,23 +104,62 @@ def _needs_quat_split(eval_quat: Callable[[float], Quat], a: float, right_end: f
 
 def _before_jump_frame(a: float, b: float) -> float:
     """Step strictly past Blender's C binary-search snap threshold (~1e-4) before evaluating jumps."""
-    return max(0.5 * (a + b), b - max(5e-4, abs(b) * 1e-5))
+    return max(0.5 * (a + b), min(b - 5e-4, _previous_float32(b)))
+
+
+def _float32(value: float) -> float:
+    return unpack('<f', pack('<f', value))[0]
+
+
+def _previous_float32(value: float) -> float:
+    bits, = unpack('<I', pack('<f', value))
+    previous = 0x80000001 if _float32(value) == 0 else bits + (1 if value < 0 else -1)
+    return unpack('<f', pack('<I', previous))[0]
 
 
 def _jump_guard_time(start: float, end: float, rate: float) -> float | None:
     """Place the approach key strictly between its neighbors at Unity's time precision."""
     guard = end - min(1e-3 / rate, 0.05 * (end - start))
-    end_bytes = pack('<f', end)
-    end32, = unpack('<f', end_bytes)
-    guard32, = unpack('<f', pack('<f', guard))
-    if guard32 == end32:
-        # Advance one binary32 value toward negative infinity, including across signed zero.
-        bits, = unpack('<I', end_bytes)
-        previous = 0x80000001 if end32 == 0 else bits + (1 if end32 < 0 else -1)
-        guard32, = unpack('<f', pack('<I', previous))
-        guard = guard32
-    start32, = unpack('<f', pack('<f', start))
-    return guard if start32 < guard32 else None
+    guard32 = _float32(guard)
+    if guard32 == _float32(end):
+        guard32 = _previous_float32(end)
+    return guard32 if _float32(start) < guard32 else None
+
+
+def _probe_controls(v, one, two, w, x1, x2):
+    """Fit at the binary32 frame positions Blender actually evaluated (normalized to [0, 1])."""
+    span = w - v
+    # Subtract the endpoint chord. The remaining cubic is x*(1-x) times a line.
+    residuals = [(x, (y - v - x * span) / (x * (1 - x)))
+                 for x, y in ((x1, one), (x2, two)) if 0 < x < 1]
+    tilt = 0.0
+    if len(residuals) == 2 and x1 != x2:
+        tilt = (residuals[1][1] - residuals[0][1]) / (x2 - x1)
+    offset = residuals[0][1] - tilt * residuals[0][0] if residuals else 0.0
+    return v + (span + offset) / 3, w - (span - offset - tilt) / 3
+
+
+def _cubic_sample(v, h1, h2, w, u):
+    t = 1 - u
+    value = t**3 * v + 3 * t**2 * u * h1 + 3 * t * u**2 * h2 + u**3 * w
+    derivative = 3 * (t**2 * (h1 - v) + 2 * t * u * (h2 - h1) + u**2 * (w - h2))
+    return value, derivative
+
+
+def _sampled_left_limit(v, one, two, w, x1, x2, x, before):
+    # A depsgraph sample has no per-component interpolation metadata. Compare the approach
+    # sample with the continuous fit at the very same frame, then extrapolate to the jump.
+    if v == one == two == before:
+        return before
+    h1, h2 = _probe_controls(v, one, two, w, x1, x2)
+    predicted, _ = _cubic_sample(v, h1, h2, w, x)
+    error = before - predicted
+    if abs(error) <= 1e-5 * max(1.0, abs(before), abs(predicted)):
+        return w
+    if 0 < x1 < x2 < x <= 1:
+        weight = x * (x - x1) * (x - x2) / ((1 - x1) * (1 - x2))
+        return w + error / weight
+    return before
 
 
 def _needs_cubic_split(
@@ -138,23 +176,15 @@ def _needs_cubic_split(
     eff_dt = right_end - a
     if eff_dt <= _MIN_BEZIER_SUBDIV_SPAN:
         return False
-    third = eff_dt / 3.0
-    quarter = eff_dt / 4.0
+    first, second, q1, q3 = (_float32(a + u * eff_dt) for u in (1/3, 2/3, 0.25, 0.75))
+    x1, x2, x25, x75 = ((f - a) / eff_dt for f in (first, second, q1, q3))
     for curve in curves:
-        v, one, two, w = (
-            curve.evaluate(a),
-            curve.evaluate(a + third),
-            curve.evaluate(right_end - third),
-            curve.evaluate(right_end),
-        )
-        h1, h2 = cubic_bezier_controls(v, one, two, w)
+        v, one, two, w = (curve.evaluate(f) for f in (a, first, second, right_end))
+        h1, h2 = _probe_controls(v, one, two, w, x1, x2)
         tol = 1e-5 * max(1.0, abs(v), abs(w), abs(one), abs(two))
-        b25 = (27.0 * v + 27.0 * h1 + 9.0 * h2 + w) / 64.0
-        b75 = (v + 9.0 * h1 + 27.0 * h2 + 27.0 * w) / 64.0
-        if (
-            max(abs(curve.evaluate(a + quarter) - b25), abs(curve.evaluate(right_end - quarter) - b75))
-            > tol
-        ):
+        b25, _ = _cubic_sample(v, h1, h2, w, x25)
+        b75, _ = _cubic_sample(v, h1, h2, w, x75)
+        if max(abs(curve.evaluate(q1) - b25), abs(curve.evaluate(q3) - b75)) > tol:
             return True
     return eval_quat is not None and _needs_quat_split(eval_quat, a, right_end, eff_dt)
 
@@ -164,6 +194,7 @@ def _refine_cubic_frames(
     frames: list[float],
     jumps: set[float],
     eval_quat: Callable[[float], Quat] | None = None,
+    *, jump_intervals_only: bool = False,
 ) -> list[float]:
     if len(frames) < 2:
         return frames
@@ -179,7 +210,10 @@ def _refine_cubic_frames(
             refined.append(b)
 
     for a, b in pairwise(frames):
-        visit(a, b, 0)
+        if jump_intervals_only and b not in jumps:
+            refined.append(b)
+        else:
+            visit(a, b, 0)
     return refined
 
 
@@ -189,6 +223,8 @@ class ExportGrid:
     probes: list[float]
     pre_jump_probe: dict[int, int]
     main_len: int
+    guard_probe: dict[int, int] = field(default_factory=dict)
+    held_values: dict[int, dict[bpy.types.FCurve, float]] = field(default_factory=dict)
 
     def visual_subrange(self, first: float, last: float) -> tuple['ExportGrid', list[int]]:
         """Select the sampled probes for a visual track's own cycle interval."""
@@ -197,18 +233,24 @@ class ExportGrid:
         indices = list(range(3 * left, 3 * right + 1))
         main_len = len(indices)
         jumps = {}
+        guards = {}
         for index, probe in self.pre_jump_probe.items():
             if left <= index < right:
                 jumps[index - left] = len(indices)
                 indices.append(probe)
+                if index in self.guard_probe:
+                    guards[index - left] = len(indices)
+                    indices.append(self.guard_probe[index])
         frames = self.frames[left:right + 1]
-        return ExportGrid(frames, [self.probes[index] for index in indices], jumps, main_len), indices
+        return ExportGrid(frames, [self.probes[index] for index in indices], jumps, main_len, guards), indices
 
     @classmethod
     def from_curves(
         cls,
         curves: Iterable[bpy.types.FCurve],
         *,
+        rate: float,
+        start: float,
         eval_quat: Callable[[float], Quat] | None = None,
         force_cubic: bool = False,
     ) -> 'ExportGrid':
@@ -221,26 +263,47 @@ class ExportGrid:
             for c in curves
             for a, _ in pairwise(c.keyframe_points)
         )
-        jumps = {
-            b.co.x
-            for c in curves
-            for a, b in pairwise(c.keyframe_points)
-            if a.interpolation == 'CONSTANT' and a.co.y != b.co.y
-        }
+        steps = {}
+        for curve in curves:
+            for a, b in pairwise(curve.keyframe_points):
+                if a.interpolation == 'CONSTANT' and a.co.y != b.co.y:
+                    steps.setdefault(b.co.x, {})[curve] = a.co.y
+        jumps = set(steps)
         if cubic:
             frames = _refine_cubic_frames(curves, frames, jumps, eval_quat)
-        return cls.from_knots(frames, jumps, cubic=cubic)
+        grid = cls.from_knots(frames, jumps, cubic=cubic, rate=rate, start=start)
+        for i, index in grid.pre_jump_probe.items():
+            begin, end = frames[i:i + 2]
+            held = steps[end]
+            # Only override plain keyed data. Active modifiers may animate even a held segment.
+            exact = {curve: value for curve, value in held.items() if curve_infinity(curve) is not None}
+            left_limit = exact.copy()
+            for curve in held.keys() - exact.keys():
+                first, second = grid.probes[3 * i + 1:3 * i + 3]
+                before = grid.probes[index]
+                values = (curve.evaluate(f) for f in (begin, first, second, end))
+                fractions = ((_float32(f) - begin) / (end - begin) for f in (first, second, before))
+                left_limit[curve] = _sampled_left_limit(*values, *fractions, curve.evaluate(before))
+            grid.probes[index] = end
+            grid.held_values[index] = left_limit
+            if exact:
+                for interior in (3 * i + 1, 3 * i + 2):
+                    grid.held_values[interior] = exact
+                if i in grid.guard_probe:
+                    grid.held_values[grid.guard_probe[i]] = exact
+        return grid
 
     @classmethod
-    def from_knots(cls, frames: list[float], jumps: Set[float], *, cubic: bool) -> 'ExportGrid':
+    def from_knots(cls, frames: list[float], jumps: Set[float], *, cubic: bool, rate: float, start: float) -> 'ExportGrid':
         """Build interpolation probes between the supplied sorted output knots."""
         _check_sample_count(len(frames))
         if not all(isfinite(frame) for frame in frames):
             raise ValueError(Message('Animation timing must be finite ({field})', field='frame'))
         probes: list[float] = []
         pre_jump_probe: dict[int, int] = {}
+        guards = {}
         if len(frames) >= 2 and (cubic or jumps):
-            _check_sample_count(3 * (len(frames) - 1) + 1 + len(jumps))
+            _check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
             for a, b in pairwise(frames):
                 probes.extend((a, a + (b - a) / 3.0, b - (b - a) / 3.0))
             probes.extend(frames[-1:])
@@ -249,7 +312,11 @@ class ExportGrid:
                 if b in jumps:
                     pre_jump_probe[i] = len(probes)
                     probes.append(_before_jump_frame(a, b))
-            return cls(frames, probes, pre_jump_probe, main_len)
+                    guard = _jump_guard_time((a - start) / rate, (b - start) / rate, rate)
+                    if guard is not None:
+                        guards[i] = len(probes)
+                        probes.append(start + guard * rate)
+            return cls(frames, probes, pre_jump_probe, main_len, guards)
         return cls(frames, frames, pre_jump_probe, len(frames))
 
     def keys_group(
@@ -263,73 +330,47 @@ class ExportGrid:
             return tuple([] for _ in series_list)
         if len(self.frames) == 1 or (self.main_len == len(self.frames) and not self.pre_jump_probe):
             return tuple(_linear_keys(self.frames, values, rate, start) for values in series_list)
-        n_comp = len(series_list)
-        times = [(self.frames[0] - start) / rate]
-        vals = [[values[0]] for values in series_list]
-        in_slopes = [[0.0] for _ in range(n_comp)]
-        out_slopes = [[0.0] for _ in range(n_comp)]
-        for i, (a_f, b_f) in enumerate(pairwise(self.frames)):
-            tb = (b_f - start) / rate
-            ta = times[-1]
-            p_idx = self.pre_jump_probe.get(i)
-            tg = None
-            if p_idx is not None:
-                for values in series_list:
-                    v, one, two, w = values[i * 3 : i * 3 + 4]
-                    w_pre = values[p_idx]
-                    if abs(w - w_pre) > 1e-7 and max(abs(one - v), abs(two - v), abs(w_pre - v)) >= 1e-7:
-                        tg = _jump_guard_time(ta, tb, rate)
-                        break
-            if tg is not None:
-                u = (tg - ta) / (tb - ta)
-                times.extend((tg, tb))
-                fac_l = 3.0 / (tg - ta)
-                fac_r = 3.0 / (tb - tg)
-                for c, values in enumerate(series_list):
-                    v, one, two, w = values[i * 3 : i * 3 + 4]
-                    w_pre = values[p_idx]
-                    jumps_here = abs(w - w_pre) > 1e-7
-                    endpoint = w_pre if jumps_here else w
-                    h1, h2 = cubic_bezier_controls(v, one, two, endpoint)
-                    third = (b_f - a_f) / 3.0
-                    left_seg, right_seg = split_bezier(
-                        ((a_f, v), (a_f + third, h1), (b_f - third, h2), (b_f, endpoint)),
-                        u,
-                    )
-                    val_g = left_seg[3][1]
-                    out_slopes[c][-1] = (left_seg[1][1] - v) * fac_l
-                    vals[c].extend((val_g, w))
-                    in_slopes[c].append((val_g - left_seg[2][1]) * fac_l)
-                    if jumps_here:
-                        in_slopes[c].append(float('inf'))
-                        out_slopes[c].extend((float('inf'), 0.0))
+        first_time = (self.frames[0] - start) / rate
+        channels = tuple([Keyframe(first_time, values[0])] for values in series_list)
+        for i, (a, b) in enumerate(pairwise(self.frames)):
+            ta, tb = (a - start) / rate, (b - start) / rate
+            dt = (b - a) / rate
+            probe = self.pre_jump_probe.get(i)
+            guard = self.guard_probe.get(i)
+            tg = _jump_guard_time(ta, tb, rate) if guard is not None else None
+            first = 3 * i
+            x1, x2 = ((_float32(f) - a) / (b - a) for f in self.probes[first + 1:first + 3])
+            for keys, values in zip(channels, series_list, strict=True):
+                v, one, two, w = values[first:first + 4]
+                endpoint = w
+                if probe is not None:
+                    if probe in self.held_values:
+                        endpoint = values[probe]
                     else:
-                        in_slopes[c].append((w - right_seg[2][1]) * fac_r)
-                        out_slopes[c].extend(((right_seg[1][1] - val_g) * fac_r, 0.0))
-            else:
-                times.append(tb)
-                fac = 3.0 / (tb - ta)
-                for c, values in enumerate(series_list):
-                    v, one, two, w = values[i * 3 : i * 3 + 4]
-                    w_pre = values[p_idx] if p_idx is not None else w
-                    if abs(w - w_pre) > 1e-7:
-                        out_slopes[c][-1] = float('inf')
-                        vals[c].append(w)
-                        in_slopes[c].append(float('inf'))
-                        out_slopes[c].append(0.0)
-                    else:
-                        h1, h2 = cubic_bezier_controls(v, one, two, w)
-                        out_slopes[c][-1] = (h1 - v) * fac
-                        vals[c].append(w)
-                        in_slopes[c].append((w - h2) * fac)
-                        out_slopes[c].append(0.0)
-        return tuple(
-            [
-                Keyframe(t, v, ins, outs)
-                for t, v, ins, outs in zip(times, vals[c], in_slopes[c], out_slopes[c], strict=True)
-            ]
-            for c in range(n_comp)
-        )
+                        x = (_float32(self.probes[probe]) - a) / (b - a)
+                        endpoint = _sampled_left_limit(v, one, two, w, x1, x2, x, values[probe])
+                jumps_here = endpoint != w
+                h1, h2 = _probe_controls(v, one, two, endpoint, x1, x2)
+                slope_a, slope_b = 3 * (h1 - v) / dt, 3 * (endpoint - h2) / dt
+                keys[-1].out_slope = slope_a
+                if tg is not None:
+                    u = (tg - ta) / dt
+                    predicted, derivative = _cubic_sample(v, h1, h2, endpoint, u)
+                    actual = values[guard]
+                    # A sampled pose can snap to the post-jump key inside Blender's key tolerance.
+                    if jumps_here and guard not in self.held_values and actual == w:
+                        actual = predicted
+                    # Anchor both pieces at the evaluated guard, including frame rounding in Blender.
+                    left = (actual - predicted) / (tg - ta)
+                    right = (predicted - actual) / (tb - tg)
+                    keys[-1].out_slope += left
+                    slope_g = derivative / dt
+                    keys.append(Keyframe(tg, actual, slope_g + left, slope_g + right))
+                    slope_b += right
+                if jumps_here:
+                    keys[-1].out_slope = slope_b = float('inf')
+                keys.append(Keyframe(tb, w, slope_b))
+        return channels
 
     def align_quaternions(self, rotations: list[Quat]) -> list[Quat]:
         aligned = list(ensure_quat_continuity(rotations[: self.main_len]))
@@ -338,10 +379,11 @@ class ExportGrid:
         out = list(aligned)
         for p_idx in range(self.main_len, len(rotations)):
             out.append(rotations[p_idx])
-        for i, p_idx in self.pre_jump_probe.items():
-            ref = aligned[i * 3 + 2]
-            if quat_dot(out[p_idx], ref) < 0.0:
-                out[p_idx] = tuple(-v for v in out[p_idx])
+        for probes in (self.pre_jump_probe, self.guard_probe):
+            for i, p_idx in probes.items():
+                ref = aligned[i * 3 + 2]
+                if quat_dot(out[p_idx], ref) < 0.0:
+                    out[p_idx] = tuple(-v for v in out[p_idx])
         return out
 
 
@@ -447,6 +489,7 @@ def visual_grid(
     fps: float,
     rate: float,
     *,
+    start: float,
     cycle_bounds: Iterable[float] = (),
     extra_frames: Iterable[float] = (),
     extra_jumps: Iterable[float] = (),
@@ -479,14 +522,8 @@ def visual_grid(
     frames.update(t for curve in curves for t in curve_frames(curve) if first <= t <= last)
     frames.update(t for t in cycle_bounds if first <= t <= last)
     frames.update((first, last, *jumps, *(t for t in ticks if t < last - 1e-8)))
-    _check_sample_count(3 * (len(frames) - 1) + 1 + len(jumps))
-    frames = sorted(frames)
-    probes = [frame for a, b in pairwise(frames) for frame in (a, a + (b - a) / 3.0, b - (b - a) / 3.0)]
-    probes.append(last)
-    main_len = len(probes)
-    pre_jump_probe = {}
-    for index, (a, b) in enumerate(pairwise(frames)):
-        if b in jumps:
-            pre_jump_probe[index] = len(probes)
-            probes.append(_before_jump_frame(a, b))
-    return ExportGrid(frames, probes, pre_jump_probe, main_len)
+    _check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
+    knots = sorted(frames)
+    if jumps:
+        knots = _refine_cubic_frames(curves, knots, jumps, jump_intervals_only=True)
+    return ExportGrid.from_knots(knots, jumps, cubic=True, rate=fps, start=start)

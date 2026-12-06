@@ -20,7 +20,7 @@ from ..pipeline.humanoid_calibration import MissingHumanoidHipsError
 from ..pipeline.options import ExportOptions, ExportResult, ImportOptions
 from ..platform.i18n import CONTEXT, localized_enum, t, tr
 from ..platform.action_io import active_action_slot, slot_binding_key
-from ..platform.backup_store import check_external_conflict, has_backup, latest_backup
+from ..platform.backup_store import capture_sync_stamp, check_external_conflict, has_backup, latest_backup
 from ..platform.lifecycle import preferred_io_directory, remember_io_directory
 from ..platform.namespace import CLASS_PREFIX, rig_options
 from ..state.rig_settings import (
@@ -472,6 +472,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
 
     allow_overwrite_conflict: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'}, default=False)
     _confirmed_binding = None
+    _reviewed_stamp = ...
     _warning = ''
 
     @classmethod
@@ -497,15 +498,16 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
             return {'CANCELLED'}
         try:
             newer = read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION
-            if not newer and not check_external_conflict(target, get_sync_stamp(action, slot), verify_hash=True)[0]:
+            changed, live = check_external_conflict(target, get_sync_stamp(action, slot), verify_hash=True)
+            if not newer and not changed:
                 return self.execute(context)
+            self._reviewed_stamp = capture_sync_stamp(target) if changed and live is None else live
         except OSError as error:
             _export_messages(self, (), error=error)
             return {'CANCELLED'}
         self._confirmed_binding = (rig.session_uid, action.session_uid, slot_binding_key(action, slot), target)
         self._warning = ('This Action uses a newer clip metadata version' if newer else
                          'The linked file has changed or has no verified baseline')
-        self.allow_overwrite_conflict = True
         return context.window_manager.invoke_props_dialog(self, title=t('Quick Re-Export'), confirm_text=t('Overwrite'),
                                                           cancel_default=True, translate=False)
 
@@ -521,8 +523,10 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         ):
             return {'CANCELLED'}
         try:
-            result = service.quick_reexport_action(action, armature, options=_make_export_options(armature),
-                                                   scene=context.scene, allow_overwrite_conflict=self.allow_overwrite_conflict)
+            result = service.quick_reexport_action(
+                action, armature, options=_make_export_options(armature), scene=context.scene,
+                allow_overwrite_conflict=self.allow_overwrite_conflict, confirmed_stamp=self._reviewed_stamp,
+            )
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, getattr(error, 'warnings', ()), error=error)
             return {'CANCELLED'}

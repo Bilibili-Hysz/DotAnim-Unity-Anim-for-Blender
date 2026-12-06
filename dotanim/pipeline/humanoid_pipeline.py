@@ -1012,7 +1012,7 @@ def _sample_keyed_humanoid(
         batch.cubic |= cubic
 
     for (frames, jumps), batch in batches.items():
-        grid = ExportGrid.from_knots(sorted(frames), jumps, cubic=batch.cubic)
+        grid = ExportGrid.from_knots(sorted(frames), jumps, cubic=batch.cubic, rate=rate, start=start)
         muscles = {calibration.bone_map[g[5:]] for g in batch.groups if g.startswith('bone:')}
         locations = {calibration.bone_map[g[5:]] for g in batch.groups if g.startswith('tdof:')}
         samples = HumanoidSamples(calibration, muscles, locations, pose.include_ik_goals, groups=batch.groups)

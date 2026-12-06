@@ -1376,6 +1376,49 @@ class ClipOperators(unittest.TestCase):
                 self.assertIn('The Blender Action keeps its current curves', op.layout.labels)
             self.assertEqual(target.read_bytes(), b'external')
 
+    def test_confirmed_quick_reexport_only_overwrites_reviewed_bytes(self):
+        from unittest.mock import Mock
+        from dotanim.core.codec import write_anim_text
+        from dotanim.pipeline import service
+        from dotanim.pipeline.clip_metadata import get_sync_stamp
+        from dotanim.platform.action_io import active_action_slot
+        from dotanim.platform.backup_store import latest_backup
+        from dotanim.ui.ops_io import DOTANIM_OT_quick_reexport as quick
+
+        self.import_clip(AnimClipIR('Reviewed overwrite', events=[AnimEvent()]))
+        action, slot = self.arm.animation_data.action, active_action_slot(self.arm)
+        saved = get_sync_stamp(action, slot)
+        target = self.directory / 'input.anim'
+        target.write_bytes(b'edit B')
+        stat = target.stat()
+        wm = Mock()
+        wm.invoke_props_dialog.return_value = {'RUNNING_MODAL'}
+        ctx = SimpleNamespace(active_object=self.arm, scene=self.scene, window_manager=wm)
+        op = SimpleNamespace(report=Mock(), allow_overwrite_conflict=False)
+        self.assertEqual(quick.invoke(op, ctx, None), {'RUNNING_MODAL'})
+        target.write_bytes(b'edit C')
+        utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertEqual(quick.execute(op, ctx), {'CANCELLED'})
+        self.assertIn('linked file has changed', op.report.call_args.args[1])
+        self.assertEqual(target.read_bytes(), b'edit C')
+        self.assertEqual(get_sync_stamp(action, slot), saved)
+        self.assertIsNone(latest_backup(target))
+
+        def edit_during_export(*args, **kwargs):
+            target.write_bytes(b'edit D')
+            return write_anim_text(*args, **kwargs)
+
+        self.assertEqual(quick.invoke(op, ctx, None), {'RUNNING_MODAL'})
+        with patch.object(service, 'write_anim_text', side_effect=edit_during_export):
+            self.assertEqual(quick.execute(op, ctx), {'CANCELLED'})
+        self.assertEqual(target.read_bytes(), b'edit D')
+        self.assertEqual(get_sync_stamp(action, slot), saved)
+        self.assertIsNone(latest_backup(target))
+
+        self.assertEqual(quick.invoke(op, ctx, None), {'RUNNING_MODAL'})
+        self.assertEqual(quick.execute(op, ctx), {'FINISHED'})
+        self.assertEqual(latest_backup(target).path.read_bytes(), b'edit D')
+
     def test_redraw_reuses_filter_and_hierarchy(self):
         from dotanim.ui import common, panels
         class CountedActions(list):
@@ -2776,16 +2819,73 @@ class ClipOperators(unittest.TestCase):
 
         for start, end in ((65535., 65536.), (-65537., -65536.), (65536. - 1 / 256, 65536.)):
             with self.subTest(end=end, span=end - start):
-                grid = ExportGrid.from_knots([start, end], {end}, cubic=True)
-                stepped, smooth = grid.keys_group(([0., 1., 2., 8., 3.], [0., 1., 2., 3., 3.]), 24., 1.)
+                grid = ExportGrid.from_knots([start, end], {end}, cubic=True, rate=24., start=1.)
+                values = [3 * (unpack('<f', pack('<f', f))[0] - start) / (end - start) for f in grid.probes]
+                jumped = values.copy()
+                jumped[3] += 5
+                stepped, smooth = grid.keys_group((jumped, values), 24., 1.)
                 times = [unpack('<f', pack('<f', key.time))[0] for key in stepped]
                 self.assertEqual(times, sorted(set(times)))
                 self.assertEqual([key.time for key in stepped], [key.time for key in smooth])
                 self.assertEqual(len(times), 3 if end - start == 1 else 2)
                 self.assertEqual(stepped[-2].out_slope, float('inf'))
-                self.assertEqual(pack('<f', smooth[-1].in_slope), pack('<f', 3 * 24 / (end - start)))
+                secant = (smooth[-1].value - smooth[-2].value) / (smooth[-1].time - smooth[-2].time)
+                self.assertAlmostEqual(smooth[-1].in_slope, secant, places=4)
                 if start == 65535.:
                     self.assertEqual(times[-2:], [2730.624755859375, 2730.625])
+
+    def test_mixed_location_guard_samples_the_serialized_time(self):
+        from struct import pack, unpack
+        from dotanim.pipeline.clip_metadata import CLIP_FRAME_START_KEY
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+
+        hips = self.arm.pose.bones['Hips']  # Local Y points along Blender Z (Unity Y).
+        for frame, value in ((65535, 0.), (65536, 1.)):
+            hips.location = (value, value, 0.)
+            hips.keyframe_insert(data_path='location', frame=frame)
+        action = self.arm.animation_data.action
+        action[CLIP_FRAME_START_KEY] = 0.
+        curves = {fc.array_index: fc for fc in iter_slot_fcurves(action, active_action_slot(self.arm))}
+        for axis, curve in curves.items():
+            curve.keyframe_points[0].interpolation = 'CONSTANT' if axis == 0 else 'LINEAR'
+        for mode in ('FCURVE', 'DEPSGRAPH'):
+            with self.subTest(mode=mode):
+                clip = self.export(mode)
+                track = next(t for t in clip.transform_tracks if t.path == 'Hips')
+                stepped, smooth, _ = track.position
+                guard, jump = smooth[-2:]
+                guard_frame = unpack('<f', pack('<f', guard.time))[0] * clip.sample_rate
+                self.assertEqual(guard_frame, 65535.99609375)
+                self.assertAlmostEqual(guard.value, curves[1].evaluate(guard_frame), delta=1e-4)
+                for slope in (smooth[-3].out_slope, guard.in_slope, guard.out_slope, jump.in_slope):
+                    self.assertAlmostEqual(slope, 24., delta=1e-4)
+                self.assertEqual((stepped[-2].value, stepped[-2].out_slope), (0., float('inf')))
+                self.assertEqual((stepped[-1].value, stepped[-1].in_slope), (-1., float('inf')))
+
+        smooth_curve = curves[1]
+        left, right = smooth_curve.keyframe_points
+        left.interpolation = 'BEZIER'
+        left.handle_right_type = right.handle_left_type = 'FREE'
+        left.handle_right = (65535.25, 0.)
+        right.handle_left = (65535.75, 1.)
+        smooth_curve.update()
+        for mode in ('FCURVE', 'DEPSGRAPH'):
+            with self.subTest(bezier=mode):
+                clip = self.export(mode)
+                track = next(t for t in clip.transform_tracks if t.path == 'Hips')
+                smooth = track.position[1]
+                guard, jump = smooth[-2:]
+                frame = guard.time * clip.sample_rate
+                self.assertEqual(frame, 65535.99609375)
+                self.assertAlmostEqual(guard.value, smooth_curve.evaluate(frame), delta=1e-4)
+                self.assertAlmostEqual(evaluate_curve(smooth, 65535.75 / 24), smooth_curve.evaluate(65535.75), delta=1e-4)
+                # The incoming handle at the last key is horizontal. The derivative at the guard
+                # can be checked independently with a centered difference across adjacent Blender frames.
+                step = 65536 - frame
+                slope = 24 * (smooth_curve.evaluate(frame + step) - smooth_curve.evaluate(frame - step)) / (2 * step)
+                for tangent in (guard.in_slope, guard.out_slope):
+                    self.assertAlmostEqual(tangent, slope, delta=0.1)
+                self.assertAlmostEqual(jump.in_slope, 0., delta=0.1)
 
     def test_empty_bone_scope_keeps_object_and_exported_shape_drivers(self):
         from dotanim.pipeline.track_codec import has_visual_animation

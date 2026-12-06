@@ -15,6 +15,7 @@ from math import ceil, floor, inf, isfinite
 from operator import attrgetter
 from pathlib import Path
 import re
+from types import EllipsisType
 import warnings
 
 import bpy
@@ -28,7 +29,10 @@ from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, iter_keyframe_
 from ..platform.action_io import (
     action_frame_range, active_action_slot, authored_key_count, collect_action_channel_summary, find_action_slot, object_slot_count,
 )
-from ..platform.backup_store import ExternalConflictError, capture_sync_stamp_from_bytes, commit_file_with_backup, restore_backup_with_stamp
+from ..platform.backup_store import (
+    ExternalConflictError, SyncStamp, capture_sync_stamp, capture_sync_stamp_from_bytes, commit_file_with_backup,
+    restore_backup_with_stamp,
+)
 from ..platform.lifecycle import bump_scene_epoch, mark_action_dirty, mark_action_synced
 from ..platform.namespace import rig_options
 from ..platform.rig_inspector import inspect_armature
@@ -311,6 +315,7 @@ def export_anim_file(
     action: bpy.types.Action, armature: bpy.types.Object, target: Path, *, options: ExportOptions,
     scene: bpy.types.Scene | None = None, _batch_names: set[str] | None = None,
     require_stamp_match: bool = False, allow_overwrite_conflict: bool = False,
+    expected_stamp: SyncStamp | None | EllipsisType = ..., confirm_newer_schema: bool = False,
 ) -> ExportResult:
     """Export one Action. Failures retain any prior messages in ``warnings``."""
     rig_profile.hydrate_rig_profile(armature)
@@ -334,7 +339,7 @@ def export_anim_file(
     future_schema = read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION
     if future_schema:
         warning = Message('This Action uses a newer clip metadata version')
-        if require_stamp_match and not allow_overwrite_conflict:
+        if require_stamp_match and not (confirm_newer_schema or allow_overwrite_conflict):
             raise ExternalConflictError(warning)
         warnings.append(warning)
     try:
@@ -367,7 +372,9 @@ def export_anim_file(
             warnings.append(warning)
         payload = write_anim_text(clip, yaml_version=options.yaml_version).encode('utf-8')
         if _batch_names is None:
-            result = commit_file_with_backup(target, payload, expected_stamp=get_sync_stamp(action, slot),
+            if expected_stamp is ...:
+                expected_stamp = get_sync_stamp(action, slot)
+            result = commit_file_with_backup(target, payload, expected_stamp=expected_stamp,
                                              require_stamp_match=require_stamp_match,
                                              allow_overwrite_conflict=allow_overwrite_conflict)
         else:
@@ -409,6 +416,7 @@ def restore_previous_export(action: bpy.types.Action, slot=None, *, backup_id=No
 def quick_reexport_action(
     action: bpy.types.Action, armature: bpy.types.Object, *, options: ExportOptions,
     scene: bpy.types.Scene | None = None, allow_overwrite_conflict: bool = False,
+    confirmed_stamp: SyncStamp | None | EllipsisType = ...,
 ) -> ExportResult:
     """Export again to the Action's last saved Unity file path."""
     if is_derived_action(action):
@@ -422,8 +430,11 @@ def quick_reexport_action(
     target = get_source_path(action, slot)
     if target is None or target.is_dir() or not target.parent.is_dir():
         raise FileNotFoundError(Message('No previous .anim path is saved on this Action'))
+    # A scripted overwrite captures the current bytes before serialization. A dialog supplies its earlier review.
+    if allow_overwrite_conflict and confirmed_stamp is ...:
+        confirmed_stamp = capture_sync_stamp(target)
     return export_anim_file(action, armature, target, options=options, scene=scene, require_stamp_match=True,
-                            allow_overwrite_conflict=allow_overwrite_conflict)
+                            expected_stamp=confirmed_stamp, confirm_newer_schema=confirmed_stamp is not ...)
 
 
 def action_filename_stem(name: str) -> str:

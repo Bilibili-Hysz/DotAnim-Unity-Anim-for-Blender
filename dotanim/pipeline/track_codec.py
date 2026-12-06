@@ -739,11 +739,17 @@ def evaluate_channels(
     channels: tuple[bpy.types.FCurve | None, ...],
     defaults: tuple[float, ...],
     frame: float,
+    overrides: dict[bpy.types.FCurve, float] | None = None,
 ) -> tuple[float, ...]:
-    return tuple(
-        curve.evaluate(frame) if curve is not None else default
-        for curve, default in zip(channels, defaults, strict=True)
-    )
+    values = []
+    for curve, default in zip(channels, defaults, strict=True):
+        if curve is None:
+            values.append(default)
+        elif overrides and curve in overrides:
+            values.append(overrides[curve])
+        else:
+            values.append(curve.evaluate(frame))
+    return tuple(values)
 
 
 def rotation_channel(target: bpy.types.Object | bpy.types.PoseBone) -> str:
@@ -773,7 +779,7 @@ def basis_rotation(pose_bone: bpy.types.PoseBone, channel: str, values: tuple[fl
 
 def _encode_transform_fields(
     path: str,
-    fields: dict[str, tuple[tuple[bpy.types.FCurve, ...], Callable[[float], tuple[float, ...]]]],
+    fields: dict[str, tuple[tuple[bpy.types.FCurve, ...], Callable[..., tuple[float, ...]]]],
     rate: float,
     start: float,
     *,
@@ -788,15 +794,16 @@ def _encode_transform_fields(
                 shared_grid = ExportGrid.from_curves(
                     dict.fromkeys(curve for curves, _ in fields.values() for curve in curves),
                     eval_quat=fields['rotation'][1] if convert_rotation else None,
-                    force_cubic=convert_rotation,
+                    force_cubic=convert_rotation, rate=rate, start=start,
                 )
             grid = shared_grid
         else:
             cubic = convert_rotation and field == 'rotation'
-            grid = ExportGrid.from_curves(curves, eval_quat=evaluate if cubic else None, force_cubic=cubic)
+            grid = ExportGrid.from_curves(curves, eval_quat=evaluate if cubic else None, force_cubic=cubic,
+                                         rate=rate, start=start)
             track.section_meta[field] = (*infinity, track.rotation_order)
-        keys = encode_curve(grid, [evaluate(frame) for frame in grid.probes], rate, start,
-                            quaternion=field == 'rotation')
+        samples = [evaluate(frame, grid.held_values.get(i)) for i, frame in enumerate(grid.probes)]
+        keys = encode_curve(grid, samples, rate, start, quaternion=field == 'rotation')
         setattr(track, field, keys)
     return track
 
@@ -819,23 +826,23 @@ def _export_transform(
     non_quat_rot = rotation != "rotation_quaternion" and has_rot
     relative_rest = pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest)
 
-    def evaluate(name: str, frame: float) -> tuple[float, ...]:
-        return evaluate_channels(groups[name], tuple(getattr(pose_bone, name)), frame)
+    def evaluate(name: str, frame: float, overrides) -> tuple[float, ...]:
+        return evaluate_channels(groups[name], tuple(getattr(pose_bone, name)), frame, overrides)
 
-    def eval_position(frame: float) -> Vec3:
-        pos = cast(Vec3, evaluate('location', frame))
+    def eval_position(frame: float, overrides=None) -> Vec3:
+        pos = cast(Vec3, evaluate('location', frame, overrides))
         local = mat4_mul(relative_rest, compose_trs(pos, (1., 0., 0., 0.), _UNIT_SCALE))
         return blender_pos_to_unity((local[0][3], local[1][3], local[2][3]))
 
-    def eval_rotation(frame: float) -> Quat:
-        quat = basis_rotation(pose_bone, rotation, evaluate(rotation, frame))
+    def eval_rotation(frame: float, overrides=None) -> Quat:
+        quat = basis_rotation(pose_bone, rotation, evaluate(rotation, frame, overrides))
         _, local_rot, _ = decompose_trs(
             mat4_mul(relative_rest, compose_trs((0.0, 0.0, 0.0), quat, _UNIT_SCALE))
         )
         return blender_quat_to_unity(local_rot)
 
-    def eval_scale(frame: float) -> Vec3:
-        return blender_scale_to_unity(cast(Vec3, evaluate('scale', frame)))
+    def eval_scale(frame: float, overrides=None) -> Vec3:
+        return blender_scale_to_unity(cast(Vec3, evaluate('scale', frame, overrides)))
 
     fields = {
         field: (tuple(curve for curve in groups[channel] if curve is not None), evaluator)
@@ -880,27 +887,27 @@ def export_object_transform(
     write_all = _has_linear_transform(parent_inv)
     non_quat_rot = has_rot and rot_channel != "rotation_quaternion"
 
-    def evaluate(name: str, frame: float) -> tuple[float, ...]:
-        return evaluate_channels(groups[name], tuple(getattr(obj, name)), frame)
+    def evaluate(name: str, frame: float, overrides) -> tuple[float, ...]:
+        return evaluate_channels(groups[name], tuple(getattr(obj, name)), frame, overrides)
 
-    def eval_position(frame: float) -> Vec3:
-        pos = evaluate('location', frame)
+    def eval_position(frame: float, overrides=None) -> Vec3:
+        pos = evaluate('location', frame, overrides)
         return blender_pos_to_unity(cast(Vec3, tuple(
             sum(parent_inv[row][i] * pos[i] for i in range(3)) + parent_inv[row][3] for row in range(3)
         )))
 
-    def eval_rotation_scale(frame: float) -> tuple[Quat, Vec3]:
-        quat = basis_rotation(obj, rot_channel, evaluate(rot_channel, frame))
-        scale = cast(Vec3, evaluate('scale', frame))
+    def eval_rotation_scale(frame: float, overrides) -> tuple[Quat, Vec3]:
+        quat = basis_rotation(obj, rot_channel, evaluate(rot_channel, frame, overrides))
+        scale = cast(Vec3, evaluate('scale', frame, overrides))
         if write_all:
             _, quat, scale = decompose_trs(mat4_mul(parent_inv, compose_trs((0., 0., 0.), quat, scale)))
         return blender_quat_to_unity(quat), blender_scale_to_unity(scale)
 
-    def eval_rotation(frame: float) -> Quat:
-        return eval_rotation_scale(frame)[0]
+    def eval_rotation(frame: float, overrides=None) -> Quat:
+        return eval_rotation_scale(frame, overrides)[0]
 
-    def eval_scale(frame: float) -> Vec3:
-        return eval_rotation_scale(frame)[1]
+    def eval_scale(frame: float, overrides=None) -> Vec3:
+        return eval_rotation_scale(frame, overrides)[1]
 
     fields = {
         field: (

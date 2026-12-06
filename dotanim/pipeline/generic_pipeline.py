@@ -455,7 +455,7 @@ def sample_visual_export(
     }
     grid = visual_grid(
         [*curves.values(), *shape_curves], scene, fps, clip.sample_rate, cycle_bounds=cycle_bounds,
-        frame_range=visual_frame_range,
+        frame_range=visual_frame_range, start=frame_start,
     )
     with visual_evaluation(scene, armature, bindings) as depsgraph:
         if visual_frame_range and set_human_reference:
