@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterable, Sequence, Set
 from dataclasses import dataclass
 from itertools import pairwise
 from math import ceil, floor, isfinite
+from struct import pack, unpack
 
 import bpy
 
@@ -105,6 +106,22 @@ def _needs_quat_split(eval_quat: Callable[[float], Quat], a: float, right_end: f
 def _before_jump_frame(a: float, b: float) -> float:
     """Step strictly past Blender's C binary-search snap threshold (~1e-4) before evaluating jumps."""
     return max(0.5 * (a + b), b - max(5e-4, abs(b) * 1e-5))
+
+
+def _jump_guard_time(start: float, end: float, rate: float) -> float | None:
+    """Place the approach key strictly between its neighbors at Unity's time precision."""
+    guard = end - min(1e-3 / rate, 0.05 * (end - start))
+    end_bytes = pack('<f', end)
+    end32, = unpack('<f', end_bytes)
+    guard32, = unpack('<f', pack('<f', guard))
+    if guard32 == end32:
+        # Advance one binary32 value toward negative infinity, including across signed zero.
+        bits, = unpack('<I', end_bytes)
+        previous = 0x80000001 if end32 == 0 else bits + (1 if end32 < 0 else -1)
+        guard32, = unpack('<f', pack('<I', previous))
+        guard = guard32
+    start32, = unpack('<f', pack('<f', start))
+    return guard if start32 < guard32 else None
 
 
 def _needs_cubic_split(
@@ -255,19 +272,16 @@ class ExportGrid:
             tb = (b_f - start) / rate
             ta = times[-1]
             p_idx = self.pre_jump_probe.get(i)
-            need_guard = False
+            tg = None
             if p_idx is not None:
                 for values in series_list:
                     v, one, two, w = values[i * 3 : i * 3 + 4]
                     w_pre = values[p_idx]
                     if abs(w - w_pre) > 1e-7 and max(abs(one - v), abs(two - v), abs(w_pre - v)) >= 1e-7:
-                        need_guard = True
+                        tg = _jump_guard_time(ta, tb, rate)
                         break
-            if need_guard and p_idx is not None:
-                # Keep the approach to the jump curved, then step from the guard key.
-                guard_f = max(a_f + 0.5 * (b_f - a_f), b_f - min(1e-3, 0.05 * (b_f - a_f)))
-                tg = (guard_f - start) / rate
-                u = (guard_f - a_f) / (b_f - a_f)
+            if tg is not None:
+                u = (tg - ta) / (tb - ta)
                 times.extend((tg, tb))
                 fac_l = 3.0 / (tg - ta)
                 fac_r = 3.0 / (tb - tg)
@@ -390,10 +404,12 @@ def warn_fcurve(
     armature: bpy.types.Object,
     action: bpy.types.Action,
     warn: Callable[[Message], None] | None,
+    *, relevant_bones: set[str] | None = None,
 ) -> None:
     """Report limitations of the direct F-Curve export path."""
     emit_warning = warn or logging.getLogger(__name__).warning
-    if any(bone.constraints for bone in armature.pose.bones):
+    if any(bone.constraints or bone.is_in_ik_chain for bone in armature.pose.bones
+           if relevant_bones is None or bone.name in relevant_bones):
         emit_warning(
             Message(
                 'This armature has bone constraints. F-Curve export reads direct bone keyframes only.'

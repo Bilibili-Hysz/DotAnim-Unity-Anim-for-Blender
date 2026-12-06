@@ -146,11 +146,13 @@ def use_visual_export(
     armature: bpy.types.Object,
     rig: RigInfo,
     action: bpy.types.Action,
+    *, relevant_bones: set[str] | None = None, include_blendshapes: bool = True,
 ) -> bool:
     if mode not in {'AUTO', 'FCURVE', 'DEPSGRAPH'}:
         raise ValueError(Message('Unknown export evaluation mode {mode!r}', mode=mode))
     return mode == 'DEPSGRAPH' or (
-        mode == 'AUTO' and has_visual_animation(armature, rig, action)
+        mode == 'AUTO' and has_visual_animation(armature, rig, action, relevant_bones=relevant_bones,
+                                                include_blendshapes=include_blendshapes)
     )
 
 
@@ -426,6 +428,7 @@ def sample_visual_export(
     fps: float,
     include_live_shapekeys: bool = True,
     exclude: set[str] | None = None,
+    relevant_bones: set[str] | None = None,
     sample_human: Callable[[bpy.types.Object], None] | None = None,
     set_human_reference: Callable[[bpy.types.Object], None] | None = None,
     visual_frame_range: tuple[float, float] | None = None,
@@ -444,7 +447,7 @@ def sample_visual_export(
         armature, rig, curves, include_transforms=include_transforms,
         exclude=exclude or set(), hybrid=sample_human is not None,
         preserve_cycles=visual_frame_range is None and not action_has_multiple_layers(action)
-        and not has_visual_animation(armature, rig, action),
+        and not has_visual_animation(armature, rig, action, relevant_bones=relevant_bones, include_blendshapes=include_shapes),
     )
     cycle_bounds = {
         frame for track in (transforms.root, *transforms.bones.values())
@@ -510,7 +513,7 @@ def export_generic_clip(
     rig = inspect_armature(armature_obj)
     clip = AnimClipIR(action.name, clip_type, rate)
     frame_start = export_origin(action, frame_start)
-    visual = use_visual_export(evaluation_mode, armature_obj, rig, action)
+    visual = use_visual_export(evaluation_mode, armature_obj, rig, action, include_blendshapes=include_blendshapes)
     slot = object_slot_for_export(action, armature_obj, meshes=rig.meshes.values())
     if visual:
         fps = action_rate(action, None, scene=scene)

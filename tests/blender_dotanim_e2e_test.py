@@ -2686,6 +2686,136 @@ class ClipOperators(unittest.TestCase):
                 x = tracks[''].position[0]
                 self.assertAlmostEqual(x[-1].value - x[0].value, -2.)
 
+    def test_humanoid_visual_scope_follows_mapped_and_authored_chains(self):
+        from dotanim.pipeline import humanoid_pipeline as human
+        from dotanim.pipeline.generic_pipeline import use_visual_export
+        from dotanim.pipeline.track_codec import has_visual_animation
+        from dotanim.platform.action_io import ensure_slot_channelbag, supports_slotted_actions, channelbag_fcurves
+        from dotanim.platform.rig_inspector import inspect_armature
+
+        bpy.ops.object.mode_set(mode='EDIT')
+        bones = self.arm.data.edit_bones
+        control = 'CTRL["roll"]'
+        for name, parent in (('LowerArm', 'Spine'), ('Serial', 'LowerArm'), ('Hand', 'Serial'),
+                             ('Leaf', 'LowerArm'), (control, 'Hips'), ('Tail', control), ('IK tip', 'Hand')):
+            bone = bones.new(name)
+            bone.parent = bones[parent]
+            bone.head, bone.tail = bone.parent.tail, bone.parent.tail + bone.parent.y_axis
+        bpy.ops.object.mode_set(mode='OBJECT')
+        mapping = {'Hips': 'Hips', 'LeftLowerArm': 'LowerArm', 'LeftHand': 'Hand'}
+        self.key_location(self.spine)
+        action = self.arm.animation_data.action
+        rig = inspect_armature(self.arm)
+        poses = self.arm.pose.bones
+        target = self.object('Twist control')
+
+        def constrain(name, kind='COPY_ROTATION'):
+            c = poses[name].constraints.new(kind)
+            c.target = target
+            c.influence = 0.5
+            self.scene.frame_set(1)
+            return c
+
+        def check(expected, scope):
+            with (
+                patch.object(human, 'use_visual_export', wraps=use_visual_export) as choose,
+                patch.object(human, '_sample_visual_humanoid', wraps=human._sample_visual_humanoid) as sample,
+            ):
+                human.export_humanoid_clip(action, self.arm, bone_map=mapping, include_ik_goals=False)
+            self.assertEqual(sample.called, expected)
+            self.assertEqual(choose.call_args.kwargs['relevant_bones'], scope)
+            self.assertEqual(has_visual_animation(self.arm, rig, action, relevant_bones=scope), expected)
+            self.assertEqual(use_visual_export('AUTO', self.arm, rig, action, relevant_bones=scope), expected)
+
+        mapped_chain = {'Hips', 'Spine', 'LowerArm', 'Serial', 'Hand'}
+        constrain('Leaf')
+        if supports_slotted_actions():
+            # Keys in a different OBJECT slot must not make the follower relevant.
+            _, other = ensure_slot_channelbag(action, 'OBJECT', 'Other rig')
+            curve = channelbag_fcurves(other).new(poses['Leaf'].path_from_id('location'), index=0)
+            curve.keyframe_points.insert(1, 0)
+        self.assertTrue(has_visual_animation(self.arm, rig, action))
+        check(False, mapped_chain)
+        warnings = []
+        human.export_humanoid_clip(action, self.arm, bone_map=mapping, evaluation_mode='FCURVE', warn=warnings.append)
+        self.assertFalse(warnings)
+        for name in ('LowerArm', 'Serial', 'Hand'):
+            with self.subTest(name=name):
+                c = constrain(name)
+                check(True, mapped_chain)
+                poses[name].constraints.remove(c)
+        ik = constrain('IK tip', 'IK')
+        ik.chain_count = 2
+        self.scene.frame_set(1)
+        check(True, mapped_chain)
+        poses['IK tip'].constraints.remove(ik)
+        poses['Leaf'].bone.inherit_scale = 'NONE'
+        poses['Leaf'].driver_add('scale', 0).driver.expression = '1'
+        self.scene.frame_set(1)
+        check(False, mapped_chain)
+        poses['LowerArm'].driver_add('rotation_quaternion', 0).driver.expression = '1'
+        self.scene.frame_set(1)
+        check(True, mapped_chain)
+        poses['LowerArm'].driver_remove('rotation_quaternion', 0)
+
+        # A custom property can key a controller without any transform curves.
+        poses[control]['roll'] = 0.0
+        poses[control].keyframe_insert(data_path='["roll"]', frame=1)
+        c = constrain(control)
+        check(True, mapped_chain | {control})
+        poses[control].constraints.remove(c)
+        self.key_location(poses['Tail'])
+        constrain('Tail')
+        check(True, mapped_chain | {control, 'Tail'})
+        human.export_humanoid_clip(action, self.arm, bone_map=mapping, evaluation_mode='FCURVE', warn=warnings.append)
+        self.assertTrue(any('bone constraints' in str(message) for message in warnings))
+
+    def test_step_guard_times_survive_unity_binary32(self):
+        from struct import pack, unpack
+        from dotanim.pipeline.curve_export import ExportGrid
+
+        for start, end in ((65535., 65536.), (-65537., -65536.), (65536. - 1 / 256, 65536.)):
+            with self.subTest(end=end, span=end - start):
+                grid = ExportGrid.from_knots([start, end], {end}, cubic=True)
+                stepped, smooth = grid.keys_group(([0., 1., 2., 8., 3.], [0., 1., 2., 3., 3.]), 24., 1.)
+                times = [unpack('<f', pack('<f', key.time))[0] for key in stepped]
+                self.assertEqual(times, sorted(set(times)))
+                self.assertEqual([key.time for key in stepped], [key.time for key in smooth])
+                self.assertEqual(len(times), 3 if end - start == 1 else 2)
+                self.assertEqual(stepped[-2].out_slope, float('inf'))
+                self.assertEqual(pack('<f', smooth[-1].in_slope), pack('<f', 3 * 24 / (end - start)))
+                if start == 65535.:
+                    self.assertEqual(times[-2:], [2730.624755859375, 2730.625])
+
+    def test_empty_bone_scope_keeps_object_and_exported_shape_drivers(self):
+        from dotanim.pipeline.track_codec import has_visual_animation
+        from dotanim.platform.rig_inspector import inspect_armature
+
+        self.key_location(self.spine)
+        _, shape = self.make_face()
+        rig = inspect_armature(self.arm)
+
+        def visual(shapes=True):
+            return has_visual_animation(self.arm, rig, relevant_bones=set(), include_blendshapes=shapes)
+
+        self.assertFalse(visual())
+        shape.driver_add('value').driver.expression = '0.5'
+        self.scene.frame_set(1)
+        self.assertTrue(visual())
+        self.assertFalse(visual(False))
+        self.arm.delta_scale.x = 2
+        self.assertTrue(visual(False))
+        self.arm.delta_scale.x = 1
+        self.arm.driver_add('location', 0).driver.expression = '1'
+        self.scene.frame_set(1)
+        self.assertTrue(visual(False))
+        self.arm.driver_remove('location', 0)
+        parent = self.object('Moving parent')
+        self.arm.parent = parent
+        self.assertFalse(visual(False))
+        self.key_location(parent)
+        self.assertTrue(visual(False))
+
     def test_generic_auto_exports_static_object_deltas(self):
         from dotanim.pipeline.track_codec import has_visual_animation
         from dotanim.platform.rig_inspector import inspect_armature

@@ -818,7 +818,14 @@ _TRANSFORM_TAGS = {
     'location': 'Loc', 'rotation_euler': 'Rot', 'rotation_quaternion': 'Rot',
     'rotation_axis_angle': 'Rot', 'scale': 'Scale',
 }
-_BONE_PATH = re.compile(r'pose\.bones\["((?:[^"\\]|\\.)+)"\]\.(\w+)')
+_BONE_OWNER = re.compile(r'pose\.bones\["((?:[^"\\]|\\.)+)"\]')
+_BONE_PATH = re.compile(_BONE_OWNER.pattern + r'\.(\w+)')
+
+
+def pose_bone_from_path(path: str) -> str | None:
+    """Identify the owner of a bone channel, including custom properties and constraints."""
+    match = _BONE_OWNER.match(path)
+    return bpy.utils.unescape_identifier(match[1]) if match else None
 
 
 def action_slot_animated_bone_channels(action: bpy.types.Action, slot: ActionSlot | None) -> dict[str, set[str]]:

@@ -49,7 +49,7 @@ class BackupStoreTests(unittest.TestCase):
         self.source.write_bytes(b'changed')
         with patch.object(os, 'replace', wraps=os.replace) as replace:
             self.assertEqual(store.restore_backup(self.source, old.backup_id, root=self.root), old)
-        temporary, target = replace.call_args.args
+        [(temporary, target)] = [call.args for call in replace.call_args_list if call.args[1] == self.source]
         self.assertEqual((temporary.parent, target), (self.source.parent, self.source))
         self.assertEqual(self.source.read_bytes(), b'old')
         displaced = store.latest_backup(self.source, root=self.root)
@@ -70,6 +70,27 @@ class BackupStoreTests(unittest.TestCase):
         with self.assertRaises(OSError):
             store.save_rolling_backup(self.source, root=self.source.parent / 'backups')
         self.assertEqual(list(self.source.parent.iterdir()), [self.source])
+
+    def test_failed_restore_preserves_source_and_both_backups(self):
+        oldest = self.save(b'A', 2)
+        newest = self.save(b'B', 2)
+        self.source.write_bytes(b'C')
+        index = oldest.path.with_name('index.json')
+        before = index.read_bytes()
+        real_replace = os.replace
+        for failed in (self.source, index):
+            def replace(src, dest):
+                if dest == failed:
+                    raise PermissionError('injected restore failure')
+                real_replace(src, dest)
+
+            with self.subTest(failed=failed), patch.object(os, 'replace', side_effect=replace), self.assertRaises(PermissionError):
+                store.restore_backup_with_stamp(self.source, oldest.backup_id, root=self.root, max_backups=2)
+            self.assertEqual(self.source.read_bytes(), b'C')
+            self.assertEqual(store.list_backups(self.source, root=self.root), (newest, oldest))
+            self.assertEqual((newest.path.read_bytes(), oldest.path.read_bytes()), (b'B', b'A'))
+            self.assertEqual(index.read_bytes(), before)
+            self.assertEqual(set(index.parent.glob('*.anim')), {newest.path, oldest.path})
 
     def test_corrupt_index_and_cache_reset(self):
         entry = self.save(b'copy')

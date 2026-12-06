@@ -55,6 +55,7 @@ from ..platform.action_io import (
     ensure_slot_channelbag,
     nla_strip_slot,
     object_slot_for_export,
+    pose_bone_from_path,
 )
 from ..platform.namespace import rig_options
 from ..state import rig_profile
@@ -515,19 +516,23 @@ def _import_motion_curves(
 
 def _has_armature_object_motion(arm: bpy.types.Object, curves: FCurves) -> bool:
     paths = BONE_CHANNELS.keys() | OBJECT_DELTA_CHANNELS
-    if (
+    return (
         any(not c.mute and c.is_valid for c in arm.constraints)
         or any(path in paths for path, _ in curves)
-        or any(not path.startswith('pose.bones[') for path, _ in active_driver_channels(arm.animation_data))
-    ):
-        return True
-    # A parent's evaluated transform (including bone parenting) can move the rig.
-    child = arm
-    while (parent := child.parent) is not None:
-        if parent.animation_data or parent.constraints or child.parent_type == 'BONE':
-            return True
-        child = parent
-    return False
+    )
+
+
+def _export_bones(armature: bpy.types.Object, calibration: HumanoidCalibration, curves: FCurves) -> set[str]:
+    """Collect the mapped and authored bones and their complete pose ancestry."""
+    targets = set(calibration.rig_to_human)
+    targets.update(name for path, _ in curves if (name := pose_bone_from_path(path)) is not None)
+    relevant = set()
+    for name in targets:
+        bone = armature.pose.bones.get(name)
+        while bone is not None and bone.name not in relevant:
+            relevant.add(bone.name)
+            bone = bone.parent
+    return relevant
 
 
 def _visual_world_pose(
@@ -751,7 +756,9 @@ def export_humanoid_clip(
     animated_paths = {path for path, _ in channels.keys() | active_driver_channels(armature_obj.animation_data)}
     scaled = {bone.name for bone in armature_obj.pose.bones if bone.name in calibration.rig_to_human
               and (any(abs(s - 1.) > 1e-5 for s in bone.scale) or bone.path_from_id('scale') in animated_paths)}
-    visual = use_visual_export(evaluation_mode, armature_obj, rig, action) or (
+    relevant_bones = _export_bones(armature_obj, calibration, channels)
+    visual = use_visual_export(evaluation_mode, armature_obj, rig, action, relevant_bones=relevant_bones,
+                               include_blendshapes=include_blendshapes) or (
         evaluation_mode == 'AUTO' and (bool(combine_strips) or bool(scaled) or _has_armature_object_motion(armature_obj, fcurves))
     )
     motion = human_motion(armature_obj, calibration, channels, extra, translated, keyed_export=not visual)
@@ -776,11 +783,11 @@ def export_humanoid_clip(
             include_extra_transforms=include_extra_transforms, include_blendshapes=include_blendshapes,
             include_live_shapekeys=include_live_shapekeys,
             fold_limb_twist=fold_limb_twist, rebalance_parallel_twist=rebalance_parallel_twist,
-            visual_frame_range=visual_frame_range, combined_motion=base_curves.keys(), scene=scene,
+            visual_frame_range=visual_frame_range, combined_motion=base_curves.keys(), scene=scene, relevant_bones=relevant_bones,
         )
         human_tracks = encode_humanoid_curves(samples, pose.names, pose.locations, grid, rate, frame_start)
     else:
-        warn_fcurve(armature_obj, action, warn)
+        warn_fcurve(armature_obj, action, warn, relevant_bones=relevant_bones)
         snapshot = load_humanoid_source_fidelity(action, slot) if not combine_strips else None
         if snapshot and abs(snapshot['rate'] - rate) <= 1e-9 and abs(snapshot['frame_start'] - frame_start) <= 1e-9:
             source_groups = snapshot['groups']
@@ -850,7 +857,7 @@ def _sample_visual_humanoid(
     include_armature_prefix: bool, include_extra_transforms: bool, include_blendshapes: bool,
     fold_limb_twist: bool, include_live_shapekeys: bool, rebalance_parallel_twist: bool = True,
     visual_frame_range: tuple[float, float] | None,
-    combined_motion: Iterable[tuple[str, int]], scene: bpy.types.Scene,
+    combined_motion: Iterable[tuple[str, int]], scene: bpy.types.Scene, relevant_bones: set[str],
 ) -> tuple[ExportGrid, HumanoidSamples, _VisualMotion]:
     calibration = pose.calibration
     visual_locations = {name for name in pose.mapped if calibration.rig_to_human[name] in pose.translated}
@@ -895,7 +902,7 @@ def _sample_visual_humanoid(
         clip, action, armature, rig, include_armature_prefix, include_extra_transforms,
         include_blendshapes, frame_start=start, fps=fps, exclude=pose.mapped,
         sample_human=sample, set_human_reference=set_reference, include_live_shapekeys=include_live_shapekeys,
-        visual_frame_range=visual_frame_range, scene=scene,
+        visual_frame_range=visual_frame_range, scene=scene, relevant_bones=relevant_bones,
     )
     # Unity distributes twist downstream, so include the child's residual rotation.
     for parent, (child, share) in links.items():

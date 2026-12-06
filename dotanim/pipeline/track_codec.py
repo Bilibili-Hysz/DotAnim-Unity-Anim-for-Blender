@@ -9,7 +9,6 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
 from functools import partial
-from itertools import chain
 from typing import cast
 
 import bpy
@@ -40,7 +39,7 @@ from ..core.math_utils import (
     unity_quat_to_blender,
     unity_scale_to_blender,
 )
-from .clip_metadata import BLENDSHAPE_FROM_UNITY, BLENDSHAPE_PATHS, CONFLICTING_BONE_PATHS, MOTION_PATHS, TRANSFORM_FLOAT_ATTRS
+from .clip_metadata import BLENDSHAPE_FROM_UNITY, BLENDSHAPE_PATHS, CONFLICTING_BONE_PATHS, TRANSFORM_FLOAT_ATTRS
 from .curve_export import ExportGrid, encode_curve, encode_scalar_fcurve, quat_to_xyzw
 from .curve_infinity import CLAMPED, Infinity, curve_infinity, shared_curve_infinity
 from .curve_import import (
@@ -57,7 +56,7 @@ from .curve_import import (
 from .visual_binding import FCurves, active_driver_channels, slot_fcurves
 from ..platform.action_io import (
     LEGACY_SLOT_NAME, ensure_slot_channelbag, find_action_slot, find_key_action_slot,
-    is_curve_muted, iter_slot_fcurves, slot_metadata_owner,
+    is_curve_muted, iter_slot_fcurves, pose_bone_from_path, slot_metadata_owner,
 )
 from ..platform.rig_inspector import BoneInfo, RigInfo, resolve_bone_name, resolve_mesh_object
 
@@ -75,6 +74,7 @@ OBJECT_DELTA_CHANNELS = frozenset({
 
 def has_visual_animation(
     armature: bpy.types.Object, rig: RigInfo, action: bpy.types.Action | None = None,
+    *, relevant_bones: set[str] | None = None, include_blendshapes: bool = True,
 ) -> bool:
     if any(abs(value) > 1e-6 for value in armature.delta_location) or any(
         abs(value - 1.0) > 1e-6 for value in armature.delta_scale
@@ -87,17 +87,18 @@ def has_visual_animation(
     # Blender applies neither delta rotation channel in Axis Angle mode.
     elif armature.rotation_mode != 'AXIS_ANGLE' and any(abs(value) > 1e-6 for value in armature.delta_rotation_euler):
         return True
-    if any(
-        bone.parent is not None and (
-            not bone.use_inherit_rotation or bone.inherit_scale != 'FULL' or not bone.use_local_location
-        )
-        for bone in armature.data.bones
-    ):
-        return True
+    child = armature
+    while (parent := child.parent) is not None:
+        if parent.animation_data or parent.constraints or child.parent_type == 'BONE':
+            return True
+        child = parent
     driver_channels = active_driver_channels(armature.animation_data)
+    if any(not path.startswith('pose.bones[') or relevant_bones is None or pose_bone_from_path(path) in relevant_bones
+           for path, _ in driver_channels):
+        return True
     if action is None and armature.animation_data is not None:
         action = armature.animation_data.action
-    influence_paths = {path for path, _ in driver_channels if path.endswith('.influence')}
+    influence_paths = set()
     if action is not None:
         slot = find_action_slot(action, armature, 'OBJECT')
         for curve in iter_slot_fcurves(action, slot):
@@ -107,21 +108,25 @@ def has_visual_animation(
                 return True
             if curve.data_path.endswith('.influence'):
                 influence_paths.add(curve.data_path)
-    for owner in chain((armature,), armature.pose.bones):
-        for constraint in owner.constraints:
-            if not constraint.mute and constraint.is_valid and (
-                constraint.influence > 0.0
-                or (influence_paths and constraint.path_from_id('influence') in influence_paths)
-            ):
-                return True
-    for path, _ in driver_channels:
-        if (
-            path in BONE_CHANNELS
-            or path in OBJECT_DELTA_CHANNELS
-            or path in MOTION_PATHS
-            or path.startswith('pose.bones[')
-        ):
+
+    def constrained(owner):
+        return any(not c.mute and c.is_valid and (
+            c.influence > 0.0 or (influence_paths and c.path_from_id('influence') in influence_paths)
+        ) for c in owner.constraints)
+
+    if constrained(armature):
+        return True
+    bones = armature.pose.bones
+    scoped_bones = bones if relevant_bones is None else (bones[name] for name in relevant_bones if name in bones)
+    for pose_bone in scoped_bones:
+        bone = pose_bone.bone
+        # An IK constraint on an unmapped tip can solve a mapped ancestor.
+        if pose_bone.is_in_ik_chain or constrained(pose_bone) or (bone.parent and (
+            not bone.use_inherit_rotation or bone.inherit_scale != 'FULL' or not bone.use_local_location
+        )):
             return True
+    if not include_blendshapes:
+        return False
     for mesh in rig.meshes.values():
         keys = mesh.data.shape_keys
         if keys and any(

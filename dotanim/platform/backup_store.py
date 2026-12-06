@@ -317,10 +317,8 @@ def restore_backup_with_stamp(
             if file_sha256(temporary) != entry.sha256:
                 raise ValueError('Backup checksum verification failed')
             limit = max(max_backups, 2) if source.is_file() and file_sha256(source) != entry.sha256 else 0
-            if limit:
-                with _staged_backup(source, root, limit, retain=entry):
-                    pass
-            os.replace(temporary, source)
+            with _staged_backup(source, root, limit, retain=entry, rollback_destination=True):
+                os.replace(temporary, source)
         _presence[root, source] = True
         return entry, SyncStamp(canonical_path_str(source), source.stat().st_mtime_ns, entry.size, entry.sha256)
 
