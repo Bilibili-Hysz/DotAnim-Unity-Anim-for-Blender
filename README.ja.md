@@ -22,12 +22,13 @@
 
 DotAnim は、単体で完結する無料オープンソースの Blender ⇔ Unity `.anim` 双方向同期拡張です：
 
-- **双方向 `.anim` 入出力**：**Legacy**・**Generic**・**Humanoid** のテキスト `.anim` を FBX 経由なしで直接インポート＆エクスポート。対応メタデータ（`m_WrapMode`・`m_Bounds`・`m_HasMotionFloatCurves`・イベント・整数バインディング・未割当トラック）を保持し、連続インポート時も既存アクションを保護します。
+- **正確なソース保持（1:1）双方向 `.anim` 入出力**：**Legacy**・**Generic**・**Humanoid** のテキスト `.anim` を FBX 経由なしで直接インポート＆エクスポート。ソーススナップショットによる元の Humanoid キー保持に加え、対応メタデータ（`m_WrapMode`・`m_Bounds`・`m_HasMotionFloatCurves`・イベント・整数バインディング・未割当トラック）を維持し、連続インポート時も既存アクションを保護します。
 - **Unity YAML `v7` / `v8` / `v6` 対応**：Unity 2022.3（`serializedVersion: 7`）をデフォルトとし、Unity 6（`v8`）や旧形式（`v6`）も実機検証済みスキーマで出力可能。
-- **BlendShape（シェイプキー）対応**：表情アニメーションを自動同期（Blender 4.4+ のネイティブ `KEY` スロット、4.2–4.3 コンパニオンアクション、メッシュ側に独立設定されたシェイプキーアクションに対応）。
-- **多リグ対応 Humanoid 自動マッピング＆キャリブレーション**：ワンクリック **自動マッピング** が Unity FBX・VRChat / BOOTH / VRoid・PMX / MMD（日本語 / `mmd_tools` / 中国語）・UE4 / UE5 / MetaHuman・Rigify・Character Creator・Daz Genesis・Mixamo・Auto-Rig Pro デフォームボーン優先に対応。55 ボーン手動編集、`.ht` / `.fbx.meta` 入出力、JSON プリセット保存も利用可能です。
+- **BlendShape（シェイプキー）対応**：表情アニメーションを自動同期（Blender 4.4–5.3+ のネイティブ `KEY` スロット、4.2–4.3 コンパニオンアクションと旧データ互換読み込み、メッシュ側に独立設定されたシェイプキーアクションに対応）。
+- **2D ボーンマップ HUD・自動マッピング＆キャリブレーション**：ワンクリック **自動マッピング** が Unity FBX・VRChat / BOOTH / VRoid・PMX / MMD（日本語 / `mmd_tools` / 中国語）・UE4 / UE5 / MetaHuman・Rigify・Character Creator・Daz Genesis・Mixamo・Auto-Rig Pro デフォームボーン優先および前腕並列ツイスト復元に対応。対話型の **2D ボーンマップ HUD**、55 ボーン手動編集、`.ht` / `.fbx.meta` 入出力、JSON プリセット保存も利用可能です。
+- **クリップ切り替え・フレーム範囲出力・安全なクイック再エクスポート**：1 つのパネルでボディ／表情クリップ切り替えとイベント確認、ソーススナップショット確認・解除が可能。アクション全体または **シーン／プレビュー範囲** のサンプリング出力（`0.0s` 開始オプション付き）と、上書き前に Blender 拡張ユーザー領域（`extension_path_user`・Unity `Assets/` 外）へ 1 世代バックアップを保存する安全なクイック再エクスポートを備えています。
 - **ビジュアル依存グラフ出力（Visual Depsgraph）**：**自動**・**F カーブ**・**ビジュアル依存グラフ** を選択可能。コンストレイント／IK／ドライバーを含むリグでもそのまま正しく出力できます。
-- **完全オフライン・外部依存ゼロ・4 言語ネイティブ UI**：Python 3.11–3.13 標準ライブラリのみで動作し、Blender 4.2 LTS–5.3+ に対応。
+- **完全オフライン・外部依存ゼロ・4 言語ネイティブ UI**：Python 3.11–3.13 標準ライブラリのみで動作し、Blender 4.2 LTS–5.3+ に対応。[GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) には日本語・英語・中国語の図解 PDF 基本版マニュアルを同梱しています。
 
 ---
 
