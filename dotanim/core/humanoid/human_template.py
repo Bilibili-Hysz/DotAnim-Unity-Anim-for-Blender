@@ -6,7 +6,7 @@ from os import PathLike, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..codec.yaml_lexer import Lines, format_scalar, mapping, parse_string, plain_scalar, read_bounded_text
+from ..yaml_lexer import Lines, format_scalar, mapping, parse_string, plain_scalar, read_bounded_text
 from .human_trait import HUMAN_BONES, unity_human_bone_name
 
 _MAX_TEMPLATE_BYTES = 16 * 1024 * 1024
@@ -62,7 +62,9 @@ def write_human_template_file(bone_map: dict[str, str], path: str | PathLike[str
     destination = Path(path)
     temporary = None
     try:
-        with NamedTemporaryFile(mode='w', dir=destination.parent, encoding='utf-8', newline='\n', delete=False) as output:
+        with NamedTemporaryFile(
+            mode="w", dir=destination.parent, encoding="utf-8", newline="\n", delete=False
+        ) as output:
             temporary = Path(output.name)
             output.write(header + dictionary)
         replace(temporary, destination)

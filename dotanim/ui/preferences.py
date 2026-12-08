@@ -71,10 +71,17 @@ class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
 
     def draw(self, context) -> None:
         defaults = self.layout.box()
-        defaults.label(text='New Rig Defaults', text_ctxt=CONTEXT)
-        draw_properties(defaults, self, (
-            'default_yaml_version', 'default_use_clip_fps', 'default_set_frame_range', 'default_include_armature_prefix',
-        ))
+        defaults.label(text="New Rig Defaults", text_ctxt=CONTEXT)
+        draw_properties(
+            defaults,
+            self,
+            (
+                "default_yaml_version",
+                "default_use_clip_fps",
+                "default_set_frame_range",
+                "default_include_armature_prefix",
+            ),
+        )
         self.layout.operator(
             "dotanim.copy_diagnostic_info", text='Copy Diagnostic Info', text_ctxt=CONTEXT,
         )

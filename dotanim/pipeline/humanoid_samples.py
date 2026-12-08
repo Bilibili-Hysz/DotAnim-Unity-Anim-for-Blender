@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import cast
 
 import bpy
-from mathutils import Euler, Quaternion
 
 from ..core.humanoid import (
     IK_GOALS,
@@ -28,12 +27,10 @@ from ..core.math_utils import (
     Vec3,
     blender_pos_to_unity,
     blender_quat_to_unity,
-    ensure_quat_continuity, mat4_inv_trs, quat_conjugate, unity_pos_to_blender, unity_quat_to_blender,
     quat_dot,
     quat_mul,
     quat_normalize,
 )
-from .curve_import import rotation_from_quat, target_rotation_channel
 from .curve_export import ExportGrid, encode_scalar, encode_vector
 from .track_codec import (
     ROTATION_CHANNELS,
@@ -248,34 +245,3 @@ def encode_humanoid_curves(
                     vector([f'{human}Q.{axis}' for axis in 'xyzw'], channels[3:], rotation=True)
                 )
     return tracks
-
-
-def local_pose_channels(armature, calibration, rest, poses, *, names=None, locations=None, references=None):
-    """Convert solved Unity local transforms into continuous Blender basis channels."""
-    for name in poses[0] if names is None else names:
-        bone = armature.pose.bones[name]
-        channel, order = target_rotation_channel(bone.rotation_mode)
-        rest_bone = calibration.bones[calibration.rig_to_human[name]]
-        inverse_q = quat_conjugate(rest_bone.rest_local_q)
-        joints = [pose.get(name, (None, rest_bone.rest_local_q)) for pose in poses]
-        rotations = ensure_quat_continuity([unity_quat_to_blender(quat_mul(inverse_q, q)) for _, q in joints])
-        reference = references.get(name) if references else None
-        yield bone.path_from_id(channel), _rotation_values(rotations, channel, order, reference)
-        if (name in locations if locations is not None else joints[0][0] is not None):
-            inverse = mat4_inv_trs(rest[name])
-            yield bone.path_from_id('location'), [unity_pos_to_blender(transform_position(inverse, pos or rest_bone.rest_local_pos))
-                                                  for pos, _ in joints]
-
-
-def _rotation_values(rotations: list[Quat], channel: str, order: str,
-                     reference: tuple[float, ...] | None = None) -> list[tuple[float, ...]]:
-    if channel == 'rotation_quaternion' and reference and quat_dot(rotations[0], reference) < 0.:
-        return [tuple(-component for component in q) for q in rotations]
-    if channel != 'rotation_euler':
-        return [rotation_from_quat(q, channel, order) for q in rotations]
-    previous = Euler(reference, order) if reference else Quaternion(rotations[0]).to_euler(order)
-    values = []
-    for q in rotations:
-        previous = Quaternion(q).to_euler(order, previous)
-        values.append(tuple(previous))
-    return values

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from array import array
 import base64
+from collections import OrderedDict
 from dataclasses import dataclass, fields
 from functools import cache
 from hashlib import sha256
@@ -13,7 +14,6 @@ from math import isfinite
 from operator import attrgetter
 from struct import pack
 import sys
-from typing import TYPE_CHECKING
 import zlib
 
 from ..core.codec.yaml_bindings import is_humanoid_float_track
@@ -22,14 +22,10 @@ from ..core.humanoid import (
 )
 from ..core.humanoid.muscle_solver import twist_links
 from ..core.ir import FloatTrack, Keyframe
-from ..platform.action_io import curve_modifier_state, iter_action_slots, slot_metadata_owner
-from ..platform.lifecycle import has_multiple_object_slots, index_legacy_snapshot_slots
+from ..platform.action_io import curve_modifier_state, iter_action_slots, slot_binding_key, slot_metadata_owner
+from ..platform.session_state import has_multiple_object_slots
 from .clip_metadata import IK_GOAL_ATTRS, MOTION_CHANNELS
 from .track_codec import rotation_channel
-
-if TYPE_CHECKING:
-    import bpy
-    from .visual_binding import FCurves
 
 SOURCE_FIDELITY_KEY = 'dotanim_source_fidelity'
 _MAX_SOURCE_FIDELITY_BYTES = 4 * 1024 * 1024
@@ -89,14 +85,20 @@ def ik_goal_dependency_bones(goal_human: str, calibration: HumanoidCalibration) 
     while goal_human in calibration.bones and goal_human not in chain:
         chain.add(goal_human)
         goal_human = calibration.bones[goal_human].parent_human_bone
-    return root_t_dependency_bones(calibration) | root_q_dependency_bones(calibration) | _with_twist_parents(chain, calibration)
+    return (
+        root_t_dependency_bones(calibration)
+        | root_q_dependency_bones(calibration)
+        | _with_twist_parents(chain, calibration)
+    )
 
 
 def humanoid_dependencies(calibration):
-    groups = {'root_t': root_t_dependency_bones(calibration), 'root_q': root_q_dependency_bones(calibration)}
-    groups.update(('ik_goal:' + h, ik_goal_dependency_bones(h, calibration)) for h in IK_GOALS)
-    groups.update(('bone:' + h, bone_muscle_dependency_bones(h, calibration)) for h in sorted(calibration.bones))
-    groups.update(('tdof:' + h, bone_tdof_dependency_bones(h, calibration)) for h in TDOF_BONES if h in calibration.bones)
+    groups = {"root_t": root_t_dependency_bones(calibration), "root_q": root_q_dependency_bones(calibration)}
+    groups.update(("ik_goal:" + h, ik_goal_dependency_bones(h, calibration)) for h in IK_GOALS)
+    groups.update(("bone:" + h, bone_muscle_dependency_bones(h, calibration)) for h in sorted(calibration.bones))
+    groups.update(
+        ("tdof:" + h, bone_tdof_dependency_bones(h, calibration)) for h in TDOF_BONES if h in calibration.bones
+    )
     return groups
 
 
@@ -166,11 +168,6 @@ def _group_digest(deps, bone_digest):
     return sha256(''.join(bone_digest(name) for name in sorted(deps)).encode('ascii')).hexdigest()
 
 
-def fcurve_group_digest(armature: bpy.types.Object, dep_rig_bones: frozenset[str], fcurves: FCurves, *,
-                        include_location: bool = True) -> str:
-    return _group_digest(dep_rig_bones, lambda name: _bone_digest(armature, name, fcurves, _curve_digest, location=include_location))
-
-
 def group_fingerprints(armature, calibration, fcurves, dependencies):
     # Overlapping body and IK groups share the expensive bulk RNA reads for this invocation only.
     curve_digest = cache(_curve_digest)
@@ -228,55 +225,63 @@ class SourceFidelityStatus:
 
 
 _SIZE_KEY = 'dotanim_source_fidelity_sizes'
-_snapshot_sizes: dict[int, dict[str, int]] = {}
+_snapshot_validation: OrderedDict[tuple[int, str], tuple[bytes | None, SourceFidelityStatus]] = OrderedDict()
 
 
-def clear_snapshot_size_cache() -> None:
-    _snapshot_sizes.clear()
+def clear_snapshot_validation_cache() -> None:
+    _snapshot_validation.clear()
 
 
-def index_loaded_snapshot_sizes(actions) -> None:
-    # Reading an RNA string materializes its bytes in Python. Cache the length
-    # so even a multi-megabyte legacy payload is cheap to display.
-    for action in actions:
-        if SOURCE_FIDELITY_KEY not in action:
-            continue
-        encoded = action.get(SOURCE_FIDELITY_KEY)
-        if isinstance(encoded, str):
-            _snapshot_sizes[action.session_uid] = {'': len(encoded)}
-            index_legacy_snapshot_slots(action)
-        elif hasattr(encoded, 'items'):
-            _snapshot_sizes[action.session_uid] = {k: len(v) for k, v in encoded.items() if isinstance(v, str)}
-
-
-def inspect_source_fidelity(action, slot, *, is_dirty=False, cached_only=False) -> SourceFidelityStatus:
+def _snapshot_encoded(action, slot):
     owner, handle = _storage(action, slot)
-    if SOURCE_FIDELITY_KEY not in owner:
-        _snapshot_sizes.pop(owner.session_uid, None)
-        return SourceFidelityStatus('NONE')
-    sizes = owner.get(_SIZE_KEY)
-    if sizes is None:
-        if owner.session_uid not in _snapshot_sizes and not cached_only:
-            index_loaded_snapshot_sizes((owner,))
-        sizes = _snapshot_sizes.get(owner.session_uid, {})
-    size = sizes.get(handle, 0)
-    if handle and '' in sizes and not has_multiple_object_slots(action, cached_only=cached_only):
-        size = sizes['']
-    if not cached_only and size and handle and '' not in sizes and handle not in owner[SOURCE_FIDELITY_KEY]:
-        size = 0
-    if not size:
-        return SourceFidelityStatus('NONE')
-    return SourceFidelityStatus('PARTIAL' if is_dirty else 'ACTIVE', size)
+    encoded = owner.get(SOURCE_FIDELITY_KEY)
+    if hasattr(encoded, 'get'):
+        if not handle:
+            objects = [s for s in iter_action_slots(action) if s.target_id_type == 'OBJECT']
+            if len(objects) == 1:
+                _, handle = _storage(action, objects[0])
+        return encoded.get(handle)
+    return None if has_multiple_object_slots(action) else encoded
 
 
-def _prune_snapshots(owner, slots, sizes):
+def inspect_source_fidelity(action, slot, *, is_dirty=False, cached_only: bool = False) -> SourceFidelityStatus:
+    key = action.session_uid, slot_binding_key(action, slot)
+    entry = _snapshot_validation.get(key)
+    if cached_only:
+        if SOURCE_FIDELITY_KEY not in action:
+            return SourceFidelityStatus('NONE')
+        status = entry[1] if entry is not None else SourceFidelityStatus('UNCHECKED')
+    else:
+        encoded = _snapshot_encoded(action, slot)
+        live = encoded if isinstance(encoded, str) else ''
+        size = len(live)
+        digest = None
+        if encoded is None:
+            status = SourceFidelityStatus('NONE')
+        elif not isinstance(encoded, str) or size > (_MAX_SOURCE_FIDELITY_BYTES * 5 + 3) // 4:
+            status = SourceFidelityStatus('INVALID', size)
+        else:
+            digest = sha256(live.encode('utf-8', errors='surrogatepass')).digest()
+            if entry is not None and entry[0] == digest:
+                status = entry[1]
+            else:
+                state = 'ACTIVE' if _load_snapshot(encoded) is not None else 'INVALID'
+                status = SourceFidelityStatus(state, size)
+        _snapshot_validation[key] = digest, status
+        _snapshot_validation.move_to_end(key)
+        if len(_snapshot_validation) > 128:
+            _snapshot_validation.popitem(last=False)
+    return SourceFidelityStatus('PARTIAL', status.size_bytes) if status.state == 'ACTIVE' and is_dirty else status
+
+
+def _prune_snapshots(owner, slots):
     live = {str(slot.handle) for slot in owner.slots}
     for key in set(slots.keys()) - live:
         del slots[key]
-        sizes.pop(key, None)
 
 
 def clear_source_fidelity(action, slot=None, *, clear_all=False) -> bool:
+    clear_snapshot_validation_cache()
     owner, handle = _storage(action, slot)
     payload = owner.get(SOURCE_FIDELITY_KEY)
     if payload is None:
@@ -284,15 +289,11 @@ def clear_source_fidelity(action, slot=None, *, clear_all=False) -> bool:
     if hasattr(payload, 'keys') and hasattr(owner, 'slots') and not clear_all:
         if not handle:
             return False
-        sizes = {k: len(v) for k, v in payload.items() if isinstance(v, str)}
-        _prune_snapshots(owner, payload, sizes)
+        _prune_snapshots(owner, payload)
         removed = handle in payload
         if removed:
             del payload[handle]
-            sizes.pop(handle, None)
         if len(payload):
-            owner[_SIZE_KEY] = sizes
-            _snapshot_sizes[owner.session_uid] = sizes
             owner.update_tag()
             return removed
     elif isinstance(payload, str) and has_multiple_object_slots(action) and not clear_all:
@@ -300,7 +301,6 @@ def clear_source_fidelity(action, slot=None, *, clear_all=False) -> bool:
     owner.pop(SOURCE_FIDELITY_KEY, None)
     owner.pop(_SIZE_KEY, None)
     owner.update_tag()
-    _snapshot_sizes.pop(owner.session_uid, None)
     return True
 
 
@@ -313,19 +313,25 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
         return
     dependencies = humanoid_dependencies(calibration)
     fingerprints = group_fingerprints(armature, calibration, fcurves, dependencies)
-    groups = {name: dict(cal_digest=cal, fc_digest=fc, present=False, tracks=[]) for name, (cal, fc) in fingerprints.items()}
+    groups = {
+        name: dict(cal_digest=cal, fc_digest=fc, present=False, tracks=[]) for name, (cal, fc) in fingerprints.items()
+    }
     for track in clip.float_tracks:
         if not track.keyframes or not is_humanoid_float_track(track):
             continue
         group = _source_group(track.attribute, calibration)
         if group == track.attribute:
-            groups[group] = dict(cal_digest=None, fc_digest=motion_curve_digest(group, fcurves), present=False, tracks=[])
+            groups[group] = dict(
+                cal_digest=None, fc_digest=motion_curve_digest(group, fcurves), present=False, tracks=[]
+            )
         if group in groups:
             record = {name: getattr(track, name) for name in _TRACK_FIELDS}
-            record['keyframes'] = [_KEY_FIELDS(key) for key in track.keyframes]
-            groups[group]['tracks'].append(record)
-            groups[group]['present'] = True
-    raw = json.dumps(dict(version=1, rate=rate, frame_start=frame_start, groups=groups), separators=(',', ':')).encode('ascii')
+            record["keyframes"] = [_KEY_FIELDS(key) for key in track.keyframes]
+            groups[group]["tracks"].append(record)
+            groups[group]["present"] = True
+    raw = json.dumps(dict(version=1, rate=rate, frame_start=frame_start, groups=groups), separators=(",", ":")).encode(
+        "ascii"
+    )
     if len(raw) + _CHECKSUM_HEADER_SIZE - 1 > _MAX_SOURCE_FIDELITY_EXPANDED_BYTES:
         clear_source_fidelity(action, slot)
         return
@@ -341,15 +347,11 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
         if not hasattr(owner.get(SOURCE_FIDELITY_KEY), 'keys'):
             owner[SOURCE_FIDELITY_KEY] = {}
         slots = owner[SOURCE_FIDELITY_KEY]
-        sizes = {k: len(v) for k, v in slots.items() if isinstance(v, str)}
-        _prune_snapshots(owner, slots, sizes)
+        _prune_snapshots(owner, slots)
         slots[handle] = encoded
     else:
         owner[SOURCE_FIDELITY_KEY] = encoded
-        sizes = {}
-    sizes[handle] = len(encoded)
-    owner[_SIZE_KEY] = sizes
-    _snapshot_sizes[owner.session_uid] = sizes
+    _snapshot_validation.pop((action.session_uid, handle), None)
 
 
 def _verified_payload(payload):
@@ -380,11 +382,18 @@ def _decode_snapshot(raw):
         raise ValueError('Invalid snapshot nesting') from error
     if not isinstance(data, dict) or data['version'] != 1 or not isinstance(data['groups'], dict):
         return None
-    if not all(type(data[key]) in (float, int) and abs(data[key]) <= sys.float_info.max and isfinite(data[key]) for key in ('rate', 'frame_start')):
+    if not all(
+        type(data[key]) in (float, int) and abs(data[key]) <= sys.float_info.max and isfinite(data[key])
+        for key in ("rate", "frame_start")
+    ):
         return None
     total_keys = 0
-    for group in data['groups'].values():
-        if not isinstance(group, dict) or not isinstance(group['tracks'], list) or group['present'] is not bool(group['tracks']):
+    for group in data["groups"].values():
+        if (
+            not isinstance(group, dict)
+            or not isinstance(group["tracks"], list)
+            or group["present"] is not bool(group["tracks"])
+        ):
             return None
         if not all(group[key] is None or isinstance(group[key], str) for key in ('cal_digest', 'fc_digest')):
             return None
@@ -408,12 +417,10 @@ def _decode_snapshot(raw):
 
 
 def load_humanoid_source_fidelity(action, slot) -> dict | None:
-    owner, handle = _storage(action, slot)
-    encoded = owner.get(SOURCE_FIDELITY_KEY)
-    if handle and hasattr(encoded, 'get'):
-        encoded = encoded.get(handle)
-    elif handle and isinstance(encoded, str) and sum(s.target_id_type == 'OBJECT' for s in iter_action_slots(action)) > 1:
-        return None
+    return _load_snapshot(_snapshot_encoded(action, slot))
+
+
+def _load_snapshot(encoded) -> dict | None:
     if not isinstance(encoded, str) or len(encoded) > (_MAX_SOURCE_FIDELITY_BYTES * 5 + 3) // 4:
         return None
     try:

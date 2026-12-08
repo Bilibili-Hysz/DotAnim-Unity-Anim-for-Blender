@@ -137,10 +137,18 @@ def _backdrops() -> dict[str, tuple[_Contour, ...]]:
                 (.263, .601), (.269, .694), (.314, .778), (.394, .832)),
     )
     return {
-        'BODY': (*body, *(tuple(_side_point(side, point) for point in shape)
-                         for side in ('Left', 'Right') for shape in arms_and_legs)),
-        'HANDS': tuple(tuple(_side_point(side, point) for point in shape) for side in ('Left', 'Right') for shape in hand),
-        'FACE': face,
+        "BODY": (
+            *body,
+            *(
+                tuple(_side_point(side, point) for point in shape)
+                for side in ("Left", "Right")
+                for shape in arms_and_legs
+            ),
+        ),
+        "HANDS": tuple(
+            tuple(_side_point(side, point) for point in shape) for side in ("Left", "Right") for shape in hand
+        ),
+        "FACE": face,
     }
 
 

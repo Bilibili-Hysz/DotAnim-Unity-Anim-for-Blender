@@ -14,10 +14,12 @@ import bpy
 from ..core.codec import inspect_anim_preview
 from ..core.diagnostics import Message
 from ..core.humanoid import auto_map_humanoid_bones
-from ..pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY, stored_avatar_description
+from ..pipeline.humanoid_calibration import stored_avatar_description
+from ..platform.action_io import active_action_slot, slot_binding_key
 from ..platform.i18n_catalog import CONTEXT
+from ..platform.session_state import cache_revision
 from ..state import rig_profile
-from .common import active_armature, label_joined, label_multiline, scene_fps
+from .common import active_armature, format_report, label_joined, label_multiline, rig_action, scene_fps
 
 
 def _probe_auto_map_count(rig, signature) -> int:
@@ -32,10 +34,47 @@ def _probe_auto_map_count(rig, signature) -> int:
     return len(mapping) if 'Hips' in mapping else 0
 
 
+def picker_binding(context):
+    rig = active_armature(context)
+    action = rig_action(rig)
+    scene = getattr(context, 'scene', None)
+    return (scene.session_uid if scene is not None else 0, rig.session_uid if rig is not None else 0,
+            action.session_uid if action is not None else 0,
+            slot_binding_key(action, active_action_slot(rig)) if action is not None else '')
+
+
+def revalidate_picker(operator, context):
+    binding = getattr(operator, '_picker_binding', None)
+    if binding is not None and binding != picker_binding(context):
+        operator.report({'WARNING'}, format_report(Message('The armature or Action changed; reopen the file picker')))
+        return False
+    return True
+
+
+def _bone_signature(bones):
+    nearest = {}
+    signature = []
+    for bone in bones:
+        if bone.length <= 0.:
+            continue
+        parent = bone.parent
+        skipped = []
+        while parent is not None and parent.length <= 0.:
+            if parent.name in nearest:
+                parent = nearest[parent.name]
+                break
+            skipped.append(parent.name)
+            parent = parent.parent
+        nearest.update(dict.fromkeys(skipped, parent))
+        signature.append((bone.name, parent.name if parent else None, bone.use_deform))
+    return signature
+
+
 class FilePicker:
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         if self.properties.is_property_set("filepath") and self.filepath:
             return self.execute(context)
+        self._picker_binding = picker_binding(context)
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
@@ -43,7 +82,7 @@ class FilePicker:
 class SaveFilePicker(FilePicker):
     """Keep the file browser and exporter pointed at the same save target."""
 
-    check_existing: bpy.props.BoolProperty(default=True, options={'HIDDEN'})
+    check_existing: bpy.props.BoolProperty(default=True, options={'HIDDEN', 'SKIP_SAVE'})
     filename_ext: str
 
     def _save_filepath(self, filepath: str) -> str:
@@ -69,19 +108,29 @@ class ImportFilePicker(FilePicker):
         stamp = getattr(self, '_preview_stamp', None)
         data, new_stamp, summary = None, None, ''
         if len(self.files) > 1:
-            summary = bpy.app.translations.pgettext_iface('{count} clips selected', CONTEXT).format(count=len(self.files))
+            summary = bpy.app.translations.pgettext_iface("{count} clips selected", CONTEXT).format(
+                count=len(self.files)
+            )
         else:
             paths = selected_paths(self.filepath, self.directory, self.files)
             if paths and (path := paths[0]).suffix.casefold() == '.anim':
                 try:
                     info = path.stat()
                     new_stamp = str(path), info.st_mtime_ns, info.st_size
-                    data = previous if new_stamp == stamp else inspect_anim_preview(path)
-                    summary = bpy.app.translations.pgettext_iface('{name} · {kind}', CONTEXT).format(name=data.name, kind=bpy.app.translations.pgettext_iface(data.clip_type, CONTEXT))
-                    if data.sample_rate is not None:
-                        summary += bpy.app.translations.pgettext_iface(' · {rate:g} FPS', CONTEXT).format(rate=data.sample_rate)
+                    if new_stamp == stamp:
+                        data = previous
+                        summary = self.metadata_preview
+                    else:
+                        data = inspect_anim_preview(path)
+                        summary = bpy.app.translations.pgettext_iface('{name} · {kind}', CONTEXT).format(
+                            name=data.name, kind=bpy.app.translations.pgettext_iface(data.clip_type, CONTEXT),
+                        )
+                        if data.sample_rate is not None:
+                            summary += bpy.app.translations.pgettext_iface(" · {rate:g} FPS", CONTEXT).format(
+                                rate=data.sample_rate
+                            )
                 except (OSError, ValueError):
-                    new_stamp = None
+                    data = None
                     summary = bpy.app.translations.pgettext_iface('AnimationClip preview unavailable', CONTEXT)
         self._preview_data, self._preview_stamp = data, new_stamp
         changed = stamp != new_stamp or self.metadata_preview != summary
@@ -93,22 +142,20 @@ class ImportFilePicker(FilePicker):
             self._auto_map_probe = None
             return changed or probe is not None
         bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
-        signature = tuple((bone.name, next((parent.name for parent in bone.parent_recursive if parent.length > 0),
-                                           None), bone.use_deform) for bone in bones if bone.length > 0)
-        has_avatar = AVATAR_DESCRIPTION_KEY in rig
-        avatar = rig.get(AVATAR_DESCRIPTION_KEY)
-        probe_key = (rig.session_uid, rig.mode, signature, has_avatar,
-                     avatar.to_dict() if hasattr(avatar, 'to_dict') else avatar,
-                     rig_profile.peek_calibration_source(rig) if has_avatar else None)
+        probe_key = (rig.session_uid, rig.mode, len(bones), cache_revision())
         if probe is None or probe[0] != probe_key:
-            self._auto_map_probe = probe_key, _probe_auto_map_count(rig, signature)
+            self._auto_map_probe = probe_key, _probe_auto_map_count(rig, _bone_signature(bones))
             changed = True
         return changed
 
     def draw_preview(self, context: bpy.types.Context) -> None:
         if len(self.files) > 1:
             self.layout.box().label(
-                text=bpy.app.translations.pgettext_iface('{count} clips selected', CONTEXT).format(count=len(self.files)), icon='ACTION', translate=False,
+                text=bpy.app.translations.pgettext_iface("{count} clips selected", CONTEXT).format(
+                    count=len(self.files)
+                ),
+                icon="ACTION",
+                translate=False,
             )
             return
         preview = getattr(self, '_preview_data', None)
@@ -134,7 +181,7 @@ class ImportFilePicker(FilePicker):
             end = self.frame_start + preview.stop_time * rate
             if isfinite(duration) and isfinite(start) and isfinite(end):
                 rows.append(('Duration', [Message('{duration:g} s', duration=duration)]))
-                rows.append(('Frames', [Message('{start}–{end}', start=floor(start), end=ceil(end))]))
+                rows.append(('Frames', [Message('{start:g}–{end:g}f', start=floor(start), end=ceil(end))]))
         tags = []
         if preview.has_bones:
             tags.append('Bones')
@@ -155,8 +202,10 @@ class ImportFilePicker(FilePicker):
             bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
             hips = bindings.get('Hips')
             if not hips or bones.get(hips) is None or tuple(bindings.values()).count(hips) > 1:
-                probe = getattr(self, '_auto_map_probe', None)
-                auto_map_count = probe[1] if probe and probe[0][:2] == (rig.session_uid, rig.mode) and not bindings else 0
+                probe = getattr(self, "_auto_map_probe", None)
+                auto_map_count = (
+                    probe[1] if probe and probe[0][:2] == (rig.session_uid, rig.mode) and not bindings else 0
+                )
                 notice = self.layout.row()
                 if getattr(self, 'auto_map_unmapped', True) and auto_map_count:
                     text = Message('Auto-map will bind {count} Humanoid bones on import', count=auto_map_count)

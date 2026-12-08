@@ -6,21 +6,29 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import isfinite
 
 import bpy
 
 from ..core.codec.yaml_bindings import is_empty_script_ref
 from ..core.ir import AnimEvent
 from ..platform.action_io import (
-    SlotBindingIndex, action_frame_range, active_action_slot, collect_action_channel_summary, find_action_slot,
-    find_key_action_slot, index_slot_bindings, is_companion_action, iter_action_slots, legacy_companion_action_pointers,
-    slot_binding_key, supports_slotted_actions,
+    SlotBindingIndex,
+    action_frame_range,
+    active_action_slot,
+    collect_action_channel_summary,
+    find_action_slot,
+    find_key_action_slot,
+    index_slot_bindings,
+    iter_action_slots,
+    legacy_companion_action_pointers,
+    slot_binding_key,
+    supports_slotted_actions,
 )
-from ..platform.lifecycle import cache_revision
+from ..platform.clip_properties import CLIP_TYPE_KEY, get_clip_property
+from ..platform.session_state import cache_revision, refresh_action_sync_status
 from ..platform.namespace import rig_options
 from ..platform.rig_inspector import inspect_armature
-from .clip_metadata import CLIP_TYPE_KEY, export_origin, get_source_path, read_clip_inspector_meta
+from .clip_metadata import export_origin, get_source_path, read_clip_inspector_meta
 from .source_fidelity import inspect_source_fidelity
 
 
@@ -75,7 +83,8 @@ _CACHE_LIMIT = 128
 
 _cache: OrderedDict[tuple[int, int, int, float, str], ClipContentSummary] = OrderedDict()
 _inspected_slots: OrderedDict[tuple[int, int, int, float], str] = OrderedDict()
-_clip_visibility: OrderedDict[tuple[int, tuple[int, ...], str, int], list[bool]] = OrderedDict()
+_clip_visibility = OrderedDict()
+_clip_queries: dict[tuple[int, int], str] = {}
 
 
 def clear_inspector_cache() -> None:
@@ -90,11 +99,15 @@ def _summary_key(rig, action, slot, scene_fps):
 def cached_clip_summary(rig, action, *, scene_fps):
     """Read the inspected summary for the active slot without resolving a binding."""
     animation = rig.animation_data
-    if animation is not None and animation.action == action:
-        return _cache.get(_summary_key(rig, action, active_action_slot(rig), scene_fps))
     base = rig.session_uid, action.session_uid, cache_revision(), scene_fps
-    handle = _inspected_slots.get(base)
-    return _cache.get((*base, handle)) if handle is not None else None
+    if animation is not None and animation.action == action:
+        key = _summary_key(rig, action, active_action_slot(rig), scene_fps)
+    else:
+        handle = _inspected_slots.get(base)
+        if handle is None:
+            return None
+        key = (*base, handle)
+    return _cache.get(key)
 
 
 def _event_summary(event: AnimEvent, frame: float) -> EventSummary:
@@ -111,9 +124,11 @@ def _event_summary(event: AnimEvent, frame: float) -> EventSummary:
 
 
 def inspect_rig_clip(
-    armature: bpy.types.Object, action: bpy.types.Action, *, scene_fps: float = 60.0,
+    armature: bpy.types.Object, action: bpy.types.Action, *, scene_fps: float = 60.0, force: bool = False,
 ) -> ClipContentSummary:
-    """Return a cached snapshot of the Action's channels and stored Unity metadata."""
+    """Inspect a clip explicitly or reuse the summary in the current session revision."""
+    if not force and (summary := cached_clip_summary(armature, action, scene_fps=scene_fps)) is not None:
+        return summary
     animation = armature.animation_data
     slot = (
         active_action_slot(armature)
@@ -125,22 +140,16 @@ def inspect_rig_clip(
     _inspected_slots.move_to_end(key[:-1])
     if len(_inspected_slots) > _CACHE_LIMIT:
         _inspected_slots.popitem(last=False)
-    if (summary := _cache.get(key)) is not None:
-        _cache.move_to_end(key)
-        return summary
+    if force:
+        refresh_action_sync_status(action, slot)
+        inspect_source_fidelity(action, slot)
 
     rig = inspect_armature(armature)
     channels = collect_action_channel_summary(action, armature, rig.meshes, object_slot=slot)
-    kind, fps, loop, events, unmatched_shapes, unmatched_transforms = read_clip_inspector_meta(action)
-    try:
-        origin = export_origin(action, 1.0)
-    except (TypeError, ValueError, OverflowError):
-        origin = 1.0
-    if not isfinite(origin):
-        origin = 1.0
+    kind, fps, loop, events, unmatched_shapes, unmatched_transforms = read_clip_inspector_meta(action, slot)
+    origin = export_origin(action, 1.0, slot)
     rate = fps if fps is not None else scene_fps
     source = get_source_path(action, slot)
-    inspect_source_fidelity(action, slot)
     summary = ClipContentSummary(
         action.name, kind.title(), fps, loop, action_frame_range(action, object_slot=slot),
         str(source) if source is not None else '',
@@ -151,13 +160,14 @@ def inspect_rig_clip(
         tuple(_event_summary(event, origin + rate * event.time) for event in events),
     )
     _cache[key] = summary
+    _cache.move_to_end(key)
     if len(_cache) > _CACHE_LIMIT:
         _cache.popitem(last=False)
     return summary
 
 
-def _rig_keys(armature: bpy.types.Object) -> tuple[bpy.types.Key, ...]:
-    return tuple(dict.fromkeys(keys for mesh in inspect_armature(armature).meshes.values()
+def _rig_keys(armature: bpy.types.Object, *, scene=None) -> tuple[bpy.types.Key, ...]:
+    return tuple(dict.fromkeys(keys for mesh in inspect_armature(armature, scene=scene).meshes.values()
                                if (keys := mesh.data.shape_keys) is not None))
 
 
@@ -175,71 +185,80 @@ def _has_visible_binding(
     return any(find_key_action_slot(action, key, bindings=bindings)[1] is not None for key in keys)
 
 
-def is_visible_rig_action(
-    armature: bpy.types.Object, action: bpy.types.Action, *, filter_mode: str = 'ALL',
-) -> bool:
-    """Check whether an Action can appear in the rig's clip list."""
-    if (filter_mode == 'IMPORTED' and CLIP_TYPE_KEY not in action) or is_companion_action(action):
-        return False
-    return _has_visible_binding(armature, action, _rig_keys(armature))
+def _scan_visibility(armature, actions, *, scene=None):
+    companions = legacy_companion_action_pointers(actions)
+    keys = _rig_keys(armature, scene=scene)
+    bindings = index_slot_bindings()
+    return tuple((action.name.casefold(),
+                  get_clip_property(action, find_action_slot(action, armature, 'OBJECT', bindings=bindings),
+                                    CLIP_TYPE_KEY) is not None,
+                  action.as_pointer() not in companions and _has_visible_binding(armature, action, keys, bindings))
+                 for action in actions)
+
+
+def _filter_visibility(rows, mode, query):
+    return [visible and (mode != 'IMPORTED' or imported) and (not query or query in name)
+            for name, imported, visible in rows]
 
 
 def visible_rig_action_mask(
     armature: bpy.types.Object, actions: Sequence[bpy.types.Action], *, filter_mode: str = 'ALL', query: str = '',
+    scene: bpy.types.Scene | None = None,
 ) -> list[bool]:
     """Filter Actions using one scan of companion references, rig meshes, and slot users."""
-    companions = legacy_companion_action_pointers()
-    keys = _rig_keys(armature)
-    bindings = index_slot_bindings()
-    query = query.casefold()
-    return [(not query or query in action.name.casefold())
-            and (filter_mode != 'IMPORTED' or CLIP_TYPE_KEY in action)
-            and action.as_pointer() not in companions
-            and _has_visible_binding(armature, action, keys, bindings) for action in actions]
+    rows = _scan_visibility(armature, actions, scene=scene)
+    return _filter_visibility(rows, filter_mode, query.casefold())
 
 
 def clear_clip_list_cache() -> None:
     _clip_visibility.clear()
+    _clip_queries.clear()
 
 
-def _visibility_key(rig, actions, mode):
-    return rig.session_uid, tuple(action.session_uid for action in actions), mode, cache_revision()
+def clip_list_query(rig, scene) -> str:
+    return _clip_queries.get((rig.session_uid, scene.session_uid if scene is not None else 0), '')
 
 
-def refresh_clip_list_cache(rig, mode=None) -> None:
+def _visibility_key(rig, actions, scene):
+    animation = rig.animation_data
+    action = animation.action if animation is not None else None
+    slot = active_action_slot(rig) if action is not None and supports_slotted_actions() else None
+    bone = rig.data.bones.active if rig.data is not None else None
+    parent = bone.parent if bone is not None else None
+    return (cache_revision(), rig.session_uid, len(actions), action.session_uid if action is not None else 0,
+            action.name if action is not None else '', slot.handle if slot is not None else 0,
+            bone.name if bone is not None else '', parent.name if parent is not None else '',
+            scene.session_uid if scene is not None else 0)
+
+
+def _visibility_entry(rig, actions, scene):
+    key = _visibility_key(rig, actions, scene)
+    if key not in _clip_visibility:
+        _clip_visibility[key] = _scan_visibility(rig, actions, scene=scene), {}
+        if len(_clip_visibility) > _CACHE_LIMIT:
+            _clip_visibility.popitem(last=False)
+    _clip_visibility.move_to_end(key)
+    return _clip_visibility[key]
+
+
+def refresh_clip_list_cache(rig, mode=None, *, scene=None) -> None:
     """Resolve rig bindings after an explicit clip operation."""
     if rig_options(rig) is None:
         return
-    actions = bpy.data.actions[:]
-    modes = (mode,) if mode is not None else ('ALL', 'IMPORTED')
-    full_mask = visible_rig_action_mask(rig, actions, filter_mode=mode or 'ALL')
-    for current in modes:
-        key = _visibility_key(rig, actions, current)
-        _clip_visibility[key] = (
-            [visible and CLIP_TYPE_KEY in action for action, visible in zip(actions, full_mask, strict=True)]
-            if current == 'IMPORTED' and mode is None else full_mask
-        )
-        _clip_visibility.move_to_end(key)
-        if len(_clip_visibility) > _CACHE_LIMIT:
-            _clip_visibility.popitem(last=False)
+    scene = scene if scene is not None else getattr(bpy.context, 'scene', None)
+    actions = bpy.data.actions
+    _clip_visibility.pop(_visibility_key(rig, actions, scene), None)
+    _visibility_entry(rig, actions, scene)
 
 
-def cached_rig_action_mask(rig, actions, *, query='') -> list[bool]:
-    """Apply a name search to cached bindings or to Action metadata on a cold list."""
+def cached_rig_action_mask(rig, actions, *, query='', scene=None) -> list[bool]:
+    """Reuse visibility and the last name search for each filter mode."""
+    scene = scene if scene is not None else getattr(bpy.context, 'scene', None)
     mode = rig_options(rig).clip_list_filter
-    mask = _clip_visibility.get(_visibility_key(rig, actions, mode))
-    if mask is None:
-        companions = legacy_companion_action_pointers(actions)
-        mask = [(mode != 'IMPORTED' or CLIP_TYPE_KEY in action)
-                and action.as_pointer() not in companions
-                and _has_compatible_slot_type(action)
-                for action in actions]
-    if not query:
-        return mask
     query = query.casefold()
-    return [visible and query in action.name.casefold() for action, visible in zip(actions, mask, strict=True)]
-
-
-def _has_compatible_slot_type(action) -> bool:
-    slots = getattr(action, 'slots', ())
-    return not slots or any(slot.target_id_type in {'OBJECT', 'KEY', 'UNSPECIFIED'} for slot in slots)
+    _clip_queries[rig.session_uid, scene.session_uid if scene is not None else 0] = query
+    rows, filters = _visibility_entry(rig, actions, scene)
+    previous = filters.get(mode)
+    if previous is None or previous[0] != query:
+        previous = filters[mode] = query, _filter_visibility(rows, mode, query)
+    return previous[1]

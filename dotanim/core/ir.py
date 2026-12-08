@@ -125,6 +125,20 @@ class AnimEvent:
     object_reference_parameter: str = "{fileID: 0}"
 
 
+@dataclass(frozen=True, slots=True)
+class ClipBinding:
+    """Unity binding record carrying non-default serialization metadata."""
+
+    path: int
+    attribute: int
+    class_id: int
+    custom_type: int = 0
+    script: str = "{fileID: 0}"
+    is_int_curve: bool = False
+    is_serialize_reference_curve: bool = False
+    metadata: int = 0
+
+
 @dataclass(slots=True)
 class AnimClipIR:
     """AnimationClip metadata and its transform and scalar tracks."""
@@ -146,6 +160,7 @@ class AnimClipIR:
     yaml_version: int = 7
     document_file_id: str = field(default="7400000", compare=False)
     has_multiple_documents: bool = field(default=False, compare=False)
+    bindings: tuple[ClipBinding, ...] = ()
 
 
 def is_valid_document_file_id(value: object) -> bool:

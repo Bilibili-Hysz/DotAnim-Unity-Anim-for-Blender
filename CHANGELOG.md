@@ -2,12 +2,12 @@
 
 ## 1.7.1
 
-- Register translations exclusively through Blender's native `bpy.app.translations` API with proper default-context RNA tooltips, avoiding translation of user datablock names and pre-formatted labels.
-- Adopt Blender's standard `'bpy' in locals()` submodule reload pattern with transactional `register()` rollback and idempotent `unregister()`.
-- Remove all background depsgraph/undo/redo handlers, timers, msgbus subscriptions, and global keymaps; retain only a single `load_post` cache reset handler registered inside `register()`.
-- Keep `Panel.draw()` and `poll()` free of synchronous disk I/O and scene-wide scans, load saved rig profiles on demand, and add a Refresh action in Clip Content to detect manual curve edits.
-- Handle 2D Humanoid map clicks only within the owning window's visible overlay and push dedicated Undo steps through `dotanim.silhouette_picker`.
-- Detect unbacked `m_EditorCurves` / `m_EulerEditorCurves` before Quick Re-Export, require confirmation before re-exporting copied or renamed Actions, preserve ShapeKey slider limits on neutral resets, and use atomic temp-file replacement for `.ht` and JSON preset exports.
+- Register translations exclusively through Blender's native `bpy.app.translations` API with a static translation dictionary literal, default-context RNA tooltips, complete descriptions across all 42 operators, and zero translation of user datablock names or pre-formatted labels.
+- Adopt Blender's official handbook `'bpy' in locals()` reloading pattern across root `__init__.py` and all 7 subpackages, with transactional `register()` rollback and idempotent `register()`/`unregister()`.
+- Remove all background depsgraph/undo/redo handlers, timers, msgbus subscriptions, global keymaps, and hardcoded repository identifiers (`bl_ext`); retain only a single documented `load_post` cache reset handler registered inside `register()`.
+- Keep `Panel.draw()` and `poll()` strictly O(1) without synchronous disk I/O, F-Curve scans, or `dotanim_source_fidelity` decompression; scope rig/mesh discovery to the active `scene.objects` to protect meshes and facial Actions in other scenes.
+- Harden managed storage (`extension_path_user`) against symlink/junction redirection and lock stalls, add first-use full-path confirmation for linked `.anim` re-export, make `Copy Diagnostic Info` strictly read-only with zero subprocess calls, and keep the 2D Humanoid HUD clear of overlapping sidebars with dedicated Undo steps.
+- Harden Blender 4.2–5.3 data integrity: per-OBJECT-slot metadata isolation, live 5.3 KEY slot priority, facial-only visual export isolation, generator-only F-Curve sampling, cyclic stepped quaternion continuity, fallback Unity bone path survival across rig renames, strict Unity YAML v7/v8 object-reference and flow/block-scalar protection, transactional NLA strip rollback on clip deletion, and removal of all unused dead code.
 
 ## 1.7.0
 

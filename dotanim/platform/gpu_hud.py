@@ -71,9 +71,11 @@ class HumanoidHUDCache:
 _cache = HumanoidHUDCache()
 _draw_handle = None
 _rig_uid: int | None = None
-_window_ptr: int | None = None
+_owner: tuple[int, int, int] | None = None
+_hint_workspace = None
+_hint = ''
+_tab: str | None = None
 _snapshot_provider: _Provider | None = None
-_hint_workspaces: dict[int, str] = {}
 
 
 def redraw_viewports() -> None:
@@ -85,16 +87,47 @@ def redraw_viewports() -> None:
                 area.tag_redraw()
 
 
-def is_overlay_active(rig_uid: int | None = None) -> bool:
-    return _draw_handle is not None and (rig_uid is None or rig_uid == _rig_uid)
+def _owner_key(window, area):
+    if window is None or window.workspace is None or area is None or area.type != 'VIEW_3D':
+        return None
+    return window.as_pointer(), window.workspace.as_pointer(), area.as_pointer()
 
 
-def is_overlay_window(window: bpy.types.Window | None) -> bool:
-    return _window_ptr is None or (window is not None and window.as_pointer() == _window_ptr)
+def overlay_area(context):
+    """Resolve the owner and release the overlay if its window or area has gone away."""
+    if _owner is None:
+        return None
+    manager = context.window_manager
+    window = next((item for item in manager.windows if item.as_pointer() == _owner[0]), None) if manager else None
+    screen = window.screen if window is not None else None
+    area = next((item for item in screen.areas if _owner_key(window, item) == _owner), None) if screen else None
+    if area is None:
+        disable_overlay()
+    return area
+
+
+def is_overlay_active(rig_uid: int | None = None, *, context=None) -> bool:
+    if _draw_handle is None:
+        return False
+    context_to_check = bpy.context if context is None else context
+    if overlay_area(context_to_check) is None:
+        return False
+    return ((rig_uid is None or rig_uid == _rig_uid)
+            and (context is None or _owner_key(context.window, context.area) == _owner))
 
 
 def overlay_handle():
     return _draw_handle
+
+
+def overlay_tab() -> str | None:
+    return _tab
+
+
+def set_overlay_tab(tab: str) -> None:
+    global _tab
+    _tab = tab
+    redraw_viewports()
 
 
 def _current_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
@@ -102,62 +135,97 @@ def _current_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
     return snapshot if snapshot is not None and snapshot.rig_uid == _rig_uid else None
 
 
-def _set_status_hint(workspace: bpy.types.WorkSpace | None, hint: str) -> None:
-    if workspace is None:
+def _set_status_hint(workspace, hint):
+    global _hint_workspace, _hint
+    if _hint_workspace == workspace and _hint == hint:
         return
-    uid = workspace.session_uid
-    if _hint_workspaces.get(uid, '') == hint:
-        return
-    workspace.status_text_set(hint or None)
-    if hint:
-        _hint_workspaces[uid] = hint
-    else:
-        _hint_workspaces.pop(uid, None)
+    if _hint_workspace is not None:
+        try:
+            _hint_workspace.status_text_set(None)
+        except ReferenceError:
+            pass  # Blender may have already freed a deleted workspace.
+    _hint_workspace, _hint = (workspace, hint) if hint else (None, '')
+    if _hint_workspace is not None:
+        workspace.status_text_set(hint)
 
 
-def _update_status_hint(context: bpy.types.Context) -> None:
-    """Refresh the active workspace's hint after a context change."""
-    workspace = context.workspace
-    if workspace is not None and (_snapshot_provider is not None or _hint_workspaces):
-        snapshot = _current_snapshot(context)
-        _set_status_hint(workspace, snapshot.status_hint if snapshot else '')
+def interactive_region(context):
+    area, region = context.area, context.region
+    if (bpy.app.background or not context.window_manager or _owner_key(context.window, area) is None
+            or region is None or context.window.screen is None or area not in context.window.screen.areas[:]):
+        return None
+    return next((item for item in area.regions if item.type == 'WINDOW'), None)
 
 
-def enable_overlay(rig_uid: int, snapshot_provider: _Provider, *, window_ptr: int | None = None) -> None:
-    """Show the map for the specified session rig and install one draw handler."""
-    global _draw_handle, _rig_uid, _snapshot_provider, _window_ptr
-    if _rig_uid != rig_uid or _window_ptr != window_ptr:
-        disable_overlay()
-    if _draw_handle is None:
-        _draw_handle = bpy.types.SpaceView3D.draw_handler_add(_draw_callback, (), 'WINDOW', 'POST_PIXEL')
-    _rig_uid, _snapshot_provider, _window_ptr = rig_uid, snapshot_provider, window_ptr
-    _update_status_hint(bpy.context)
+def _start_modal(context, operator):
+    return context.window_manager.modal_handler_add(operator)
+
+
+def enable_overlay(context, modal_owner, rig_uid: int, snapshot_provider: _Provider, *, tab: str) -> bool:
+    """Start the modal owner and install the draw handler in the same operation."""
+    global _draw_handle, _rig_uid, _snapshot_provider, _owner, _tab
+    region = interactive_region(context)
+    if region is None:
+        return False
+    disable_overlay()
+    with context.temp_override(region=region):
+        if not _start_modal(context, modal_owner):
+            return False
+        handle = bpy.types.SpaceView3D.draw_handler_add(_draw_callback, (), 'WINDOW', 'POST_PIXEL')
+    _draw_handle = modal_owner._overlay = handle
+    _owner = _owner_key(context.window, context.area)
+    _rig_uid, _snapshot_provider, _tab = rig_uid, snapshot_provider, tab
     redraw_viewports()
+    return True
 
 
 def disable_overlay() -> None:
-    """Release draw resources and clear every workspace hint this HUD owns."""
-    global _draw_handle, _rig_uid, _snapshot_provider, _window_ptr
+    """Release draw resources and the owner workspace's status hint."""
+    global _draw_handle, _rig_uid, _snapshot_provider, _owner, _tab
     handle, _draw_handle = _draw_handle, None
-    _rig_uid = _snapshot_provider = _window_ptr = None
-    if handle is not None:
-        bpy.types.SpaceView3D.draw_handler_remove(handle, 'WINDOW')
-    _cache.clear()
-    if _hint_workspaces:
-        for workspace in bpy.data.workspaces:
-            _set_status_hint(workspace, '')
-        _hint_workspaces.clear()
-    if handle is not None:
-        redraw_viewports()
+    _rig_uid = _snapshot_provider = _owner = _tab = None
+    try:
+        if handle is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(handle, 'WINDOW')
+    finally:
+        _cache.clear()
+        _set_status_hint(None, '')
+        if handle is not None:
+            redraw_viewports()
 
 
-def hud_rect(region: bpy.types.Region, scale: float, corner: str) -> _Rect:
-    """Fit a 4:5 card into the region and position it at the chosen corner."""
-    margin = min(12., max(0., (min(region.width, region.height) - 1) / 2))
-    height = max(1., min(300 * scale, region.height - 2 * margin, (region.width - 2 * margin) / HUD_ASPECT_RATIO))
+def viewport_inner_rect(region, area, *, overlap: bool) -> _Rect:
+    """Return the unobscured WINDOW region bounds in region-local pixels."""
+    left = bottom = 0
+    right, top = region.width, region.height
+    for item in area.regions if overlap and area is not None else ():
+        x0, y0 = max(0, item.x - region.x), max(0, item.y - region.y)
+        x1 = min(region.width, item.x - region.x + item.width)
+        y1 = min(region.height, item.y - region.y + item.height)
+        if x1 - x0 <= 1 or y1 - y0 <= 1:
+            continue
+        if item.type in {'UI', 'TOOLS'}:
+            if x0 + x1 < region.width:
+                left = max(left, x1)
+            else:
+                right = min(right, x0)
+        elif item.type in {'HEADER', 'TOOL_HEADER'}:
+            if y0 + y1 < region.height:
+                bottom = max(bottom, y1)
+            else:
+                top = min(top, y0)
+    return left, bottom, max(0, right - left), max(0, top - bottom)
+
+
+def hud_rect(region: bpy.types.Region, scale: float, corner: str, *, area=None, overlap=False) -> _Rect:
+    """Fit a 4:5 card into the unobscured viewport at the chosen corner."""
+    x, y, available_width, available_height = viewport_inner_rect(region, area, overlap=overlap)
+    margin = min(12., max(0., (min(available_width, available_height) - 1) / 2))
+    height = min(300 * scale, available_height - 2 * margin, (available_width - 2 * margin) / HUD_ASPECT_RATIO)
     width = height * HUD_ASPECT_RATIO
-    return (region.width - margin - width if corner.endswith('RIGHT') else margin,
-            region.height - margin - height if corner.startswith('TOP') else margin, width, height)
+    left = available_width - margin - width if corner.endswith('RIGHT') else margin
+    bottom = available_height - margin - height if corner.startswith('TOP') else margin
+    return x + left, y + bottom, width, height
 
 
 def _rounded_rect(x0, y0, x1, y1, radius):
@@ -243,11 +311,17 @@ def _build_hud(snapshot: HudRenderSnapshot, rect: _Rect):
         active = snapshot.tab == control.control_id
         close = control.control_id == 'CLOSE'
         shape = pill(control.x0, control.y0, control.x1, control.y1)
-        add('TRI_FAN', shape, (.18, .43, .76, .73 * ink) if active else (.39, .51, .69, .15 * ink))
-        outline(shape, (.43, .72, 1., .94 * ink) if active else (.60, .73, .89, .36 * ink))
-        label(bpy.app.translations.pgettext_iface(control.label, CONTEXT), (control.x0 + control.x1) / 2, (control.y0 + control.y1) / 2,
-              (control.x1 - control.x0) * .86, 15 if close else 12,
-              (.96, .98, 1., ink) if active or close else (.76, .83, .93, ink), align=.5)
+        add("TRI_FAN", shape, (0.18, 0.43, 0.76, 0.73 * ink) if active else (0.39, 0.51, 0.69, 0.15 * ink))
+        outline(shape, (0.43, 0.72, 1.0, 0.94 * ink) if active else (0.60, 0.73, 0.89, 0.36 * ink))
+        label(
+            bpy.app.translations.pgettext_iface(control.label, CONTEXT),
+            (control.x0 + control.x1) / 2,
+            (control.y0 + control.y1) / 2,
+            (control.x1 - control.x0) * 0.86,
+            15 if close else 12,
+            (0.96, 0.98, 1.0, ink) if active or close else (0.76, 0.83, 0.93, ink),
+            align=0.5,
+        )
 
     backdrop = [pixel(*point) for polygon in silhouette_contours(snapshot.tab)
                 for point in _fan_triangles(polygon[:-1])]
@@ -311,40 +385,42 @@ def _draw_hud(geometry) -> None:
     solid, line, batches, text = geometry
     blend = gpu.state.blend_get()
     depth = gpu.state.depth_test_get()
-    gpu.state.blend_set('ALPHA')
-    gpu.state.depth_test_set('NONE')
     try:
-        line.bind()
-        line.uniform_float('viewportSize', gpu.state.viewport_get()[2:])
-        for batch, color, stroke in batches:
-            shader = line if stroke else solid
-            shader.bind()
-            if stroke:
-                shader.uniform_float('lineWidth', stroke)
-            shader.uniform_float('color', color)
-            batch.draw(shader)
-        for value, x, y, size, color in text:
-            blf.size(0, size)
-            blf.position(0, x, y, 0)
-            blf.color(0, *color)
-            blf.draw(0, value)
+        gpu.state.blend_set('ALPHA')
+        try:
+            gpu.state.depth_test_set('NONE')
+            line.bind()
+            line.uniform_float('viewportSize', gpu.state.viewport_get()[2:])
+            for batch, color, stroke in batches:
+                shader = line if stroke else solid
+                shader.bind()
+                if stroke:
+                    shader.uniform_float('lineWidth', stroke)
+                shader.uniform_float('color', color)
+                batch.draw(shader)
+            for value, x, y, size, color in text:
+                blf.size(0, size)
+                blf.position(0, x, y, 0)
+                blf.color(0, *color)
+                blf.draw(0, value)
+        finally:
+            gpu.state.depth_test_set(depth)
     finally:
-        gpu.state.depth_test_set(depth)
         gpu.state.blend_set(blend)
 
 
 def _draw_callback() -> None:
     context = bpy.context
-    window = context.window
-    if not is_overlay_window(window):
-        return
-    if context.region is None:
+    if not is_overlay_active(context=context) or context.region is None:
         return
     snapshot = _current_snapshot(context)
     _set_status_hint(context.workspace, snapshot.status_hint if snapshot else '')
     if snapshot is None:
         return
     system = context.preferences.system
-    rect = hud_rect(context.region, snapshot.scale * (system.ui_scale or 1.), snapshot.corner)
+    rect = hud_rect(context.region, snapshot.scale * (system.ui_scale or 1.), snapshot.corner,
+                    area=context.area, overlap=system.use_region_overlap)
+    if rect[2] <= 0 or rect[3] <= 0:
+        return
     key = (snapshot, rect, system.dpi, bpy.app.translations.locale, context.preferences.view.use_translate_interface)
     _draw_hud(_cache.get(key, lambda: _build_hud(snapshot, rect)))

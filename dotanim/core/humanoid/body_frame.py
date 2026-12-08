@@ -65,7 +65,9 @@ def body_frame(positions: dict[str, Vec3]) -> tuple[Vec3, Quat]:
     if not all(side + joint in positions for side in ('Left', 'Right') for joint in ('UpperArm', 'UpperLeg')):
         return positions['Hips'], (1., 0., 0., 0.)
     center = _mass_center(positions)
-    left, right, hip_l, hip_r = (positions[name] for name in ('LeftUpperArm', 'RightUpperArm', 'LeftUpperLeg', 'RightUpperLeg'))
+    left, right, hip_l, hip_r = (
+        positions[name] for name in ("LeftUpperArm", "RightUpperArm", "LeftUpperLeg", "RightUpperLeg")
+    )
     up = cast(Vec3, tuple(left[axis] + right[axis] - hip_l[axis] - hip_r[axis] for axis in range(3)))
     across = cast(Vec3, tuple(right[axis] - left[axis] + hip_r[axis] - hip_l[axis] for axis in range(3)))
     forward = cross(across, up)

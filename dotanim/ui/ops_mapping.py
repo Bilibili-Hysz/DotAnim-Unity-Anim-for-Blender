@@ -2,6 +2,8 @@
 """Edit Humanoid bindings, calibration snapshots, and mapping presets."""
 
 from dataclasses import asdict
+from itertools import islice
+from os import scandir
 from pathlib import Path
 import re
 
@@ -36,18 +38,26 @@ from ..pipeline.humanoid_calibration import (
 from ..platform.action_io import active_action_slot, ensure_armature_pose
 from ..platform.backup_store import has_backup
 from ..platform.i18n_catalog import CONTEXT
-from ..platform.namespace import DISPLAY_NAME, rig_options
-from ..platform.presets import preset_directory
+from ..platform.namespace import rig_options
+from ..platform.presets import preset_directory, preset_file
 from ..platform.rig_inspector import save_pose_matrices
 from ..state.rig_profile import (
     get_stored_bone_map, mapping_transaction, set_bone_binding, set_stored_bone_map, validate_utf8_strings,
 )
 from . import support
 from .common import (
-    active_armature, active_bone, bone_in_region, focus_rig_bone, format_report, label_multiline, mapping_status,
-    rig_action, scene_fps,
+    active_armature,
+    active_bone,
+    bone_in_region,
+    focus_rig_bone,
+    format_report,
+    label_multiline,
+    label_path,
+    mapping_status,
+    rig_action,
+    scene_fps,
 )
-from .file_browser import FilePicker, SaveFilePicker
+from .file_browser import FilePicker, SaveFilePicker, picker_binding, revalidate_picker
 from .preferences import prepare_rig
 from .support import record_error
 
@@ -55,7 +65,10 @@ from .support import record_error
 class MappingOperator:
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
-        return active_armature(context) is not None
+        if active_armature(context) is None:
+            cls.poll_message_set('Select an armature')
+            return False
+        return True
 
 
 class _MappingCommand(MappingOperator):
@@ -114,14 +127,19 @@ class DOTANIM_OT_auto_map_bones(MappingOperator, bpy.types.Operator):
         deform_bones = {bone.name for bone in _rig_bones(armature) if bone.use_deform} or None
         mapping = auto_map_humanoid_bones(parents, parent_map=parents, deform_bones=deform_bones)
         set_stored_bone_map(armature, mapping)
-        self.report({'INFO'}, bpy.app.translations.pgettext_rpt('Mapped {count} Humanoid bones', CONTEXT).format(count=len(mapping)))
-        return {'FINISHED'}
+        self.report(
+            {"INFO"},
+            bpy.app.translations.pgettext_rpt("Mapped {count} Humanoid bones", CONTEXT).format(count=len(mapping)),
+        )
+        return {"FINISHED"}
 
 
 class _MappingFileOperator(FilePicker, MappingOperator):
     def execute(self, context: bpy.types.Context) -> set[str]:
+        if not revalidate_picker(self, context):
+            return {'CANCELLED'}
         if not self.filepath:
-            self.report({'WARNING'}, bpy.app.translations.pgettext_rpt("Select a mapping file", CONTEXT))
+            self.report({'WARNING'}, "Select a mapping file")
             return {'CANCELLED'}
         try:
             self._process(prepare_rig(active_armature(context)), Path(bpy.path.abspath(self.filepath)))
@@ -142,9 +160,9 @@ class DOTANIM_OT_save_human_template(SaveFilePicker, _MappingFileOperator, bpy.t
     filename_ext = '.ht'
 
     filepath: bpy.props.StringProperty(
-        translation_context=CONTEXT, name='filepath', subtype='FILE_PATH', options={'SKIP_SAVE'}
+        translation_context=CONTEXT, name='File Path', subtype='FILE_PATH', options={'SKIP_SAVE'}
     )
-    filter_glob: bpy.props.StringProperty(default='*.ht', options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default='*.ht', options={'HIDDEN', 'SKIP_SAVE'})
 
     def _process(self, armature: bpy.types.Object, path: Path) -> None:
         target = Path(self._save_filepath(str(path)))
@@ -161,12 +179,12 @@ class DOTANIM_OT_save_fbx_meta(SaveFilePicker, _MappingFileOperator, bpy.types.O
     filename_ext = '.fbx.meta'
 
     filepath: bpy.props.StringProperty(
-        translation_context=CONTEXT, name='filepath', subtype='FILE_PATH', options={'SKIP_SAVE'}
+        translation_context=CONTEXT, name='File Path', subtype='FILE_PATH', options={'SKIP_SAVE'}
     )
-    filter_glob: bpy.props.StringProperty(default='*.fbx.meta', options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default='*.fbx.meta', options={'HIDDEN', 'SKIP_SAVE'})
 
     def draw(self, context: bpy.types.Context) -> None:
-        label_multiline(self.layout, 'Updates Humanoid mapping only; preserves GUID and other FBX settings',
+        label_multiline(self.layout, 'Updates humanDescription and may change animationType and avatarSetup',
                         context.region.width, icon='INFO', ui_scale=context.preferences.system.ui_scale)
 
     def _save_filepath(self, filepath: str) -> str:
@@ -190,9 +208,10 @@ class _PresetFileOperator(_MappingFileOperator):
                 directory = preset_directory()
             except OSError as error:
                 record_error('Mapping', error)
-                self.report({'ERROR'}, bpy.app.translations.pgettext_rpt('Could not access the user presets folder.', CONTEXT))
+                self.report({'ERROR'}, 'Could not access the user presets folder.')
                 return {'CANCELLED'}
             self.filepath = str(directory) + '/'
+            self._picker_binding = picker_binding(context)
             context.window_manager.fileselect_add(self)
             return {'RUNNING_MODAL'}
         return super().invoke(context, event)
@@ -208,14 +227,14 @@ class DOTANIM_OT_save_mapping_preset(SaveFilePicker, _PresetFileOperator, bpy.ty
     filename_ext = '.json'
 
     filepath: bpy.props.StringProperty(
-        translation_context=CONTEXT, name='filepath', subtype='FILE_PATH', options={'SKIP_SAVE'}
+        translation_context=CONTEXT, name='File Path', subtype='FILE_PATH', options={'SKIP_SAVE'}
     )
-    filter_glob: bpy.props.StringProperty(default="*.json", options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default="*.json", options={'HIDDEN', 'SKIP_SAVE'})
 
     def _process(self, armature: bpy.types.Object, path: Path) -> None:
         save_bone_map_preset(
             get_stored_bone_map(armature),
-            self._save_filepath(str(path)),
+            preset_file(Path(self._save_filepath(str(path)))),
             rig_name=armature.name,
         )
 
@@ -230,12 +249,12 @@ class DOTANIM_OT_load_mapping_preset(_PresetFileOperator, bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     filepath: bpy.props.StringProperty(
-        translation_context=CONTEXT, name='filepath', subtype='FILE_PATH', options={'SKIP_SAVE'}
+        translation_context=CONTEXT, name='File Path', subtype='FILE_PATH', options={'SKIP_SAVE'}
     )
-    filter_glob: bpy.props.StringProperty(default="*.json", options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default="*.json", options={'HIDDEN', 'SKIP_SAVE'})
 
     def _process(self, armature: bpy.types.Object, path: Path) -> None:
-        mapping = load_bone_map_preset(path)
+        mapping = load_bone_map_preset(preset_file(path))
         with mapping_transaction(armature):
             set_stored_bone_map(armature, mapping)
 
@@ -300,7 +319,7 @@ class DOTANIM_OT_pick_active_bone_for_slot(_MappingCommand, bpy.types.Operator):
     bl_label = 'DotAnim: Pick Active Bone'
     bl_description = 'Click to bind the active bone. Shift+Click to bind its mirrored bone.'
     bl_translation_context = CONTEXT
-    human_bone: bpy.props.StringProperty(translation_context=CONTEXT, name='human_bone')
+    human_bone: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     mirror: bpy.props.BoolProperty(translation_context=CONTEXT, name='Use Mirrored Bone', options={'SKIP_SAVE'})
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
@@ -336,7 +355,7 @@ class DOTANIM_OT_focus_mapped_bone(_MappingCommand, bpy.types.Operator):
     bl_label = 'DotAnim: Select Mapped Bone'
     bl_description = __doc__
     bl_translation_context = CONTEXT
-    human_bone: bpy.props.StringProperty(translation_context=CONTEXT, name='human_bone')
+    human_bone: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def run(self, armature, context):
         name = get_stored_bone_map(armature).get(self.human_bone, '')
@@ -346,6 +365,7 @@ class DOTANIM_OT_focus_mapped_bone(_MappingCommand, bpy.types.Operator):
 class DOTANIM_OT_mirror_mapping(_MappingCommand, bpy.types.Operator):
     bl_idname = 'dotanim.mirror_mapping'
     bl_label = 'DotAnim: Mirror Mapping'
+    bl_description = 'Copy Humanoid bone assignments from one side of the rig to the other'
     bl_translation_context = CONTEXT
     direction: bpy.props.EnumProperty(
         name='Direction', translation_context=CONTEXT,
@@ -364,14 +384,17 @@ class DOTANIM_OT_mirror_mapping(_MappingCommand, bpy.types.Operator):
             with mapping_transaction(armature):
                 for human, name in changes.items():
                     set_bone_binding(armature, human, name)
-        self.report({'INFO'}, bpy.app.translations.pgettext_rpt('Mirrored {count} bindings', CONTEXT).format(count=len(changes)))
+        self.report(
+            {"INFO"}, bpy.app.translations.pgettext_rpt("Mirrored {count} bindings", CONTEXT).format(count=len(changes))
+        )
 
 
 class DOTANIM_OT_clear_slot(_MappingCommand, bpy.types.Operator):
     bl_idname = 'dotanim.clear_slot'
     bl_label = 'DotAnim: Clear Slot'
+    bl_description = 'Remove the bone binding from the selected Humanoid slot'
     bl_translation_context = CONTEXT
-    human_bone: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    human_bone: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def run(self, armature, context):
         if self.human_bone not in HUMAN_BONES:
@@ -382,6 +405,7 @@ class DOTANIM_OT_clear_slot(_MappingCommand, bpy.types.Operator):
 class DOTANIM_OT_clear_invalid_mappings(_MappingCommand, bpy.types.Operator):
     bl_idname = 'dotanim.clear_invalid_mappings'
     bl_label = 'DotAnim: Clear Invalid Bindings'
+    bl_description = 'Remove invalid bone assignments from the active rig’s Humanoid map'
     bl_translation_context = CONTEXT
 
     def run(self, armature, context):
@@ -389,18 +413,25 @@ class DOTANIM_OT_clear_invalid_mappings(_MappingCommand, bpy.types.Operator):
         _, invalid = mapping_status(armature, rig_options(armature).bone_mappings)
         with mapping_transaction(armature):
             for human in invalid:
-                set_bone_binding(armature, human, '')
-        self.report({'INFO'}, bpy.app.translations.pgettext_rpt('Cleared {count} invalid bindings', CONTEXT).format(count=len(invalid)))
+                set_bone_binding(armature, human, "")
+        self.report(
+            {"INFO"},
+            bpy.app.translations.pgettext_rpt("Cleared {count} invalid bindings", CONTEXT).format(count=len(invalid)),
+        )
 
 
 class DOTANIM_OT_preview_tpose_snapshot(_MappingCommand, bpy.types.Operator):
     bl_idname = 'dotanim.preview_tpose_snapshot'
     bl_label = 'DotAnim: Preview Snapshot'
+    bl_description = 'Apply the saved T-pose snapshot to preview it on the active rig'
     bl_translation_context = CONTEXT
 
     def run(self, armature, context):
         count = preview_tpose_snapshot(armature)
-        self.report({'INFO'}, bpy.app.translations.pgettext_rpt('Previewing {count} snapshot bones', CONTEXT).format(count=count))
+        self.report(
+            {"INFO"},
+            bpy.app.translations.pgettext_rpt("Previewing {count} snapshot bones", CONTEXT).format(count=count),
+        )
 
 
 class DOTANIM_MT_mapping_presets(bpy.types.Menu):
@@ -408,30 +439,47 @@ class DOTANIM_MT_mapping_presets(bpy.types.Menu):
     bl_translation_context = CONTEXT
 
     def draw(self, context):
+        paths = []
+        overflow = False
         try:
-            paths = sorted((path for path in preset_directory(create=False).iterdir()
-                            if path.suffix.casefold() == '.json' and path.is_file()), key=lambda path: path.name.casefold())
+            directory = preset_directory(create=False)
+            with scandir(directory) as entries:
+                for index, entry in enumerate(islice(entries, 65)):
+                    if index == 64:
+                        overflow = True
+                        break
+                    path = directory / entry.name
+                    if path.suffix.casefold() != '.json':
+                        continue
+                    try:
+                        if preset_file(path, root=directory.parent, managed_only=True).is_file():
+                            paths.append(path)
+                    except OSError:
+                        continue
         except FileNotFoundError:
-            paths = []
+            pass
         except OSError:
             self.layout.label(text='Could not access the user presets folder.', text_ctxt=CONTEXT, icon='ERROR')
             return
         self.layout.operator_context = 'EXEC_DEFAULT'
-        for path in paths:
+        for path in sorted(paths, key=lambda path: path.name.casefold()):
             self.layout.operator('dotanim.load_mapping_preset', text=path.stem, translate=False).filepath = str(path)
-        if not paths:
+        if overflow:
+            self.layout.label(text='More presets may be available in the file browser', text_ctxt=CONTEXT, icon='INFO')
+        elif not paths:
             self.layout.label(text='No mapping presets saved', text_ctxt=CONTEXT)
 
 
 class DOTANIM_OT_copy_text(bpy.types.Operator):
     bl_idname = 'dotanim.copy_text'
     bl_label = 'DotAnim: Copy Name'
+    bl_description = 'Copy the selected name to the clipboard'
     bl_translation_context = CONTEXT
-    text: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    text: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def execute(self, context):
         context.window_manager.clipboard = self.text
-        self.report({'INFO'}, bpy.app.translations.pgettext_rpt('Name copied to the clipboard', CONTEXT))
+        self.report({'INFO'}, 'Name copied to the clipboard')
         return {'FINISHED'}
 
 
@@ -445,7 +493,7 @@ class DOTANIM_OT_copy_diagnostic_info(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         context.window_manager.clipboard = support.diagnostic_markdown(context)
-        self.report({'INFO'}, bpy.app.translations.pgettext_rpt('Diagnostic info copied to the clipboard.', CONTEXT))
+        self.report({'INFO'}, 'Diagnostic info copied to the clipboard.')
         return {'FINISHED'}
 
 
@@ -463,10 +511,13 @@ def load_avatar_mapping(
         known = {human: name for human, name in template.items() if human in HUMAN_BONES}
         mapping, unresolved = resolve_template_bones(known, parents)
         unresolved.extend((human, name) for human, name in template.items() if human not in known)
-        unmatched = ', '.join(f'{bpy.app.translations.pgettext_iface(human, CONTEXT)} → {name}' for human, name in unresolved)
+        translate = bpy.app.translations.pgettext_rpt
+        unmatched = ', '.join(f'{translate(human, CONTEXT)} → {name}' for human, name in unresolved)
         if not mapping:
             raise ValueError(
-                Message('No template bones match the active armature ({bindings})', bindings=unmatched or 'empty')
+                Message(
+                    "No template bones match the active armature ({bindings})", bindings=unmatched or Message("empty")
+                )
             )
         missing, hierarchy = validate_bone_map(mapping, parents, parent_map=parents)
         summary = [bpy.app.translations.pgettext_rpt('Mapped {count} bones', CONTEXT).format(count=len(mapping))]
@@ -481,7 +532,7 @@ def load_avatar_mapping(
             summary.append(
                 bpy.app.translations.pgettext_rpt('{count} missing required: {bindings}', CONTEXT).format(
                     count=len(missing),
-                    bindings=', '.join(bpy.app.translations.pgettext_iface(bone, CONTEXT) for bone in missing),
+                    bindings=', '.join(translate(bone, CONTEXT) for bone in missing),
                 )
             )
         if hierarchy:
@@ -557,9 +608,14 @@ def _apply_avatar_description(
         settings.has_translation_dof = description.has_translation_dof
         settings.calibration_source = 'EXTERNAL_AVATAR'
         if suspicious := find_suspicious_bindings(mapping):
-            bindings = ', '.join(f'{bpy.app.translations.pgettext_iface(human, CONTEXT)} -> {bone}' for human, bone in suspicious)
+            bindings = ", ".join(
+                f"{bpy.app.translations.pgettext_rpt(human, CONTEXT)} -> {bone}" for human, bone in suspicious
+            )
             operator.report(
-                {'WARNING'}, bpy.app.translations.pgettext_rpt('Suspicious Humanoid bindings ({bindings})', CONTEXT).format(bindings=bindings)
+                {"WARNING"},
+                bpy.app.translations.pgettext_rpt("Suspicious Humanoid bindings ({bindings})", CONTEXT).format(
+                    bindings=bindings
+                ),
             )
 
 
@@ -572,8 +628,10 @@ class DOTANIM_OT_load_meta_mapping(_MappingFileOperator, bpy.types.Operator):
     bl_translation_context = CONTEXT
     bl_options = {'REGISTER', 'UNDO'}
 
-    filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
-    filter_glob: bpy.props.StringProperty(default='*.ht;*.meta', options={'HIDDEN'})
+    filepath: bpy.props.StringProperty(
+        name="File Path", translation_context=CONTEXT, subtype="FILE_PATH", options={"SKIP_SAVE"}
+    )
+    filter_glob: bpy.props.StringProperty(default="*.ht;*.meta", options={"HIDDEN", "SKIP_SAVE"})
     fill_missing: bpy.props.BoolProperty(
         translation_context=CONTEXT,
         name='Fill Missing Bones',
@@ -586,11 +644,7 @@ class DOTANIM_OT_load_meta_mapping(_MappingFileOperator, bpy.types.Operator):
 
 
 def _managed_preset_path(path: Path) -> Path:
-    resolved = path.resolve(strict=True)
-    if not resolved.is_relative_to(preset_directory().resolve()):
-        raise ValueError(Message(
-            'Only files in the {name} user presets folder can be deleted', name=DISPLAY_NAME,
-        ))
+    resolved = preset_file(path, managed_only=True)
     if not resolved.is_file() or resolved.suffix.casefold() != '.json':
         raise ValueError(Message('Select a JSON mapping preset'))
     load_bone_map_preset(resolved)
@@ -605,13 +659,16 @@ class DOTANIM_OT_delete_mapping_preset(_PresetFileOperator, bpy.types.Operator):
     bl_description = __doc__
     bl_translation_context = CONTEXT
 
-    filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
-    filter_glob: bpy.props.StringProperty(default='*.json', options={'HIDDEN'})
+    filepath: bpy.props.StringProperty(
+        name="File Path", translation_context=CONTEXT, subtype="FILE_PATH", options={"SKIP_SAVE"}
+    )
+    filter_glob: bpy.props.StringProperty(default="*.json", options={"HIDDEN", "SKIP_SAVE"})
     # File selection calls execute again before the deletion confirmation.
     _selecting = False
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         if self.filepath:
+            self._picker_binding = picker_binding(context)
             return self._confirm(context)
         self._selecting = True
         return super().invoke(context, event)
@@ -624,10 +681,17 @@ class DOTANIM_OT_delete_mapping_preset(_PresetFileOperator, bpy.types.Operator):
 
     def draw(self, context: bpy.types.Context) -> None:
         """Show the exact file selected for deletion."""
-        self.layout.label(text=bpy.app.translations.pgettext_iface('Delete the preset file {name}?', CONTEXT).format(name=Path(self.filepath).name),
-                          translate=False)
+        self.layout.label(
+            text=bpy.app.translations.pgettext_iface("Delete the preset file {name}?", CONTEXT).format(
+                name=Path(self.filepath).name
+            ),
+            translate=False,
+        )
+        label_path(self.layout, getattr(self, "_reviewed_path", self.filepath))
 
     def _confirm(self, context: bpy.types.Context) -> set[str]:
+        if not revalidate_picker(self, context):
+            return {'CANCELLED'}
         try:
             path = _managed_preset_path(Path(bpy.path.abspath(self.filepath)))
         except (OSError, ValueError) as error:
@@ -635,12 +699,16 @@ class DOTANIM_OT_delete_mapping_preset(_PresetFileOperator, bpy.types.Operator):
             self.report({'ERROR'}, format_report(error))
             return {'CANCELLED'}
         self.filepath = str(path)
+        self._reviewed_path = path
         return context.window_manager.invoke_props_dialog(
             self, title='Delete Mapping Preset', cancel_default=True, text_ctxt=CONTEXT,
         )
 
     def _process(self, armature: bpy.types.Object, path: Path) -> None:
-        _managed_preset_path(path).unlink()
+        target = _managed_preset_path(path)
+        if getattr(self, '_reviewed_path', target) != target:
+            raise ValueError(Message('The preset path changed; select the preset again'))
+        target.unlink()
 
 
 class DOTANIM_OT_freeze_tpose_snapshot(_MappingCommand, bpy.types.Operator):
@@ -662,7 +730,12 @@ class DOTANIM_OT_freeze_tpose_snapshot(_MappingCommand, bpy.types.Operator):
             evaluated = armature.evaluated_get(context.evaluated_depsgraph_get())
             save_pose_matrices(settings.tpose_snapshot, evaluated.pose.bones, 'matrix')
         settings.use_tpose_snapshot = True
-        self.report({'INFO'}, bpy.app.translations.pgettext_rpt('Captured {count} bones', CONTEXT).format(count=len(settings.tpose_snapshot)))
+        self.report(
+            {"INFO"},
+            bpy.app.translations.pgettext_rpt("Captured {count} bones", CONTEXT).format(
+                count=len(settings.tpose_snapshot)
+            ),
+        )
 
 
 class DOTANIM_OT_clear_tpose_snapshot(_MappingCommand, bpy.types.Operator):

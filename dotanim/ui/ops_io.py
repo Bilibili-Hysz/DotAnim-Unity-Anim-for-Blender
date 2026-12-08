@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Import and export Unity AnimationClips through Blender's file browser."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
 from os.path import join
@@ -12,29 +12,42 @@ import bpy
 from ..core.diagnostics import Message
 from ..core.ir import ClipType
 from ..pipeline import service
-from ..pipeline.clip_inspector import inspect_rig_clip, refresh_clip_list_cache, visible_rig_action_mask
+from ..pipeline.clip_inspector import (
+    clip_list_query, inspect_rig_clip, refresh_clip_list_cache, visible_rig_action_mask,
+)
 from ..pipeline.clip_metadata import (
     CLIP_METADATA_SCHEMA_VERSION, export_clip_type, get_skipped_sections, get_source_path, get_sync_stamp,
     is_copied_or_renamed_action, is_derived_action, read_clip_metadata_schema_version,
 )
 from ..pipeline.humanoid_calibration import MissingHumanoidHipsError
 from ..pipeline.options import ExportOptions, ExportResult, ImportOptions
-from ..platform.action_io import active_action_slot, slot_binding_key
+from ..platform.clip_properties import BINDING_METADATA, get_clip_property
+from ..platform.action_io import active_action_slot
 from ..platform.backup_store import capture_sync_stamp, check_external_conflict, has_backup, latest_backup
 from ..platform.i18n_catalog import CONTEXT
-from ..platform.lifecycle import preferred_io_directory, remember_io_directory
+from ..platform.session_state import is_export_path_approved, preferred_io_directory, remember_io_directory
 from ..platform.namespace import CLASS_PREFIX, rig_options
 from ..state.rig_settings import (
-    BLENDSHAPE_TOOLTIP, CLIP_FPS_TOOLTIP, EXPORT_CLIP_TYPES, EXPORT_EVALUATION_MODES, EXPORT_FRAME_RANGE_MODES, EXPORT_LOOP_MODES,
-    EXPORT_YAML_VERSIONS, FRAME_RANGE_TOOLTIP, IK_TOOLTIP, PREFIX_TOOLTIP, TDOF_TOOLTIP, TRANSFORM_TOOLTIP,
+    BLENDSHAPE_TOOLTIP,
+    CLIP_FPS_TOOLTIP,
+    EXPORT_CLIP_TYPES,
+    EXPORT_EVALUATION_MODES,
+    EXPORT_FRAME_RANGE_MODES,
+    EXPORT_LOOP_MODES,
+    EXPORT_YAML_VERSIONS,
+    FRAME_RANGE_TOOLTIP,
+    IK_TOOLTIP,
+    PREFIX_TOOLTIP,
+    TDOF_TOOLTIP,
+    TRANSFORM_TOOLTIP,
     ZERO_ORIGIN_TOOLTIP,
 )
 from ..state.session_notice import clear_notice, set_notice
 from .common import (
-    accepts_rig_drop, activate_object, active_armature, draw_properties, format_report, rig_action, scene_fps,
-    set_scene_frame_range, transform_export_label,
+    accepts_rig_drop, activate_object, active_armature, draw_properties, format_report, label_path, message_from_error,
+    rig_action, scene_fps, set_scene_frame_range, transform_export_label,
 )
-from .file_browser import ImportFilePicker, SaveFilePicker, selected_paths
+from .file_browser import ImportFilePicker, SaveFilePicker, picker_binding, revalidate_picker, selected_paths
 from .ops_mapping import MappingOperator, load_avatar_mapping
 from .preferences import import_frame_defaults, prepare_rig
 from .support import record_error
@@ -63,10 +76,14 @@ def _draw_import_summary(layout, rig):
     if action is None or (action.name, action.session_uid) != summary.actions[-1]:
         return
     if len(summary.actions) == 1:
-        text = bpy.app.translations.pgettext_iface("Imported '{name}' · {keys} keys", CONTEXT).format(name=summary.actions[0][0], keys=summary.keys)
+        text = bpy.app.translations.pgettext_iface("Imported '{name}' · {keys} keys", CONTEXT).format(
+            name=summary.actions[0][0], keys=summary.keys
+        )
     else:
-        text = bpy.app.translations.pgettext_iface('Imported {count} clips · {keys} keys', CONTEXT).format(count=len(summary.actions), keys=summary.keys)
-    layout.box().label(text=text, icon='ACTION', translate=False)
+        text = bpy.app.translations.pgettext_iface("Imported {count} clips · {keys} keys", CONTEXT).format(
+            count=len(summary.actions), keys=summary.keys
+        )
+    layout.box().label(text=text, icon="ACTION", translate=False)
 
 
 def _report_messages(
@@ -93,10 +110,10 @@ def _import_paths(
     global _last_import_summary
     clear_last_import_summary()
     if not paths or not isfinite(frame_start):
-        operator.report({'WARNING'}, bpy.app.translations.pgettext_rpt('Select Unity .anim files and a finite start frame', CONTEXT))
+        operator.report({'WARNING'}, 'Select Unity .anim files and a finite start frame')
         return {'CANCELLED'}
     if armature is None:
-        operator.report({'WARNING'}, bpy.app.translations.pgettext_rpt('Select an armature', CONTEXT))
+        operator.report({'WARNING'}, 'Select an armature')
         return {'CANCELLED'}
 
     fps = scene_fps(context.scene)
@@ -112,18 +129,21 @@ def _import_paths(
     notice = None
     for path in paths:
         try:
-            result = service.import_anim_file(path, armature, scene_fps=fps, options=options)
+            result = service.import_anim_file(path, armature, scene_fps=fps, options=options, scene=context.scene)
             _report_messages(operator, result.warnings, result.info)
             if notice is None and result.warnings:
-                notice = ('WARNING', format_report(result.warnings[0]), '', '')
+                notice = ('WARNING', result.warnings[0], '', '')
             if not multiple:
                 details = [bpy.app.translations.pgettext_rpt(label, CONTEXT).format(count=count) for label, count in (
                     ('{count} bones', result.bone_count), ('{count} BlendShapes', result.blendshape_count),
                     ('{count} events', result.event_count),
                 ) if count]
                 message = (
-                    bpy.app.translations.pgettext_rpt("Imported '{name}' ({content})", CONTEXT).format(name=result.action.name, content=', '.join(details))
-                    if details else bpy.app.translations.pgettext_rpt("Imported '{name}'", CONTEXT).format(name=result.action.name)
+                    bpy.app.translations.pgettext_rpt("Imported '{name}' ({content})", CONTEXT).format(
+                        name=result.action.name, content=", ".join(details)
+                    )
+                    if details
+                    else bpy.app.translations.pgettext_rpt("Imported '{name}'", CONTEXT).format(name=result.action.name)
                 )
                 operator.report({'INFO'}, message)
             if result.frame_range is not None:
@@ -135,8 +155,9 @@ def _import_paths(
             _report_messages(operator, getattr(error, 'warnings', ()), getattr(error, 'info', ()))
             record_error('Import', error)
             level = {'WARNING'} if multiple else {'ERROR'}
-            message = bpy.app.translations.pgettext_rpt('{name}: {error}', CONTEXT).format(name=path.name, error=format_report(error))
-            operator.report(level, message)
+            reason = message_from_error(error)
+            message = Message('{name}: {error}', name=path.name, error=reason)
+            operator.report(level, format_report(message))
             if isinstance(error, MissingHumanoidHipsError):
                 notice = ('ERROR', message, 'dotanim.auto_map_bones', 'Auto-Map')
             elif notice is None or notice[0] != 'ERROR':
@@ -212,13 +233,15 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
     bl_translation_context = CONTEXT
     bl_options = {'REGISTER', 'UNDO'}
 
-    filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
-    directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
+    filepath: bpy.props.StringProperty(
+        name="File Path", translation_context=CONTEXT, subtype="FILE_PATH", options={"SKIP_SAVE"}
+    )
+    directory: bpy.props.StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
     files: bpy.props.CollectionProperty(
         type=bpy.types.OperatorFileListElement,
         options={'HIDDEN', 'SKIP_SAVE'},
     )
-    filter_glob: bpy.props.StringProperty(default='*.anim', options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default='*.anim', options={'HIDDEN', 'SKIP_SAVE'})
     _in_file_browser = False
     save_as_rig_default: bpy.props.BoolProperty(
         translation_context=CONTEXT, name='Save as Rig Default', default=False, options={'SKIP_SAVE'},
@@ -229,7 +252,7 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
     @classmethod
     def poll(cls, context):
         if active_armature(context) is None:
-            cls.poll_message_set(bpy.app.translations.pgettext_iface('Select an armature', CONTEXT))
+            cls.poll_message_set('Select an armature')
             return False
         return True
 
@@ -245,6 +268,7 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
         if (folder := preferred_io_directory(source_path)) is not None:
             self.directory = self.filepath = join(folder, '')
         self._in_file_browser = True
+        self._picker_binding = picker_binding(context)
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
@@ -260,9 +284,11 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
     def execute(self, context: bpy.types.Context) -> set[str]:
         """Import the selected Unity clips as Actions."""
         self._in_file_browser = False
+        if not revalidate_picker(self, context):
+            return {'CANCELLED'}
         if not self.filepath and not self.files:
             clear_last_import_summary()
-            self.report({'WARNING'}, bpy.app.translations.pgettext_rpt('Select a Unity .anim file to import', CONTEXT))
+            self.report({'WARNING'}, 'Select a Unity .anim file to import')
             return {'CANCELLED'}
         armature = active_armature(context)
         prepare_rig(armature)
@@ -310,10 +336,10 @@ def _export_options(
 def _poll_export(operator: type[bpy.types.Operator], context: bpy.types.Context) -> bool:
     armature = active_armature(context)
     if armature is None:
-        operator.poll_message_set(bpy.app.translations.pgettext_iface('Select an armature to export', CONTEXT))
+        operator.poll_message_set('Select an armature to export')
         return False
     if rig_action(armature) is None:
-        operator.poll_message_set(bpy.app.translations.pgettext_iface('Assign an Action to the armature', CONTEXT))
+        operator.poll_message_set('Assign an Action to the armature')
         return False
     return True
 
@@ -337,10 +363,10 @@ def _export_messages(
                                'This armature has bone constraints. F-Curve export reads direct bone keyframes only.'),
                               None)
     if constraint_warning is not None:
-        set_notice('ERROR' if error else 'WARNING', format_report(error or constraint_warning),
+        set_notice('ERROR' if error else 'WARNING', message_from_error(error) if error else constraint_warning,
                    fix_operator='dotanim.export_clip', fix_label='Export Visually')
     elif error is not None or warnings:
-        set_notice('ERROR' if error else 'WARNING', format_report(error or warnings[0]))
+        set_notice('ERROR' if error else 'WARNING', message_from_error(error) if error else warnings[0])
 
 
 class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
@@ -353,8 +379,10 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     bl_options = set()
     filename_ext = '.anim'
 
-    filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
-    filter_glob: bpy.props.StringProperty(default='*.anim', options={'HIDDEN'})
+    filepath: bpy.props.StringProperty(
+        name="File Path", translation_context=CONTEXT, subtype="FILE_PATH", options={"SKIP_SAVE"}
+    )
+    filter_glob: bpy.props.StringProperty(default="*.anim", options={"HIDDEN", "SKIP_SAVE"})
     include_extra_transforms: bpy.props.BoolProperty(
         translation_context=CONTEXT,
         name='Include Transform Animation',
@@ -423,6 +451,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
                 filename = f'{service.action_filename_stem(action.name)}.anim'
                 folder = preferred_io_directory(get_source_path(action, active_action_slot(armature)))
                 self.filepath = str(folder / filename) if folder is not None else filename
+                self._picker_binding = picker_binding(context)
                 context.window_manager.fileselect_add(self)
                 return {'RUNNING_MODAL'}
         return super().invoke(context, event)
@@ -430,7 +459,9 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     def draw(self, context: bpy.types.Context) -> None:
         """Display per-file export options."""
         armature = active_armature(context)
-        clip_type = export_clip_type(rig_action(armature), None, override=self.clip_type)
+        clip_type = export_clip_type(
+            rig_action(armature), None, slot=active_action_slot(armature), override=self.clip_type
+        )
         for name in _EXPORT_OPTIONS:
             if name == 'zero_origin' and self.frame_range_mode == 'ACTION':
                 continue
@@ -443,10 +474,12 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         """Write the active Action to a Unity YAML file."""
+        if not revalidate_picker(self, context):
+            return {'CANCELLED'}
         armature = active_armature(context)
         action = rig_action(armature)
         if not self.filepath or action is None:
-            self.report({'WARNING'}, bpy.app.translations.pgettext_rpt('Select an armature and a Unity .anim export path', CONTEXT))
+            self.report({'WARNING'}, 'Select an armature and a Unity .anim export path')
             return {'CANCELLED'}
         target = Path(self._save_filepath(bpy.path.abspath(self.filepath))).absolute()
         try:
@@ -463,9 +496,15 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
 
 def _report_export(operator, result: ExportResult):
     _export_messages(operator, result.warnings)
-    template = ('Synced {name} ({keys} keys, previous version backed up) — switch back to Unity to auto-reload'
-                if result.backup_saved else 'Exported {name} ({keys} keys) — switch back to Unity to auto-reload')
-    operator.report({'INFO'}, bpy.app.translations.pgettext_rpt(template, CONTEXT).format(name=result.path.name, keys=result.key_count))
+    template = (
+        "Synced {name} ({keys} keys, previous version backed up) — switch back to Unity to auto-reload"
+        if result.backup_saved
+        else "Exported {name} ({keys} keys) — switch back to Unity to auto-reload"
+    )
+    operator.report(
+        {"INFO"},
+        bpy.app.translations.pgettext_rpt(template, CONTEXT).format(name=result.path.name, keys=result.key_count),
+    )
 
 
 class DOTANIM_OT_quick_reexport(bpy.types.Operator):
@@ -486,61 +525,73 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         rig = active_armature(context)
         action = rig_action(rig)
         if is_derived_action(action):
-            cls.poll_message_set(bpy.app.translations.pgettext_iface('Choose the original Action to re-export', CONTEXT))
+            cls.poll_message_set('Choose the original Action to re-export')
             return False
         if get_source_path(action, active_action_slot(rig), cached_only=True) is None:
-            cls.poll_message_set(bpy.app.translations.pgettext_iface('No previous .anim path is saved on this Action', CONTEXT))
+            cls.poll_message_set('No previous .anim path is saved on this Action')
             return False
         return True
 
     def invoke(self, context, event):
-        rig = prepare_rig(active_armature(context))
+        self._confirmed_binding = None
+        self._reviewed_stamp = ...
+        rig = active_armature(context)
         action, slot = rig_action(rig), active_action_slot(rig)
         if skipped := get_skipped_sections(action, slot):
             _export_messages(self, (), error=ValueError(Message(
-                'Cannot Quick Re-Export: original clip had skipped sections ({sections}); use Export to save a new file',
+                'Cannot Quick Re-Export: original clip had skipped sections ({sections}); '
+                'use Export to save a new file',
                 sections=', '.join(skipped),
             )))
             return {'CANCELLED'}
-        target = get_source_path(action, slot)
-        if target is None:
-            self.report({'WARNING'}, bpy.app.translations.pgettext_rpt('No previous .anim path is saved on this Action', CONTEXT))
-            return {'CANCELLED'}
         try:
+            target = service.resolve_linked_export_path(action, slot)
+            approved = is_export_path_approved(action, slot, target)
             newer = read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION
             changed, live = check_external_conflict(target, get_sync_stamp(action, slot), verify_hash=True)
             copied = is_copied_or_renamed_action(action, slot)
-            if not (newer or changed or copied):
+            if approved and not (newer or changed or copied):
                 return self.execute(context)
             self._reviewed_stamp = capture_sync_stamp(target) if live is None else live
-        except OSError as error:
+        except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, (), error=error)
             return {'CANCELLED'}
-        self._confirmed_binding = (rig.session_uid, action.session_uid, slot_binding_key(action, slot), target)
+        self._confirmed_binding = picker_binding(context), target
         if newer:
             self._warning = 'This Action uses a newer clip metadata version'
         elif changed:
             self._warning = 'The linked file has changed or has no verified baseline'
-        else:
+        elif copied:
             self._warning = 'This Action appears to be a copy or was renamed'
+        else:
+            self._warning = 'Confirm the linked export destination for this Blender session'
         return context.window_manager.invoke_props_dialog(self, title='Quick Re-Export', confirm_text='Overwrite',
-                                                          cancel_default=True, text_ctxt=CONTEXT)
+                                                          cancel_default=True, text_ctxt=CONTEXT, width=560)
 
     def draw(self, context):
         self.layout.label(text=self._warning, text_ctxt=CONTEXT)
-        self.layout.label(text=bpy.app.translations.pgettext_iface('Overwrite {name}?', CONTEXT).format(name=self._confirmed_binding[-1].name), translate=False)
+        label_path(self.layout, self._confirmed_binding[-1])
 
     def execute(self, context):
-        armature = prepare_rig(active_armature(context))
+        armature = active_armature(context)
         action, slot = rig_action(armature), active_action_slot(armature)
-        if self._confirmed_binding and self._confirmed_binding != (
-            armature.session_uid, action.session_uid, slot_binding_key(action, slot), get_source_path(action, slot),
-        ):
-            return {'CANCELLED'}
         try:
+            target = service.resolve_linked_export_path(action, slot)
+            reviewed = getattr(self, '_confirmed_binding', None)
+            if reviewed is not None and reviewed != (picker_binding(context), target):
+                raise ValueError(Message('The linked export destination changed; review the path again'))
+            if reviewed is None and not is_export_path_approved(action, slot, target):
+                if not bpy.app.background and getattr(context, 'window', None) is not None:
+                    return self.invoke(context, None)
+                raise ValueError(Message('Confirm the linked export destination for this Blender session'))
+            prepare_rig(armature)
+            options = _make_export_options(armature)
+            if get_clip_property(action, slot, BINDING_METADATA):
+                options = replace(options, yaml_version=None)
             result = service.quick_reexport_action(
-                action, armature, options=_make_export_options(armature), scene=context.scene,
-                allow_overwrite_conflict=self.allow_overwrite_conflict, confirmed_stamp=self._reviewed_stamp,
+                action, armature, options=options, scene=context.scene,
+                allow_overwrite_conflict=self.allow_overwrite_conflict and reviewed is None,
+                confirmed_stamp=getattr(self, '_reviewed_stamp', ...), reviewed_path=target,
             )
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, getattr(error, 'warnings', ()), error=error)
@@ -564,40 +615,63 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
     def poll(cls, context):
         rig = active_armature(context)
         action = rig_action(rig)
-        return action is not None and has_backup(get_source_path(action, active_action_slot(rig), cached_only=True), cached_only=True)
+        return action is not None and has_backup(
+            get_source_path(action, active_action_slot(rig), cached_only=True), cached_only=True
+        )
 
     def invoke(self, context, event):
-        rig = prepare_rig(active_armature(context))
-        target = get_source_path(rig_action(rig), active_action_slot(rig))
-        if target is None:
-            self.report({'WARNING'}, bpy.app.translations.pgettext_rpt('No previous .anim path is saved on this Action', CONTEXT))
-            return {'CANCELLED'}
+        rig = active_armature(context)
         try:
+            target = service.resolve_linked_export_path(rig_action(rig), active_action_slot(rig))
             self._selected = latest_backup(target)
-        except OSError as error:
+        except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, (), error=error)
             return {'CANCELLED'}
         if self._selected is None:
-            self.report({'WARNING'}, bpy.app.translations.pgettext_rpt('No matching backup is available', CONTEXT))
+            self.report({'WARNING'}, 'No matching backup is available')
             return {'CANCELLED'}
-        return context.window_manager.invoke_props_dialog(self, title='Restore Previous Export', cancel_default=True, text_ctxt=CONTEXT)
+        self._reviewed_binding = picker_binding(context), target
+        return context.window_manager.invoke_props_dialog(
+            self, title="Restore Previous Export", cancel_default=True, text_ctxt=CONTEXT
+        )
 
     def draw(self, context):
         entry = self._selected
-        timestamp = datetime.fromtimestamp(entry.created_ns / 1e9).astimezone().isoformat(timespec='seconds')
-        self.layout.label(text=bpy.app.translations.pgettext_iface('Restore {name} from {time}?', CONTEXT).format(name=Path(entry.source_path).name, time=timestamp), translate=False)
+        try:
+            timestamp = datetime.fromtimestamp(entry.created_ns / 1e9).astimezone().isoformat(timespec='seconds')
+        except (OSError, OverflowError, ValueError):
+            timestamp = entry.backup_id
+        self.layout.label(
+            text=bpy.app.translations.pgettext_iface("Restore {name} from {time}?", CONTEXT).format(
+                name=Path(entry.source_path).name, time=timestamp
+            ),
+            translate=False,
+        )
+        label_path(self.layout, self._reviewed_binding[-1])
         self.layout.label(text='Current disk contents are saved as a recoverable backup', text_ctxt=CONTEXT)
         self.layout.label(text='The Blender Action keeps its current curves', text_ctxt=CONTEXT)
 
     def execute(self, context):
-        rig = prepare_rig(active_armature(context))
+        rig = active_armature(context)
         try:
-            target = service.restore_previous_export(rig_action(rig), active_action_slot(rig),
-                                                     backup_id=self._selected.backup_id if self._selected else None)
+            reviewed = getattr(self, '_reviewed_binding', None)
+            if reviewed is not None and reviewed[0] != picker_binding(context):
+                raise ValueError(Message('The linked export destination changed; review the path again'))
+            target = service.restore_previous_export(
+                rig_action(rig),
+                active_action_slot(rig),
+                backup_id=self._selected.backup_id if self._selected else None,
+                reviewed_path=reviewed[1] if reviewed is not None else None,
+            )
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, (), error=error)
-            return {'CANCELLED'}
-        self.report({'INFO'}, bpy.app.translations.pgettext_rpt('Restored previous {name} — switch back to Unity to auto-reload', CONTEXT).format(name=target.name))
+            return {"CANCELLED"}
+        self.report(
+            {"INFO"},
+            bpy.app.translations.pgettext_rpt(
+                "Restored previous {name} — switch back to Unity to auto-reload", CONTEXT
+            ).format(name=target.name),
+        )
         inspect_rig_clip(rig, rig_action(rig), scene_fps=scene_fps(context.scene))
         refresh_clip_list_cache(rig)
         return {'FINISHED'}
@@ -606,8 +680,11 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
 class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
     bl_idname = 'dotanim.batch_export_clips'
     bl_label = 'DotAnim: Export All to Folder'
+    bl_description = 'Export every Action shown in the clip list as a Unity .anim in the chosen folder'
     bl_translation_context = CONTEXT
-    directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'SKIP_SAVE'})
+    directory: bpy.props.StringProperty(
+        name='Export Folder', translation_context=CONTEXT, subtype='DIR_PATH', options={'SKIP_SAVE'},
+    )
 
     def invoke(self, context, event):
         if self.properties.is_property_set('directory', ghost=False) and self.directory:
@@ -617,28 +694,40 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
         source_path = get_source_path(action, active_action_slot(rig)) if action is not None else None
         if (folder := preferred_io_directory(source_path)) is not None:
             self.directory = join(folder, '')
+        self._picker_binding = picker_binding(context)
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
+        if not revalidate_picker(self, context):
+            return {'CANCELLED'}
         rig = prepare_rig(active_armature(context))
         target = Path(bpy.path.abspath(self.directory))
         if not self.directory or not target.is_dir():
-            self.report({'WARNING'}, bpy.app.translations.pgettext_rpt('Choose an existing export folder', CONTEXT))
+            self.report({'WARNING'}, 'Choose an existing export folder')
             return {'CANCELLED'}
         options = _make_export_options(rig)
         mode = rig_options(rig).clip_list_filter
         candidates = bpy.data.actions[:]
-        visible = visible_rig_action_mask(rig, candidates, filter_mode=mode)
+        visible = visible_rig_action_mask(rig, candidates, filter_mode=mode, query=clip_list_query(rig, context.scene),
+                                          scene=context.scene)
         actions = [action for action, show in zip(candidates, visible, strict=True) if show]
         result = service.batch_export_actions(actions, rig, target, options=options, scene=context.scene)
         _export_messages(self, result.warnings)
         for name, error in result.failed:
-            self.report({'WARNING'}, bpy.app.translations.pgettext_rpt('{name}: {error}', CONTEXT).format(name=name, error=format_report(error)))
-        self.report({'INFO'}, bpy.app.translations.pgettext_rpt('Exported {exported}, failed {failed}', CONTEXT).format(
-                                  exported=len(result.exported),
-                                  failed=len(result.failed),
-                              ))
+            self.report(
+                {"WARNING"},
+                bpy.app.translations.pgettext_rpt("{name}: {error}", CONTEXT).format(
+                    name=name, error=format_report(error)
+                ),
+            )
+        self.report(
+            {"INFO"},
+            bpy.app.translations.pgettext_rpt("Exported {exported}, failed {failed}", CONTEXT).format(
+                exported=len(result.exported),
+                failed=len(result.failed),
+            ),
+        )
         if not result.exported:
             return {'CANCELLED'}
         remember_io_directory(target)
@@ -650,14 +739,15 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
 class DOTANIM_OT_select_scene_armature(bpy.types.Operator):
     bl_idname = 'dotanim.select_scene_armature'
     bl_label = 'DotAnim: Select Scene Armature'
+    bl_description = 'Select and activate the chosen armature in the current view layer'
     bl_translation_context = CONTEXT
     bl_options = {'REGISTER', 'UNDO'}
-    armature_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    armature_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def execute(self, context):
         rig = context.view_layer.objects.get(self.armature_name)
         if rig is None or rig.type != 'ARMATURE':
-            self.report({'WARNING'}, bpy.app.translations.pgettext_rpt('Select an armature', CONTEXT))
+            self.report({'WARNING'}, 'Select an armature')
             return {'CANCELLED'}
         try:
             activate_object(context, rig)
@@ -671,6 +761,7 @@ class DOTANIM_OT_select_scene_armature(bpy.types.Operator):
 class DOTANIM_OT_dismiss_notice(bpy.types.Operator):
     bl_idname = 'dotanim.dismiss_notice'
     bl_label = 'DotAnim: Dismiss Notice'
+    bl_description = 'Clear the last DotAnim notice from the panel'
     bl_translation_context = CONTEXT
 
     def execute(self, context):
@@ -687,7 +778,7 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, MappingOperator, bpy.type
     bl_translation_context = CONTEXT
     bl_options = {'REGISTER', 'UNDO'}
 
-    filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'HIDDEN', 'SKIP_SAVE'})
     directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
     files: bpy.props.CollectionProperty(
         type=bpy.types.OperatorFileListElement,
@@ -719,8 +810,13 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, MappingOperator, bpy.type
             try:
                 load_avatar_mapping(self, rig, path)
             except (OSError, ValueError, KeyError) as error:
-                record_error('Mapping', error)
-                self.report({'WARNING'}, bpy.app.translations.pgettext_rpt('{name}: {error}', CONTEXT).format(name=path.name, error=format_report(error)))
+                record_error("Mapping", error)
+                self.report(
+                    {"WARNING"},
+                    bpy.app.translations.pgettext_rpt("{name}: {error}", CONTEXT).format(
+                        name=path.name, error=format_report(error)
+                    ),
+                )
             else:
                 mapped = True
         if clips:
@@ -736,7 +832,7 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, MappingOperator, bpy.type
             if imported == {'FINISHED'}:
                 return imported
         if not clips and not mappings:
-            self.report({'WARNING'}, bpy.app.translations.pgettext_rpt('Drop Unity .anim, .ht or .meta files', CONTEXT))
+            self.report({'WARNING'}, 'Drop Unity .anim, .ht or .meta files')
         return {'FINISHED'} if mapped else {'CANCELLED'}
 
 

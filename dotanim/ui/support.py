@@ -7,25 +7,33 @@ from ..core.humanoid import auto_map_humanoid_bones
 from ..platform.diagnostics_env import detect_gpu_backend, detect_os_name, get_last_error, record_error
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import DISPLAY_NAME, EXTENSION_ID, VERSION
-from ..state.rig_profile import get_stored_bone_map
+from ..state.rig_profile import peek_stored_bone_map
 from .common import active_armature
 
 __all__ = ['diagnostic_markdown', 'record_error']
 
 
 def _diagnostic_fields(context: bpy.types.Context) -> dict[str, str | int]:
-    os_name = detect_os_name() or bpy.app.translations.pgettext_iface('Unknown', CONTEXT)
+    os_name = detect_os_name()
     backend = detect_gpu_backend(context) or bpy.app.translations.pgettext_iface('Unknown', CONTEXT)
     rig = active_armature(context)
     bones = rig.data.bones if rig is not None else ()
     rig_type = bpy.app.translations.pgettext_iface('No Armature', CONTEXT)
     if rig is not None:
         parents = {bone.name: bone.parent.name if bone.parent else None for bone in bones}
-        mapping = get_stored_bone_map(rig) or auto_map_humanoid_bones(parents, parent_map=parents)
-        rig_type = bpy.app.translations.pgettext_iface('Humanoid' if mapping.get('Hips') in parents else 'Generic', CONTEXT)
+        mapping = peek_stored_bone_map(rig) or auto_map_humanoid_bones(parents, parent_map=parents)
+        rig_type = bpy.app.translations.pgettext_iface(
+            "Humanoid" if mapping.get("Hips") in parents else "Generic", CONTEXT
+        )
     error = get_last_error()
-    last_error = (bpy.app.translations.pgettext_iface('{operation}: {category}', CONTEXT).format(operation=bpy.app.translations.pgettext_iface(error[0], CONTEXT), category=bpy.app.translations.pgettext_iface(error[1], CONTEXT))
-                  if error else bpy.app.translations.pgettext_iface('None', CONTEXT))
+    last_error = (
+        bpy.app.translations.pgettext_iface("{operation}: {category}", CONTEXT).format(
+            operation=bpy.app.translations.pgettext_iface(error[0], CONTEXT),
+            category=bpy.app.translations.pgettext_iface(error[1], CONTEXT),
+        )
+        if error
+        else bpy.app.translations.pgettext_iface("None", CONTEXT)
+    )
     return {
         'OS': os_name, 'Blender Version': '.'.join(map(str, bpy.app.version)), 'GPU Backend': backend,
         'Extension ID': EXTENSION_ID, 'Extension Name': DISPLAY_NAME, 'Extension Version': VERSION,
@@ -34,8 +42,10 @@ def _diagnostic_fields(context: bpy.types.Context) -> dict[str, str | int]:
 
 
 def _format_diagnostics(name: str, fields: dict[str, str | int]) -> str:
-    title = bpy.app.translations.pgettext_iface('{name} Diagnostics', CONTEXT).format(name=name)
-    return f'## {title}\n\n' + ''.join(f'- **{bpy.app.translations.pgettext_iface(label, CONTEXT)}**: {value}\n' for label, value in fields.items())
+    title = bpy.app.translations.pgettext_iface("{name} Diagnostics", CONTEXT).format(name=name)
+    return f"## {title}\n\n" + "".join(
+        f"- **{bpy.app.translations.pgettext_iface(label, CONTEXT)}**: {value}\n" for label, value in fields.items()
+    )
 
 
 def diagnostic_markdown(context: bpy.types.Context) -> str:

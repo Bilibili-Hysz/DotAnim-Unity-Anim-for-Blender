@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Collect allowlisted Blender environment facts and error categories."""
 
-from platform import system
+import sys
 
 import bpy
 
@@ -33,9 +33,11 @@ def clear_last_error() -> None:
     _last_error = None
 
 
-def detect_os_name() -> str | None:
-    """Return the display name of a supported operating system."""
-    return {'Windows': 'Windows', 'Darwin': 'macOS', 'Linux': 'Linux'}.get(system())
+def detect_os_name() -> str:
+    """Return the operating system name reported by Python."""
+    return {'win32': 'Windows', 'cygwin': 'Windows', 'darwin': 'macOS', 'linux': 'Linux'}.get(
+        sys.platform, sys.platform,
+    )
 
 
 def detect_gpu_backend(context: bpy.types.Context) -> str | None:

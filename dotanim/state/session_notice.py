@@ -3,11 +3,14 @@
 
 from dataclasses import dataclass
 
+from ..core.diagnostics import Message
+
 
 @dataclass(frozen=True, slots=True)
 class SessionNotice:
     level: str
-    message: str
+    template: str
+    params: dict[str, object] | None
     fix_operator: str = ''
     fix_label: str = ''
 
@@ -17,7 +20,11 @@ _notice: SessionNotice | None = None
 
 def set_notice(level: str, message: str, *, fix_operator: str = '', fix_label: str = '') -> None:
     global _notice
-    _notice = SessionNotice(level, message, fix_operator, fix_label)
+    if isinstance(message, Message):
+        template, params = message.template, message.values.copy()
+    else:
+        template, params = message, None
+    _notice = SessionNotice(level, template, params, fix_operator, fix_label)
 
 
 def get_notice() -> SessionNotice | None:

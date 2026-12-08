@@ -297,7 +297,12 @@ def measure_parallel_twist_error(
                 hand = calibration.bones[human]
                 local = pose[hand.rig_bone][1]
                 parent = hand.parent_human_bone
-                if parent in links and links[parent][0] == human and parent in effective and parent in calibration.bones:
+                if (
+                    parent in links
+                    and links[parent][0] == human
+                    and parent in effective
+                    and parent in calibration.bones
+                ):
                     lower = calibration.bones[parent]
                     twist = muscles[BONE_MUSCLES[parent][0].name]
                     local = quat_mul(quat_conjugate(_carry_rotation(lower, hand, links[parent][1], twist)), local)

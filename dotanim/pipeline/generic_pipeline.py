@@ -28,14 +28,12 @@ from ..core.math_utils import (
 )
 from .clip_metadata import (
     BLENDSHAPE_TO_UNITY,
-    CLIP_FRAME_START_KEY,
-    CLIP_SAMPLE_RATE_KEY,
-    CLIP_TYPE_KEY,
     export_origin,
+    read_clip_sample_rate,
     restore_clip_metadata,
     store_clip_metadata,
 )
-from .curve_export import ExportGrid, encode_curve, encode_scalar, visual_grid, warn_fcurve
+from .curve_export import ExportGrid, direct_frame_range, encode_curve, encode_scalar, visual_grid, warn_fcurve
 from .curve_import import validate_import_timing
 from .clip_switcher import import_action_bindings
 from .curve_infinity import CLAMPED, Infinity, shared_curve_infinity
@@ -61,6 +59,7 @@ from ..platform.action_io import (
     action_has_multiple_layers,
     ensure_armature_pose,
     ensure_slot_channelbag,
+    is_modifier_only,
     object_slot_for_export,
 )
 from ..platform.rig_inspector import RigInfo, inspect_armature
@@ -81,12 +80,12 @@ def validate_rate(rate: float) -> None:
 
 
 def action_rate(
-    action: bpy.types.Action, sample_rate: float | None, *, scene: bpy.types.Scene | None = None,
+    action: bpy.types.Action, sample_rate: float | None, *, slot=None, scene: bpy.types.Scene | None = None,
 ) -> float:
     if sample_rate is not None:
         return sample_rate
     render = (scene or bpy.context.scene).render
-    return float(action.get(CLIP_SAMPLE_RATE_KEY, render.fps / render.fps_base))
+    return read_clip_sample_rate(action, slot) or render.fps / render.fps_base
 
 
 def import_generic_clip(
@@ -102,17 +101,17 @@ def import_generic_clip(
     exact_source: bool = True,
     linear_samples: bool = False,
     transaction: ExitStack | None = None,
+    scene: bpy.types.Scene | None = None,
 ) -> bpy.types.Action:
     """Import a Legacy or Generic clip as an Action with object and ShapeKey slots."""
     rate = clip.sample_rate if fps is None else fps
     _validate_settings(clip.clip_type, rate)
     validate_import_timing(clip, rate, frame_start)
     ensure_armature_pose(armature_obj)
-    rig = inspect_armature(armature_obj)
-    with import_action_bindings(action_name or clip.name, armature_obj, transaction) as (action, bindings, rollback):
-        action[CLIP_SAMPLE_RATE_KEY] = rate
-        action[CLIP_FRAME_START_KEY] = frame_start
-        action[CLIP_TYPE_KEY] = clip.clip_type.value
+    rig = inspect_armature(armature_obj, scene=scene)
+    with import_action_bindings(action_name or clip.name, armature_obj, transaction, scene=scene) as (
+        action, bindings, rollback,
+    ):
         slot, bag = ensure_slot_channelbag(action, 'OBJECT', armature_obj.name)
         if assign:
             bindings[armature_obj] = slot
@@ -129,14 +128,21 @@ def import_generic_clip(
             assign=assign, rotation_mode=rotation_mode, dense_rate=dense_rate,
             exact_source=exact_source, linear_samples=linear_samples,
             consumed_floats=consumed_floats,
-            unmatched_transforms=unmatched_transforms, action=action,
+            unmatched_transforms=unmatched_transforms, action=action, slot=slot,
         )
         import_blendshapes(
             clip, rig, action, rate, frame_start, bindings if assign else None, rollback,
+            outgoing_action=armature_obj.animation_data.action if armature_obj.animation_data else None,
             consumed_floats=consumed_floats, dense_rate=dense_rate,
         )
         store_clip_metadata(
-            action, clip, slot=slot, exclude_float_ids=consumed_floats, passthrough_transforms=unmatched_transforms
+            action,
+            clip,
+            slot=slot,
+            rate=rate,
+            frame_start=frame_start,
+            exclude_float_ids=consumed_floats,
+            passthrough_transforms=unmatched_transforms,
         )
     return action
 
@@ -443,19 +449,33 @@ def sample_visual_export(
         action, rig, include_shapes, is_active=is_active, include_live_shapekeys=include_live_shapekeys,
     )
     bindings = {armature: (action, slot), **bindings}
+    if slot is None or ((shape_curves or shape_samples) and not curves and sample_human is None):
+        include_transforms = False
     transforms = _visual_transforms(
-        armature, rig, curves, include_transforms=include_transforms,
-        exclude=exclude or set(), hybrid=sample_human is not None,
-        preserve_cycles=visual_frame_range is None and not action_has_multiple_layers(action)
-        and not has_visual_animation(armature, rig, action, relevant_bones=relevant_bones, include_blendshapes=include_shapes),
+        armature,
+        rig,
+        curves,
+        include_transforms=include_transforms,
+        exclude=exclude or set(),
+        hybrid=sample_human is not None,
+        preserve_cycles=visual_frame_range is None
+        and not action_has_multiple_layers(action)
+        and not has_visual_animation(
+            armature, rig, action, relevant_bones=relevant_bones, include_blendshapes=include_shapes
+        ),
     )
     cycle_bounds = {
         frame for track in (transforms.root, *transforms.bones.values())
         for _, bounds in track.cycles.values() for frame in bounds
     }
+    sampled_curves = [*curves.values(), *shape_curves]
+    modifier_bounds = visual_frame_range
+    if modifier_bounds is None and any(is_modifier_only(curve) for curve in sampled_curves):
+        if action.use_frame_range or not any(curve.keyframe_points or curve.sampled_points for curve in sampled_curves):
+            modifier_bounds = direct_frame_range(action, slot, scene)
     grid = visual_grid(
-        [*curves.values(), *shape_curves], scene, fps, clip.sample_rate, cycle_bounds=cycle_bounds,
-        frame_range=visual_frame_range, start=frame_start,
+        sampled_curves, scene, fps, clip.sample_rate, cycle_bounds=cycle_bounds,
+        frame_range=modifier_bounds, start=frame_start,
     )
     with visual_evaluation(scene, armature, bindings) as depsgraph:
         if visual_frame_range and set_human_reference:
@@ -507,16 +527,16 @@ def export_generic_clip(
 ) -> AnimClipIR:
     """Export a single Action's bone transforms and linked ShapeKeys to a Unity clip."""
     scene = scene or bpy.context.scene
-    rate = action_rate(action, sample_rate, scene=scene)
-    _validate_settings(clip_type, rate)
     ensure_armature_pose(armature_obj)
-    rig = inspect_armature(armature_obj)
-    clip = AnimClipIR(action.name, clip_type, rate)
-    frame_start = export_origin(action, frame_start)
-    visual = use_visual_export(evaluation_mode, armature_obj, rig, action, include_blendshapes=include_blendshapes)
+    rig = inspect_armature(armature_obj, scene=scene)
     slot = object_slot_for_export(action, armature_obj, meshes=rig.meshes.values())
+    rate = action_rate(action, sample_rate, slot=slot, scene=scene)
+    _validate_settings(clip_type, rate)
+    clip = AnimClipIR(action.name, clip_type, rate)
+    frame_start = export_origin(action, frame_start, slot)
+    visual = use_visual_export(evaluation_mode, armature_obj, rig, action, include_blendshapes=include_blendshapes)
     if visual:
-        fps = action_rate(action, None, scene=scene)
+        fps = action_rate(action, None, slot=slot, scene=scene)
         validate_rate(fps)
         sample_visual_export(
             clip,
@@ -534,22 +554,25 @@ def export_generic_clip(
         )
     else:
         warn_fcurve(armature_obj, action, warn)
+        bounds = direct_frame_range(action, slot, scene, visual_frame_range)
         if include_extra_transforms:
             fcurves = slot_fcurves(action, slot)
-            root_track = export_object_transform(armature_obj, fcurves, rate, frame_start)
+            root_track = export_object_transform(armature_obj, fcurves, rate, frame_start, frame_range=bounds)
             bone_tracks = export_extra_transforms(
-                rig, armature_obj, fcurves, rate, frame_start, include_armature_prefix,
+                rig, armature_obj, fcurves, rate, frame_start, include_armature_prefix, frame_range=bounds,
             )
             clip.transform_tracks = [root_track, *bone_tracks] if root_track is not None else bone_tracks
         if include_blendshapes:
             is_active = bool(armature_obj.animation_data and armature_obj.animation_data.action == action)
             clip.float_tracks = export_blendshapes(
                 rig, action, rate, frame_start, is_active=is_active, include_live_shapekeys=include_live_shapekeys,
+                modifier_frame_range=bounds,
             )
     restore_clip_metadata(
         action,
         clip,
-        slot=slot, armature=armature_obj if evaluation_mode != 'FCURVE' else None, frame_start=frame_start,
+        slot=slot,
+        rig=rig,
         include_transforms=include_extra_transforms,
         include_blendshapes=include_blendshapes,
     )

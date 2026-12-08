@@ -33,7 +33,9 @@ class MissingHumanoidHipsError(ValueError):
     """The rig has no valid Hips binding for Humanoid calibration."""
 
 
-def stored_avatar_description(armature_obj: bpy.types.Object, *, include_pending: bool = False) -> HumanDescription | None:
+def stored_avatar_description(
+    armature_obj: bpy.types.Object, *, include_pending: bool = False
+) -> HumanDescription | None:
     payload = armature_obj.get(AVATAR_DESCRIPTION_KEY)
     if payload is None:
         return None
@@ -97,7 +99,11 @@ def calibrate_rig(
     pending = {} if hydrate_profile else rig_profile.pending_calibration_profile(armature_obj, settings)
     mode = pending.get('calibration_source', getattr(settings, 'calibration_source', None))
     if auto_tpose is None:
-        auto_tpose = bool(pending.get('auto_tpose', getattr(settings, 'auto_tpose', True))) if mode == 'MANUAL_SNAPSHOT' else mode != 'AUTO_REST'
+        auto_tpose = (
+            bool(pending.get("auto_tpose", getattr(settings, "auto_tpose", True)))
+            if mode == "MANUAL_SNAPSHOT"
+            else mode != "AUTO_REST"
+        )
     snapshot = None
     if mode == 'MANUAL_SNAPSHOT':
         matrices = rig_profile.profile_snapshot(pending)
@@ -120,7 +126,9 @@ def calibrate_rig(
         ground_y_unity=None if has_foot_height else estimate_rig_ground_y_unity(rig, armature_obj),
         tpose_world_mats_unity=snapshot,
     )
-    calibration.has_translation_dof |= bool(pending.get('has_translation_dof', getattr(settings, 'has_translation_dof', False)))
+    calibration.has_translation_dof |= bool(
+        pending.get("has_translation_dof", getattr(settings, "has_translation_dof", False))
+    )
     local_rest = {
         name: mat4_mul(mat4_inv_trs(rest[parent]), rest[name])
         if (parent := parents[name])

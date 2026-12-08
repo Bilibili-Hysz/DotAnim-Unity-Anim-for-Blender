@@ -57,7 +57,10 @@ CLIP_FPS_TOOLTIP = 'ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene
 FRAME_RANGE_TOOLTIP = 'Fit the scene range to the imported clip, for example frames 1–61'
 PREFIX_TOOLTIP = 'ON: "Armature/Hips/Spine" · OFF: "Hips/Spine"'
 IK_TOOLTIP = 'Include Humanoid hand and foot IK tracks, for example LeftFootT'
-TDOF_TOOLTIP = 'Export bone shifts for Chest, UpperChest, Neck, Shoulders and UpperLegs (requires Translate DoF enabled on Unity Avatar)'
+TDOF_TOOLTIP = (
+    'Export bone shifts for Chest, UpperChest, Neck, Shoulders and UpperLegs '
+    '(requires Translate DoF enabled on Unity Avatar)'
+)
 ZERO_ORIGIN_TOOLTIP = 'Shift cropped clip timing to start at 0.0s without moving the character in 3D space'
 TRANSFORM_TOOLTIP = 'Include transform curves, for example a keyed accessory bone'
 BLENDSHAPE_TOOLTIP = 'Include facial curves, for example blendShape.Blink'

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .. import __package__ as _ROOT_PACKAGE
+
 if TYPE_CHECKING:
     import bpy
 
@@ -14,7 +16,7 @@ VERSION = "1.7.1"
 WEBSITE = "https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender"
 
 # Blender identifies installed extensions by their repository-qualified module name.
-EXTENSION_MODULE = __package__.rpartition('.')[0] if __package__.startswith('bl_ext.') else EXTENSION_ID
+EXTENSION_MODULE = _ROOT_PACKAGE or EXTENSION_ID
 CLASS_PREFIX = EXTENSION_ID.upper()
 RIG_PROPERTY = 'dotanim_settings'
 

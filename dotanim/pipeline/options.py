@@ -30,7 +30,7 @@ class ExportOptions:
     include_armature_prefix: bool = True
     include_ik_goals: bool = True
     evaluation_mode: str = 'AUTO'
-    yaml_version: int = 7
+    yaml_version: int | None = None
     loop_mode: str = 'AUTO'
     clip_type: str | None = None
     has_translation_dof: bool | None = None

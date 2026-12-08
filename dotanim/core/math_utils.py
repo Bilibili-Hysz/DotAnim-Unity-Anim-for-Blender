@@ -159,7 +159,9 @@ UNITY_ROTATION_ORDERS: tuple[str, ...] = ("XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZY
 def unity_euler_to_quat(x_deg: float, y_deg: float, z_deg: float, rotation_order: int = 4) -> Quat:
     """Convert Unity Euler angles in degrees to a WXYZ quaternion using m_RotationOrder."""
     if not 0 <= rotation_order < len(UNITY_ROTATION_ORDERS):
-        raise ValueError(Message("Unsupported Unity Euler rotation_order: {rotation_order}", rotation_order=rotation_order))
+        raise ValueError(
+            Message("Unsupported Unity Euler rotation_order: {rotation_order}", rotation_order=rotation_order)
+        )
     half_x, half_y, half_z = (radians(angle) / 2 for angle in (x_deg, y_deg, z_deg))
     axes = {
         "X": (cos(half_x), sin(half_x), 0.0, 0.0),
@@ -176,7 +178,9 @@ _AXIS_INDEX = {"X": 0, "Y": 1, "Z": 2}
 def quat_to_unity_euler(q: Quat, rotation_order: int = 4) -> Vec3:
     """Return equivalent Unity Euler angles in degrees for the requested rotation_order."""
     if not 0 <= rotation_order < len(UNITY_ROTATION_ORDERS):
-        raise ValueError(Message("Unsupported Unity Euler rotation_order: {rotation_order}", rotation_order=rotation_order))
+        raise ValueError(
+            Message("Unsupported Unity Euler rotation_order: {rotation_order}", rotation_order=rotation_order)
+        )
     matrix = quat_to_mat3(q)
     first, second, third = UNITY_ROTATION_ORDERS[rotation_order]
     i, j, k = _AXIS_INDEX[first], _AXIS_INDEX[second], _AXIS_INDEX[third]

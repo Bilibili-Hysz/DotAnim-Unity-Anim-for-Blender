@@ -16,6 +16,7 @@ MANUAL_SNAPSHOT_MODE = 2
 PROFILE_KEY = 'dotanim_rig_profile_v1'
 _LEGACY_SETTINGS = ('dotanim_rig', 'unity_anim_rig')
 _LEGACY_PROFILE_KEY = 'dotanim_rig_profile'
+_MAX_PROFILE_CHARS = 4 * 1024 * 1024
 _LOADED_PROFILE = '_dotanim_loaded_profile'
 
 CALIBRATION_SOURCES = (
@@ -155,8 +156,8 @@ def _is_finite_number(value: object) -> bool:
 
 def _read_profile(armature: bpy.types.Object, raw: object) -> tuple[dict, bool]:
     try:
-        profile = loads(raw) if isinstance(raw, str) else None
-    except ValueError:
+        profile = loads(raw) if isinstance(raw, str) and len(raw) <= _MAX_PROFILE_CHARS else None
+    except (ValueError, RecursionError):
         profile = None
     if isinstance(profile, dict):
         return profile, False

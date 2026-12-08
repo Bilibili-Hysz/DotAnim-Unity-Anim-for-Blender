@@ -4,24 +4,28 @@
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from hashlib import sha256
+import errno
 import json
 import os
 from pathlib import Path
-from shutil import copyfile
-from tempfile import NamedTemporaryFile, gettempdir
-from time import time_ns
-
-try:
-    import bpy
-except ModuleNotFoundError:
-    bpy = None  # An explicit backup root also works in standalone Python.
+from stat import S_IMODE, S_ISREG
+from tempfile import NamedTemporaryFile
+from time import monotonic, sleep, time_ns
 
 if os.name == 'nt':
     import msvcrt
 else:
     import fcntl
 
-from .namespace import EXTENSION_MODULE
+from ..core.diagnostics import Message
+from .managed_storage import extension_user_root, managed_path
+
+_MAX_INDEX_BYTES = 1024 * 1024
+_MAX_ENTRIES = 256
+_MAX_FILE_BYTES = 256 * 1024 * 1024
+_MIN_TIMESTAMP_NS = 86_400_000_000_000
+_MAX_TIMESTAMP_NS = 32503680000_000_000_000
+_LOCK_TIMEOUT = 1.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,33 +49,59 @@ class SyncStamp:
 _presence: dict[tuple[Path | None, Path], bool] = {}
 
 
+def _storage_root(root, *, create):
+    trusted = extension_user_root(root, create=False, unavailable="Could not access the backup folder")
+    if "assets" in (part.casefold() for part in trusted.resolve().parts):
+        raise OSError(Message("Backup storage must be outside Unity Assets and the clip folder"))
+    return (
+        extension_user_root(root, create=True, unavailable="Could not access the backup folder") if create else trusted
+    )
+
+
 def backup_root(*, create: bool = True, root: Path | None = None) -> Path:
-    if root is None:
-        if bpy is None:
-            raise OSError('Could not access the backup folder')
-        try:
-            directory = bpy.utils.extension_path_user(EXTENSION_MODULE, create=create)
-        except ValueError:
-            if EXTENSION_MODULE.startswith('bl_ext.'):
-                raise
-            # Blender also supports running this package directly from a source checkout.
-            directory = bpy.utils.extension_path_user(f'bl_ext.user_default.{EXTENSION_MODULE}', create=create)
-        if not directory:
-            raise OSError('Could not access the backup folder')
-        root = Path(directory) / 'backups'
+    trusted = _storage_root(root, create=create)
+    directory = managed_path(trusted, trusted / 'backups', directory=True)
     if create:
-        if 'assets' in (part.casefold() for part in root.resolve().parts):
-            raise OSError('Backup storage must be outside Unity Assets and the clip folder')
-        root.mkdir(parents=True, exist_ok=True)
-    return root
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return directory
+
+
+def _bounded_chunks(path):
+    info = path.stat()
+    if not S_ISREG(info.st_mode):
+        raise OSError(Message('Path must be a regular file'))
+    size = info.st_size
+    if size > _MAX_FILE_BYTES:
+        raise OSError(Message('File exceeds the size limit ({size} > {limit} bytes)', size=size, limit=_MAX_FILE_BYTES))
+    with path.open('rb') as stream:
+        size = 0
+        while chunk := stream.read(64 * 1024):
+            size += len(chunk)
+            if size > _MAX_FILE_BYTES:
+                raise OSError(
+                    Message("File exceeds the size limit ({size} > {limit} bytes)", size=size, limit=_MAX_FILE_BYTES)
+                )
+            yield chunk
 
 
 def file_sha256(path: Path) -> str:
     digest = sha256()
-    with path.open('rb') as stream:
-        while chunk := stream.read(64 * 1024):
-            digest.update(chunk)
+    for chunk in _bounded_chunks(path):
+        digest.update(chunk)
     return digest.hexdigest()
+
+
+def _copy_bounded(source, target):
+    with target.open('wb') as output:
+        for chunk in _bounded_chunks(source):
+            output.write(chunk)
+
+
+def _replace_preserving_mode(temporary, destination):
+    if os.name != 'nt':
+        with suppress(OSError):
+            os.chmod(temporary, S_IMODE(destination.stat().st_mode))
+    os.replace(temporary, destination)
 
 
 def _dos_path(name: str) -> str:
@@ -94,12 +124,12 @@ def capture_sync_stamp(path: Path) -> SyncStamp | None:
     if not path.is_file():
         return None
     digest = sha256()
-    with path.open('rb') as stream:
-        size = 0
-        while chunk := stream.read(64 * 1024):
-            digest.update(chunk)
-            size += len(chunk)
-        return SyncStamp(canonical_path_str(path), os.fstat(stream.fileno()).st_mtime_ns, size, digest.hexdigest())
+    size = 0
+    stamp = path.stat()
+    for chunk in _bounded_chunks(path):
+        digest.update(chunk)
+        size += len(chunk)
+    return SyncStamp(canonical_path_str(path), stamp.st_mtime_ns, size, digest.hexdigest())
 
 
 class ExternalConflictError(ValueError):
@@ -125,7 +155,7 @@ def _bucket(source: Path, root: Path | None, *, create=False) -> Path:
     canonical = canonical_path_str(source)
 
     def bucket(key):
-        return directory / sha256(key.encode('utf-8')).hexdigest()[:16]
+        return managed_path(directory.parent, directory / sha256(key.encode('utf-8')).hexdigest()[:16], directory=True)
 
     preferred = bucket(canonical)
     if os.name == 'nt' and not preferred.exists():
@@ -138,16 +168,28 @@ def _bucket(source: Path, root: Path | None, *, create=False) -> Path:
 
 @contextmanager
 def _destination_lock(destination, root):
-    lock_dir = f'dotanim_dest_locks_{os.getuid()}' if hasattr(os, 'getuid') else 'dotanim_dest_locks'
-    directory = backup_root(root=root) / '.locks' if root is not None else Path(gettempdir()) / lock_dir
-    directory.mkdir(parents=True, exist_ok=True)
+    trusted = _storage_root(root, create=True)
+    directory = managed_path(trusted, trusted / 'locks', directory=True)
+    directory.mkdir(exist_ok=True, mode=0o700)
     key = sha256(canonical_path_str(destination).encode('utf-8')).hexdigest()
-    with (directory / key).open('a+b') as stream:
-        stream.seek(0)
-        if os.name == 'nt':
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+    path = managed_path(trusted, directory / key)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    with os.fdopen(os.open(path, flags, 0o600), 'r+b') as stream:
+        deadline = monotonic() + _LOCK_TIMEOUT
+        while True:
+            try:
+                if os.name == 'nt':
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(Message('Destination file is busy; try again shortly')) from error
+                sleep(min(0.025, remaining))
         yield
 
 
@@ -163,20 +205,28 @@ def _temporary(directory, *, prefix=None, suffix=None):
 
 def _entries(bucket: Path, source_path: str) -> tuple[BackupEntry, ...]:
     try:
-        rows = json.loads((bucket / 'index.json').read_text(encoding='utf-8'))
+        index = managed_path(bucket.parent.parent, bucket / 'index.json')
+        if index.stat().st_size > _MAX_INDEX_BYTES:
+            return ()
+        with index.open('rb') as stream:
+            data = stream.read(_MAX_INDEX_BYTES + 1)
+        if len(data) > _MAX_INDEX_BYTES:
+            return ()
+        rows = json.loads(data.decode('utf-8'))
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError, ValueError, RecursionError):
         return ()
     entries = {}
-    for row in rows if isinstance(rows, list) else ():
+    for row in rows[:_MAX_ENTRIES] if isinstance(rows, list) else ():
         if not isinstance(row, dict):
             continue
         created, size, digest = (row.get(key) for key in ('created_ns', 'size', 'sha256'))
-        if (type(created) is not int or type(size) is not int or size < 0 or not isinstance(digest, str)
+        if (type(created) is not int or not _MIN_TIMESTAMP_NS <= created <= _MAX_TIMESTAMP_NS
+                or type(size) is not int or not 0 <= size <= _MAX_FILE_BYTES or not isinstance(digest, str)
                 or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest)):
             continue
         identifier = f'{created}_{digest[:8]}'
-        path = bucket / f'{identifier}.anim'
-        if path.is_file() and not path.is_symlink():
+        path = managed_path(bucket.parent.parent, bucket / f'{identifier}.anim')
+        if path.is_file() and path.stat().st_size <= _MAX_FILE_BYTES:
             entries[identifier] = BackupEntry(identifier, path, source_path, created, size, digest)
     return tuple(sorted(entries.values(), key=lambda entry: entry.created_ns, reverse=True))
 
@@ -211,9 +261,12 @@ def clear_backup_cache() -> None:
 
 
 def _backup_bucket(source, root):
-    bucket = _bucket(source, root, create=True).resolve()
-    if 'assets' in (part.casefold() for part in bucket.parts) or Path(canonical_path_str(source)).parent in (bucket, bucket.parent):
-        raise OSError('Backup storage must be outside Unity Assets and the clip folder')
+    bucket = _bucket(source, root, create=True)
+    if "assets" in (part.casefold() for part in bucket.parts) or Path(canonical_path_str(source)).parent in (
+        bucket,
+        bucket.parent,
+    ):
+        raise OSError("Backup storage must be outside Unity Assets and the clip folder")
     bucket.mkdir(exist_ok=True)
     return bucket
 
@@ -226,18 +279,21 @@ def _staged_backup(source, root, limit, *, retain=None, rollback_destination=Fal
         return
     bucket = _backup_bucket(source, root)
     source_path = canonical_path_str(source)
+    trusted = bucket.parent.parent
+    index_path = managed_path(trusted, bucket / 'index.json')
     entries = list(_entries(bucket, source_path))
     with _temporary(bucket) as staged:
-        copyfile(source, staged)
+        _copy_bounded(source, staged)
         digest = file_sha256(staged)
         if entries and entries[0].sha256 == digest and file_sha256(entries[0].path) == digest:
             entry = entries[0]
         else:
             created = max(time_ns(), entries[0].created_ns + 1 if entries else 0)
             identifier = f'{created}_{digest[:8]}'
-            entry = BackupEntry(identifier, bucket / f'{identifier}.anim', source_path, created, staged.stat().st_size, digest)
+            path = managed_path(trusted, bucket / f'{identifier}.anim')
+            entry = BackupEntry(identifier, path, source_path, created, staged.stat().st_size, digest)
         ordered = [entry, *(e for e in entries if e != entry)]
-        kept = ordered[:limit]
+        kept = ordered[:min(limit, _MAX_ENTRIES)]
         if retain is not None and retain not in kept:
             kept[-1] = retain
         if kept == entries:
@@ -253,14 +309,14 @@ def _staged_backup(source, root, limit, *, retain=None, rollback_destination=Fal
                 try:
                     yield entry
                     try:
-                        os.replace(index, bucket / 'index.json')
+                        os.replace(index, managed_path(trusted, index_path))
                     except OSError:
                         if rollback_destination:
                             # If rollback itself fails, leave the staged original recoverable.
                             preserve_staged = True
                             with _temporary(source.parent) as original:
-                                copyfile(entry.path, original)
-                                os.replace(original, source)
+                                _copy_bounded(entry.path, original)
+                                _replace_preserving_mode(original, source)
                             preserve_staged = False
                         raise
                     preserve_staged = True
@@ -273,13 +329,6 @@ def _staged_backup(source, root, limit, *, retain=None, rollback_destination=Fal
                             old.path.unlink()
     _presence[root, Path(_dos_path(str(source)))] = True
     _presence[root, Path(source_path)] = True
-
-
-def save_rolling_backup(source: Path, *, max_backups: int = 1, root: Path | None = None) -> BackupEntry | None:
-    if max_backups <= 0 or not source.is_file():
-        return None
-    with _destination_lock(source, root), _staged_backup(source, root, max_backups) as entry:
-        return entry
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,37 +351,55 @@ def commit_new_file(target_dir: Path, stem: str, used: set[str], payload: bytes)
             destination = target_dir / f'{name}.anim'
             if folded in used or os.path.lexists(destination):
                 continue
-            with _destination_lock(destination, None):
+            try:
                 try:
                     os.link(temporary, destination)
                 except FileExistsError:
-                    continue
+                    raise
                 except OSError:
-                    if os.path.lexists(destination):
-                        continue
-                    os.replace(temporary, destination)
-                used.add(folded)
-                stamp = capture_sync_stamp_from_bytes(destination, payload, destination.stat())
-                return destination, CommitResult(stamp, None)
+                    _write_exclusive(destination, payload)
+            except FileExistsError:
+                continue
+            used.add(folded)
+            stamp = capture_sync_stamp_from_bytes(destination, payload, destination.stat())
+            return destination, CommitResult(stamp, None)
+
+
+def _write_exclusive(destination, payload):
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0)
+    descriptor = os.open(destination, flags, 0o666)
+    try:
+        with os.fdopen(descriptor, 'wb') as output:
+            output.write(payload)
+    except OSError:
+        destination.unlink(missing_ok=True)
+        raise
 
 
 def commit_file_with_backup(
-    destination: Path, payload_bytes: bytes, *, expected_stamp: SyncStamp | None = None,
-    require_stamp_match: bool = False, allow_overwrite_conflict: bool = False, max_backups: int = 1, root: Path | None = None,
+    destination: Path,
+    payload_bytes: bytes,
+    *,
+    expected_stamp: SyncStamp | None = None,
+    require_stamp_match: bool = False,
+    allow_overwrite_conflict: bool = False,
+    max_backups: int = 1,
+    root: Path | None = None,
 ) -> CommitResult:
     """Publish serialized bytes and their rollback copy under one destination lock."""
     destination = Path(_dos_path(str(destination.resolve())))
     with _destination_lock(destination, root):
-        if require_stamp_match and not allow_overwrite_conflict and destination.exists() and check_external_conflict(
-            destination, expected_stamp, verify_hash=True,
-        )[0]:
-            raise ExternalConflictError('The linked file has changed or has no verified baseline')
+        if require_stamp_match and not allow_overwrite_conflict and (
+            (expected_stamp is not None and not destination.is_file())
+            or check_external_conflict(destination, expected_stamp, verify_hash=True)[0]
+        ):
+            raise ExternalConflictError(Message('The linked file has changed or has no verified baseline'))
         with (
             _staged_backup(destination, root, max_backups, rollback_destination=True) as backup,
             _temporary(destination.parent) as temporary,
         ):
             temporary.write_bytes(payload_bytes)
-            os.replace(temporary, destination)
+            _replace_preserving_mode(temporary, destination)
         stamp = capture_sync_stamp_from_bytes(destination, payload_bytes, destination.stat())
         return CommitResult(stamp, backup)
 
@@ -349,15 +416,11 @@ def restore_backup_with_stamp(
         if not source.parent.is_dir():
             raise FileNotFoundError('The clip folder is unavailable')
         with _temporary(source.parent) as temporary:
-            copyfile(entry.path, temporary)
+            _copy_bounded(entry.path, temporary)
             if file_sha256(temporary) != entry.sha256:
                 raise ValueError('Backup checksum verification failed')
             limit = max(max_backups, 2) if source.is_file() and file_sha256(source) != entry.sha256 else 0
             with _staged_backup(source, root, limit, retain=entry, rollback_destination=True):
-                os.replace(temporary, source)
+                _replace_preserving_mode(temporary, source)
         _presence[root, source] = True
         return entry, SyncStamp(canonical_path_str(source), source.stat().st_mtime_ns, entry.size, entry.sha256)
-
-
-def restore_backup(source: Path, backup_id: str | None = None, *, root: Path | None = None, max_backups=1) -> BackupEntry:
-    return restore_backup_with_stamp(source, backup_id, root=root, max_backups=max_backups)[0]

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from textwrap import wrap
 
 import bpy
@@ -14,7 +14,7 @@ from ..core.humanoid import FINGER_BONES, REQUIRED_HUMAN_BONES
 from ..core.humanoid.bone_mapper import BoneHierarchyIssue, validate_bone_map
 from ..core.ir import ClipType
 from ..platform.i18n_catalog import CONTEXT
-from ..platform.lifecycle import cache_revision
+from ..platform.session_state import cache_revision
 from ..platform.namespace import WEBSITE
 
 
@@ -91,9 +91,11 @@ def focus_rig_bone(context: bpy.types.Context, rig: bpy.types.Object, name: str)
         rig.data.bones.active = data_bone
 
 
-def selection_bone(bone: bpy.types.EditBone | bpy.types.PoseBone) -> bpy.types.Bone:
+def selection_bone(
+    bone: bpy.types.Bone | bpy.types.EditBone | bpy.types.PoseBone | None,
+) -> bpy.types.Bone | bpy.types.EditBone | bpy.types.PoseBone | None:
     """Return the RNA owner of the bone's selection state."""
-    return bone if hasattr(bone, 'select') else bone.bone
+    return bone.bone if isinstance(bone, bpy.types.PoseBone) and not hasattr(bone, 'select') else bone
 
 
 def transform_export_label(clip_type: ClipType) -> str:
@@ -120,13 +122,34 @@ def draw_properties(
         layout.prop(owner, name)
 
 
+def message_from_error(error: Exception) -> str:
+    """Keep exceptions translatable when used inside another message."""
+    value = error.args[0] if len(error.args) == 1 else None
+    if isinstance(value, Message):
+        return value
+    text = str(error)
+    # Preserve literal braces in external error text.
+    return text if '{' in text or '}' in text else Message(text)
+
+
+def translate_message(
+    message: str, translate: Callable[[str, str], str], *, params: dict[str, object] | None = None,
+) -> str:
+    if isinstance(message, Message):
+        message, params = message.template, message.values
+    text = translate(message, CONTEXT)
+    if params is None:
+        return text
+    return text.format(**{
+        name: translate_message(value, translate) if isinstance(value, Message) else value
+        for name, value in params.items()
+    })
+
+
 def format_report(message: str | Exception) -> str:
     if isinstance(message, Exception):
-        value = message.args[0] if len(message.args) == 1 else None
-        message = value if isinstance(value, Message) else str(message)
-    if isinstance(message, Message):
-        return bpy.app.translations.pgettext_rpt(message.template, CONTEXT).format(**message.values)
-    return bpy.app.translations.pgettext_rpt(message, CONTEXT)
+        message = message_from_error(message)
+    return translate_message(message, bpy.app.translations.pgettext_rpt)
 
 
 def label_multiline(
@@ -142,28 +165,26 @@ def label_multiline(
     icon_width = 6 if icon == 'NONE' else 9
     characters = max(4, int(width / max(1.0, ui_scale) / 7) - icon_width)
     column = layout.column(align=True)
-    source = text if isinstance(text, str) and not translated else None
-    if isinstance(text, Message):
-        text = bpy.app.translations.pgettext_iface(text.template, CONTEXT).format(**text.values)
-    elif not translated:
-        text = bpy.app.translations.pgettext_iface(text, CONTEXT)
+    if isinstance(text, Message) or not translated:
+        text = translate_message(text, bpy.app.translations.pgettext_iface)
     lines = wrap(text, width=characters)
-    if source is not None and len(lines) == 1:
-        column.label(text=source, text_ctxt=CONTEXT, icon=icon)
-        return
     for index, line in enumerate(lines):
         line_icon = icon if index == 0 else ('BLANK1' if icon != 'NONE' else 'NONE')
         column.label(text=line, translate=False, icon=line_icon)
 
 
+def label_path(layout: bpy.types.UILayout, path, *, width: int = 34) -> None:
+    """Render every character of a resolved path, including consecutive spaces."""
+    text = str(path)
+    column = layout.column(align=True)
+    for start in range(0, len(text), width):
+        column.label(text=text[start:start + width], translate=False)
+
+
 def label_joined(layout: bpy.types.UILayout, parts: list[str | Message]) -> None:
-    """Draw a native static label or compose a localized list of clip facts."""
-    if len(parts) == 1 and isinstance(parts[0], str):
-        layout.label(text=parts[0], text_ctxt=CONTEXT)
-        return
+    """Draw a localized list of clip facts."""
     translate = bpy.app.translations.pgettext_iface
-    layout.label(text=' · '.join(translate(part.template, CONTEXT).format(**part.values) if isinstance(part, Message)
-                                 else translate(part, CONTEXT) for part in parts), translate=False)
+    layout.label(text=' · '.join(translate_message(part, translate) for part in parts), translate=False)
 
 
 _parent_maps = {}
@@ -181,11 +202,13 @@ def mapping_status(
 ) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
     """Validate bindings and retain each invalid row's diagnostic messages."""
     bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
-    key = (rig.data.session_uid, cache_revision(), rig.mode,
-           tuple((bone.name, bone.parent.name if bone.parent else None) for bone in bones))
+    bone = active_bone(rig)
+    parent = bone.parent if bone is not None else None
+    key = (cache_revision(), rig.session_uid, len(rig.data.bones), bone.name if bone else '',
+           parent.name if parent else '', rig.mode, len(bones))
     parents = _parent_maps.get(key)
     if parents is None:
-        parents = dict(key[-1])
+        parents = {bone.name: bone.parent.name if bone.parent else None for bone in bones}
         _parent_maps.clear()
         _parent_maps[key] = parents
     bindings = tuple((row.human_bone, row.rig_bone) for row in rows)

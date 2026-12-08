@@ -11,7 +11,6 @@ from math import ceil, floor, isfinite, nextafter
 from operator import attrgetter
 from struct import pack, unpack
 
-import bpy
 from mathutils import Euler, Quaternion
 
 from ..core.evaluator import CYCLE_INFINITY, PING_PONG_INFINITY, evaluate_curve, stepped_interval
@@ -28,7 +27,7 @@ from ..core.math_utils import (
 from ..core.evaluator import align_keys
 from .clip_metadata import BLENDSHAPE_FROM_UNITY
 from .curve_infinity import CLAMPED, Infinity, apply_curve_infinity
-from ..platform.action_io import write_fcurve_bezier_bulk
+from ..platform.action_io import Channelbag, write_fcurve_bezier_bulk
 
 KeyframeChannels = tuple[list[Keyframe], ...]
 _MAX_IMPORT_SAMPLES = 100_000
@@ -164,7 +163,7 @@ def _append_linear_pose(
 
 
 def _write_import_curves(
-    bag: bpy.types.ActionChannelbag,
+    bag: Channelbag,
     channels: Iterable[list[Keyframe]],
     rate: float,
     start: float,
@@ -325,7 +324,7 @@ class TransformRotation:
 
 
 def write_pose(
-    bag: bpy.types.ActionChannelbag,
+    bag: Channelbag,
     channels: Sequence[list[Keyframe]],
     rate: float,
     start: float,
@@ -357,7 +356,7 @@ def write_pose(
 
 
 def write_transform(
-    bag: bpy.types.ActionChannelbag,
+    bag: Channelbag,
     sections: dict[str, tuple[KeyframeChannels, Infinity]],
     rate: float,
     start: float,
@@ -369,25 +368,34 @@ def write_transform(
     include_integer_ticks: bool = True,
     linear_samples: bool = False,
     coupled: bool = False,
+    axis_modes: dict[str, tuple[Infinity | None, ...]] | None = None,
 ) -> None:
     """Write a transform's position, rotation and scale samples."""
     orders = {rotation.path: rotation.euler_order} if rotation.euler_order else {}
-    if (include_integer_ticks or coupled) and all(infinity == CLAMPED for _, infinity in sections.values()):
+    if (
+        not axis_modes
+        and (include_integer_ticks or coupled)
+        and all(infinity == CLAMPED for _, infinity in sections.values())
+    ):
         channels = [keys for group, _ in sections.values() for keys in group]
         write_pose(bag, channels, rate, start, lambda t: {p: v for p, v in sample(t).items() if p in sections},
                    euler_orders=orders, dense_rate=dense_rate,
                    include_integer_ticks=include_integer_ticks, linear_samples=linear_samples)
         return
     for path, (channels, infinity) in sections.items():
-        # A Cycles modifier has one period per F-Curve. Coordinate conversion
-        # can mix axes with different source periods into one Blender channel.
+        # Coordinate conversion can mix scalar axes with different Unity wrap modes or periods.
+        modes = (axis_modes or {}).get(path)
         ranges = {(keys[0].time, keys[-1].time) for keys in channels if keys}
         times: set[float] = set()
         jumps: set[float] = set()
-        if infinity != CLAMPED and len(ranges) > 1:
+        if ranges and (modes or (infinity != CLAMPED and len(ranges) > 1)):
             first = min(clip_bounds[0], *(a for a, _ in ranges))
             last = max(clip_bounds[1], *(b for _, b in ranges))
-            times, jumps = wrapped_knots(channels, infinity, first, last, rate)
+            for keys, axis_mode in zip(channels, modes or (None,) * len(channels), strict=True):
+                axis_times, axis_jumps = wrapped_knots((keys,), axis_mode or infinity, first, last, rate)
+                times.update(axis_times)
+                jumps.update(axis_jumps)
+                _check_sample_count(len(times))
             infinity = CLAMPED
         _write_import_curves(
             bag, channels, rate, start, lambda time: {path: sample(time)[path]},
@@ -435,7 +443,7 @@ def wrapped_knots(
 
 
 def write_scalar(
-    bag: bpy.types.ActionChannelbag, path: str, index: int, keys: list[Keyframe], rate: float, start: float,
+    bag: Channelbag, path: str, index: int, keys: list[Keyframe], rate: float, start: float,
     infinity: Infinity, *, scale: float = 1.0, offset: float = 0.0, dense_rate: float | None = None,
 ) -> None:
     if dense_rate and dense_rate > 0:
@@ -458,7 +466,7 @@ def write_scalar(
     apply_curve_infinity(curve, infinity)
 
 
-def write_shape(bag: bpy.types.ActionChannelbag, path: str, track: FloatTrack, rate: float, start: float,
+def write_shape(bag: Channelbag, path: str, track: FloatTrack, rate: float, start: float,
                 *, dense_rate: float | None = None) -> None:
     write_scalar(bag, path, 0, track.keyframes, rate, start, (track.pre_infinity, track.post_infinity),
                  scale=BLENDSHAPE_FROM_UNITY, dense_rate=dense_rate)

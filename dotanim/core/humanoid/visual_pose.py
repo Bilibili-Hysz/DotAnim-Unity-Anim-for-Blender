@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Extract proper rotations from evaluated poses. Quaternions use core WXYZ order."""
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from math import hypot, isfinite, sqrt
 
 from ..math_utils import (
@@ -15,8 +15,6 @@ from ..math_utils import (
     quat_mul,
     quat_normalize,
 )
-from .calibration import HumanoidCalibration
-from .muscle_solver import twist_links
 
 _Mat3 = tuple[Vec3, Vec3, Vec3]
 _IDENTITY: _Mat3 = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
@@ -80,24 +78,3 @@ def fold_limb_twist_quats(primary: Quat, helper_pose: Quat, helper_rest: Quat, *
     if not fold_limb_twist:
         return primary
     return compose_visual_chain_quats((primary, helper_pose, quat_conjugate(helper_rest)))
-
-
-def resolve_effective_limb_rotations(
-    calibration: HumanoidCalibration,
-    mapped_world_unity: Mapping[str, Quat],
-    *,
-    serial_helpers_unity: Mapping[str, Quat] | None = None,
-    fold_limb_twist: bool = True,
-) -> dict[str, Quat]:
-    """Fold serial helpers in Unity WXYZ space."""
-    effective = dict(mapped_world_unity)
-    if not fold_limb_twist or not serial_helpers_unity:
-        return effective
-    for parent, (child, _) in twist_links(calibration).items():
-        if parent in serial_helpers_unity:
-            primary = effective[parent]
-            chain = quat_mul(quat_conjugate(primary), serial_helpers_unity[parent])
-            effective[parent] = fold_limb_twist_quats(
-                primary, chain, calibration.bones[child].parent_rest_offset_q,
-            )
-    return effective

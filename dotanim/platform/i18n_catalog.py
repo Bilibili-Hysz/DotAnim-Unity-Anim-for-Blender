@@ -1,542 +1,2130 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
-"""Blender's native translation catalog for DotAnim."""
-
-from __future__ import annotations
 
 CONTEXT = 'DotAnim'
-_ALIASES = {'zh_CN': 'zh_HANS', 'zh_TW': 'zh_HANT'}
 
-# English | Simplified Chinese | Traditional Chinese | Japanese
-_UI_ROWS = """\
-Initialize Rig Settings|初始化骨架设置|初始化骨架設定|リグ設定を初期化
-The armature is not editable|此骨架无法编辑|此骨架無法編輯|このアーマチュアは編集できません
-Refresh|刷新|重新整理|更新
-Refresh Clip Summary|刷新片段摘要|重新整理片段摘要|クリップの概要を更新
-Export Frame Range|导出帧范围|匯出影格範圍|エクスポートするフレーム範囲
-Action Range|动作范围|動作範圍|アクション範囲
-Scene Range|场景范围|場景範圍|シーン範囲
-Preview Range|预览范围|預覽範圍|プレビュー範囲
-Start Clip at 0.0s|片段从 0.0 秒开始|片段從 0.0 秒開始|クリップを 0.0 秒から開始
-DotAnim: Clear Source Snapshot|DotAnim：清除源快照|DotAnim：清除來源快照|DotAnim：元のスナップショットを消去
-Cleared source snapshot; export will solve directly from Blender curves|已清除源快照，导出时将直接从 Blender 曲线求解|已清除來源快照，匯出時將直接從 Blender 曲線求解|元のスナップショットを消去しました。エクスポート時は Blender のカーブから直接計算します
-Source Snapshot: Curves|源快照：使用曲线|來源快照：使用曲線|元のスナップショット：カーブを使用
-Source Snapshot: Active ({kb:.1f} KB)|源快照：已启用（{kb:.1f} KB）|來源快照：已啟用（{kb:.1f} KB）|元のスナップショット：有効（{kb:.1f} KB）
-Source Snapshot: Partial ({kb:.1f} KB)|源快照：部分使用（{kb:.1f} KB）|來源快照：部分使用（{kb:.1f} KB）|元のスナップショット：一部を使用（{kb:.1f} KB）
-Unsynced edits · {name}|有未同步的编辑 · {name}|有未同步的編輯 · {name}|未同期の編集 · {name}
-Linked · {name}|已关联 · {name}|已連結 · {name}|リンク済み · {name}
-Linked|已关联|已連結|リンク済み
-Overwrite|覆盖|覆寫|上書き
-Overwrite {name}?|覆盖 {name}？|覆寫 {name}？|{name} を上書きしますか？
-Quick Re-Export|快速重新导出|快速重新匯出|クイック再エクスポート
-Restore Previous Export|恢复上次导出|還原上次匯出|以前のエクスポートを復元
-Restore {name} from {time}?|将 {name} 恢复到 {time} 的版本？|將 {name} 還原到 {time} 的版本？|{name} を {time} の版に戻しますか？
-Current disk contents are saved as a recoverable backup|当前文件内容将备份，可在之后恢复|目前檔案內容將備份，可在之後還原|現在のファイル内容は復元可能なバックアップに保存されます
-The Blender Action keeps its current curves|Blender 动作将保留当前曲线|Blender 動作將保留目前曲線|Blender のアクションのカーブは保持されます
-Select an Action slot|请选择动作槽|請選擇動作槽|アクションスロットを選択してください
-Choose the original Action to re-export|请选择原始动作以重新导出|請選擇原始動作以重新匯出|元のアクションを選択して再エクスポートしてください
-This Action uses a newer clip metadata version|此动作使用更新版本的剪辑元数据|此動作使用較新版本的剪輯中繼資料|このアクションのクリップメタデータは新しいバージョンです
-The linked file has changed or has no verified baseline|关联文件已更改或缺少可验证的原始版本|連結檔案已變更或缺少可驗證的原始版本|リンク先のファイルが変更されたか、照合用の記録がありません
-Range export exceeds the limit of {count} output keys|范围导出的关键帧数超过上限 {count}|範圍匯出的關鍵幀數超過上限 {count}|範囲エクスポートのキー数が上限 {count} を超えています
-DotAnim: Restore Previous Export|DotAnim：恢复上次导出|DotAnim：還原上次匯出|DotAnim：前のエクスポートを復元
-Restored previous {name} — switch back to Unity to auto-reload|已恢复上一版 {name}，切换回 Unity 即可自动重新加载|已還原上一版 {name}，切換回 Unity 即可自動重新載入|前の {name} を復元しました。Unity に戻ると自動で再読み込みします
-Could not access the backup folder|无法访问备份文件夹|無法存取備份資料夾|バックアップフォルダーにアクセスできません
-Backup storage must be outside Unity Assets and the clip folder|备份必须存储在 Unity Assets 和片段文件夹之外|備份必須儲存在 Unity Assets 與片段資料夾以外|バックアップは Unity の Assets とクリップのフォルダーの外に保存してください
-No matching backup is available|找不到匹配的备份|找不到相符的備份|該当するバックアップがありません
-Backup checksum verification failed|备份校验和验证失败|備份校驗碼驗證失敗|バックアップのチェックサムが一致しません
-Preview Range is disabled. Exporting the Scene Range.|预览范围未启用，将导出场景范围。|預覽範圍未啟用，將匯出場景範圍。|プレビュー範囲が無効のため、シーン範囲をエクスポートします。
-Export frame range must be finite and in chronological order|导出帧范围必须为有限值且按时间顺序排列|匯出影格範圍必須為有限值且依時間順序排列|エクスポートするフレーム範囲には有限の値を時系列順に指定してください
-Unknown frame range mode {mode!r}|未知的帧范围模式 {mode!r}|未知的影格範圍模式 {mode!r}|不明なフレーム範囲モード {mode!r}
-Auto-Map on Import|导入时自动映射|匯入時自動對應|インポート時に自動割り当て
-Auto-map will bind {count} Humanoid bones on import|导入时将自动绑定 {count} 个 Humanoid 骨骼|匯入時將自動綁定 {count} 個 Humanoid 骨骼|インポート時に {count} 本の Humanoid ボーンを自動で割り当てます
-Auto-map is off; map Hips before importing|自动映射已关闭，请在导入前映射 Hips|自動對應已關閉，請在匯入前對應 Hips|自動割り当てはオフです。インポート前に Hips を割り当ててください
-Save as Rig Default|保存为骨架默认设置|儲存為骨架預設值|リグの既定値として保存
-Multiple files selected: Fake User is enabled automatically|已选择多个文件，将自动启用伪用户|已選取多個檔案，將自動啟用偽使用者|複数のファイルが選択されているため、フェイクユーザーを自動で有効にします
-Imported '{name}' · {keys} keys|已导入“{name}” · {keys} 个关键帧|已匯入「{name}」 · {keys} 個關鍵影格|「{name}」をインポート · キー {keys} 個
-Imported {count} clips · {keys} keys|已导入 {count} 个片段 · {keys} 个关键帧|已匯入 {count} 個片段 · {keys} 個關鍵影格|クリップ {count} 件をインポート · キー {keys} 個
-Skipped malformed passthrough data in {key}|已跳过 {key} 中格式错误的透传数据|已略過 {key} 中格式錯誤的直通資料|{key} の形式が不正なパススルーデータをスキップしました
-Mapped bone scale requires visual Humanoid evaluation.|映射骨骼的缩放需要使用 Humanoid 可视求值。|對應骨骼的縮放需要使用 Humanoid 視覺求值。|割り当てたボーンのスケールには Humanoid のビジュアル評価が必要です。
-Cannot Quick Re-Export: original clip had skipped sections ({sections}); use Export to save a new file|无法快速重新导出：原片段有已跳过的区段（{sections}），请使用“导出”保存新文件|無法快速重新匯出：原片段有已略過的區段（{sections}），請使用「匯出」儲存新檔案|元のクリップにスキップしたセクション（{sections}）があるためクイック再エクスポートできません。「エクスポート」で新しいファイルに保存してください
-Skipped conflicting transform path '{incoming}' for bone '{bone}' (already bound to '{existing}')|骨骼“{bone}”已绑定到“{existing}”，已跳过冲突的变换路径“{incoming}”|骨骼「{bone}」已綁定至「{existing}」，已略過衝突的變換路徑「{incoming}」|ボーン「{bone}」は「{existing}」に割り当て済みのため、競合するトランスフォームパス「{incoming}」をスキップしました
-Shared ShapeKey {name}: kept {first} and preserved {other} as passthrough|共享形态键 {name}：采用 {first}，并将 {other} 保留为透传数据|共用形態鍵 {name}：採用 {first}，並將 {other} 保留為直通資料|共有シェイプキー {name} には {first} を使用し、{other} はパススルーデータとして保持しました
-Unity keyframes require time and value|Unity 关键帧必须包含时间和值|Unity 關鍵影格必須包含時間和值|Unity のキーフレームには時刻と値が必要です
-Unity AnimationClip serializedVersion must be an integer, got {value!r}|Unity AnimationClip 的 serializedVersion 必须为整数，实际为 {value!r}|Unity AnimationClip 的 serializedVersion 必須為整數，實際為 {value!r}|Unity AnimationClip の serializedVersion は整数である必要があります。指定値は {value!r} です
-Unknown Unity AnimationClip serializedVersion {version}. Defaulting to 7.|未知的 Unity AnimationClip serializedVersion {version}，使用默认版本 7。|未知的 Unity AnimationClip serializedVersion {version}，使用預設版本 7。|不明な Unity AnimationClip serializedVersion {version} です。既定のバージョン 7 を使用します。
-Missing HumanTemplate m_BoneTemplate dictionary|HumanTemplate 缺少 m_BoneTemplate 字典|HumanTemplate 缺少 m_BoneTemplate 字典|HumanTemplate に m_BoneTemplate 辞書がありません
-Expected a block dictionary in m_BoneTemplate|m_BoneTemplate 必须使用块式字典|m_BoneTemplate 必須使用區塊格式的字典|m_BoneTemplate にはブロック形式の辞書が必要です
-Unsupported AnimationClip extension: {suffix!r}|不支持的 AnimationClip 文件扩展名：{suffix!r}|不支援的 AnimationClip 副檔名：{suffix!r}|未対応の AnimationClip ファイル拡張子です：{suffix!r}
-max_bytes must be a positive integer|max_bytes 必须为正整数|max_bytes 必須為正整數|max_bytes は正の整数である必要があります
-Path must be a regular file|路径必须指向普通文件|路徑必須指向一般檔案|パスは通常のファイルを指している必要があります
-File exceeds the size limit ({size} > {limit} bytes)|文件超过大小限制（{size} > {limit} 字节）|檔案超過大小限制（{size} > {limit} 位元組）|ファイルがサイズ上限を超えています（{size} > {limit} バイト）
-Invalid boolean value: {text!r}|无效的布尔值：{text!r}|無效的布林值：{text!r}|無効な真偽値：{text!r}
-Avatar setting {field} must be finite|Avatar 设置 {field} 必须为有限值|Avatar 設定 {field} 必須為有限值|Avatar の設定 {field} は有限値である必要があります
-Animation sample rate must be a positive finite number|动画采样率必须为有限正数|動畫取樣率必須為有限正數|アニメーションのサンプルレートは有限の正数である必要があります
-Bone mapping names must be valid UTF-8 strings|骨骼映射名称必须是有效的 UTF-8 字符串|骨骼對應名稱必須是有效的 UTF-8 字串|ボーン割り当ての名前は有効な UTF-8 文字列である必要があります
-The Action could not be cleared from its target|无法从目标清除动作|無法從目標清除動作|対象からアクションを解除できませんでした
-AnimationClip path must be a regular file|AnimationClip 路径必须指向普通文件|AnimationClip 路徑必須指向一般檔案|AnimationClip のパスは通常のファイルを指している必要があります
-AnimationClip file exceeds the size limit ({size} > {limit} bytes)|AnimationClip 文件超出大小上限（{size} > {limit} 字节）|AnimationClip 檔案超出大小上限（{size} > {limit} 位元組）|AnimationClip ファイルがサイズ上限を超えています（{size} > {limit} バイト）
-Unsupported Unity YAML version: {version}|不支持的 Unity YAML 版本：{version}|不支援的 Unity YAML 版本：{version}|未対応の Unity YAML バージョンです：{version}
-Invalid YAML escape: {escape!r}|无效的 YAML 转义序列：{escape!r}|無效的 YAML 跳脫序列：{escape!r}|無効な YAML エスケープシーケンスです：{escape!r}
-Invalid quoted YAML string: {text!r}|无效的 YAML 引号字符串：{text!r}|無效的 YAML 引號字串：{text!r}|無効な YAML の引用符付き文字列です：{text!r}
-Expected a Unity vector mapping, got {text!r}|需要 Unity 向量映射，实际为 {text!r}|需要 Unity 向量映射，實際為 {text!r}|Unity のベクトルマッピングが必要です。入力は {text!r} です
-Missing {axis!r} in Unity vector: {text!r}|Unity 向量缺少 {axis!r} 分量：{text!r}|Unity 向量缺少 {axis!r} 分量：{text!r}|Unity ベクトルに {axis!r} 成分がありません：{text!r}
-Unity vector curve at {path!r} requires equal component key counts|路径 {path!r} 的 Unity 向量曲线要求各分量的关键帧数量相同|路徑 {path!r} 的 Unity 向量曲線要求各分量的關鍵影格數量相同|パス {path!r} の Unity ベクトルカーブでは、各成分のキー数が同じである必要があります
-Unity vector curve at {path!r} requires matching key times and tangent modes|路径 {path!r} 的 Unity 向量曲线要求各分量的关键帧时间和切线模式一致|路徑 {path!r} 的 Unity 向量曲線要求各分量的關鍵影格時間和切線模式一致|パス {path!r} の Unity ベクトルカーブでは、各成分のキー時刻と接線モードが一致する必要があります
-Cannot invert a singular transform|无法对奇异变换求逆|無法對奇異變換求逆|特異な変換は逆変換できません
-Unsupported Unity Euler rotation_order: {rotation_order}|不支持的 Unity 欧拉角旋转顺序：{rotation_order}|不支援的 Unity 歐拉角旋轉順序：{rotation_order}|未対応の Unity オイラー回転順序です：{rotation_order}
-Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).|变换轨道 {path!r} 的 m_RotationOrder={rotation_order} 超出范围，改用 ZXY（4）。|變換軌道 {path!r} 的 m_RotationOrder={rotation_order} 超出範圍，改用 ZXY (4)。|トランスフォームトラック {path!r} の m_RotationOrder={rotation_order} は範囲外です。ZXY (4) を使用します。
-FPS must be positive and value scale must be nonzero (both finite)|帧率必须为正数，值的缩放系数必须非零，且两者均须为有限值|影格速率必須為正數，值的縮放係數必須非零，且兩者皆須為有限值|FPS は正の数、値のスケール係数はゼロ以外で、いずれも有限値である必要があります
-Each Bezier point needs one keyframe type|每个贝塞尔点都必须指定一个关键帧类型|每個貝茲點都必須指定一個關鍵影格類型|各ベジェ点にキーフレームの種類が 1 つ必要です
-Calibration needs mapped Hips and unique rig bone names|校准需要映射 Hips 骨骼，且绑定的骨骼名称必须唯一|校準需要對應 Hips 骨骼，且綁定的骨骼名稱必須唯一|キャリブレーションには Hips の割り当てと重複しないリグボーン名が必要です
-Cycle in rig parent map at {rig!r}|骨骼 {rig!r} 的父级关系存在循环|骨骼 {rig!r} 的父層關係存在循環|リグの親子関係で {rig!r} に循環があります
-Invalid stored Avatar {field}: {error}|保存的 Avatar 字段 {field} 无效：{error}|已儲存的 Avatar 欄位 {field} 無效：{error}|保存済み Avatar の {field} が無効です：{error}
-Expected a vector of {size} finite numbers|需要包含 {size} 个有限数值的向量|需要包含 {size} 個有限數值的向量|有限値を {size} 個含むベクトルが必要です
-Expected a finite HumanLimit length|HumanLimit 的长度必须为有限值|HumanLimit 的長度必須為有限值|HumanLimit の長さは有限値である必要があります
-No humanDescription mapping found in Unity metadata|Unity 元数据中未找到 humanDescription 映射|Unity 中繼資料中找不到 humanDescription 映射|Unity メタデータに humanDescription マッピングがありません
-Expected exactly one {key} field in humanDescription|humanDescription 必须恰好包含一个 {key} 字段|humanDescription 必須恰好包含一個 {key} 欄位|humanDescription には {key} フィールドが 1 つだけ必要です
-Expected exactly one {key} field in ModelImporter|ModelImporter 必须恰好包含一个 {key} 字段|ModelImporter 必須恰好包含一個 {key} 欄位|ModelImporter には {key} フィールドが 1 つだけ必要です
-Written humanDescription does not match the requested Avatar mapping|写入的 humanDescription 与请求的 Avatar 映射不一致|寫入的 humanDescription 與要求的 Avatar 對應不一致|書き込んだ humanDescription が指定した Avatar マッピングと一致しません
-Animation keyframe values must be finite|动画关键帧的值必须为有限值|動畫關鍵影格的值必須為有限值|アニメーションのキーフレーム値は有限値である必要があります
-Animation export exceeds the sampling limit ({count} samples)|动画导出超出采样上限（{count} 个采样点）|動畫匯出超出取樣上限（{count} 個取樣點）|アニメーションのエクスポートがサンプリング上限（{count} サンプル）を超えました
-The Action has no compatible OBJECT slot for the armature|该动作没有与骨架兼容的对象槽|此動作沒有與骨架相容的物件槽|アーマチュアに対応するオブジェクトスロットがアクションにありません
-Only files in the {name} user presets folder can be deleted|只能删除 {name} 用户预设文件夹中的文件|只能刪除 {name} 使用者預設資料夾中的檔案|{name} のユーザープリセットフォルダー内のファイルのみ削除できます
-Delete the preset file {name}?|删除预设文件 {name}？|刪除預設檔案 {name}？|プリセットファイル {name} を削除しますか？
-No usable animation after skipping unsupported sections: {sections}|跳过不支持的段落后没有可用动画：{sections}|略過不支援的區段後沒有可用動畫：{sections}|未対応のセクションをスキップすると使用できるアニメーションがありません：{sections}
-The clip has no usable curves, events or passthrough tracks|片段没有可用的曲线、事件或可保留的轨道|片段沒有可用的曲線、事件或可保留的軌道|クリップに使用できるカーブ、イベント、または保持できるトラックがありません
-The clip has no animation tracks or events. The existing .anim was kept.|片段没有动画轨道或事件，已保留现有的 .anim 文件。|片段沒有動畫軌道或事件，已保留現有的 .anim 檔案。|クリップにアニメーショントラックやイベントがないため、既存の .anim を保持しました。
-Exported clip contains no animation tracks or events.|导出的片段没有动画轨道或事件。|匯出的片段沒有動畫軌道或事件。|エクスポートしたクリップにアニメーショントラックやイベントはありません。
-Preserved {count} IK goal tracks; no skeletal pose curves were authored|已保留 {count} 条 IK 目标轨道，未生成骨骼姿势曲线|已保留 {count} 條 IK 目標軌道，未建立骨架姿勢曲線|IK ゴールトラックを {count} 本保持しました。骨格ポーズカーブは作成されていません
-Animation timing must be finite ({field})|动画时间参数必须为有限值（{field}）|動畫時間參數必須為有限值（{field}）|アニメーションの時間情報は有限値である必要があります（{field}）
-Animation timing is outside the supported Blender frame range|动画时间超出 Blender 支持的帧范围|動畫時間超出 Blender 支援的影格範圍|アニメーションの時間が Blender の対応フレーム範囲外です
-Animation import exceeds the sampling limit ({count} samples)|动画导入超出采样上限（{count} 个采样点）|動畫匯入超出取樣上限（{count} 個取樣點）|アニメーションのインポートがサンプリング上限（{count} サンプル）を超えました
-No template bones match the active armature ({bindings})|模板中没有与活动骨架匹配的骨骼（{bindings}）|範本中沒有與作用中骨架相符的骨骼（{bindings}）|テンプレートのどのボーンもアクティブなアーマチュアに一致しません（{bindings}）
-The Action slot does not belong to the Action|动作槽不属于该动作|動作槽不屬於該動作|アクションスロットがこのアクションに属していません
-The armature pose is unavailable in the active view layer|活动视图层中无法访问骨架姿势|作用中視圖層無法存取骨架姿勢|アクティブなビューレイヤーでアーマチュアのポーズを取得できません
-The Action slot is incompatible with its target|动作槽与目标不兼容|動作槽與目標不相容|アクションスロットが対象と互換性を持ちません
-The Action could not be assigned to its target|无法将动作分配给目标|無法將動作指派給目標|アクションを対象に割り当てられませんでした
-Copy Diagnostic Info|复制诊断信息|複製診斷資訊|診断情報をコピー
-Diagnostic info copied to the clipboard.|诊断信息已复制到剪贴板。|診斷資訊已複製到剪貼簿。|診断情報をクリップボードにコピーしました。
-Online Manual|在线手册|線上手冊|オンラインマニュアル
-Report a Bug|报告问题|回報問題|不具合を報告
-Could not access the user presets folder.|无法访问用户预设文件夹。|無法存取使用者預設資料夾。|ユーザープリセットフォルダーにアクセスできませんでした。
-Delete Mapping Preset|删除映射预设|刪除對應預設|マッピングプリセットを削除
-Select a JSON mapping preset|请选择 JSON 映射预设|請選擇 JSON 對應預設|JSON マッピングプリセットを選択してください
-{name} Diagnostics|{name} 诊断信息|{name} 診斷資訊|{name} 診断情報
-OS|操作系统|作業系統|OS
-Blender Version|Blender 版本|Blender 版本|Blender バージョン
-GPU Backend|GPU 后端|GPU 後端|GPU バックエンド
-Extension ID|扩展 ID|擴充套件 ID|拡張機能 ID
-Extension Name|扩展名称|擴充套件名稱|拡張機能名
-Extension Version|扩展版本|擴充套件版本|拡張機能のバージョン
-Armature Bone Count|骨架骨骼数|骨架骨骼數|アーマチュアのボーン数
-Inferred Rig Type|推断的骨架类型|推斷的骨架類型|推定リグタイプ
-Last Error|上次错误|上次錯誤|直近のエラー
-File access error|文件访问错误|檔案存取錯誤|ファイルアクセスエラー
-Invalid input|无效输入|輸入無效|無効な入力
-Operation failed|操作失败|操作失敗|操作に失敗しました
-{operation}: {category}|{operation}：{category}|{operation}：{category}|{operation}：{category}
-Unknown|未知|未知|不明
-No Armature|无骨架|無骨架|アーマチュアなし
-Exit NLA Tweak Mode before visual export.|请先退出 NLA 微调模式，再按可视求值结果导出。|請先退出 NLA 微調模式，再執行視覺匯出。|ビジュアルエクスポートの前に NLA 調整モードを終了してください。
-Import & Export|导入和导出|匯入和匯出|インポートとエクスポート
-Humanoid Mapping|人形骨骼映射|人形骨架對應|Humanoid ボーンマッピング
-Save FBX Metadata (.fbx.meta)|保存 FBX 元数据（.fbx.meta）|儲存 FBX 中繼資料 (.fbx.meta)|FBX メタデータを保存 (.fbx.meta)
-Select an FBX ModelImporter metadata file|请选择 FBX ModelImporter 元数据文件|請選擇 FBX ModelImporter 中繼資料檔案|FBX ModelImporter のメタデータファイルを選択してください
-This armature has bone constraints. F-Curve export reads direct bone keyframes only.|此骨架含有骨骼约束。F 曲线导出只读取直接设置在骨骼上的关键帧。|此骨架含有骨骼約束。F 曲線匯出只讀取直接設定於骨骼的關鍵影格。|このアーマチュアにはボーンコンストレイントがあります。F カーブのエクスポートでは、ボーンに直接設定されたキーフレームのみを読み取ります。
-Action has multiple layers. F-Curve export reads the primary layer.|该动作有多个层。F 曲线导出读取主层。|此動作有多個圖層。F 曲線匯出會讀取主要圖層。|アクションに複数のレイヤーがあります。F カーブのエクスポートではメインレイヤーを読み取ります。
-Unity YAML Version|Unity YAML 版本|Unity YAML 版本|Unity YAML バージョン
-Unity 2022.3+ (v7)|Unity 2022.3+（v7）|Unity 2022.3+（v7）|Unity 2022.3+（v7）
-Unity 6 (v8)|Unity 6（v8）|Unity 6（v8）|Unity 6（v8）
-Legacy 2019-2021 (v6)|旧版 2019–2021（v6）|舊版 2019–2021（v6）|旧バージョン 2019–2021（v6）
-Unity AnimationClip (.anim)|Unity 动画片段（.anim）|Unity 動畫片段 (.anim)|Unity アニメーションクリップ (.anim)
-Unity AnimationClip or Avatar Mapping|Unity 动画片段或 Avatar 映射|Unity 動畫片段或 Avatar 對應|Unity アニメーションクリップまたは Avatar マッピング
-Import Unity .anim|导入 Unity .anim|匯入 Unity .anim|Unity .anim をインポート
-Export Unity .anim|导出 Unity .anim|匯出 Unity .anim|Unity .anim をエクスポート
-Auto-Map Bones|自动映射骨骼|自動對應骨骼|ボーンを自動マッピング
-Load Unity Bone Mapping|加载 Unity 骨骼映射|載入 Unity 骨骼對應|Unity ボーンマッピングを読み込む
-Import Dropped Unity Files|导入拖放的 Unity 文件|匯入拖放的 Unity 檔案|ドロップした Unity ファイルをインポート
-Save Unity Template (.ht)|保存 Unity 模板（.ht）|儲存 Unity 範本 (.ht)|Unity テンプレートを保存 (.ht)
-Save Mapping Preset|保存映射预设|儲存對應預設|マッピングプリセットを保存
-Load Mapping Preset|加载映射预设|載入對應預設|マッピングプリセットを読み込む
-Clear Mapping|清除映射|清除對應|マッピングをクリア
-Freeze Snapshot|冻结快照|凍結快照|スナップショットを固定
-Clear Snapshot|清除快照|清除快照|スナップショットをクリア
-Pick Active Bone|选取活动骨骼|選取作用中骨骼|アクティブボーンを割り当てる
-Select Mapped Bone|选择已映射骨骼|選取已對應骨骼|マッピング済みボーンを選択
-Use Clip FPS|使用片段帧率|使用片段影格率|クリップの FPS を使う
-Auto|自动|自動|自動
-Start Frame|起始帧|起始影格|開始フレーム
-Set Scene Frame Range|设置场景帧范围|設定場景影格範圍|シーンのフレーム範囲を設定
-Include Extra Transforms|包含额外变换|包含額外變換|追加のトランスフォームを含める
-Include Transform Animation|包含变换动画|包含變換動畫|トランスフォームアニメーションを含める
-Include BlendShapes|包含混合形状|包含混合形狀|ブレンドシェイプを含める
-Include Armature Prefix|包含骨架前缀|包含骨架前綴|アーマチュアの接頭辞を含める
-Include Humanoid IK Goals|包含人形 IK 目标|包含人形 IK 目標|ヒューマノイド IK ターゲットを含める
-Evaluation|求值|求值|評価
-Fill Missing Bones|补齐缺失骨骼|補齊缺少的骨骼|不足するボーンを補完
-Use Mirrored Bone|使用镜像骨骼|使用鏡像骨骼|左右対称のボーンを使う
-F-Curve Fast Path|F 曲线快速求值|F 曲線快速求值|F カーブで高速評価
-Sample Final Pose (Rig / Constraints)|采样最终姿态（绑定 / 约束）|取樣最終姿勢（綁定 / 約束）|最終ポーズをサンプリング（リグ / 制約）
-Rest Pose|静置姿势|靜置姿勢|レストポーズ
-Virtual T-Pose|虚拟 T 姿势|虛擬 T 姿勢|仮想 T ポーズ
-Manual Snapshot|手动快照|手動快照|手動スナップショット
-External Avatar|外部 Avatar|外部 Avatar|外部 Avatar
-Human Bone|人形骨骼|人形骨骼|ヒューマノイドボーン
-Rig Bone|骨架骨骼|骨架骨骼|リグのボーン
-Mapping State|映射状态|對應狀態|マッピング状態
-None|无|無|なし
-Calibration|校准|校正|キャリブレーション
-Use Snapshot|使用快照|使用快照|スナップショットを使う
-Translate DoF|平移自由度|平移自由度|移動の自由度
-Auto T-Pose|自动 T 姿势|自動 T 姿勢|自動 T ポーズ
-Export Clip Type|导出片段类型|匯出片段類型|出力クリップタイプ
-Humanoid|人形|人形|ヒューマノイド
-Generic|通用|通用|汎用
-Legacy|旧版|舊版|レガシー
-All|全部|全部|すべて
-Mapped|已映射|已對應|割り当て済み
-Missing|缺失|缺少|未割り当て
-Invalid|无效|無效|無効
-Mapping|映射|對應|マッピング
-Select an armature|选择一个骨架|選取一個骨架|アーマチュアを選択
-Import|导入|匯入|インポート
-Export|导出|匯出|エクスポート
-Auto-Map|自动映射|自動對應|自動マッピング
-Load Avatar|加载 Avatar|載入 Avatar|Avatar を読み込む
-Clear|清除|清除|クリア
-Initialize|初始化|初始化|初期化
-Save JSON|保存 JSON|儲存 JSON|JSON を保存
-Load JSON|加载 JSON|載入 JSON|JSON を読み込む
-{human} ({bone}) must descend from {ancestor} ({parent})|{human}（{bone}）必须是 {ancestor}（{parent}）的后代|{human}（{bone}）必須是 {ancestor}（{parent}）的後代|{human}（{bone}）は {ancestor}（{parent}）の子孫ボーンである必要があります
-Select Unity .anim files and a finite start frame|选择 Unity .anim 文件并设置有限的起始帧|選取 Unity .anim 檔案並設定有限的起始影格|Unity .anim ファイルと有限の開始フレームを指定してください
-{name}: Unsupported sections skipped: {sections}|{name}：已跳过不支持的段落：{sections}|{name}：已略過不支援的區段：{sections}|{name}：未対応のセクションをスキップ：{sections}
-{name}: {error}|{name}：{error}|{name}：{error}|{name}：{error}
-Imported {imported}, failed {failed}|已导入 {imported} 个，失败 {failed} 个|已匯入 {imported} 個，失敗 {failed} 個|インポート {imported} 件、失敗 {failed} 件
-Select a Unity .anim file to import|选择要导入的 Unity .anim 文件|選取要匯入的 Unity .anim 檔案|インポートする Unity .anim ファイルを選択してください
-Select an armature to export|选择要导出的骨架|選取要匯出的骨架|出力するアーマチュアを選択してください
-Assign an Action to the armature|为骨架指定动作|為骨架指定動作|アーマチュアにアクションを割り当ててください
-Select an armature and a Unity .anim export path|选择骨架及 Unity .anim 导出路径|選取骨架及 Unity .anim 匯出路徑|アーマチュアと Unity .anim の出力先を指定してください
-Mapped {count} Humanoid bones|已映射 {count} 根人形骨骼|已對應 {count} 根人形骨骼|ヒューマノイドボーンを {count} 本割り当てました
-Select a mapping file|选择映射文件|選取對應檔案|マッピングファイルを選択してください
-Mapped {count} bones|已映射 {count} 根骨骼|已對應 {count} 根骨骼|ボーンを {count} 本割り当てました
-{count} unmatched: {bindings}|{count} 项未匹配：{bindings}|{count} 項未配對：{bindings}|未一致 {count} 件：{bindings}
-{count} missing required: {bindings}|缺少 {count} 项必需的绑定：{bindings}|缺少 {count} 項必需的繫結：{bindings}|必須の割り当てが {count} 件不足：{bindings}
-{count} hierarchy issues: {issues}|{count} 项层级问题：{issues}|{count} 項階層問題：{issues}|階層の問題 {count} 件：{issues}
-No Humanoid bindings in the metadata match the active armature|元数据中的人形绑定均与活动骨架不匹配|中繼資料中的人形繫結均與作用中骨架不相符|メタデータにアクティブなアーマチュアと一致する割り当てがありません
-Suspicious Humanoid bindings ({bindings})|可疑的人形绑定（{bindings}）|可疑的人形繫結（{bindings}）|確認が必要なヒューマノイド割り当て（{bindings}）
-Drop Unity .anim, .ht or .meta files|拖放 Unity .anim、.ht 或 .meta 文件|拖放 Unity .anim、.ht 或 .meta 檔案|Unity の .anim、.ht、.meta ファイルをドロップしてください
-Captured {count} bones|已捕获 {count} 根骨骼|已擷取 {count} 根骨骼|ボーンを {count} 本記録しました
-Choose a Unity Humanoid slot|选择一个 Unity 人形槽位|選取一個 Unity 人形插槽|Unity ヒューマノイドスロットを選択してください
-Select an active rig bone first|请先选中活动骨架骨骼|請先選取作用中的骨架骨骼|先にリグのアクティブボーンを選択してください
-The active bone has no mirrored counterpart|活动骨骼没有对应的镜像骨骼|作用中骨骼沒有對應的鏡像骨骼|アクティブボーンに対応する対称ボーンがありません
-This slot has no existing rig bone|该槽位没有对应的现有骨骼|此插槽沒有對應的現有骨骼|このスロットに既存のリグボーンが割り当てられていません
-No AnimationClip mapping found in Unity YAML|Unity YAML 中未找到 AnimationClip 映射|Unity YAML 中找不到 AnimationClip 對應|Unity YAML に AnimationClip マッピングが見つかりません
-Only Legacy and Generic clips are supported|仅支持 Legacy 和 Generic 片段|僅支援 Legacy 與 Generic 片段|Legacy と Generic のクリップに対応しています
-The animation frame rate must be positive and finite|动画帧率必须为有限正数|動畫影格率必須為有限正數|アニメーションの FPS には有限の正の値が必要です
-Unknown export evaluation mode {mode!r}|未知的导出求值模式 {mode!r}|未知的匯出求值模式 {mode!r}|不明な出力評価モード {mode!r}
-Humanoid sync requires Hips mapped to an existing rig bone|人形同步要求将髋部映射到现有骨骼|人形同步要求將髖部對應至現有骨骼|ヒューマノイド同期には Hips の割り当てが必要です
-Expected a Humanoid clip|需要人形片段|需要人形片段|ヒューマノイドクリップが必要です
-Expected an armature object|需要骨架物体|需要骨架物件|アーマチュアオブジェクトが必要です
-Expected a JSON preset with a bone_map of human names to rig bone names|需要包含人形名称到骨架骨骼名称映射 bone_map 的 JSON 预设|需要包含人形名稱至骨架骨骼名稱對應 bone_map 的 JSON 預設|ヒューマノイド名とリグのボーン名を結ぶ bone_map を含む JSON プリセットが必要です
-Bind the active bone, or its opposite-side counterpart with Shift.|绑定活动骨骼，按住 Shift 则绑定另一侧的对应骨骼。|繫結作用中骨骼，按住 Shift 則繫結另一側的對應骨骼。|アクティブボーンを割り当てます。Shift を押すと反対側のボーンを割り当てます。
-{name}: UpperChest is unmapped; omitting UpperChestTDOF channels|{name}：未映射上胸部，已省略 UpperChestTDOF 通道|{name}：未對應上胸部，已省略 UpperChestTDOF 通道|{name}：上胸の割り当てがないため UpperChestTDOF チャンネルを省略します
-Type pending import|导入后确定类型|匯入後確定類型|インポート時にタイプが確定
-{count} clips selected|已选择 {count} 个片段|已選取 {count} 個片段|{count} 件のクリップを選択中
-{name} · {kind}|{name} · {kind}|{name} · {kind}|{name} · {kind}
- · {rate:g} FPS| · {rate:g} FPS| · {rate:g} FPS| · {rate:g} FPS
-AnimationClip preview unavailable|无法预览 AnimationClip|無法預覽 AnimationClip|AnimationClip をプレビューできません
-filepath|文件路径|檔案路徑|ファイルパス
-directory|目录|目錄|ディレクトリ
-human_bone|人形骨骼|人形骨骼|ヒューマノイドボーン
-No previous .anim path is saved on this Action|此动作未保存上次使用的 .anim 路径|此動作未儲存上次使用的 .anim 路徑|このアクションには前回の .anim パスが保存されていません
-No T-pose snapshot is captured on this armature|此骨架尚未捕获 T 姿势快照|此骨架尚未擷取 T 姿勢快照|このアーマチュアには T ポーズのスナップショットがありません
-Action: {name} · {frames}|动作：{name} · {frames}|動作：{name} · {frames}|アクション：{name} · {frames}
-Advanced|高级|進階|詳細設定
-Armature|骨架|骨架|アーマチュア
-Armature has no Humanoid mapping|骨架没有有效的人形映射|骨架沒有有效的人形對應|アーマチュアに有効な Humanoid 割り当てがありません
-Auto → {type}|自动 → {type}|自動 → {type}|自動 → {type}
-BlendShapes|混合形状|混合形狀|ブレンドシェイプ
-Bone Region|骨骼区域|骨骼區域|ボーンの部位
-Bones|骨骼|骨骼|ボーン
-Body|身体|身體|体
-Hands|手部|手部|手
-Face|面部|臉部|顔
-Off|关闭|關閉|オフ
-2D Map|2D 骨骼图|2D 骨骼圖|2D ボーンマップ
-2D Map Tab|2D 骨骼图选项卡|2D 骨骼圖頁籤|2D ボーンマップのタブ
-DotAnim: Toggle 2D Humanoid Map|DotAnim：切换 2D 人形骨骼图|DotAnim：切換 2D 人形骨骼圖|DotAnim: 2D ヒューマノイドマップの表示切替
-DotAnim: 2D Humanoid Map Tab|DotAnim：2D 人形骨骼图选项卡|DotAnim：2D 人形骨骼圖頁籤|DotAnim: 2D ヒューマノイドマップのタブ
-Pick Humanoid Joint|拾取人形骨骼关节|選取人形骨骼關節|ヒューマノイドの関節を選択
-Dock Corner|停靠角落|停駐角落|表示位置
-Bottom Left|左下|左下|左下
-Bottom Right|右下|右下|右下
-Top Left|左上|左上|左上
-Top Right|右上|右上|右上
-Map Scale|骨骼图缩放|骨骼圖縮放|マップの拡大率
-Map Opacity|骨骼图不透明度|骨骼圖不透明度|マップの不透明度
-Show Binding Label|显示绑定标签|顯示綁定標籤|割り当てラベルを表示
-Unmapped|未映射|未對應|未割り当て
-×|×|×|×
-{req}/{req_total} Req · {mapped}/{total}|必需 {req}/{req_total} · {mapped}/{total}|必需 {req}/{req_total} · {mapped}/{total}|必須 {req}/{req_total} · {mapped}/{total}
-Click: Select{sep}Shift/Ctrl: Multi{sep}Alt: Mirror{sep}Right-Click: Bind Active Bone|单击：选择{sep}Shift/Ctrl：多选{sep}Alt：镜像选择{sep}右键：绑定活动骨骼|點擊：選取{sep}Shift/Ctrl：多選{sep}Alt：鏡像選取{sep}右鍵：綁定作用中骨骼|クリック：選択{sep}Shift/Ctrl：複数選択{sep}Alt：ミラー選択{sep}右クリック：アクティブボーンを割り当て
-Required|必需|必要|必須
-Choose a finite event frame|请选择有限的事件帧|請選擇有限的事件影格|有限のイベントフレームを指定してください
-Choose an existing Action|请选择现有动作|請選擇現有動作|既存のアクションを選択してください
-Choose an existing export folder|请选择现有导出文件夹|請選擇現有匯出資料夾|既存のエクスポート先フォルダーを選択してください
-Clear Invalid|清除无效映射|清除無效對應|無効な割り当てを解除
-Cleared {count} invalid bindings|已清除 {count} 个无效映射|已清除 {count} 個無效對應|無効な割り当てを {count} 件解除しました
-Clip Content|片段内容|剪輯內容|クリップの内容
-Clip Filter|片段筛选|剪輯篩選|クリップフィルター
-Content|内容|內容|内容
-Could not enter Object Mode|无法进入物体模式|無法進入物件模式|オブジェクトモードに切り替えられませんでした
-Could not enter Pose Mode|无法进入姿势模式|無法進入姿勢模式|ポーズモードに切り替えられませんでした
-Could not open the clip folder|无法打开片段文件夹|無法開啟剪輯資料夾|クリップのフォルダーを開けませんでした
-Delete Clip|删除片段|刪除剪輯|クリップを削除
-Delete from all objects|从所有物体删除|從所有物件刪除|すべてのオブジェクトから削除
-Remove the Action {name} from this rig?|要从此骨架移除动作 {name} 吗？|要從此骨架移除動作 {name} 嗎？|このリグからアクション {name} を解除しますか？
-Action also used by {names}|动作也由 {names} 使用|動作也由 {names} 使用|このアクションは {names} でも使用されています
-Delete the Action {name}?|要删除动作 {name} 吗？|要刪除動作 {name} 嗎？|アクション {name} を削除しますか？
-Direction|方向|方向|方向
-Left to Right|从左到右|從左到右|左から右
-Right to Left|从右到左|從右到左|右から左
-DotAnim: Auto-Map Bones|DotAnim：自动映射骨骼|DotAnim：自動對應骨骼|DotAnim: ボーンを自動割り当て
-DotAnim: Clear Invalid Bindings|DotAnim：清除无效映射|DotAnim：清除無效對應|DotAnim: 無効な割り当てを解除
-DotAnim: Clear Mapping|DotAnim：清除映射|DotAnim：清除對應|DotAnim: 割り当てを解除
-DotAnim: Clear Slot|DotAnim：清除槽位|DotAnim：清除欄位|DotAnim: スロットをクリア
-DotAnim: Clear Snapshot|DotAnim：清除快照|DotAnim：清除快照|DotAnim: スナップショットを消去
-DotAnim: Copy Diagnostic Info|DotAnim：复制诊断信息|DotAnim：複製診斷資訊|DotAnim: 診断情報をコピー
-DotAnim: Copy Name|DotAnim：复制名称|DotAnim：複製名稱|DotAnim: 名前をコピー
-DotAnim: Delete Clip|DotAnim：删除片段|DotAnim：刪除剪輯|DotAnim: クリップを削除
-DotAnim: Delete Mapping Preset|DotAnim：删除映射预设|DotAnim：刪除對應預設|DotAnim: 割り当てプリセットを削除
-DotAnim: Dismiss Notice|DotAnim：关闭通知|DotAnim：關閉通知|DotAnim: 通知を閉じる
-DotAnim: Export All to Folder|DotAnim：全部导出到文件夹|DotAnim：全部匯出到資料夾|DotAnim: すべてフォルダーにエクスポート
-DotAnim: Export Unity .anim|DotAnim：导出 Unity .anim|DotAnim：匯出 Unity .anim|DotAnim: Unity .anim をエクスポート
-DotAnim: Focus Animated Bone|DotAnim：定位动画骨骼|DotAnim：定位動畫骨骼|DotAnim: アニメーション付きボーンを選択
-DotAnim: Focus ShapeKey|DotAnim：定位形态键|DotAnim：定位形態鍵|DotAnim: シェイプキーを選択
-DotAnim: Freeze Snapshot|DotAnim：捕获快照|DotAnim：擷取快照|DotAnim: スナップショットを記録
-DotAnim: Import Dropped Unity Files|DotAnim：导入拖放的 Unity 文件|DotAnim：匯入拖放的 Unity 檔案|DotAnim: ドロップした Unity ファイルをインポート
-DotAnim: Import Unity .anim|DotAnim：导入 Unity .anim|DotAnim：匯入 Unity .anim|DotAnim: Unity .anim をインポート
-DotAnim: Jump to Event Frame|DotAnim：跳转到事件帧|DotAnim：跳至事件影格|DotAnim: イベントフレームに移動
-DotAnim: Load Mapping Preset|DotAnim：加载映射预设|DotAnim：載入對應預設|DotAnim: 割り当てプリセットを読み込む
-DotAnim: Load Unity Bone Mapping|DotAnim：加载 Unity 骨骼映射|DotAnim：載入 Unity 骨骼對應|DotAnim: Unity ボーン割り当てを読み込む
-DotAnim: Mirror Mapping|DotAnim：镜像映射|DotAnim：鏡像對應|DotAnim: 割り当てを左右反転
-DotAnim: Mute ShapeKey Animation|DotAnim：静音形态键动画|DotAnim：靜音形態鍵動畫|DotAnim: シェイプキーアニメーションをミュート
-DotAnim: Open Clip Folder|DotAnim：打开片段文件夹|DotAnim：開啟剪輯資料夾|DotAnim: クリップのフォルダーを開く
-DotAnim: Pick Active Bone|DotAnim：拾取活动骨骼|DotAnim：拾取作用中骨骼|DotAnim: アクティブボーンを割り当て
-DotAnim: Preview Snapshot|DotAnim：预览快照|DotAnim：預覽快照|DotAnim: スナップショットをプレビュー
-DotAnim: Quick Re-Export|DotAnim：快速重新导出|DotAnim：快速重新匯出|DotAnim: クイック再エクスポート
-DotAnim: Reset Neutral Pose|DotAnim：重置中立姿势|DotAnim：重設中立姿勢|DotAnim: ニュートラルポーズに戻す
-DotAnim: Save FBX Metadata (.fbx.meta)|DotAnim：保存 FBX 元数据（.fbx.meta）|DotAnim：儲存 FBX 中繼資料 (.fbx.meta)|DotAnim: FBX メタデータ (.fbx.meta) を保存
-DotAnim: Save Mapping Preset|DotAnim：保存映射预设|DotAnim：儲存對應預設|DotAnim: 割り当てプリセットを保存
-DotAnim: Save Unity Template (.ht)|DotAnim：保存 Unity 模板（.ht）|DotAnim：儲存 Unity 範本 (.ht)|DotAnim: Unity テンプレート (.ht) を保存
-DotAnim: Select Mapped Bone|DotAnim：选择已映射骨骼|DotAnim：選取已對應骨骼|DotAnim: 割り当て済みボーンを選択
-DotAnim: Select Scene Armature|DotAnim：选择场景骨架|DotAnim：選取場景骨架|DotAnim: シーンのアーマチュアを選択
-DotAnim: Switch Clip|DotAnim：切换片段|DotAnim：切換剪輯|DotAnim: クリップを切り替え
-DotAnim: Sync Scene Range|DotAnim：同步场景帧范围|DotAnim：同步場景影格範圍|DotAnim: シーンのフレーム範囲を同期
-DotAnim: Toggle Fake User|DotAnim：切换伪用户|DotAnim：切換假使用者|DotAnim: フェイクユーザーを切り替え
-Duration|时长|長度|長さ
-Events|事件|事件|イベント
-Events ({count})|事件（{count}）|事件（{count}）|イベント ({count})
-Export All…|全部导出…|全部匯出…|すべてエクスポート…
-Export Visually|按可视求值结果导出|依視覺結果匯出|評価後の動きでエクスポート
-Exported {exported}, failed {failed}|已导出 {exported} 个，失败 {failed} 个|已匯出 {exported} 個，失敗 {failed} 個|エクスポート {exported} 件、失敗 {failed} 件
-External Avatar loaded|已加载外部 Avatar|已載入外部 Avatar|外部アバター読み込み済み
-Follow Clip Metadata|跟随片段元数据|依剪輯中繼資料|クリップのメタデータに従う
-FPS|帧率|影格速率|FPS
-Frame|帧|影格|フレーム
-Frames|帧范围|影格範圍|フレーム範囲
-Imported (.anim)|已导入（.anim）|已匯入 (.anim)|インポート済み (.anim)
-Imported '{name}'|已导入“{name}”|已匯入「{name}」|「{name}」をインポートしました
-Imported '{name}' ({content})|已导入“{name}”（{content}）|已匯入「{name}」（{content}）|「{name}」をインポートしました（{content}）
-Export Bone Translation|导出骨骼平移|匯出骨骼平移|ボーンの移動をエクスポート
-Invalid {count}|无效 {count} 个|無效 {count} 個|無効 {count} 件
-Keep Action in File|在文件中保留动作|在檔案中保留動作|アクションをファイルに保持
-Last Notice|最近通知|最近通知|最新の通知
-Loop|循环|循環|ループ
-Loop Time|循环时间|循環時間|ループタイム
-Loop On|循环开启|開啟循環|ループを有効化
-Loop Off|循环关闭|關閉循環|ループを無効化
-Mapped {mapped}/{total} · Required {required}/{required_total}|已映射 {mapped}/{total} · 必需 {required}/{required_total}|已對應 {mapped}/{total} · 必要 {required}/{required_total}|割り当て済み {mapped}/{total} · 必須 {required}/{required_total}
-Mapping Presets|映射预设|對應預設|割り当てプリセット
-Mirror L→R|镜像 左→右|鏡像 左→右|ミラー 左→右
-Mirror R→L|镜像 右→左|鏡像 右→左|ミラー 右→左
-Mirrored {count} bindings|已镜像 {count} 个绑定|已鏡像 {count} 個綁定|{count} 件の割り当てを反対側にコピーしました
-Mute|静音|靜音|ミュート
-Name copied to the clipboard|名称已复制到剪贴板|名稱已複製到剪貼簿|名前をクリップボードにコピーしました
-Neutral|中立姿势|中立姿勢|ニュートラル
-New Rig Defaults|新骨架默认设置|新骨架預設設定|新規リグの初期設定
-No Action|无动作|無動作|アクションなし
-No BlendShapes|无混合形状|無混合形狀|ブレンドシェイプなし
-No IK Goals|无 IK 目标|無 IK 目標|IK ゴールなし
-No Prefix|无前缀|無前綴|接頭辞なし
-No Transforms|无变换|無變換|トランスフォームなし
-No mapping presets saved|没有已保存的映射预设|沒有已儲存的對應預設|保存された割り当てプリセットはありません
-Not captured|未捕获|未擷取|未記録
-Not loaded|未加载|未載入|未読み込み
-Presets|预设|預設|プリセット
-Preview Snapshot|预览快照|預覽快照|スナップショットをプレビュー
-Previewing {count} snapshot bones|正在预览快照中的 {count} 根骨骼|正在預覽快照中的 {count} 個骨骼|スナップショットの {count} ボーンをプレビューしました
-Synced {name} ({keys} keys, previous version backed up) — switch back to Unity to auto-reload|已同步 {name}（{keys} 个关键帧，上一版已备份），切换回 Unity 即可自动重新加载|已同步 {name}（{keys} 個關鍵影格，上一版已備份），切換回 Unity 即可自動重新載入|{name} を同期しました（キー {keys} 個、前の版をバックアップ済み）。Unity に戻ると自動で再読み込みします
-Exported {name} ({keys} keys) — switch back to Unity to auto-reload|已导出 {name}（{keys} 个关键帧），切换回 Unity 即可自动重新加载|已匯出 {name}（{keys} 個關鍵影格），切換回 Unity 即可自動重新載入|{name} をエクスポートしました（キー {keys} 個）。Unity に戻ると自動で再読み込みします
-Rig bone {name} does not exist|骨架中不存在骨骼 {name}|骨架中不存在骨骼 {name}|リグボーン {name} がありません
-Rig bone {name} is bound to multiple slots|骨骼 {name} 已绑定到多个槽位|骨骼 {name} 已綁定到多個欄位|リグボーン {name} が複数のスロットに割り当てられています
-Rig: {name} · {type}|骨架：{name} · {type}|骨架：{name} · {type}|リグ：{name} · {type}
-Root|根节点|根節點|ルート
-Search BlendShapes|搜索混合形状|搜尋混合形狀|ブレンドシェイプを検索
-Search Bones|搜索骨骼|搜尋骨骼|ボーンを検索
-Skipped|含已跳过内容|含已略過內容|一部スキップ
-Snapshot: {count} bones|快照：{count} 根骨骼|快照：{count} 個骨骼|スナップショット：{count} ボーン
-Sync Scene Range|同步场景帧范围|同步場景影格範圍|シーンのフレーム範囲を同期
-The Action has no frame range|该动作没有帧范围|此動作沒有影格範圍|アクションにフレーム範囲がありません
-The ShapeKey no longer exists|形态键已不存在|形態鍵已不存在|シェイプキーが見つかりません
-The clip folder is unavailable|片段文件夹不可用|剪輯資料夾無法使用|クリップのフォルダーにアクセスできません
-The mesh has no ShapeKeys in this view layer|当前视图层中的网格没有形态键|目前視圖層中的網格沒有形態鍵|このビューレイヤーのメッシュにシェイプキーがありません
-The target object is hidden or unavailable in this view layer|目标物体在当前视图层中隐藏或不可用|目標物件在目前視圖層中隱藏或無法使用|対象オブジェクトはこのビューレイヤーで非表示か使用できません
-Type|类型|類型|タイプ
-Unmatched BlendShapes|未匹配的混合形状|未配對的混合形狀|未対応のブレンドシェイプ
-Unmatched transforms: {count}|未匹配的变换：{count}|未配對的變換：{count}|未対応のトランスフォーム：{count}
-Updates Humanoid mapping only; preserves GUID and other FBX settings|只更新人形映射，保留 GUID 和其他 FBX 设置|只更新 Humanoid 對應，保留 GUID 和其他 FBX 設定|Humanoid の割り当てのみ更新し、GUID と他の FBX 設定は保持します
-f{frame:g} · {name}|第 {frame:g} 帧 · {name}|第 {frame:g} 格 · {name}|{frame:g} フレーム · {name}
-{count} bones|{count} 根骨骼|{count} 個骨骼|{count} ボーン
-{count} BlendShapes|{count} 个混合形状|{count} 個混合形狀|{count} ブレンドシェイプ
-{count} events|{count} 个事件|{count} 個事件|{count} イベント
-{duration:g} s|{duration:g} 秒|{duration:g} 秒|{duration:g} 秒
-{minimum:g}% → {maximum:g}%|{minimum:g}% → {maximum:g}%|{minimum:g}% → {maximum:g}%|{minimum:g}% → {maximum:g}%
-{rate:g} FPS|{rate:g} FPS|{rate:g} FPS|{rate:g} FPS
-{start:g}–{end:g}f|第 {start:g}–{end:g} 帧|第 {start:g}–{end:g} 格|{start:g}～{end:g} フレーム
-Inspect Clip|检查片段|檢查片段|クリップを検査
-This Action appears to be a copy or was renamed|此动作似乎是副本或已重命名|此動作似乎是複本或已重新命名|このアクションは複製またはリネームされた可能性があります
-This Action appears to be a copy or was renamed; confirm before overwriting|此动作似乎是副本或已重命名，覆盖前请确认|此動作似乎是複本或已重新命名，覆寫前請確認|このアクションは複製またはリネームされた可能性があります。上書き前に確認してください
-"""
-
-# Blender looks up RNA descriptions and enum tooltips in its default context.
-_TOOLTIP_ROWS = """\
-Load the rig's saved settings or initialize its controls.|加载骨架已保存的设置或初始化其控件。|載入骨架已儲存的設定或初始化其控制項。|リグの保存済み設定を読み込むか、操作項目を初期化します。
-Rescan the active clip after editing curves in Blender|在 Blender 中编辑曲线后重新扫描当前片段|在 Blender 中編輯曲線後重新掃描目前片段|Blender でカーブを編集した後にアクティブなクリップを再スキャン
-Choose which Blender frames to export|选择要导出的 Blender 帧|選擇要匯出的 Blender 影格|エクスポートする Blender のフレームを選択します
-Export the full Action range|导出完整的动作范围|匯出完整的動作範圍|アクションの全範囲をエクスポートします
-Export the scene start and end frames|导出场景起始帧至结束帧|匯出場景起始影格至結束影格|シーンの開始フレームから終了フレームまでをエクスポートします
-Export the preview range or fall back to the scene range|导出预览范围，未启用时使用场景范围|匯出預覽範圍，未啟用時使用場景範圍|プレビュー範囲をエクスポートし、無効ならシーン範囲を使用します
-Shift cropped clip timing to start at 0.0s without moving the character in 3D space|将裁剪后的片段移到 0.0 秒开始，保持角色的三维位置|將裁切後的片段移到 0.0 秒開始，保持角色的三維位置|キャラクターの空間位置を保ったまま、切り出したクリップの開始時刻を 0.0 秒にします
-Discard the saved original keyframe snapshot and export directly from Blender curves|丢弃保存的原始关键帧快照，直接从 Blender 曲线导出|捨棄儲存的原始關鍵影格快照，直接從 Blender 曲線匯出|保存した元のキーフレームを破棄し、Blender のカーブから直接エクスポートします
-Restore the previous .anim file from DotAnim backup storage outside Unity Assets|从 Unity Assets 外的 DotAnim 备份中恢复上一版 .anim 文件|從 Unity Assets 外的 DotAnim 備份還原上一版 .anim 檔案|Unity の Assets 外にある DotAnim のバックアップから前の .anim ファイルを復元します
-Automatically detect and save Humanoid bone bindings when the active armature has no mapping|当活动骨架没有映射时，自动检测并保存 Humanoid 骨骼绑定|當作用中骨架沒有對應時，自動偵測並儲存 Humanoid 骨骼綁定|アクティブなアーマチュアに割り当てがない場合、Humanoid ボーンの割り当てを自動検出して保存します
-Save these frame settings as defaults on this armature|将这些帧设置保存为此骨架的默认设置|將這些影格設定儲存為此骨架的預設值|このフレーム設定をアーマチュアの既定値として保存します
-Copy sanitized support information to the clipboard|将不含隐私信息的诊断内容复制到剪贴板|將不含隱私資訊的診斷內容複製到剪貼簿|個人情報を除いた診断情報をクリップボードにコピーします
-Delete the selected JSON Humanoid mapping preset.|删除所选的 JSON 人形骨骼映射预设。|刪除所選的 JSON 人形骨架對應預設。|選択した JSON Humanoid マッピングプリセットを削除します。
-Use F-Curves on clean rigs and evaluate visual motion for constraints and drivers|普通骨架使用 F 曲线，有约束或驱动器时采样可视求值后的动作|一般骨架使用 F 曲線，有約束或驅動器時取樣求值後的動作|通常のリグでは F カーブを使い、制約やドライバーがある場合は評価後の動きをサンプリングします
-Capture final evaluated pose including ARP, Rigify, IK constraints and drivers without modifying the rig|采样包含 ARP、Rigify、IK 约束和驱动器效果的最终姿态，保持绑定不变|取樣包含 ARP、Rigify、IK 約束和驅動器效果的最終姿勢，保持綁定不變|リグを変更せずに、ARP、Rigify、IK 制約、ドライバーを適用した最終ポーズを記録します
-Import a Unity .anim as an Action on the active armature.|将 Unity .anim 作为动作导入活动骨架。|將 Unity .anim 作為動作匯入作用中骨架。|Unity の .anim をアクティブなアーマチュアのアクションとしてインポートします。
-Load a Humanoid mapping from a Unity template or FBX metadata.|从 Unity 模板或 FBX 元数据加载人形骨骼映射。|從 Unity 範本或 FBX 中繼資料載入人形骨架對應。|Unity テンプレートまたは FBX メタデータから Humanoid マッピングを読み込みます。
-Write the active rig’s Humanoid mapping as Unity FBX metadata.|将活动骨架的人形骨骼映射写入 Unity FBX 元数据。|將作用中骨架的人形骨架對應寫入 Unity FBX 中繼資料。|アクティブなリグの Humanoid マッピングを Unity の FBX メタデータに書き出します。
-Write Unity serializedVersion 7 assets without reserialization diff|写入 Unity serializedVersion 7 资产，避免重新序列化产生格式差异|寫入 Unity serializedVersion 7 資產，避免重新序列化產生格式差異|Unity serializedVersion 7 でアセットを書き出し、再シリアル化による形式の差分を防ぎます
-Write Unity 6 serializedVersion 8 assets with metaData fields|写入带有 metaData 字段的 Unity 6 serializedVersion 8 资产|寫入含有 metaData 欄位的 Unity 6 serializedVersion 8 資產|metaData フィールドを含む Unity 6 serializedVersion 8 アセットを書き出します
-Write legacy serializedVersion 6 assets for older Unity editors|为旧版 Unity 编辑器写入 serializedVersion 6 资产|為舊版 Unity 編輯器寫入 serializedVersion 6 資產|旧バージョンの Unity エディター向けに serializedVersion 6 アセットを書き出します
-Also infer bones left unmapped in Unity metadata|同时推断 Unity 元数据中未映射的骨骼|同時推斷 Unity 中繼資料中未對應的骨骼|Unity メタデータで未割り当てのボーンも推定
-Evaluate Action F-Curves directly|直接求值动作的 F 曲线|直接求值動作的 F 曲線|アクションの F カーブを直接評価
-Use the rig rest pose as Unity T-pose|将骨架静置姿势用作 Unity T 姿势|將骨架靜置姿勢用作 Unity T 姿勢|リグのレストポーズを Unity の T ポーズとして使う
-Estimate Unity T-pose from the rig rest pose|根据骨架静置姿势估算 Unity T 姿势|根據骨架靜置姿勢估算 Unity T 姿勢|リグのレストポーズから Unity の T ポーズを推定
-Use a captured armature-space T-pose|使用捕获的骨架空间 T 姿势|使用擷取的骨架空間 T 姿勢|記録したアーマチュア空間の T ポーズを使う
-Use the imported Unity avatar mapping and calibration data|使用导入的 Unity Avatar 映射和校准数据|使用匯入的 Unity Avatar 對應及校正資料|インポートした Unity Avatar マッピングとキャリブレーションデータを使う
-Calibrate the rig's rest pose to Unity's neutral T-pose|将骨架静置姿势校准到 Unity 中立 T 姿势|將骨架靜置姿勢校正至 Unity 中立 T 姿勢|リグのレストポーズを Unity の基準 T ポーズに合わせる
-Reuse the imported clip type, or use Generic for a Blender-authored Action|沿用导入的片段类型，Blender 创建的动作则使用 Generic|沿用匯入的片段類型，Blender 建立的動作則使用 Generic|インポート元のクリップタイプを使い、Blender で作成したアクションは Generic として出力
-Export mapped bone rotations as Unity muscle curves|将已映射骨骼的旋转导出为 Unity 肌肉曲线|將已對應骨骼的旋轉匯出為 Unity 肌肉曲線|割り当て済みボーンの回転を Unity マッスルカーブとして出力
-Export as Unity Generic transform curves|导出为 Unity Generic 变换曲线|匯出為 Unity Generic 變換曲線|Unity Generic のトランスフォームカーブとして出力
-Export as Unity Legacy transform curves|导出为 Unity Legacy 变换曲线|匯出為 Unity Legacy 變換曲線|Unity Legacy のトランスフォームカーブとして出力
-Export the active armature's Action as a Unity .anim.|将活动骨架的动作导出为 Unity .anim。|將作用中骨架的動作匯出為 Unity .anim。|アクティブなアーマチュアのアクションを Unity .anim に出力します。
-Map Humanoid bones by name and hierarchy.|按名称和层级映射人形骨骼。|依名稱與階層對應人形骨骼。|名前と階層に基づいてヒューマノイドボーンを割り当てます。
-Import avatar bindings before importing any clips dropped with them.|先导入 Avatar 绑定，再导入一同拖放的片段。|先匯入 Avatar 繫結，再匯入一同拖放的片段。|同時にドロップしたクリップより先に Avatar の割り当てを読み込みます。
-Write the active rig's mapping as a Unity HumanTemplate.|将活动骨架的映射写为 Unity HumanTemplate。|將作用中骨架的對應寫為 Unity HumanTemplate。|アクティブリグのマッピングを Unity HumanTemplate として保存します。
-Save the active rig's Humanoid mapping as JSON.|将活动骨架的人形映射保存为 JSON。|將作用中骨架的人形對應儲存為 JSON。|アクティブリグのヒューマノイドマッピングを JSON で保存します。
-Load a JSON Humanoid mapping preset into the active rig.|将 JSON 人形映射预设加载到活动骨架。|將 JSON 人形對應預設載入作用中骨架。|JSON のヒューマノイドマッピングプリセットをアクティブリグに読み込みます。
-Clear the active armature's bindings, leaving editable rows.|清除活动骨架的绑定并保留可编辑行。|清除作用中骨架的繫結並保留可編輯列。|アクティブなアーマチュアの割り当てを解除し、編集用の行を残します。
-Use the currently evaluated pose as the virtual T-pose.|将当前求值后的姿势用作虚拟 T 姿势。|將目前求值後的姿勢用作虛擬 T 姿勢。|現在の評価済みポーズを仮想 T ポーズとして使います。
-Discard the saved T-pose and resume normal calibration.|丢弃已保存的 T 姿势并恢复常规校准。|捨棄已儲存的 T 姿勢並恢復一般校正。|保存した T ポーズを破棄し、通常のキャリブレーションに戻します。
-Show or hide the current rig's 2D Humanoid map.|显示或隐藏当前骨架的 2D 人形骨骼图。|顯示或隱藏目前骨架的 2D 人形骨骼圖。|現在のリグの 2D ヒューマノイドマップを表示または非表示にします。
-Switch the 2D Humanoid map tab or hide the map.|切换 2D 人形骨骼图选项卡，或隐藏骨骼图。|切換 2D 人形骨骼圖頁籤，或隱藏骨骼圖。|2D ヒューマノイドマップのタブを切り替えるか、マップを非表示にします。
-Select or bind a joint in the 2D Humanoid map.|在 2D 人形骨骼图中选择或绑定关节。|在 2D 人形骨骼圖中選取或綁定關節。|2D ヒューマノイドマップで関節を選択または割り当てます。
-Click to bind the active bone. Shift+Click to bind its mirrored bone.|单击绑定活动骨骼，Shift+单击绑定镜像骨骼。|點擊綁定作用中骨骼，Shift+點擊綁定鏡像骨骼。|クリックでアクティブボーンを、Shift+クリックで反対側のボーンを割り当てます。
-Fit the scene range to the imported clip, for example frames 1–61|将场景帧范围设为导入片段的范围，例如第 1–61 帧|將場景影格範圍設為匯入剪輯的範圍，例如第 1–61 格|シーンの範囲をインポートしたクリップに合わせます。例：1～61 フレーム
-Include Humanoid hand and foot IK tracks, for example LeftFootT|包含人形手脚 IK 轨道，例如 LeftFootT|包含 Humanoid 手腳 IK 軌道，例如 LeftFootT|Humanoid の手足の IK トラックを含めます。例：LeftFootT
-Include facial curves, for example blendShape.Blink|包含面部曲线，例如 blendShape.Blink|包含臉部曲線，例如 blendShape.Blink|表情カーブを含めます。例：blendShape.Blink
-Export bone shifts for Chest, UpperChest, Neck, Shoulders and UpperLegs (requires Translate DoF enabled on Unity Avatar)|导出胸部、上胸部、颈部、肩部和大腿的位移（需在 Unity Avatar 上启用 Translate DoF）|匯出胸部、上胸部、頸部、肩部與大腿的位移（需在 Unity Avatar 上啟用 Translate DoF）|胸、上胸、首、肩、太ももの移動をエクスポートします（Unity の Avatar で Translate DoF を有効にしてください）
-Include transform curves, for example a keyed accessory bone|包含变换曲线，例如带关键帧的配饰骨骼|包含變換曲線，例如有關鍵影格的配件骨骼|トランスフォームカーブを含めます。例：キー付きのアクセサリーボーン
-Enable Blender Fake User to keep the Action in the file when unused|启用 Blender 伪用户，保留未使用的动作|啟用 Blender 假使用者，保留未使用的動作|Blender のフェイクユーザーを有効にして未使用のアクションをファイルに保持します
-Keep the Action in the blend file even if no object uses it|即使没有物体使用，也在 .blend 文件中保留该动作|即使沒有物件使用，也在 .blend 檔案中保留該動作|オブジェクトから参照されていなくても .blend ファイルにアクションを保存します
-Reuse the imported Loop Time value|使用导入片段的循环时间设置|使用匯入剪輯的循環時間設定|インポートしたクリップのループタイム設定を使用します
-Enable Loop Time, for example for a walk cycle|启用循环时间，例如用于行走循环|啟用循環時間，例如用於行走循環|ループタイムを有効にします。例：歩行サイクル
-Disable Loop Time, for example for a jump|关闭循环时间，例如用于单次跳跃|關閉循環時間，例如用於單次跳躍|ループタイムを無効にします。例：単発のジャンプ
-ON: "Armature/Hips/Spine" · OFF: "Hips/Spine"|开启："Armature/Hips/Spine" · 关闭："Hips/Spine"|開啟："Armature/Hips/Spine" · 關閉："Hips/Spine"|オン："Armature/Hips/Spine" · オフ："Hips/Spine"
-ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene FPS|开启：60 FPS 下 1 秒为 60 帧 · 关闭：使用场景帧率|開啟：60 FPS 下 1 秒為 60 格 · 關閉：使用場景影格速率|オン：60 FPS の 1 秒は 60 フレーム · オフ：シーンの FPS を使用
-Write changes back to the linked .anim file (previous file is backed up outside Assets)|将更改写回关联的 .anim 文件（上一版备份在 Assets 之外）|將變更寫回連結的 .anim 檔案（上一版備份在 Assets 以外）|変更をリンク先の .anim ファイルに書き戻します（前のファイルは Assets の外にバックアップします）
-Reveal and select the mapped bone, entering Pose Mode when needed.|显示并选择已映射骨骼，必要时进入姿势模式。|顯示並選取已對應骨骼，必要時進入姿勢模式。|割り当て済みボーンを表示して選択します。必要に応じてポーズモードに切り替えます。
-"""
-
-
-# Mapping labels use Unity's canonical bone names as message IDs.
-_BONES = {
-    'Hips': ('髋部', '髖部', '腰'),
-    'Spine': ('脊柱', '脊柱', '脊椎'),
-    'Chest': ('胸部', '胸部', '胸'),
-    'UpperChest': ('上胸部', '上胸部', '上胸'),
-    'Neck': ('颈部', '頸部', '首'),
-    'Head': ('头部', '頭部', '頭'),
-    'Jaw': ('下颌', '下顎', '顎'),
+TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
+    'zh_HANS': {
+        ('DotAnim', 'Cannot overwrite the linked source with skipped sections ({sections}). Export to a different path.'): (
+            '无法覆盖含有已跳过部分的链接源文件（{sections}）。请导出到其他路径。'
+        ),
+        ('DotAnim', 'Skipped malformed clip metadata in {key}'): (
+            '跳过了 {key} 中格式无效的动画片段元数据'
+        ),
+        ('DotAnim', 'Unity curve at {path!r} requires {count} components'): (
+            '路径 {path!r} 上的 Unity 曲线需要 {count} 个分量'
+        ),
+        ('DotAnim', 'Invalid Unity object reference: {value!r}'): (
+            '无效的 Unity 对象引用：{value!r}'
+        ),
+        ('DotAnim', 'Animation exceeds the decoded {field} limit ({count})'): (
+            '动画解码后的 {field} 数量超过上限（{count}）'
+        ),
+        ('DotAnim', 'Invalid Unity YAML flow collection'): '无效的 Unity YAML 流式集合',
+        ('DotAnim', 'Expected a Unity YAML flow collection'): '应为 Unity YAML 流式集合',
+        ('DotAnim', 'Expected a Unity YAML mapping entry'): '应为 Unity YAML 映射条目',
+        ('DotAnim', 'Source Snapshot: Unchecked'): '源快照：未检查',
+        ('DotAnim', 'Exit NLA Tweak Mode before changing clips'): '请先退出 NLA 微调模式，再切换或删除片段',
+        ('DotAnim', 'Source Snapshot: Invalid'): (
+            '源快照：无效'
+        ),
+        ('DotAnim', 'Action has multiple layers. F-Curve export reads layers in order. Later curves take precedence.'): (
+            '动作包含多个图层。F 曲线按图层顺序读取，后面的曲线优先。'
+        ),
+        ('DotAnim', 'Unity YAML version {version} cannot preserve the clip binding metadata'): (
+            'Unity YAML 版本 {version} 无法保留此动画片段的绑定元数据'
+        ),
+        ('DotAnim', 'Managed storage path is unsafe: {path}'): '托管存储路径不安全：{path}',
+        ('DotAnim', 'Destination file is busy; try again shortly'): '目标文件正忙，请稍后重试',
+        ('DotAnim', 'The FBX metadata changed on disk; reopen it before exporting'): '磁盘上的 FBX 元数据已更改，请重新打开后再导出',
+        ('DotAnim', 'Updates humanDescription and may change animationType and avatarSetup'): '更新 humanDescription，并可能更改 animationType 和 avatarSetup',
+        ('DotAnim', 'The Action is read-only; make it local before exporting'): '该动作是只读的，请将其转为本地数据后再导出',
+        ('DotAnim', 'The linked export must resolve to an .anim file'): '链接的导出路径必须解析为 .anim 文件',
+        ('DotAnim', 'The linked export destination changed; review the path again'): '链接的导出目标已更改，请重新核对路径',
+        ('DotAnim', 'Confirm the linked export destination for this Blender session'): '请确认本次 Blender 会话的链接导出目标',
+        ('DotAnim', 'The armature or Action changed; reopen the file picker'): '骨架或动作已更改，请重新打开文件选择器',
+        ('DotAnim', 'The armature changed; select the clip again'): '骨架已更改，请重新选择动画剪辑',
+        ('DotAnim', 'More presets may be available in the file browser'): '文件浏览器中可能还有更多预设',
+        ('DotAnim', 'Select a JSON mapping preset in the user presets folder'): '请在用户预设文件夹中选择 JSON 映射预设',
+        ('DotAnim', 'The preset path changed; select the preset again'): '预设路径已更改，请重新选择预设',
+        ('*', 'Also infer bones left unmapped in Unity metadata'): '同时推断 Unity 元数据中未映射的骨骼',
+        ('*', 'Apply the saved T-pose snapshot to preview it on the active rig'): '将保存的 T 姿势快照应用到当前骨架进行预览',
+        ('*', 'Assign an Action to the armature'): '为骨架指定动作',
+        ('*', 'Assign the selected Action to the active armature'): '将选中的动作指定给活动骨架',
+        ('*', 'Automatically detect and save Humanoid bone bindings when the active armature has no mapping'): (
+            '当活动骨架没有映射时，自动检测并保存 Humanoid 骨骼绑定'
+        ),
+        ('*', "Calibrate the rig's rest pose to Unity's neutral T-pose"): '将骨架静置姿势校准到 Unity 中立 T 姿势',
+        (
+            '*',
+            'Capture final evaluated pose including ARP, Rigify, IK constraints and drivers without modifying the rig',
+        ): '采样包含 ARP、Rigify、IK 约束和驱动器效果的最终姿态，保持绑定不变',
+        ('*', 'Choose an existing export folder'): '请选择现有导出文件夹',
+        ('*', 'Choose the original Action to re-export'): '请选择原始动作以重新导出',
+        ('*', 'Choose which Blender frames to export'): '选择要导出的 Blender 帧',
+        ('*', "Clear the active armature's bindings, leaving editable rows."): '清除活动骨架的绑定并保留可编辑行。',
+        ('*', 'Clear the last DotAnim notice from the panel'): '清除面板中最近一条 DotAnim 通知',
+        ('*', 'Cleared source snapshot; export will solve directly from Blender curves'): '已清除源快照，导出时将直接从 Blender 曲线求解',
+        ('*', 'Click to bind the active bone. Shift+Click to bind its mirrored bone.'): '单击绑定活动骨骼，Shift+单击绑定镜像骨骼。',
+        ('*', 'Copy Humanoid bone assignments from one side of the rig to the other'): '将骨架一侧的 Humanoid 骨骼绑定镜像到另一侧',
+        ('*', 'Copy sanitized support information to the clipboard'): '将不含隐私信息的诊断内容复制到剪贴板',
+        ('*', 'Copy the selected name to the clipboard'): '将选中的名称复制到剪贴板',
+        ('*', 'Could not access the user presets folder.'): '无法访问用户预设文件夹。',
+        ('*', 'Delete the selected JSON Humanoid mapping preset.'): '删除所选的 JSON 人形骨骼映射预设。',
+        ('*', 'Diagnostic info copied to the clipboard.'): '诊断信息已复制到剪贴板。',
+        ('*', 'Disable Loop Time, for example for a jump'): '关闭循环时间，例如用于单次跳跃',
+        ('*', 'Discard the saved T-pose and resume normal calibration.'): '丢弃已保存的 T 姿势并恢复常规校准。',
+        ('*', 'Discard the saved original keyframe snapshot and export directly from Blender curves'): (
+            '丢弃保存的原始关键帧快照，直接从 Blender 曲线导出'
+        ),
+        ('*', 'Drop Unity .anim, .ht or .meta files'): '拖放 Unity .anim、.ht 或 .meta 文件',
+        ('*', 'Enable Blender Fake User to keep the Action in the file when unused'): '启用 Blender 伪用户，保留未使用的动作',
+        ('*', 'Enable Loop Time, for example for a walk cycle'): '启用循环时间，例如用于行走循环',
+        ('*', 'Estimate Unity T-pose from the rig rest pose'): '根据骨架静置姿势估算 Unity T 姿势',
+        ('*', 'Evaluate Action F-Curves directly'): '直接求值动作的 F 曲线',
+        ('*', 'Export as Unity Generic transform curves'): '导出为 Unity Generic 变换曲线',
+        ('*', 'Export as Unity Legacy transform curves'): '导出为 Unity Legacy 变换曲线',
+        (
+            '*',
+            'Export bone shifts for Chest, UpperChest, Neck, Shoulders and UpperLegs (requires Translate DoF '
+            'enabled on Unity Avatar)',
+        ): '导出胸部、上胸部、颈部、肩部和大腿的位移（需在 Unity Avatar 上启用 Translate DoF）',
+        ('*', 'Export every Action shown in the clip list as a Unity .anim in the chosen folder'): (
+            '将片段列表中显示的所有动作以 Unity .anim 格式导出到选定文件夹'
+        ),
+        ('*', 'Export mapped bone rotations as Unity muscle curves'): '将已映射骨骼的旋转导出为 Unity 肌肉曲线',
+        ('*', "Export the active armature's Action as a Unity .anim."): '将活动骨架的动作导出为 Unity .anim。',
+        ('*', 'Export the full Action range'): '导出完整的动作范围',
+        ('*', 'Export the preview range or fall back to the scene range'): '导出预览范围，未启用时使用场景范围',
+        ('*', 'Export the scene start and end frames'): '导出场景起始帧至结束帧',
+        ('*', 'Fit the scene range to the imported clip, for example frames 1–61'): '将场景帧范围设为导入片段的范围，例如第 1–61 帧',
+        ('*', 'Import a Unity .anim as an Action on the active armature.'): '将 Unity .anim 作为动作导入活动骨架。',
+        ('*', 'Import avatar bindings before importing any clips dropped with them.'): '先导入 Avatar 绑定，再导入一同拖放的片段。',
+        ('*', 'Include Humanoid hand and foot IK tracks, for example LeftFootT'): '包含人形手脚 IK 轨道，例如 LeftFootT',
+        ('*', 'Include facial curves, for example blendShape.Blink'): '包含面部曲线，例如 blendShape.Blink',
+        ('*', 'Include transform curves, for example a keyed accessory bone'): '包含变换曲线，例如带关键帧的配饰骨骼',
+        ('*', 'Keep the Action in the blend file even if no object uses it'): '即使没有物体使用，也在 .blend 文件中保留该动作',
+        ('*', 'Load a Humanoid mapping from a Unity template or FBX metadata.'): '从 Unity 模板或 FBX 元数据加载人形骨骼映射。',
+        ('*', 'Load a JSON Humanoid mapping preset into the active rig.'): '将 JSON 人形映射预设加载到活动骨架。',
+        ('*', "Load the rig's saved settings or initialize its controls."): '加载骨架已保存的设置或初始化其控件。',
+        ('*', 'Map Humanoid bones by name and hierarchy.'): '按名称和层级映射人形骨骼。',
+        ('*', 'Move the scene playhead to the selected Unity animation event'): '将场景播放头移到所选的 Unity 动画事件',
+        ('*', 'Mute or unmute the clip’s ShapeKey curves for the selected mesh'): '静音或恢复所选网格的形态键动画曲线',
+        ('*', 'Name copied to the clipboard'): '名称已复制到剪贴板',
+        ('*', 'No matching backup is available'): '找不到匹配的备份',
+        ('*', 'No previous .anim path is saved on this Action'): '此动作未保存上次使用的 .anim 路径',
+        ('*', 'ON: "Armature/Hips/Spine" · OFF: "Hips/Spine"'): '开启："Armature/Hips/Spine" · 关闭："Hips/Spine"',
+        ('*', 'ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene FPS'): '开启：60 FPS 下 1 秒为 60 帧 · 关闭：使用场景帧率',
+        ('*', 'Open the linked Unity clip’s folder in the system file browser'): '在系统文件管理器中打开关联的 Unity 片段所在文件夹',
+        ('*', 'Remove invalid bone assignments from the active rig’s Humanoid map'): '移除当前骨架 Humanoid 映射中的无效骨骼绑定',
+        ('*', 'Remove the bone binding from the selected Humanoid slot'): '移除选中的 Humanoid 槽位上的骨骼绑定',
+        ('*', 'Remove the selected Action from the active rig or delete it for all users'): (
+            '从当前骨架移除选中的动作，或为所有使用此动作的物体删除它'
+        ),
+        ('*', 'Rescan the active clip after editing curves in Blender'): '在 Blender 中编辑曲线后重新扫描当前片段',
+        ('*', 'Reset the active rig to its neutral pose'): '将当前骨架重置为中立姿势',
+        ('*', 'Restore the previous .anim file from DotAnim backup storage outside Unity Assets'): (
+            '从 Unity Assets 外的 DotAnim 备份中恢复上一版 .anim 文件'
+        ),
+        ('*', 'Reuse the imported Loop Time value'): '使用导入片段的循环时间设置',
+        ('*', 'Reuse the imported clip type, or use Generic for a Blender-authored Action'): (
+            '沿用导入的片段类型，Blender 创建的动作则使用 Generic'
+        ),
+        ('*', 'Reveal and select the animated bone on the active rig'): '显示并选中当前骨架上带动画的骨骼',
+        ('*', 'Reveal and select the mapped bone, entering Pose Mode when needed.'): '显示并选择已映射骨骼，必要时进入姿势模式。',
+        ('*', "Save the active rig's Humanoid mapping as JSON."): '将活动骨架的人形映射保存为 JSON。',
+        ('*', 'Save these frame settings as defaults on this armature'): '将这些帧设置保存为此骨架的默认设置',
+        ('*', 'Select Unity .anim files and a finite start frame'): '选择 Unity .anim 文件并设置有限的起始帧',
+        ('*', 'Select a Unity .anim file to import'): '选择要导入的 Unity .anim 文件',
+        ('*', 'Select a mapping file'): '选择映射文件',
+        ('*', 'Select an Action slot'): '请选择动作槽',
+        ('*', 'Select an armature'): '选择一个骨架',
+        ('*', 'Select an armature and a Unity .anim export path'): '选择骨架及 Unity .anim 导出路径',
+        ('*', 'Select an armature to export'): '选择要导出的骨架',
+        ('*', 'Select and activate the chosen armature in the current view layer'): '在当前视图层中选中并激活指定的骨架',
+        ('*', 'Select or bind a joint in the 2D Humanoid map.'): '在 2D 人形骨骼图中选择或绑定关节。',
+        ('*', 'Select the mesh and make its specified ShapeKey active'): '选中网格并激活指定的形态键',
+        ('*', 'Set the scene start and end frames to the active Action range'): '将场景起止帧设为当前动作的帧范围',
+        ('*', 'Shift cropped clip timing to start at 0.0s without moving the character in 3D space'): (
+            '将裁剪后的片段移到 0.0 秒开始，保持角色的三维位置'
+        ),
+        ('*', "Show or hide the current rig's 2D Humanoid map."): '显示或隐藏当前骨架的 2D 人形骨骼图。',
+        ('*', 'Switch the 2D Humanoid map tab or hide the map.'): '切换 2D 人形骨骼图选项卡，或隐藏骨骼图。',
+        ('*', 'The Action has no source snapshot'): '此动作没有源快照',
+        ('*', 'Unity AnimationClip or Avatar Mapping'): 'Unity 动画片段或 Avatar 映射',
+        ('*', 'Use F-Curves on clean rigs and evaluate visual motion for constraints and drivers'): (
+            '普通骨架使用 F 曲线，有约束或驱动器时采样可视求值后的动作'
+        ),
+        ('*', 'Use a captured armature-space T-pose'): '使用捕获的骨架空间 T 姿势',
+        ('*', 'Use the currently evaluated pose as the virtual T-pose.'): '将当前求值后的姿势用作虚拟 T 姿势。',
+        ('*', 'Use the imported Unity avatar mapping and calibration data'): '使用导入的 Unity Avatar 映射和校准数据',
+        ('*', 'Use the rig rest pose as Unity T-pose'): '将骨架静置姿势用作 Unity T 姿势',
+        ('*', 'Write Unity 6 serializedVersion 8 assets with metaData fields'): (
+            '写入带有 metaData 字段的 Unity 6 serializedVersion 8 资产'
+        ),
+        ('*', 'Write Unity serializedVersion 7 assets without reserialization diff'): (
+            '写入 Unity serializedVersion 7 资产，避免重新序列化产生格式差异'
+        ),
+        ('*', 'Write changes back to the linked .anim file (previous file is backed up outside Assets)'): (
+            '将更改写回关联的 .anim 文件（上一版备份在 Assets 之外）'
+        ),
+        ('*', 'Write legacy serializedVersion 6 assets for older Unity editors'): (
+            '为旧版 Unity 编辑器写入 serializedVersion 6 资产'
+        ),
+        ('*', "Write the active rig's mapping as a Unity HumanTemplate."): '将活动骨架的映射写为 Unity HumanTemplate。',
+        ('*', 'Write the active rig’s Humanoid mapping as Unity FBX metadata.'): '将活动骨架的人形骨骼映射写入 Unity FBX 元数据。',
+        ('DotAnim', ' · {rate:g} FPS'): ' · {rate:g} FPS',
+        ('DotAnim', '2D Map'): '2D 骨骼图',
+        ('DotAnim', '2D Map Tab'): '2D 骨骼图选项卡',
+        ('DotAnim', 'Action Range'): '动作范围',
+        ('DotAnim', 'Action also used by {names}'): '动作也由 {names} 使用',
+        ('DotAnim', 'Action: {name} · {frames}'): '动作：{name} · {frames}',
+        ('DotAnim', 'Advanced'): '高级',
+        ('DotAnim', 'All'): '全部',
+        ('DotAnim', 'Animation export exceeds the sampling limit ({count} samples)'): '动画导出超出采样上限（{count} 个采样点）',
+        ('DotAnim', 'Animation import exceeds the sampling limit ({count} samples)'): '动画导入超出采样上限（{count} 个采样点）',
+        ('DotAnim', 'Animation keyframe values must be finite'): '动画关键帧的值必须为有限值',
+        ('DotAnim', 'Animation sample rate must be a positive finite number'): '动画采样率必须为有限正数',
+        ('DotAnim', 'Animation timing is outside the supported Blender frame range'): '动画时间超出 Blender 支持的帧范围',
+        ('DotAnim', 'Animation timing must be finite ({field})'): '动画时间参数必须为有限值（{field}）',
+        ('DotAnim', 'AnimationClip file exceeds the size limit ({size} > {limit} bytes)'): (
+            'AnimationClip 文件超出大小上限（{size} > {limit} 字节）'
+        ),
+        ('DotAnim', 'AnimationClip path must be a regular file'): 'AnimationClip 路径必须指向普通文件',
+        ('DotAnim', 'AnimationClip preview unavailable'): '无法预览 AnimationClip',
+        ('DotAnim', 'Armature'): '骨架',
+        ('DotAnim', 'Armature Bone Count'): '骨架骨骼数',
+        ('DotAnim', 'Armature has no Humanoid mapping'): '骨架没有有效的人形映射',
+        ('DotAnim', 'Assign an Action to the armature'): '为骨架指定动作',
+        ('DotAnim', 'Auto'): '自动',
+        ('DotAnim', 'Auto T-Pose'): '自动 T 姿势',
+        ('DotAnim', 'Auto → {type}'): '自动 → {type}',
+        ('DotAnim', 'Auto-Map'): '自动映射',
+        ('DotAnim', 'Auto-Map Bones'): '自动映射骨骼',
+        ('DotAnim', 'Auto-Map on Import'): '导入时自动映射',
+        ('DotAnim', 'Auto-map is off; map Hips before importing'): '自动映射已关闭，请在导入前映射 Hips',
+        ('DotAnim', 'Auto-map will bind {count} Humanoid bones on import'): '导入时将自动绑定 {count} 个 Humanoid 骨骼',
+        ('DotAnim', 'Avatar setting {field} must be finite'): 'Avatar 设置 {field} 必须为有限值',
+        ('DotAnim', 'Backup checksum verification failed'): '备份校验和验证失败',
+        ('DotAnim', 'Backup storage must be outside Unity Assets and the clip folder'): '备份必须存储在 Unity Assets 和片段文件夹之外',
+        ('DotAnim', 'Bind the active bone, or its opposite-side counterpart with Shift.'): (
+            '绑定活动骨骼，按住 Shift 则绑定另一侧的对应骨骼。'
+        ),
+        ('DotAnim', 'BlendShapes'): '混合形状',
+        ('DotAnim', 'Blender Version'): 'Blender 版本',
+        ('DotAnim', 'Body'): '身体',
+        ('DotAnim', 'Bone Region'): '骨骼区域',
+        ('DotAnim', 'Bone mapping names must be valid UTF-8 strings'): '骨骼映射名称必须是有效的 UTF-8 字符串',
+        ('DotAnim', 'Bones'): '骨骼',
+        ('DotAnim', 'Bottom Left'): '左下',
+        ('DotAnim', 'Bottom Right'): '右下',
+        ('DotAnim', 'Calibration'): '校准',
+        ('DotAnim', 'Calibration needs mapped Hips and unique rig bone names'): '校准需要映射 Hips 骨骼，且绑定的骨骼名称必须唯一',
+        (
+            'DotAnim',
+            'Cannot Quick Re-Export: original clip had skipped sections ({sections}); use Export to save a new file',
+        ): '无法快速重新导出：原片段有已跳过的区段（{sections}），请使用“导出”保存新文件',
+        ('DotAnim', 'Cannot invert a singular transform'): '无法对奇异变换求逆',
+        ('DotAnim', 'Cannot write keyframes to sampled F-Curve {data_path}[{index}]'): (
+            '无法向已采样的 F 曲线 {data_path}[{index}] 写入关键帧'
+        ),
+        ('DotAnim', 'Captured {count} bones'): '已捕获 {count} 根骨骼',
+        ('DotAnim', 'Chest'): '胸部',
+        ('DotAnim', 'Choose a Unity Humanoid slot'): '选择一个 Unity 人形槽位',
+        ('DotAnim', 'Choose a finite event frame'): '请选择有限的事件帧',
+        ('DotAnim', 'Choose an existing Action'): '请选择现有动作',
+        ('DotAnim', 'Choose an existing export folder'): '请选择现有导出文件夹',
+        ('DotAnim', 'Choose the original Action to re-export'): '请选择原始动作以重新导出',
+        ('DotAnim', 'Clear'): '清除',
+        ('DotAnim', 'Clear Invalid'): '清除无效映射',
+        ('DotAnim', 'Clear Mapping'): '清除映射',
+        ('DotAnim', 'Clear Snapshot'): '清除快照',
+        ('DotAnim', 'Cleared source snapshot; export will solve directly from Blender curves'): (
+            '已清除源快照，导出时将直接从 Blender 曲线求解'
+        ),
+        ('DotAnim', 'Cleared {count} invalid bindings'): '已清除 {count} 个无效映射',
+        ('DotAnim', 'Click: Select{sep}Shift/Ctrl: Multi{sep}Alt: Mirror{sep}Right-Click: Bind Active Bone'): (
+            '单击：选择{sep}Shift/Ctrl：多选{sep}Alt：镜像选择{sep}右键：绑定活动骨骼'
+        ),
+        ('DotAnim', 'Clip Content'): '片段内容',
+        ('DotAnim', 'Clip Filter'): '片段筛选',
+        ('DotAnim', 'Content'): '内容',
+        ('DotAnim', 'Copy Diagnostic Info'): '复制诊断信息',
+        ('DotAnim', 'Could not access the backup folder'): '无法访问备份文件夹',
+        ('DotAnim', 'Could not access the user presets folder.'): '无法访问用户预设文件夹。',
+        ('DotAnim', 'Could not enter Object Mode'): '无法进入物体模式',
+        ('DotAnim', 'Could not enter Pose Mode'): '无法进入姿势模式',
+        ('DotAnim', 'Could not open the clip folder'): '无法打开片段文件夹',
+        ('DotAnim', 'Current disk contents are saved as a recoverable backup'): '当前文件内容将备份，可在之后恢复',
+        ('DotAnim', 'Cycle in rig parent map at {rig!r}'): '骨骼 {rig!r} 的父级关系存在循环',
+        ('DotAnim', 'Delete Clip'): '删除片段',
+        ('DotAnim', 'Delete Mapping Preset'): '删除映射预设',
+        ('DotAnim', 'Delete from all objects'): '从所有物体删除',
+        ('DotAnim', 'Delete the Action {name}?'): '要删除动作 {name} 吗？',
+        ('DotAnim', 'Delete the preset file {name}?'): '删除预设文件 {name}？',
+        ('DotAnim', 'Diagnostic info copied to the clipboard.'): '诊断信息已复制到剪贴板。',
+        ('DotAnim', 'Direction'): '方向',
+        ('DotAnim', 'Dock Corner'): '停靠角落',
+        ('DotAnim', 'DotAnim: 2D Humanoid Map Tab'): 'DotAnim：2D 人形骨骼图选项卡',
+        ('DotAnim', 'DotAnim: Auto-Map Bones'): 'DotAnim：自动映射骨骼',
+        ('DotAnim', 'DotAnim: Clear Invalid Bindings'): 'DotAnim：清除无效映射',
+        ('DotAnim', 'DotAnim: Clear Mapping'): 'DotAnim：清除映射',
+        ('DotAnim', 'DotAnim: Clear Slot'): 'DotAnim：清除槽位',
+        ('DotAnim', 'DotAnim: Clear Snapshot'): 'DotAnim：清除快照',
+        ('DotAnim', 'DotAnim: Clear Source Snapshot'): 'DotAnim：清除源快照',
+        ('DotAnim', 'DotAnim: Copy Diagnostic Info'): 'DotAnim：复制诊断信息',
+        ('DotAnim', 'DotAnim: Copy Name'): 'DotAnim：复制名称',
+        ('DotAnim', 'DotAnim: Delete Clip'): 'DotAnim：删除片段',
+        ('DotAnim', 'DotAnim: Delete Mapping Preset'): 'DotAnim：删除映射预设',
+        ('DotAnim', 'DotAnim: Dismiss Notice'): 'DotAnim：关闭通知',
+        ('DotAnim', 'DotAnim: Export All to Folder'): 'DotAnim：全部导出到文件夹',
+        ('DotAnim', 'DotAnim: Export Unity .anim'): 'DotAnim：导出 Unity .anim',
+        ('DotAnim', 'DotAnim: Focus Animated Bone'): 'DotAnim：定位动画骨骼',
+        ('DotAnim', 'DotAnim: Focus ShapeKey'): 'DotAnim：定位形态键',
+        ('DotAnim', 'DotAnim: Freeze Snapshot'): 'DotAnim：捕获快照',
+        ('DotAnim', 'DotAnim: Import Dropped Unity Files'): 'DotAnim：导入拖放的 Unity 文件',
+        ('DotAnim', 'DotAnim: Import Unity .anim'): 'DotAnim：导入 Unity .anim',
+        ('DotAnim', 'DotAnim: Jump to Event Frame'): 'DotAnim：跳转到事件帧',
+        ('DotAnim', 'DotAnim: Load Mapping Preset'): 'DotAnim：加载映射预设',
+        ('DotAnim', 'DotAnim: Load Unity Bone Mapping'): 'DotAnim：加载 Unity 骨骼映射',
+        ('DotAnim', 'DotAnim: Mirror Mapping'): 'DotAnim：镜像映射',
+        ('DotAnim', 'DotAnim: Mute ShapeKey Animation'): 'DotAnim：静音形态键动画',
+        ('DotAnim', 'DotAnim: Open Clip Folder'): 'DotAnim：打开片段文件夹',
+        ('DotAnim', 'DotAnim: Pick Active Bone'): 'DotAnim：拾取活动骨骼',
+        ('DotAnim', 'DotAnim: Preview Snapshot'): 'DotAnim：预览快照',
+        ('DotAnim', 'DotAnim: Quick Re-Export'): 'DotAnim：快速重新导出',
+        ('DotAnim', 'DotAnim: Reset Neutral Pose'): 'DotAnim：重置中立姿势',
+        ('DotAnim', 'DotAnim: Restore Previous Export'): 'DotAnim：恢复上次导出',
+        ('DotAnim', 'DotAnim: Save FBX Metadata (.fbx.meta)'): 'DotAnim：保存 FBX 元数据（.fbx.meta）',
+        ('DotAnim', 'DotAnim: Save Mapping Preset'): 'DotAnim：保存映射预设',
+        ('DotAnim', 'DotAnim: Save Unity Template (.ht)'): 'DotAnim：保存 Unity 模板（.ht）',
+        ('DotAnim', 'DotAnim: Select Mapped Bone'): 'DotAnim：选择已映射骨骼',
+        ('DotAnim', 'DotAnim: Select Scene Armature'): 'DotAnim：选择场景骨架',
+        ('DotAnim', 'DotAnim: Switch Clip'): 'DotAnim：切换片段',
+        ('DotAnim', 'DotAnim: Sync Scene Range'): 'DotAnim：同步场景帧范围',
+        ('DotAnim', 'DotAnim: Toggle 2D Humanoid Map'): 'DotAnim：切换 2D 人形骨骼图',
+        ('DotAnim', 'DotAnim: Toggle Fake User'): 'DotAnim：切换伪用户',
+        ('DotAnim', 'Drop Unity .anim, .ht or .meta files'): '拖放 Unity .anim、.ht 或 .meta 文件',
+        ('DotAnim', 'Duration'): '时长',
+        ('DotAnim', 'Each Bezier point needs one keyframe type'): '每个贝塞尔点都必须指定一个关键帧类型',
+        ('DotAnim', 'Evaluation'): '求值',
+        ('DotAnim', 'Events'): '事件',
+        ('DotAnim', 'Events ({count})'): '事件（{count}）',
+        ('DotAnim', 'Exit NLA Tweak Mode before visual export.'): '请先退出 NLA 微调模式，再按可视求值结果导出。',
+        ('DotAnim', 'Expected a Humanoid clip'): '需要人形片段',
+        ('DotAnim', 'Expected a JSON preset with a bone_map of human names to rig bone names'): (
+            '需要包含人形名称到骨架骨骼名称映射 bone_map 的 JSON 预设'
+        ),
+        ('DotAnim', 'Expected a Unity vector mapping, got {text!r}'): '需要 Unity 向量映射，实际为 {text!r}',
+        ('DotAnim', 'Expected a block dictionary in m_BoneTemplate'): 'm_BoneTemplate 必须使用块式字典',
+        ('DotAnim', 'Expected a finite HumanLimit length'): 'HumanLimit 的长度必须为有限值',
+        ('DotAnim', 'Expected a vector of {size} finite numbers'): '需要包含 {size} 个有限数值的向量',
+        ('DotAnim', 'Expected an armature object'): '需要骨架物体',
+        ('DotAnim', 'Expected exactly one {key} field in ModelImporter'): 'ModelImporter 必须恰好包含一个 {key} 字段',
+        ('DotAnim', 'Expected exactly one {key} field in humanDescription'): 'humanDescription 必须恰好包含一个 {key} 字段',
+        ('DotAnim', 'Export'): '导出',
+        ('DotAnim', 'Export All…'): '全部导出…',
+        ('DotAnim', 'Export Bone Translation'): '导出骨骼平移',
+        ('DotAnim', 'Export Clip Type'): '导出片段类型',
+        ('DotAnim', 'Export Folder'): '导出文件夹',
+        ('DotAnim', 'Export Frame Range'): '导出帧范围',
+        ('DotAnim', 'Export Unity .anim'): '导出 Unity .anim',
+        ('DotAnim', 'Export Visually'): '按可视求值结果导出',
+        ('DotAnim', 'Export frame range must be finite and in chronological order'): '导出帧范围必须为有限值且按时间顺序排列',
+        ('DotAnim', 'Exported clip contains no animation tracks or events.'): '导出的片段没有动画轨道或事件。',
+        ('DotAnim', 'Exported {exported}, failed {failed}'): '已导出 {exported} 个，失败 {failed} 个',
+        ('DotAnim', 'Exported {name} ({keys} keys) — switch back to Unity to auto-reload'): (
+            '已导出 {name}（{keys} 个关键帧），切换回 Unity 即可自动重新加载'
+        ),
+        ('DotAnim', 'Extension ID'): '扩展 ID',
+        ('DotAnim', 'Extension Name'): '扩展名称',
+        ('DotAnim', 'Extension Version'): '扩展版本',
+        ('DotAnim', 'External Avatar'): '外部 Avatar',
+        ('DotAnim', 'External Avatar loaded'): '已加载外部 Avatar',
+        ('DotAnim', 'F-Curve Fast Path'): 'F 曲线快速求值',
+        ('DotAnim', 'FPS'): '帧率',
+        ('DotAnim', 'FPS must be positive and value scale must be nonzero (both finite)'): (
+            '帧率必须为正数，值的缩放系数必须非零，且两者均须为有限值'
+        ),
+        ('DotAnim', 'Face'): '面部',
+        ('DotAnim', 'File Path'): '文件路径',
+        ('DotAnim', 'File access error'): '文件访问错误',
+        ('DotAnim', 'File exceeds the size limit ({size} > {limit} bytes)'): '文件超过大小限制（{size} > {limit} 字节）',
+        ('DotAnim', 'Fill Missing Bones'): '补齐缺失骨骼',
+        ('DotAnim', 'Follow Clip Metadata'): '跟随片段元数据',
+        ('DotAnim', 'Frame'): '帧',
+        ('DotAnim', 'Frames'): '帧范围',
+        ('DotAnim', 'Freeze Snapshot'): '冻结快照',
+        ('DotAnim', 'GPU Backend'): 'GPU 后端',
+        ('DotAnim', 'Generic'): '通用',
+        ('DotAnim', 'Hands'): '手部',
+        ('DotAnim', 'Head'): '头部',
+        ('DotAnim', 'Hips'): '髋部',
+        ('DotAnim', 'Human Bone'): '人形骨骼',
+        ('DotAnim', 'Humanoid'): '人形',
+        ('DotAnim', 'Humanoid Mapping'): '人形骨骼映射',
+        ('DotAnim', 'Humanoid sync requires Hips mapped to an existing rig bone'): '人形同步要求将髋部映射到现有骨骼',
+        ('DotAnim', 'Import'): '导入',
+        ('DotAnim', 'Import & Export'): '导入和导出',
+        ('DotAnim', 'Import Dropped Unity Files'): '导入拖放的 Unity 文件',
+        ('DotAnim', 'Import Unity .anim'): '导入 Unity .anim',
+        ('DotAnim', "Imported '{name}'"): '已导入“{name}”',
+        ('DotAnim', "Imported '{name}' ({content})"): '已导入“{name}”（{content}）',
+        ('DotAnim', "Imported '{name}' · {keys} keys"): '已导入“{name}” · {keys} 个关键帧',
+        ('DotAnim', 'Imported (.anim)'): '已导入（.anim）',
+        ('DotAnim', 'Imported {count} clips · {keys} keys'): '已导入 {count} 个片段 · {keys} 个关键帧',
+        ('DotAnim', 'Imported {imported}, failed {failed}'): '已导入 {imported} 个，失败 {failed} 个',
+        ('DotAnim', 'Include Armature Prefix'): '包含骨架前缀',
+        ('DotAnim', 'Include BlendShapes'): '包含混合形状',
+        ('DotAnim', 'Include Extra Transforms'): '包含额外变换',
+        ('DotAnim', 'Include Humanoid IK Goals'): '包含人形 IK 目标',
+        ('DotAnim', 'Include Transform Animation'): '包含变换动画',
+        ('DotAnim', 'Inferred Rig Type'): '推断的骨架类型',
+        ('DotAnim', 'Initialize'): '初始化',
+        ('DotAnim', 'Initialize Rig Settings'): '初始化骨架设置',
+        ('DotAnim', 'Inspect Clip'): '检查片段',
+        ('DotAnim', 'Invalid'): '无效',
+        ('DotAnim', 'Invalid YAML escape: {escape!r}'): '无效的 YAML 转义序列：{escape!r}',
+        ('DotAnim', 'Invalid boolean value: {text!r}'): '无效的布尔值：{text!r}',
+        ('DotAnim', 'Invalid input'): '无效输入',
+        ('DotAnim', 'Invalid quoted YAML string: {text!r}'): '无效的 YAML 引号字符串：{text!r}',
+        ('DotAnim', 'Invalid stored Avatar {field}: {error}'): '保存的 Avatar 字段 {field} 无效：{error}',
+        ('DotAnim', 'Invalid {count}'): '无效 {count} 个',
+        ('DotAnim', 'Jaw'): '下颌',
+        ('DotAnim', 'Keep Action in File'): '在文件中保留动作',
+        ('DotAnim', 'Last Error'): '上次错误',
+        ('DotAnim', 'Last Notice'): '最近通知',
+        ('DotAnim', 'Left to Right'): '从左到右',
+        ('DotAnim', 'LeftEye'): '左眼睛',
+        ('DotAnim', 'LeftFoot'): '左脚',
+        ('DotAnim', 'LeftHand'): '左手',
+        ('DotAnim', 'LeftIndexDistal'): '左食指远节',
+        ('DotAnim', 'LeftIndexIntermediate'): '左食指中节',
+        ('DotAnim', 'LeftIndexProximal'): '左食指近节',
+        ('DotAnim', 'LeftLittleDistal'): '左小指远节',
+        ('DotAnim', 'LeftLittleIntermediate'): '左小指中节',
+        ('DotAnim', 'LeftLittleProximal'): '左小指近节',
+        ('DotAnim', 'LeftLowerArm'): '左前臂',
+        ('DotAnim', 'LeftLowerLeg'): '左小腿',
+        ('DotAnim', 'LeftMiddleDistal'): '左中指远节',
+        ('DotAnim', 'LeftMiddleIntermediate'): '左中指中节',
+        ('DotAnim', 'LeftMiddleProximal'): '左中指近节',
+        ('DotAnim', 'LeftRingDistal'): '左无名指远节',
+        ('DotAnim', 'LeftRingIntermediate'): '左无名指中节',
+        ('DotAnim', 'LeftRingProximal'): '左无名指近节',
+        ('DotAnim', 'LeftShoulder'): '左肩部',
+        ('DotAnim', 'LeftThumbDistal'): '左拇指远节',
+        ('DotAnim', 'LeftThumbIntermediate'): '左拇指中节',
+        ('DotAnim', 'LeftThumbProximal'): '左拇指近节',
+        ('DotAnim', 'LeftToes'): '左脚趾',
+        ('DotAnim', 'LeftUpperArm'): '左上臂',
+        ('DotAnim', 'LeftUpperLeg'): '左大腿',
+        ('DotAnim', 'Legacy'): '旧版',
+        ('DotAnim', 'Legacy 2019-2021 (v6)'): '旧版 2019–2021（v6）',
+        ('DotAnim', 'Linked'): '已关联',
+        ('DotAnim', 'Linked · {name}'): '已关联 · {name}',
+        ('DotAnim', 'Load Avatar'): '加载 Avatar',
+        ('DotAnim', 'Load JSON'): '加载 JSON',
+        ('DotAnim', 'Load Mapping Preset'): '加载映射预设',
+        ('DotAnim', 'Load Unity Bone Mapping'): '加载 Unity 骨骼映射',
+        ('DotAnim', 'Loop'): '循环',
+        ('DotAnim', 'Loop Off'): '循环关闭',
+        ('DotAnim', 'Loop On'): '循环开启',
+        ('DotAnim', 'Loop Time'): '循环时间',
+        ('DotAnim', 'Manual Snapshot'): '手动快照',
+        ('DotAnim', 'Map Opacity'): '骨骼图不透明度',
+        ('DotAnim', 'Map Scale'): '骨骼图缩放',
+        ('DotAnim', 'Mapped'): '已映射',
+        ('DotAnim', 'Mapped bone scale requires visual Humanoid evaluation.'): '映射骨骼的缩放需要使用 Humanoid 可视求值。',
+        ('DotAnim', 'Mapped {count} Humanoid bones'): '已映射 {count} 根人形骨骼',
+        ('DotAnim', 'Mapped {count} bones'): '已映射 {count} 根骨骼',
+        ('DotAnim', 'Mapped {mapped}/{total} · Required {required}/{required_total}'): (
+            '已映射 {mapped}/{total} · 必需 {required}/{required_total}'
+        ),
+        ('DotAnim', 'Mapping'): '映射',
+        ('DotAnim', 'Mapping Presets'): '映射预设',
+        ('DotAnim', 'Mapping State'): '映射状态',
+        ('DotAnim', 'Mirror L→R'): '镜像 左→右',
+        ('DotAnim', 'Mirror R→L'): '镜像 右→左',
+        ('DotAnim', 'Mirrored {count} bindings'): '已镜像 {count} 个绑定',
+        ('DotAnim', 'Missing'): '缺失',
+        ('DotAnim', 'Missing HumanTemplate m_BoneTemplate dictionary'): 'HumanTemplate 缺少 m_BoneTemplate 字典',
+        ('DotAnim', 'Missing {axis!r} in Unity vector: {text!r}'): 'Unity 向量缺少 {axis!r} 分量：{text!r}',
+        ('DotAnim', 'Multiple files selected: Fake User is enabled automatically'): '已选择多个文件，将自动启用伪用户',
+        ('DotAnim', 'Mute'): '静音',
+        ('DotAnim', 'Name copied to the clipboard'): '名称已复制到剪贴板',
+        ('DotAnim', 'Neck'): '颈部',
+        ('DotAnim', 'Neutral'): '中立姿势',
+        ('DotAnim', 'New Rig Defaults'): '新骨架默认设置',
+        ('DotAnim', 'No Action'): '无动作',
+        ('DotAnim', 'No AnimationClip mapping found in Unity YAML'): 'Unity YAML 中未找到 AnimationClip 映射',
+        ('DotAnim', 'No Armature'): '无骨架',
+        ('DotAnim', 'No BlendShapes'): '无混合形状',
+        ('DotAnim', 'No Humanoid bindings in the metadata match the active armature'): '元数据中的人形绑定均与活动骨架不匹配',
+        ('DotAnim', 'No IK Goals'): '无 IK 目标',
+        ('DotAnim', 'No Prefix'): '无前缀',
+        ('DotAnim', 'No T-pose snapshot is captured on this armature'): '此骨架尚未捕获 T 姿势快照',
+        ('DotAnim', 'No Transforms'): '无变换',
+        ('DotAnim', 'No humanDescription mapping found in Unity metadata'): 'Unity 元数据中未找到 humanDescription 映射',
+        ('DotAnim', 'No mapping presets saved'): '没有已保存的映射预设',
+        ('DotAnim', 'No matching backup is available'): '找不到匹配的备份',
+        ('DotAnim', 'No previous .anim path is saved on this Action'): '此动作未保存上次使用的 .anim 路径',
+        ('DotAnim', 'No template bones match the active armature ({bindings})'): '模板中没有与活动骨架匹配的骨骼（{bindings}）',
+        ('DotAnim', 'No usable animation after skipping unsupported sections: {sections}'): (
+            '跳过不支持的段落后没有可用动画：{sections}'
+        ),
+        ('DotAnim', 'None'): '无',
+        ('DotAnim', 'Not captured'): '未捕获',
+        ('DotAnim', 'Not loaded'): '未加载',
+        ('DotAnim', 'OS'): '操作系统',
+        ('DotAnim', 'Off'): '关闭',
+        ('DotAnim', 'Online Manual'): '在线手册',
+        ('DotAnim', 'Only Legacy and Generic clips are supported'): '仅支持 Legacy 和 Generic 片段',
+        ('DotAnim', 'Only files in the {name} user presets folder can be deleted'): '只能删除 {name} 用户预设文件夹中的文件',
+        ('DotAnim', 'Operation failed'): '操作失败',
+        ('DotAnim', 'Overwrite'): '覆盖',
+        ('DotAnim', 'Overwrite {name}?'): '覆盖 {name}？',
+        ('DotAnim', 'Path must be a regular file'): '路径必须指向普通文件',
+        ('DotAnim', 'Pick Active Bone'): '选取活动骨骼',
+        ('DotAnim', 'Pick Humanoid Joint'): '拾取人形骨骼关节',
+        ('DotAnim', 'Preserved {count} IK goal tracks; no skeletal pose curves were authored'): (
+            '已保留 {count} 条 IK 目标轨道，未生成骨骼姿势曲线'
+        ),
+        ('DotAnim', 'Presets'): '预设',
+        ('DotAnim', 'Preview Range'): '预览范围',
+        ('DotAnim', 'Preview Range is disabled. Exporting the Scene Range.'): '预览范围未启用，将导出场景范围。',
+        ('DotAnim', 'Preview Snapshot'): '预览快照',
+        ('DotAnim', 'Previewing {count} snapshot bones'): '正在预览快照中的 {count} 根骨骼',
+        ('DotAnim', 'Quick Re-Export'): '快速重新导出',
+        ('DotAnim', 'Range export exceeds the limit of {count} output keys'): '范围导出的关键帧数超过上限 {count}',
+        ('DotAnim', 'Refresh'): '刷新',
+        ('DotAnim', 'Refresh Clip Summary'): '刷新片段摘要',
+        ('DotAnim', 'Remove the Action {name} from this rig?'): '要从此骨架移除动作 {name} 吗？',
+        ('DotAnim', 'Report a Bug'): '报告问题',
+        ('DotAnim', 'Required'): '必需',
+        ('DotAnim', 'Rest Pose'): '静置姿势',
+        ('DotAnim', 'Restore Previous Export'): '恢复上次导出',
+        ('DotAnim', 'Restore {name} from {time}?'): '将 {name} 恢复到 {time} 的版本？',
+        ('DotAnim', 'Restored previous {name} — switch back to Unity to auto-reload'): (
+            '已恢复上一版 {name}，切换回 Unity 即可自动重新加载'
+        ),
+        ('DotAnim', 'Rig Bone'): '骨架骨骼',
+        ('DotAnim', 'Rig bone {name} does not exist'): '骨架中不存在骨骼 {name}',
+        ('DotAnim', 'Rig bone {name} is bound to multiple slots'): '骨骼 {name} 已绑定到多个槽位',
+        ('DotAnim', 'Rig: {name} · {type}'): '骨架：{name} · {type}',
+        ('DotAnim', 'Right to Left'): '从右到左',
+        ('DotAnim', 'RightEye'): '右眼睛',
+        ('DotAnim', 'RightFoot'): '右脚',
+        ('DotAnim', 'RightHand'): '右手',
+        ('DotAnim', 'RightIndexDistal'): '右食指远节',
+        ('DotAnim', 'RightIndexIntermediate'): '右食指中节',
+        ('DotAnim', 'RightIndexProximal'): '右食指近节',
+        ('DotAnim', 'RightLittleDistal'): '右小指远节',
+        ('DotAnim', 'RightLittleIntermediate'): '右小指中节',
+        ('DotAnim', 'RightLittleProximal'): '右小指近节',
+        ('DotAnim', 'RightLowerArm'): '右前臂',
+        ('DotAnim', 'RightLowerLeg'): '右小腿',
+        ('DotAnim', 'RightMiddleDistal'): '右中指远节',
+        ('DotAnim', 'RightMiddleIntermediate'): '右中指中节',
+        ('DotAnim', 'RightMiddleProximal'): '右中指近节',
+        ('DotAnim', 'RightRingDistal'): '右无名指远节',
+        ('DotAnim', 'RightRingIntermediate'): '右无名指中节',
+        ('DotAnim', 'RightRingProximal'): '右无名指近节',
+        ('DotAnim', 'RightShoulder'): '右肩部',
+        ('DotAnim', 'RightThumbDistal'): '右拇指远节',
+        ('DotAnim', 'RightThumbIntermediate'): '右拇指中节',
+        ('DotAnim', 'RightThumbProximal'): '右拇指近节',
+        ('DotAnim', 'RightToes'): '右脚趾',
+        ('DotAnim', 'RightUpperArm'): '右上臂',
+        ('DotAnim', 'RightUpperLeg'): '右大腿',
+        ('DotAnim', 'Root'): '根节点',
+        ('DotAnim', 'Sample Final Pose (Rig / Constraints)'): '采样最终姿态（绑定 / 约束）',
+        ('DotAnim', 'Save FBX Metadata (.fbx.meta)'): '保存 FBX 元数据（.fbx.meta）',
+        ('DotAnim', 'Save JSON'): '保存 JSON',
+        ('DotAnim', 'Save Mapping Preset'): '保存映射预设',
+        ('DotAnim', 'Save Unity Template (.ht)'): '保存 Unity 模板（.ht）',
+        ('DotAnim', 'Save as Rig Default'): '保存为骨架默认设置',
+        ('DotAnim', 'Scene Range'): '场景范围',
+        ('DotAnim', 'Search BlendShapes'): '搜索混合形状',
+        ('DotAnim', 'Search Bones'): '搜索骨骼',
+        ('DotAnim', 'Select Mapped Bone'): '选择已映射骨骼',
+        ('DotAnim', 'Select Unity .anim files and a finite start frame'): '选择 Unity .anim 文件并设置有限的起始帧',
+        ('DotAnim', 'Select a JSON mapping preset'): '请选择 JSON 映射预设',
+        ('DotAnim', 'Select a Unity .anim file to import'): '选择要导入的 Unity .anim 文件',
+        ('DotAnim', 'Select a mapping file'): '选择映射文件',
+        ('DotAnim', 'Select an Action slot'): '请选择动作槽',
+        ('DotAnim', 'Select an FBX ModelImporter metadata file'): '请选择 FBX ModelImporter 元数据文件',
+        ('DotAnim', 'Select an active rig bone first'): '请先选中活动骨架骨骼',
+        ('DotAnim', 'Select an armature'): '选择一个骨架',
+        ('DotAnim', 'Select an armature and a Unity .anim export path'): '选择骨架及 Unity .anim 导出路径',
+        ('DotAnim', 'Select an armature to export'): '选择要导出的骨架',
+        ('DotAnim', 'Set Scene Frame Range'): '设置场景帧范围',
+        ('DotAnim', 'Shared ShapeKey {name}: kept {first} and preserved {other} as passthrough'): (
+            '共享形态键 {name}：采用 {first}，并将 {other} 保留为透传数据'
+        ),
+        ('DotAnim', 'Show Binding Label'): '显示绑定标签',
+        ('DotAnim', 'Skipped'): '含已跳过内容',
+        (
+            'DotAnim',
+            "Skipped conflicting transform path '{incoming}' for bone '{bone}' (already bound to '{existing}')",
+        ): '骨骼“{bone}”已绑定到“{existing}”，已跳过冲突的变换路径“{incoming}”',
+        ('DotAnim', 'Snapshot: {count} bones'): '快照：{count} 根骨骼',
+        ('DotAnim', 'Source Snapshot: Active ({kb:.1f} KB)'): '源快照：已启用（{kb:.1f} KB）',
+        ('DotAnim', 'Source Snapshot: Curves'): '源快照：使用曲线',
+        ('DotAnim', 'Source Snapshot: Partial ({kb:.1f} KB)'): '源快照：部分使用（{kb:.1f} KB）',
+        ('DotAnim', 'Spine'): '脊柱',
+        ('DotAnim', 'Start Clip at 0.0s'): '片段从 0.0 秒开始',
+        ('DotAnim', 'Start Frame'): '起始帧',
+        ('DotAnim', 'Suspicious Humanoid bindings ({bindings})'): '可疑的人形绑定（{bindings}）',
+        ('DotAnim', 'Sync Scene Range'): '同步场景帧范围',
+        ('DotAnim', 'Synced {name} ({keys} keys, previous version backed up) — switch back to Unity to auto-reload'): (
+            '已同步 {name}（{keys} 个关键帧，上一版已备份），切换回 Unity 即可自动重新加载'
+        ),
+        ('DotAnim', 'The Action could not be assigned to its target'): '无法将动作分配给目标',
+        ('DotAnim', 'The Action could not be cleared from its target'): '无法从目标清除动作',
+        ('DotAnim', 'The Action has no compatible OBJECT slot for the armature'): '该动作没有与骨架兼容的对象槽',
+        ('DotAnim', 'The Action has no frame range'): '该动作没有帧范围',
+        ('DotAnim', 'The Action slot does not belong to the Action'): '动作槽不属于该动作',
+        ('DotAnim', 'The Action slot is incompatible with its target'): '动作槽与目标不兼容',
+        ('DotAnim', 'The Blender Action keeps its current curves'): 'Blender 动作将保留当前曲线',
+        ('DotAnim', 'The ShapeKey no longer exists'): '形态键已不存在',
+        ('DotAnim', 'The active bone has no mirrored counterpart'): '活动骨骼没有对应的镜像骨骼',
+        ('DotAnim', 'The animation frame rate must be positive and finite'): '动画帧率必须为有限正数',
+        ('DotAnim', 'The armature is not editable'): '此骨架无法编辑',
+        ('DotAnim', 'The armature pose is unavailable in the active view layer'): '活动视图层中无法访问骨架姿势',
+        ('DotAnim', 'The clip folder is unavailable'): '片段文件夹不可用',
+        ('DotAnim', 'The clip has no animation tracks or events. The existing .anim was kept.'): (
+            '片段没有动画轨道或事件，已保留现有的 .anim 文件。'
+        ),
+        ('DotAnim', 'The clip has no usable curves, events or passthrough tracks'): '片段没有可用的曲线、事件或可保留的轨道',
+        ('DotAnim', 'The linked file has changed or has no verified baseline'): '关联文件已更改或缺少可验证的原始版本',
+        ('DotAnim', 'The mesh has no ShapeKeys in this view layer'): '当前视图层中的网格没有形态键',
+        ('DotAnim', 'The target object is hidden or unavailable in this view layer'): '目标物体在当前视图层中隐藏或不可用',
+        ('DotAnim', 'This Action appears to be a copy or was renamed'): '此动作似乎是副本或已重命名',
+        ('DotAnim', 'This Action appears to be a copy or was renamed; confirm before overwriting'): (
+            '此动作似乎是副本或已重命名，覆盖前请确认'
+        ),
+        ('DotAnim', 'This Action uses a newer clip metadata version'): '此动作使用更新版本的剪辑元数据',
+        ('DotAnim', 'This armature has bone constraints. F-Curve export reads direct bone keyframes only.'): (
+            '此骨架含有骨骼约束。F 曲线导出只读取直接设置在骨骼上的关键帧。'
+        ),
+        ('DotAnim', 'This slot has no existing rig bone'): '该槽位没有对应的现有骨骼',
+        ('DotAnim', 'Top Left'): '左上',
+        ('DotAnim', 'Top Right'): '右上',
+        (
+            'DotAnim',
+            'Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).',
+        ): '变换轨道 {path!r} 的 m_RotationOrder={rotation_order} 超出范围，改用 ZXY（4）。',
+        ('DotAnim', 'Translate DoF'): '平移自由度',
+        ('DotAnim', 'Type'): '类型',
+        ('DotAnim', 'Type pending import'): '导入后确定类型',
+        ('DotAnim', 'Unity 2022.3+ (v7)'): 'Unity 2022.3+（v7）',
+        ('DotAnim', 'Unity 6 (v8)'): 'Unity 6（v8）',
+        ('DotAnim', 'Unity AnimationClip (.anim)'): 'Unity 动画片段（.anim）',
+        ('DotAnim', 'Unity AnimationClip or Avatar Mapping'): 'Unity 动画片段或 Avatar 映射',
+        ('DotAnim', 'Unity AnimationClip serializedVersion must be an integer, got {value!r}'): (
+            'Unity AnimationClip 的 serializedVersion 必须为整数，实际为 {value!r}'
+        ),
+        ('DotAnim', 'Unity YAML Version'): 'Unity YAML 版本',
+        ('DotAnim', 'Unity keyframes require time and value'): 'Unity 关键帧必须包含时间和值',
+        ('DotAnim', 'Unity vector curve at {path!r} requires equal component key counts'): (
+            '路径 {path!r} 的 Unity 向量曲线要求各分量的关键帧数量相同'
+        ),
+        ('DotAnim', 'Unity vector curve at {path!r} requires matching key times and tangent modes'): (
+            '路径 {path!r} 的 Unity 向量曲线要求各分量的关键帧时间和切线模式一致'
+        ),
+        ('DotAnim', 'Unknown'): '未知',
+        ('DotAnim', 'Unknown Unity AnimationClip serializedVersion {version}. Defaulting to 7.'): (
+            '未知的 Unity AnimationClip serializedVersion {version}，使用默认版本 7。'
+        ),
+        ('DotAnim', 'Unknown export evaluation mode {mode!r}'): '未知的导出求值模式 {mode!r}',
+        ('DotAnim', 'Unknown frame range mode {mode!r}'): '未知的帧范围模式 {mode!r}',
+        ('DotAnim', 'Unmapped'): '未映射',
+        ('DotAnim', 'Unmatched BlendShapes'): '未匹配的混合形状',
+        ('DotAnim', 'Unmatched transforms: {count}'): '未匹配的变换：{count}',
+        ('DotAnim', 'Unsupported AnimationClip extension: {suffix!r}'): '不支持的 AnimationClip 文件扩展名：{suffix!r}',
+        ('DotAnim', 'Unsupported Unity Euler rotation_order: {rotation_order}'): '不支持的 Unity 欧拉角旋转顺序：{rotation_order}',
+        ('DotAnim', 'Unsupported Unity YAML version: {version}'): '不支持的 Unity YAML 版本：{version}',
+        ('DotAnim', 'Unsynced edits · {name}'): '有未同步的编辑 · {name}',
+        ('DotAnim', 'Updates Humanoid mapping only; preserves GUID and other FBX settings'): (
+            '只更新人形映射，保留 GUID 和其他 FBX 设置'
+        ),
+        ('DotAnim', 'UpperChest'): '上胸部',
+        ('DotAnim', 'Use Clip FPS'): '使用片段帧率',
+        ('DotAnim', 'Use Mirrored Bone'): '使用镜像骨骼',
+        ('DotAnim', 'Use Snapshot'): '使用快照',
+        ('DotAnim', 'Virtual T-Pose'): '虚拟 T 姿势',
+        ('DotAnim', 'Written humanDescription does not match the requested Avatar mapping'): (
+            '写入的 humanDescription 与请求的 Avatar 映射不一致'
+        ),
+        ('DotAnim', 'directory'): '目录',
+        ('DotAnim', 'empty'): '空',
+        ('DotAnim', 'filepath'): '文件路径',
+        ('DotAnim', 'f{frame:g} · {name}'): '第 {frame:g} 帧 · {name}',
+        ('DotAnim', 'human_bone'): '人形骨骼',
+        ('DotAnim', 'max_bytes must be a positive integer'): 'max_bytes 必须为正整数',
+        ('DotAnim', '{count} BlendShapes'): '{count} 个混合形状',
+        ('DotAnim', '{count} bones'): '{count} 根骨骼',
+        ('DotAnim', '{count} clips selected'): '已选择 {count} 个片段',
+        ('DotAnim', '{count} events'): '{count} 个事件',
+        ('DotAnim', '{count} hierarchy issues: {issues}'): '{count} 项层级问题：{issues}',
+        ('DotAnim', '{count} missing required: {bindings}'): '缺少 {count} 项必需的绑定：{bindings}',
+        ('DotAnim', '{count} unmatched: {bindings}'): '{count} 项未匹配：{bindings}',
+        ('DotAnim', '{duration:g} s'): '{duration:g} 秒',
+        ('DotAnim', '{human} ({bone}) must descend from {ancestor} ({parent})'): (
+            '{human}（{bone}）必须是 {ancestor}（{parent}）的后代'
+        ),
+        ('DotAnim', '{minimum:g}% → {maximum:g}%'): '{minimum:g}% → {maximum:g}%',
+        ('DotAnim', '{name} Diagnostics'): '{name} 诊断信息',
+        ('DotAnim', '{name} · {kind}'): '{name} · {kind}',
+        ('DotAnim', '{name}: Unsupported sections skipped: {sections}'): '{name}：已跳过不支持的段落：{sections}',
+        ('DotAnim', '{name}: UpperChest is unmapped; omitting UpperChestTDOF channels'): (
+            '{name}：未映射上胸部，已省略 UpperChestTDOF 通道'
+        ),
+        ('DotAnim', '{name}: {error}'): '{name}：{error}',
+        ('DotAnim', '{operation}: {category}'): '{operation}：{category}',
+        ('DotAnim', '{rate:g} FPS'): '{rate:g} FPS',
+        ('DotAnim', '{req}/{req_total} Req · {mapped}/{total}'): '必需 {req}/{req_total} · {mapped}/{total}',
+        ('DotAnim', '{start:g}–{end:g}f'): '第 {start:g}–{end:g} 帧',
+        ('DotAnim', '×'): '×',
+    },
+    'zh_HANT': {
+        ('DotAnim', 'Cannot overwrite the linked source with skipped sections ({sections}). Export to a different path.'): (
+            '無法覆寫含有已略過部分的連結來源檔案（{sections}）。請匯出至其他路徑。'
+        ),
+        ('DotAnim', 'Skipped malformed clip metadata in {key}'): (
+            '已略過 {key} 中格式無效的動畫片段中繼資料'
+        ),
+        ('DotAnim', 'Unity curve at {path!r} requires {count} components'): (
+            '路徑 {path!r} 上的 Unity 曲線需要 {count} 個分量'
+        ),
+        ('DotAnim', 'Invalid Unity object reference: {value!r}'): (
+            '無效的 Unity 物件參照：{value!r}'
+        ),
+        ('DotAnim', 'Animation exceeds the decoded {field} limit ({count})'): (
+            '動畫解碼後的 {field} 數量超過上限（{count}）'
+        ),
+        ('DotAnim', 'Invalid Unity YAML flow collection'): '無效的 Unity YAML 流式集合',
+        ('DotAnim', 'Expected a Unity YAML flow collection'): '應為 Unity YAML 流式集合',
+        ('DotAnim', 'Expected a Unity YAML mapping entry'): '應為 Unity YAML 對應項目',
+        ('DotAnim', 'Source Snapshot: Unchecked'): '來源快照：未檢查',
+        ('DotAnim', 'Exit NLA Tweak Mode before changing clips'): '請先退出 NLA 微調模式，再切換或刪除片段',
+        ('DotAnim', 'Source Snapshot: Invalid'): (
+            '來源快照：無效'
+        ),
+        ('DotAnim', 'Action has multiple layers. F-Curve export reads layers in order. Later curves take precedence.'): (
+            '動作包含多個圖層。F 曲線依圖層順序讀取，後面的曲線優先。'
+        ),
+        ('DotAnim', 'Unity YAML version {version} cannot preserve the clip binding metadata'): (
+            'Unity YAML 版本 {version} 無法保留此動畫片段的繫結中繼資料'
+        ),
+        ('DotAnim', 'Managed storage path is unsafe: {path}'): '受管理的儲存路徑不安全：{path}',
+        ('DotAnim', 'Destination file is busy; try again shortly'): '目的檔案忙碌中，請稍後再試',
+        ('DotAnim', 'The FBX metadata changed on disk; reopen it before exporting'): '磁碟上的 FBX 中繼資料已變更，請重新開啟後再匯出',
+        ('DotAnim', 'Updates humanDescription and may change animationType and avatarSetup'): '更新 humanDescription，並可能變更 animationType 和 avatarSetup',
+        ('DotAnim', 'The Action is read-only; make it local before exporting'): '此動作為唯讀，請轉為本機資料後再匯出',
+        ('DotAnim', 'The linked export must resolve to an .anim file'): '連結的匯出路徑必須解析為 .anim 檔案',
+        ('DotAnim', 'The linked export destination changed; review the path again'): '連結的匯出目的地已變更，請重新核對路徑',
+        ('DotAnim', 'Confirm the linked export destination for this Blender session'): '請確認本次 Blender 工作階段的連結匯出目的地',
+        ('DotAnim', 'The armature or Action changed; reopen the file picker'): '骨架或動作已變更，請重新開啟檔案選擇器',
+        ('DotAnim', 'The armature changed; select the clip again'): '骨架已變更，請重新選取動畫片段',
+        ('DotAnim', 'More presets may be available in the file browser'): '檔案瀏覽器中可能還有其他預設',
+        ('DotAnim', 'Select a JSON mapping preset in the user presets folder'): '請在使用者預設資料夾中選取 JSON 對應預設',
+        ('DotAnim', 'The preset path changed; select the preset again'): '預設路徑已變更，請重新選取預設',
+        ('*', 'Also infer bones left unmapped in Unity metadata'): '同時推斷 Unity 中繼資料中未對應的骨骼',
+        ('*', 'Apply the saved T-pose snapshot to preview it on the active rig'): '將儲存的 T 姿勢快照套用至目前骨架以供預覽',
+        ('*', 'Assign an Action to the armature'): '為骨架指定動作',
+        ('*', 'Assign the selected Action to the active armature'): '將選取的動作指定給作用中骨架',
+        ('*', 'Automatically detect and save Humanoid bone bindings when the active armature has no mapping'): (
+            '當作用中骨架沒有對應時，自動偵測並儲存 Humanoid 骨骼綁定'
+        ),
+        ('*', "Calibrate the rig's rest pose to Unity's neutral T-pose"): '將骨架靜置姿勢校正至 Unity 中立 T 姿勢',
+        (
+            '*',
+            'Capture final evaluated pose including ARP, Rigify, IK constraints and drivers without modifying the rig',
+        ): '取樣包含 ARP、Rigify、IK 約束和驅動器效果的最終姿勢，保持綁定不變',
+        ('*', 'Choose an existing export folder'): '請選擇現有匯出資料夾',
+        ('*', 'Choose the original Action to re-export'): '請選擇原始動作以重新匯出',
+        ('*', 'Choose which Blender frames to export'): '選擇要匯出的 Blender 影格',
+        ('*', "Clear the active armature's bindings, leaving editable rows."): '清除作用中骨架的繫結並保留可編輯列。',
+        ('*', 'Clear the last DotAnim notice from the panel'): '清除面板中最近一則 DotAnim 通知',
+        ('*', 'Cleared source snapshot; export will solve directly from Blender curves'): (
+            '已清除來源快照，匯出時將直接從 Blender 曲線求解'
+        ),
+        ('*', 'Click to bind the active bone. Shift+Click to bind its mirrored bone.'): '點擊綁定作用中骨骼，Shift+點擊綁定鏡像骨骼。',
+        ('*', 'Copy Humanoid bone assignments from one side of the rig to the other'): '將骨架一側的 Humanoid 骨骼綁定鏡射到另一側',
+        ('*', 'Copy sanitized support information to the clipboard'): '將不含隱私資訊的診斷內容複製到剪貼簿',
+        ('*', 'Copy the selected name to the clipboard'): '將選取的名稱複製到剪貼簿',
+        ('*', 'Could not access the user presets folder.'): '無法存取使用者預設資料夾。',
+        ('*', 'Delete the selected JSON Humanoid mapping preset.'): '刪除所選的 JSON 人形骨架對應預設。',
+        ('*', 'Diagnostic info copied to the clipboard.'): '診斷資訊已複製到剪貼簿。',
+        ('*', 'Disable Loop Time, for example for a jump'): '關閉循環時間，例如用於單次跳躍',
+        ('*', 'Discard the saved T-pose and resume normal calibration.'): '捨棄已儲存的 T 姿勢並恢復一般校正。',
+        ('*', 'Discard the saved original keyframe snapshot and export directly from Blender curves'): (
+            '捨棄儲存的原始關鍵影格快照，直接從 Blender 曲線匯出'
+        ),
+        ('*', 'Drop Unity .anim, .ht or .meta files'): '拖放 Unity .anim、.ht 或 .meta 檔案',
+        ('*', 'Enable Blender Fake User to keep the Action in the file when unused'): '啟用 Blender 假使用者，保留未使用的動作',
+        ('*', 'Enable Loop Time, for example for a walk cycle'): '啟用循環時間，例如用於行走循環',
+        ('*', 'Estimate Unity T-pose from the rig rest pose'): '根據骨架靜置姿勢估算 Unity T 姿勢',
+        ('*', 'Evaluate Action F-Curves directly'): '直接求值動作的 F 曲線',
+        ('*', 'Export as Unity Generic transform curves'): '匯出為 Unity Generic 變換曲線',
+        ('*', 'Export as Unity Legacy transform curves'): '匯出為 Unity Legacy 變換曲線',
+        (
+            '*',
+            'Export bone shifts for Chest, UpperChest, Neck, Shoulders and UpperLegs (requires Translate DoF '
+            'enabled on Unity Avatar)',
+        ): '匯出胸部、上胸部、頸部、肩部與大腿的位移（需在 Unity Avatar 上啟用 Translate DoF）',
+        ('*', 'Export every Action shown in the clip list as a Unity .anim in the chosen folder'): (
+            '將剪輯清單中顯示的所有動作以 Unity .anim 格式匯出到選定的資料夾'
+        ),
+        ('*', 'Export mapped bone rotations as Unity muscle curves'): '將已對應骨骼的旋轉匯出為 Unity 肌肉曲線',
+        ('*', "Export the active armature's Action as a Unity .anim."): '將作用中骨架的動作匯出為 Unity .anim。',
+        ('*', 'Export the full Action range'): '匯出完整的動作範圍',
+        ('*', 'Export the preview range or fall back to the scene range'): '匯出預覽範圍，未啟用時使用場景範圍',
+        ('*', 'Export the scene start and end frames'): '匯出場景起始影格至結束影格',
+        ('*', 'Fit the scene range to the imported clip, for example frames 1–61'): '將場景影格範圍設為匯入剪輯的範圍，例如第 1–61 格',
+        ('*', 'Import a Unity .anim as an Action on the active armature.'): '將 Unity .anim 作為動作匯入作用中骨架。',
+        ('*', 'Import avatar bindings before importing any clips dropped with them.'): '先匯入 Avatar 繫結，再匯入一同拖放的片段。',
+        ('*', 'Include Humanoid hand and foot IK tracks, for example LeftFootT'): '包含 Humanoid 手腳 IK 軌道，例如 LeftFootT',
+        ('*', 'Include facial curves, for example blendShape.Blink'): '包含臉部曲線，例如 blendShape.Blink',
+        ('*', 'Include transform curves, for example a keyed accessory bone'): '包含變換曲線，例如有關鍵影格的配件骨骼',
+        ('*', 'Keep the Action in the blend file even if no object uses it'): '即使沒有物件使用，也在 .blend 檔案中保留該動作',
+        ('*', 'Load a Humanoid mapping from a Unity template or FBX metadata.'): '從 Unity 範本或 FBX 中繼資料載入人形骨架對應。',
+        ('*', 'Load a JSON Humanoid mapping preset into the active rig.'): '將 JSON 人形對應預設載入作用中骨架。',
+        ('*', "Load the rig's saved settings or initialize its controls."): '載入骨架已儲存的設定或初始化其控制項。',
+        ('*', 'Map Humanoid bones by name and hierarchy.'): '依名稱與階層對應人形骨骼。',
+        ('*', 'Move the scene playhead to the selected Unity animation event'): '將場景播放頭移到所選的 Unity 動畫事件',
+        ('*', 'Mute or unmute the clip’s ShapeKey curves for the selected mesh'): '靜音或恢復所選網格的形態鍵動畫曲線',
+        ('*', 'Name copied to the clipboard'): '名稱已複製到剪貼簿',
+        ('*', 'No matching backup is available'): '找不到相符的備份',
+        ('*', 'No previous .anim path is saved on this Action'): '此動作未儲存上次使用的 .anim 路徑',
+        ('*', 'ON: "Armature/Hips/Spine" · OFF: "Hips/Spine"'): '開啟："Armature/Hips/Spine" · 關閉："Hips/Spine"',
+        ('*', 'ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene FPS'): '開啟：60 FPS 下 1 秒為 60 格 · 關閉：使用場景影格速率',
+        ('*', 'Open the linked Unity clip’s folder in the system file browser'): '在系統檔案管理員中開啟連結的 Unity 剪輯所在資料夾',
+        ('*', 'Remove invalid bone assignments from the active rig’s Humanoid map'): '移除目前骨架 Humanoid 對應中的無效骨骼綁定',
+        ('*', 'Remove the bone binding from the selected Humanoid slot'): '移除所選 Humanoid 槽位的骨骼綁定',
+        ('*', 'Remove the selected Action from the active rig or delete it for all users'): (
+            '從目前骨架移除選取的動作，或為所有使用此動作的物件刪除它'
+        ),
+        ('*', 'Rescan the active clip after editing curves in Blender'): '在 Blender 中編輯曲線後重新掃描目前片段',
+        ('*', 'Reset the active rig to its neutral pose'): '將目前骨架重設為中立姿勢',
+        ('*', 'Restore the previous .anim file from DotAnim backup storage outside Unity Assets'): (
+            '從 Unity Assets 外的 DotAnim 備份還原上一版 .anim 檔案'
+        ),
+        ('*', 'Reuse the imported Loop Time value'): '使用匯入剪輯的循環時間設定',
+        ('*', 'Reuse the imported clip type, or use Generic for a Blender-authored Action'): (
+            '沿用匯入的片段類型，Blender 建立的動作則使用 Generic'
+        ),
+        ('*', 'Reveal and select the animated bone on the active rig'): '顯示並選取目前骨架上有動畫的骨骼',
+        ('*', 'Reveal and select the mapped bone, entering Pose Mode when needed.'): '顯示並選取已對應骨骼，必要時進入姿勢模式。',
+        ('*', "Save the active rig's Humanoid mapping as JSON."): '將作用中骨架的人形對應儲存為 JSON。',
+        ('*', 'Save these frame settings as defaults on this armature'): '將這些影格設定儲存為此骨架的預設值',
+        ('*', 'Select Unity .anim files and a finite start frame'): '選取 Unity .anim 檔案並設定有限的起始影格',
+        ('*', 'Select a Unity .anim file to import'): '選取要匯入的 Unity .anim 檔案',
+        ('*', 'Select a mapping file'): '選取對應檔案',
+        ('*', 'Select an Action slot'): '請選擇動作槽',
+        ('*', 'Select an armature'): '選取一個骨架',
+        ('*', 'Select an armature and a Unity .anim export path'): '選取骨架及 Unity .anim 匯出路徑',
+        ('*', 'Select an armature to export'): '選取要匯出的骨架',
+        ('*', 'Select and activate the chosen armature in the current view layer'): '在目前檢視層中選取並啟用指定的骨架',
+        ('*', 'Select or bind a joint in the 2D Humanoid map.'): '在 2D 人形骨骼圖中選取或綁定關節。',
+        ('*', 'Select the mesh and make its specified ShapeKey active'): '選取網格並啟用指定的形態鍵',
+        ('*', 'Set the scene start and end frames to the active Action range'): '將場景起訖影格設為目前動作的影格範圍',
+        ('*', 'Shift cropped clip timing to start at 0.0s without moving the character in 3D space'): (
+            '將裁切後的片段移到 0.0 秒開始，保持角色的三維位置'
+        ),
+        ('*', "Show or hide the current rig's 2D Humanoid map."): '顯示或隱藏目前骨架的 2D 人形骨骼圖。',
+        ('*', 'Switch the 2D Humanoid map tab or hide the map.'): '切換 2D 人形骨骼圖頁籤，或隱藏骨骼圖。',
+        ('*', 'The Action has no source snapshot'): '此動作沒有來源快照',
+        ('*', 'Unity AnimationClip or Avatar Mapping'): 'Unity 動畫片段或 Avatar 對應',
+        ('*', 'Use F-Curves on clean rigs and evaluate visual motion for constraints and drivers'): (
+            '一般骨架使用 F 曲線，有約束或驅動器時取樣求值後的動作'
+        ),
+        ('*', 'Use a captured armature-space T-pose'): '使用擷取的骨架空間 T 姿勢',
+        ('*', 'Use the currently evaluated pose as the virtual T-pose.'): '將目前求值後的姿勢用作虛擬 T 姿勢。',
+        ('*', 'Use the imported Unity avatar mapping and calibration data'): '使用匯入的 Unity Avatar 對應及校正資料',
+        ('*', 'Use the rig rest pose as Unity T-pose'): '將骨架靜置姿勢用作 Unity T 姿勢',
+        ('*', 'Write Unity 6 serializedVersion 8 assets with metaData fields'): (
+            '寫入含有 metaData 欄位的 Unity 6 serializedVersion 8 資產'
+        ),
+        ('*', 'Write Unity serializedVersion 7 assets without reserialization diff'): (
+            '寫入 Unity serializedVersion 7 資產，避免重新序列化產生格式差異'
+        ),
+        ('*', 'Write changes back to the linked .anim file (previous file is backed up outside Assets)'): (
+            '將變更寫回連結的 .anim 檔案（上一版備份在 Assets 以外）'
+        ),
+        ('*', 'Write legacy serializedVersion 6 assets for older Unity editors'): (
+            '為舊版 Unity 編輯器寫入 serializedVersion 6 資產'
+        ),
+        ('*', "Write the active rig's mapping as a Unity HumanTemplate."): '將作用中骨架的對應寫為 Unity HumanTemplate。',
+        ('*', 'Write the active rig’s Humanoid mapping as Unity FBX metadata.'): '將作用中骨架的人形骨架對應寫入 Unity FBX 中繼資料。',
+        ('DotAnim', ' · {rate:g} FPS'): ' · {rate:g} FPS',
+        ('DotAnim', '2D Map'): '2D 骨骼圖',
+        ('DotAnim', '2D Map Tab'): '2D 骨骼圖頁籤',
+        ('DotAnim', 'Action Range'): '動作範圍',
+        ('DotAnim', 'Action also used by {names}'): '動作也由 {names} 使用',
+        ('DotAnim', 'Action: {name} · {frames}'): '動作：{name} · {frames}',
+        ('DotAnim', 'Advanced'): '進階',
+        ('DotAnim', 'All'): '全部',
+        ('DotAnim', 'Animation export exceeds the sampling limit ({count} samples)'): '動畫匯出超出取樣上限（{count} 個取樣點）',
+        ('DotAnim', 'Animation import exceeds the sampling limit ({count} samples)'): '動畫匯入超出取樣上限（{count} 個取樣點）',
+        ('DotAnim', 'Animation keyframe values must be finite'): '動畫關鍵影格的值必須為有限值',
+        ('DotAnim', 'Animation sample rate must be a positive finite number'): '動畫取樣率必須為有限正數',
+        ('DotAnim', 'Animation timing is outside the supported Blender frame range'): '動畫時間超出 Blender 支援的影格範圍',
+        ('DotAnim', 'Animation timing must be finite ({field})'): '動畫時間參數必須為有限值（{field}）',
+        ('DotAnim', 'AnimationClip file exceeds the size limit ({size} > {limit} bytes)'): (
+            'AnimationClip 檔案超出大小上限（{size} > {limit} 位元組）'
+        ),
+        ('DotAnim', 'AnimationClip path must be a regular file'): 'AnimationClip 路徑必須指向一般檔案',
+        ('DotAnim', 'AnimationClip preview unavailable'): '無法預覽 AnimationClip',
+        ('DotAnim', 'Armature'): '骨架',
+        ('DotAnim', 'Armature Bone Count'): '骨架骨骼數',
+        ('DotAnim', 'Armature has no Humanoid mapping'): '骨架沒有有效的人形對應',
+        ('DotAnim', 'Assign an Action to the armature'): '為骨架指定動作',
+        ('DotAnim', 'Auto'): '自動',
+        ('DotAnim', 'Auto T-Pose'): '自動 T 姿勢',
+        ('DotAnim', 'Auto → {type}'): '自動 → {type}',
+        ('DotAnim', 'Auto-Map'): '自動對應',
+        ('DotAnim', 'Auto-Map Bones'): '自動對應骨骼',
+        ('DotAnim', 'Auto-Map on Import'): '匯入時自動對應',
+        ('DotAnim', 'Auto-map is off; map Hips before importing'): '自動對應已關閉，請在匯入前對應 Hips',
+        ('DotAnim', 'Auto-map will bind {count} Humanoid bones on import'): '匯入時將自動綁定 {count} 個 Humanoid 骨骼',
+        ('DotAnim', 'Avatar setting {field} must be finite'): 'Avatar 設定 {field} 必須為有限值',
+        ('DotAnim', 'Backup checksum verification failed'): '備份校驗碼驗證失敗',
+        ('DotAnim', 'Backup storage must be outside Unity Assets and the clip folder'): '備份必須儲存在 Unity Assets 與片段資料夾以外',
+        ('DotAnim', 'Bind the active bone, or its opposite-side counterpart with Shift.'): (
+            '繫結作用中骨骼，按住 Shift 則繫結另一側的對應骨骼。'
+        ),
+        ('DotAnim', 'BlendShapes'): '混合形狀',
+        ('DotAnim', 'Blender Version'): 'Blender 版本',
+        ('DotAnim', 'Body'): '身體',
+        ('DotAnim', 'Bone Region'): '骨骼區域',
+        ('DotAnim', 'Bone mapping names must be valid UTF-8 strings'): '骨骼對應名稱必須是有效的 UTF-8 字串',
+        ('DotAnim', 'Bones'): '骨骼',
+        ('DotAnim', 'Bottom Left'): '左下',
+        ('DotAnim', 'Bottom Right'): '右下',
+        ('DotAnim', 'Calibration'): '校正',
+        ('DotAnim', 'Calibration needs mapped Hips and unique rig bone names'): '校準需要對應 Hips 骨骼，且綁定的骨骼名稱必須唯一',
+        (
+            'DotAnim',
+            'Cannot Quick Re-Export: original clip had skipped sections ({sections}); use Export to save a new file',
+        ): '無法快速重新匯出：原片段有已略過的區段（{sections}），請使用「匯出」儲存新檔案',
+        ('DotAnim', 'Cannot invert a singular transform'): '無法對奇異變換求逆',
+        ('DotAnim', 'Cannot write keyframes to sampled F-Curve {data_path}[{index}]'): (
+            '無法將關鍵影格寫入已取樣的 F 曲線 {data_path}[{index}]'
+        ),
+        ('DotAnim', 'Captured {count} bones'): '已擷取 {count} 根骨骼',
+        ('DotAnim', 'Chest'): '胸部',
+        ('DotAnim', 'Choose a Unity Humanoid slot'): '選取一個 Unity 人形插槽',
+        ('DotAnim', 'Choose a finite event frame'): '請選擇有限的事件影格',
+        ('DotAnim', 'Choose an existing Action'): '請選擇現有動作',
+        ('DotAnim', 'Choose an existing export folder'): '請選擇現有匯出資料夾',
+        ('DotAnim', 'Choose the original Action to re-export'): '請選擇原始動作以重新匯出',
+        ('DotAnim', 'Clear'): '清除',
+        ('DotAnim', 'Clear Invalid'): '清除無效對應',
+        ('DotAnim', 'Clear Mapping'): '清除對應',
+        ('DotAnim', 'Clear Snapshot'): '清除快照',
+        ('DotAnim', 'Cleared source snapshot; export will solve directly from Blender curves'): (
+            '已清除來源快照，匯出時將直接從 Blender 曲線求解'
+        ),
+        ('DotAnim', 'Cleared {count} invalid bindings'): '已清除 {count} 個無效對應',
+        ('DotAnim', 'Click: Select{sep}Shift/Ctrl: Multi{sep}Alt: Mirror{sep}Right-Click: Bind Active Bone'): (
+            '點擊：選取{sep}Shift/Ctrl：多選{sep}Alt：鏡像選取{sep}右鍵：綁定作用中骨骼'
+        ),
+        ('DotAnim', 'Clip Content'): '剪輯內容',
+        ('DotAnim', 'Clip Filter'): '剪輯篩選',
+        ('DotAnim', 'Content'): '內容',
+        ('DotAnim', 'Copy Diagnostic Info'): '複製診斷資訊',
+        ('DotAnim', 'Could not access the backup folder'): '無法存取備份資料夾',
+        ('DotAnim', 'Could not access the user presets folder.'): '無法存取使用者預設資料夾。',
+        ('DotAnim', 'Could not enter Object Mode'): '無法進入物件模式',
+        ('DotAnim', 'Could not enter Pose Mode'): '無法進入姿勢模式',
+        ('DotAnim', 'Could not open the clip folder'): '無法開啟剪輯資料夾',
+        ('DotAnim', 'Current disk contents are saved as a recoverable backup'): '目前檔案內容將備份，可在之後還原',
+        ('DotAnim', 'Cycle in rig parent map at {rig!r}'): '骨骼 {rig!r} 的父層關係存在循環',
+        ('DotAnim', 'Delete Clip'): '刪除剪輯',
+        ('DotAnim', 'Delete Mapping Preset'): '刪除對應預設',
+        ('DotAnim', 'Delete from all objects'): '從所有物件刪除',
+        ('DotAnim', 'Delete the Action {name}?'): '要刪除動作 {name} 嗎？',
+        ('DotAnim', 'Delete the preset file {name}?'): '刪除預設檔案 {name}？',
+        ('DotAnim', 'Diagnostic info copied to the clipboard.'): '診斷資訊已複製到剪貼簿。',
+        ('DotAnim', 'Direction'): '方向',
+        ('DotAnim', 'Dock Corner'): '停駐角落',
+        ('DotAnim', 'DotAnim: 2D Humanoid Map Tab'): 'DotAnim：2D 人形骨骼圖頁籤',
+        ('DotAnim', 'DotAnim: Auto-Map Bones'): 'DotAnim：自動對應骨骼',
+        ('DotAnim', 'DotAnim: Clear Invalid Bindings'): 'DotAnim：清除無效對應',
+        ('DotAnim', 'DotAnim: Clear Mapping'): 'DotAnim：清除對應',
+        ('DotAnim', 'DotAnim: Clear Slot'): 'DotAnim：清除欄位',
+        ('DotAnim', 'DotAnim: Clear Snapshot'): 'DotAnim：清除快照',
+        ('DotAnim', 'DotAnim: Clear Source Snapshot'): 'DotAnim：清除來源快照',
+        ('DotAnim', 'DotAnim: Copy Diagnostic Info'): 'DotAnim：複製診斷資訊',
+        ('DotAnim', 'DotAnim: Copy Name'): 'DotAnim：複製名稱',
+        ('DotAnim', 'DotAnim: Delete Clip'): 'DotAnim：刪除剪輯',
+        ('DotAnim', 'DotAnim: Delete Mapping Preset'): 'DotAnim：刪除對應預設',
+        ('DotAnim', 'DotAnim: Dismiss Notice'): 'DotAnim：關閉通知',
+        ('DotAnim', 'DotAnim: Export All to Folder'): 'DotAnim：全部匯出到資料夾',
+        ('DotAnim', 'DotAnim: Export Unity .anim'): 'DotAnim：匯出 Unity .anim',
+        ('DotAnim', 'DotAnim: Focus Animated Bone'): 'DotAnim：定位動畫骨骼',
+        ('DotAnim', 'DotAnim: Focus ShapeKey'): 'DotAnim：定位形態鍵',
+        ('DotAnim', 'DotAnim: Freeze Snapshot'): 'DotAnim：擷取快照',
+        ('DotAnim', 'DotAnim: Import Dropped Unity Files'): 'DotAnim：匯入拖放的 Unity 檔案',
+        ('DotAnim', 'DotAnim: Import Unity .anim'): 'DotAnim：匯入 Unity .anim',
+        ('DotAnim', 'DotAnim: Jump to Event Frame'): 'DotAnim：跳至事件影格',
+        ('DotAnim', 'DotAnim: Load Mapping Preset'): 'DotAnim：載入對應預設',
+        ('DotAnim', 'DotAnim: Load Unity Bone Mapping'): 'DotAnim：載入 Unity 骨骼對應',
+        ('DotAnim', 'DotAnim: Mirror Mapping'): 'DotAnim：鏡像對應',
+        ('DotAnim', 'DotAnim: Mute ShapeKey Animation'): 'DotAnim：靜音形態鍵動畫',
+        ('DotAnim', 'DotAnim: Open Clip Folder'): 'DotAnim：開啟剪輯資料夾',
+        ('DotAnim', 'DotAnim: Pick Active Bone'): 'DotAnim：拾取作用中骨骼',
+        ('DotAnim', 'DotAnim: Preview Snapshot'): 'DotAnim：預覽快照',
+        ('DotAnim', 'DotAnim: Quick Re-Export'): 'DotAnim：快速重新匯出',
+        ('DotAnim', 'DotAnim: Reset Neutral Pose'): 'DotAnim：重設中立姿勢',
+        ('DotAnim', 'DotAnim: Restore Previous Export'): 'DotAnim：還原上次匯出',
+        ('DotAnim', 'DotAnim: Save FBX Metadata (.fbx.meta)'): 'DotAnim：儲存 FBX 中繼資料 (.fbx.meta)',
+        ('DotAnim', 'DotAnim: Save Mapping Preset'): 'DotAnim：儲存對應預設',
+        ('DotAnim', 'DotAnim: Save Unity Template (.ht)'): 'DotAnim：儲存 Unity 範本 (.ht)',
+        ('DotAnim', 'DotAnim: Select Mapped Bone'): 'DotAnim：選取已對應骨骼',
+        ('DotAnim', 'DotAnim: Select Scene Armature'): 'DotAnim：選取場景骨架',
+        ('DotAnim', 'DotAnim: Switch Clip'): 'DotAnim：切換剪輯',
+        ('DotAnim', 'DotAnim: Sync Scene Range'): 'DotAnim：同步場景影格範圍',
+        ('DotAnim', 'DotAnim: Toggle 2D Humanoid Map'): 'DotAnim：切換 2D 人形骨骼圖',
+        ('DotAnim', 'DotAnim: Toggle Fake User'): 'DotAnim：切換假使用者',
+        ('DotAnim', 'Drop Unity .anim, .ht or .meta files'): '拖放 Unity .anim、.ht 或 .meta 檔案',
+        ('DotAnim', 'Duration'): '長度',
+        ('DotAnim', 'Each Bezier point needs one keyframe type'): '每個貝茲點都必須指定一個關鍵影格類型',
+        ('DotAnim', 'Evaluation'): '求值',
+        ('DotAnim', 'Events'): '事件',
+        ('DotAnim', 'Events ({count})'): '事件（{count}）',
+        ('DotAnim', 'Exit NLA Tweak Mode before visual export.'): '請先退出 NLA 微調模式，再執行視覺匯出。',
+        ('DotAnim', 'Expected a Humanoid clip'): '需要人形片段',
+        ('DotAnim', 'Expected a JSON preset with a bone_map of human names to rig bone names'): (
+            '需要包含人形名稱至骨架骨骼名稱對應 bone_map 的 JSON 預設'
+        ),
+        ('DotAnim', 'Expected a Unity vector mapping, got {text!r}'): '需要 Unity 向量映射，實際為 {text!r}',
+        ('DotAnim', 'Expected a block dictionary in m_BoneTemplate'): 'm_BoneTemplate 必須使用區塊格式的字典',
+        ('DotAnim', 'Expected a finite HumanLimit length'): 'HumanLimit 的長度必須為有限值',
+        ('DotAnim', 'Expected a vector of {size} finite numbers'): '需要包含 {size} 個有限數值的向量',
+        ('DotAnim', 'Expected an armature object'): '需要骨架物件',
+        ('DotAnim', 'Expected exactly one {key} field in ModelImporter'): 'ModelImporter 必須恰好包含一個 {key} 欄位',
+        ('DotAnim', 'Expected exactly one {key} field in humanDescription'): 'humanDescription 必須恰好包含一個 {key} 欄位',
+        ('DotAnim', 'Export'): '匯出',
+        ('DotAnim', 'Export All…'): '全部匯出…',
+        ('DotAnim', 'Export Bone Translation'): '匯出骨骼平移',
+        ('DotAnim', 'Export Clip Type'): '匯出片段類型',
+        ('DotAnim', 'Export Folder'): '匯出資料夾',
+        ('DotAnim', 'Export Frame Range'): '匯出影格範圍',
+        ('DotAnim', 'Export Unity .anim'): '匯出 Unity .anim',
+        ('DotAnim', 'Export Visually'): '依視覺結果匯出',
+        ('DotAnim', 'Export frame range must be finite and in chronological order'): '匯出影格範圍必須為有限值且依時間順序排列',
+        ('DotAnim', 'Exported clip contains no animation tracks or events.'): '匯出的片段沒有動畫軌道或事件。',
+        ('DotAnim', 'Exported {exported}, failed {failed}'): '已匯出 {exported} 個，失敗 {failed} 個',
+        ('DotAnim', 'Exported {name} ({keys} keys) — switch back to Unity to auto-reload'): (
+            '已匯出 {name}（{keys} 個關鍵影格），切換回 Unity 即可自動重新載入'
+        ),
+        ('DotAnim', 'Extension ID'): '擴充套件 ID',
+        ('DotAnim', 'Extension Name'): '擴充套件名稱',
+        ('DotAnim', 'Extension Version'): '擴充套件版本',
+        ('DotAnim', 'External Avatar'): '外部 Avatar',
+        ('DotAnim', 'External Avatar loaded'): '已載入外部 Avatar',
+        ('DotAnim', 'F-Curve Fast Path'): 'F 曲線快速求值',
+        ('DotAnim', 'FPS'): '影格速率',
+        ('DotAnim', 'FPS must be positive and value scale must be nonzero (both finite)'): (
+            '影格速率必須為正數，值的縮放係數必須非零，且兩者皆須為有限值'
+        ),
+        ('DotAnim', 'Face'): '臉部',
+        ('DotAnim', 'File Path'): '檔案路徑',
+        ('DotAnim', 'File access error'): '檔案存取錯誤',
+        ('DotAnim', 'File exceeds the size limit ({size} > {limit} bytes)'): '檔案超過大小限制（{size} > {limit} 位元組）',
+        ('DotAnim', 'Fill Missing Bones'): '補齊缺少的骨骼',
+        ('DotAnim', 'Follow Clip Metadata'): '依剪輯中繼資料',
+        ('DotAnim', 'Frame'): '影格',
+        ('DotAnim', 'Frames'): '影格範圍',
+        ('DotAnim', 'Freeze Snapshot'): '凍結快照',
+        ('DotAnim', 'GPU Backend'): 'GPU 後端',
+        ('DotAnim', 'Generic'): '通用',
+        ('DotAnim', 'Hands'): '手部',
+        ('DotAnim', 'Head'): '頭部',
+        ('DotAnim', 'Hips'): '髖部',
+        ('DotAnim', 'Human Bone'): '人形骨骼',
+        ('DotAnim', 'Humanoid'): '人形',
+        ('DotAnim', 'Humanoid Mapping'): '人形骨架對應',
+        ('DotAnim', 'Humanoid sync requires Hips mapped to an existing rig bone'): '人形同步要求將髖部對應至現有骨骼',
+        ('DotAnim', 'Import'): '匯入',
+        ('DotAnim', 'Import & Export'): '匯入和匯出',
+        ('DotAnim', 'Import Dropped Unity Files'): '匯入拖放的 Unity 檔案',
+        ('DotAnim', 'Import Unity .anim'): '匯入 Unity .anim',
+        ('DotAnim', "Imported '{name}'"): '已匯入「{name}」',
+        ('DotAnim', "Imported '{name}' ({content})"): '已匯入「{name}」（{content}）',
+        ('DotAnim', "Imported '{name}' · {keys} keys"): '已匯入「{name}」 · {keys} 個關鍵影格',
+        ('DotAnim', 'Imported (.anim)'): '已匯入 (.anim)',
+        ('DotAnim', 'Imported {count} clips · {keys} keys'): '已匯入 {count} 個片段 · {keys} 個關鍵影格',
+        ('DotAnim', 'Imported {imported}, failed {failed}'): '已匯入 {imported} 個，失敗 {failed} 個',
+        ('DotAnim', 'Include Armature Prefix'): '包含骨架前綴',
+        ('DotAnim', 'Include BlendShapes'): '包含混合形狀',
+        ('DotAnim', 'Include Extra Transforms'): '包含額外變換',
+        ('DotAnim', 'Include Humanoid IK Goals'): '包含人形 IK 目標',
+        ('DotAnim', 'Include Transform Animation'): '包含變換動畫',
+        ('DotAnim', 'Inferred Rig Type'): '推斷的骨架類型',
+        ('DotAnim', 'Initialize'): '初始化',
+        ('DotAnim', 'Initialize Rig Settings'): '初始化骨架設定',
+        ('DotAnim', 'Inspect Clip'): '檢查片段',
+        ('DotAnim', 'Invalid'): '無效',
+        ('DotAnim', 'Invalid YAML escape: {escape!r}'): '無效的 YAML 跳脫序列：{escape!r}',
+        ('DotAnim', 'Invalid boolean value: {text!r}'): '無效的布林值：{text!r}',
+        ('DotAnim', 'Invalid input'): '輸入無效',
+        ('DotAnim', 'Invalid quoted YAML string: {text!r}'): '無效的 YAML 引號字串：{text!r}',
+        ('DotAnim', 'Invalid stored Avatar {field}: {error}'): '已儲存的 Avatar 欄位 {field} 無效：{error}',
+        ('DotAnim', 'Invalid {count}'): '無效 {count} 個',
+        ('DotAnim', 'Jaw'): '下顎',
+        ('DotAnim', 'Keep Action in File'): '在檔案中保留動作',
+        ('DotAnim', 'Last Error'): '上次錯誤',
+        ('DotAnim', 'Last Notice'): '最近通知',
+        ('DotAnim', 'Left to Right'): '從左到右',
+        ('DotAnim', 'LeftEye'): '左眼睛',
+        ('DotAnim', 'LeftFoot'): '左足部',
+        ('DotAnim', 'LeftHand'): '左手',
+        ('DotAnim', 'LeftIndexDistal'): '左食指遠節',
+        ('DotAnim', 'LeftIndexIntermediate'): '左食指中節',
+        ('DotAnim', 'LeftIndexProximal'): '左食指近節',
+        ('DotAnim', 'LeftLittleDistal'): '左小指遠節',
+        ('DotAnim', 'LeftLittleIntermediate'): '左小指中節',
+        ('DotAnim', 'LeftLittleProximal'): '左小指近節',
+        ('DotAnim', 'LeftLowerArm'): '左前臂',
+        ('DotAnim', 'LeftLowerLeg'): '左小腿',
+        ('DotAnim', 'LeftMiddleDistal'): '左中指遠節',
+        ('DotAnim', 'LeftMiddleIntermediate'): '左中指中節',
+        ('DotAnim', 'LeftMiddleProximal'): '左中指近節',
+        ('DotAnim', 'LeftRingDistal'): '左無名指遠節',
+        ('DotAnim', 'LeftRingIntermediate'): '左無名指中節',
+        ('DotAnim', 'LeftRingProximal'): '左無名指近節',
+        ('DotAnim', 'LeftShoulder'): '左肩部',
+        ('DotAnim', 'LeftThumbDistal'): '左拇指遠節',
+        ('DotAnim', 'LeftThumbIntermediate'): '左拇指中節',
+        ('DotAnim', 'LeftThumbProximal'): '左拇指近節',
+        ('DotAnim', 'LeftToes'): '左腳趾',
+        ('DotAnim', 'LeftUpperArm'): '左上臂',
+        ('DotAnim', 'LeftUpperLeg'): '左大腿',
+        ('DotAnim', 'Legacy'): '舊版',
+        ('DotAnim', 'Legacy 2019-2021 (v6)'): '舊版 2019–2021（v6）',
+        ('DotAnim', 'Linked'): '已連結',
+        ('DotAnim', 'Linked · {name}'): '已連結 · {name}',
+        ('DotAnim', 'Load Avatar'): '載入 Avatar',
+        ('DotAnim', 'Load JSON'): '載入 JSON',
+        ('DotAnim', 'Load Mapping Preset'): '載入對應預設',
+        ('DotAnim', 'Load Unity Bone Mapping'): '載入 Unity 骨骼對應',
+        ('DotAnim', 'Loop'): '循環',
+        ('DotAnim', 'Loop Off'): '關閉循環',
+        ('DotAnim', 'Loop On'): '開啟循環',
+        ('DotAnim', 'Loop Time'): '循環時間',
+        ('DotAnim', 'Manual Snapshot'): '手動快照',
+        ('DotAnim', 'Map Opacity'): '骨骼圖不透明度',
+        ('DotAnim', 'Map Scale'): '骨骼圖縮放',
+        ('DotAnim', 'Mapped'): '已對應',
+        ('DotAnim', 'Mapped bone scale requires visual Humanoid evaluation.'): '對應骨骼的縮放需要使用 Humanoid 視覺求值。',
+        ('DotAnim', 'Mapped {count} Humanoid bones'): '已對應 {count} 根人形骨骼',
+        ('DotAnim', 'Mapped {count} bones'): '已對應 {count} 根骨骼',
+        ('DotAnim', 'Mapped {mapped}/{total} · Required {required}/{required_total}'): (
+            '已對應 {mapped}/{total} · 必要 {required}/{required_total}'
+        ),
+        ('DotAnim', 'Mapping'): '對應',
+        ('DotAnim', 'Mapping Presets'): '對應預設',
+        ('DotAnim', 'Mapping State'): '對應狀態',
+        ('DotAnim', 'Mirror L→R'): '鏡像 左→右',
+        ('DotAnim', 'Mirror R→L'): '鏡像 右→左',
+        ('DotAnim', 'Mirrored {count} bindings'): '已鏡像 {count} 個綁定',
+        ('DotAnim', 'Missing'): '缺少',
+        ('DotAnim', 'Missing HumanTemplate m_BoneTemplate dictionary'): 'HumanTemplate 缺少 m_BoneTemplate 字典',
+        ('DotAnim', 'Missing {axis!r} in Unity vector: {text!r}'): 'Unity 向量缺少 {axis!r} 分量：{text!r}',
+        ('DotAnim', 'Multiple files selected: Fake User is enabled automatically'): '已選取多個檔案，將自動啟用偽使用者',
+        ('DotAnim', 'Mute'): '靜音',
+        ('DotAnim', 'Name copied to the clipboard'): '名稱已複製到剪貼簿',
+        ('DotAnim', 'Neck'): '頸部',
+        ('DotAnim', 'Neutral'): '中立姿勢',
+        ('DotAnim', 'New Rig Defaults'): '新骨架預設設定',
+        ('DotAnim', 'No Action'): '無動作',
+        ('DotAnim', 'No AnimationClip mapping found in Unity YAML'): 'Unity YAML 中找不到 AnimationClip 對應',
+        ('DotAnim', 'No Armature'): '無骨架',
+        ('DotAnim', 'No BlendShapes'): '無混合形狀',
+        ('DotAnim', 'No Humanoid bindings in the metadata match the active armature'): '中繼資料中的人形繫結均與作用中骨架不相符',
+        ('DotAnim', 'No IK Goals'): '無 IK 目標',
+        ('DotAnim', 'No Prefix'): '無前綴',
+        ('DotAnim', 'No T-pose snapshot is captured on this armature'): '此骨架尚未擷取 T 姿勢快照',
+        ('DotAnim', 'No Transforms'): '無變換',
+        ('DotAnim', 'No humanDescription mapping found in Unity metadata'): 'Unity 中繼資料中找不到 humanDescription 映射',
+        ('DotAnim', 'No mapping presets saved'): '沒有已儲存的對應預設',
+        ('DotAnim', 'No matching backup is available'): '找不到相符的備份',
+        ('DotAnim', 'No previous .anim path is saved on this Action'): '此動作未儲存上次使用的 .anim 路徑',
+        ('DotAnim', 'No template bones match the active armature ({bindings})'): '範本中沒有與作用中骨架相符的骨骼（{bindings}）',
+        ('DotAnim', 'No usable animation after skipping unsupported sections: {sections}'): (
+            '略過不支援的區段後沒有可用動畫：{sections}'
+        ),
+        ('DotAnim', 'None'): '無',
+        ('DotAnim', 'Not captured'): '未擷取',
+        ('DotAnim', 'Not loaded'): '未載入',
+        ('DotAnim', 'OS'): '作業系統',
+        ('DotAnim', 'Off'): '關閉',
+        ('DotAnim', 'Online Manual'): '線上手冊',
+        ('DotAnim', 'Only Legacy and Generic clips are supported'): '僅支援 Legacy 與 Generic 片段',
+        ('DotAnim', 'Only files in the {name} user presets folder can be deleted'): '只能刪除 {name} 使用者預設資料夾中的檔案',
+        ('DotAnim', 'Operation failed'): '操作失敗',
+        ('DotAnim', 'Overwrite'): '覆寫',
+        ('DotAnim', 'Overwrite {name}?'): '覆寫 {name}？',
+        ('DotAnim', 'Path must be a regular file'): '路徑必須指向一般檔案',
+        ('DotAnim', 'Pick Active Bone'): '選取作用中骨骼',
+        ('DotAnim', 'Pick Humanoid Joint'): '選取人形骨骼關節',
+        ('DotAnim', 'Preserved {count} IK goal tracks; no skeletal pose curves were authored'): (
+            '已保留 {count} 條 IK 目標軌道，未建立骨架姿勢曲線'
+        ),
+        ('DotAnim', 'Presets'): '預設',
+        ('DotAnim', 'Preview Range'): '預覽範圍',
+        ('DotAnim', 'Preview Range is disabled. Exporting the Scene Range.'): '預覽範圍未啟用，將匯出場景範圍。',
+        ('DotAnim', 'Preview Snapshot'): '預覽快照',
+        ('DotAnim', 'Previewing {count} snapshot bones'): '正在預覽快照中的 {count} 個骨骼',
+        ('DotAnim', 'Quick Re-Export'): '快速重新匯出',
+        ('DotAnim', 'Range export exceeds the limit of {count} output keys'): '範圍匯出的關鍵幀數超過上限 {count}',
+        ('DotAnim', 'Refresh'): '重新整理',
+        ('DotAnim', 'Refresh Clip Summary'): '重新整理片段摘要',
+        ('DotAnim', 'Remove the Action {name} from this rig?'): '要從此骨架移除動作 {name} 嗎？',
+        ('DotAnim', 'Report a Bug'): '回報問題',
+        ('DotAnim', 'Required'): '必要',
+        ('DotAnim', 'Rest Pose'): '靜置姿勢',
+        ('DotAnim', 'Restore Previous Export'): '還原上次匯出',
+        ('DotAnim', 'Restore {name} from {time}?'): '將 {name} 還原到 {time} 的版本？',
+        ('DotAnim', 'Restored previous {name} — switch back to Unity to auto-reload'): (
+            '已還原上一版 {name}，切換回 Unity 即可自動重新載入'
+        ),
+        ('DotAnim', 'Rig Bone'): '骨架骨骼',
+        ('DotAnim', 'Rig bone {name} does not exist'): '骨架中不存在骨骼 {name}',
+        ('DotAnim', 'Rig bone {name} is bound to multiple slots'): '骨骼 {name} 已綁定到多個欄位',
+        ('DotAnim', 'Rig: {name} · {type}'): '骨架：{name} · {type}',
+        ('DotAnim', 'Right to Left'): '從右到左',
+        ('DotAnim', 'RightEye'): '右眼睛',
+        ('DotAnim', 'RightFoot'): '右足部',
+        ('DotAnim', 'RightHand'): '右手',
+        ('DotAnim', 'RightIndexDistal'): '右食指遠節',
+        ('DotAnim', 'RightIndexIntermediate'): '右食指中節',
+        ('DotAnim', 'RightIndexProximal'): '右食指近節',
+        ('DotAnim', 'RightLittleDistal'): '右小指遠節',
+        ('DotAnim', 'RightLittleIntermediate'): '右小指中節',
+        ('DotAnim', 'RightLittleProximal'): '右小指近節',
+        ('DotAnim', 'RightLowerArm'): '右前臂',
+        ('DotAnim', 'RightLowerLeg'): '右小腿',
+        ('DotAnim', 'RightMiddleDistal'): '右中指遠節',
+        ('DotAnim', 'RightMiddleIntermediate'): '右中指中節',
+        ('DotAnim', 'RightMiddleProximal'): '右中指近節',
+        ('DotAnim', 'RightRingDistal'): '右無名指遠節',
+        ('DotAnim', 'RightRingIntermediate'): '右無名指中節',
+        ('DotAnim', 'RightRingProximal'): '右無名指近節',
+        ('DotAnim', 'RightShoulder'): '右肩部',
+        ('DotAnim', 'RightThumbDistal'): '右拇指遠節',
+        ('DotAnim', 'RightThumbIntermediate'): '右拇指中節',
+        ('DotAnim', 'RightThumbProximal'): '右拇指近節',
+        ('DotAnim', 'RightToes'): '右腳趾',
+        ('DotAnim', 'RightUpperArm'): '右上臂',
+        ('DotAnim', 'RightUpperLeg'): '右大腿',
+        ('DotAnim', 'Root'): '根節點',
+        ('DotAnim', 'Sample Final Pose (Rig / Constraints)'): '取樣最終姿勢（綁定 / 約束）',
+        ('DotAnim', 'Save FBX Metadata (.fbx.meta)'): '儲存 FBX 中繼資料 (.fbx.meta)',
+        ('DotAnim', 'Save JSON'): '儲存 JSON',
+        ('DotAnim', 'Save Mapping Preset'): '儲存對應預設',
+        ('DotAnim', 'Save Unity Template (.ht)'): '儲存 Unity 範本 (.ht)',
+        ('DotAnim', 'Save as Rig Default'): '儲存為骨架預設值',
+        ('DotAnim', 'Scene Range'): '場景範圍',
+        ('DotAnim', 'Search BlendShapes'): '搜尋混合形狀',
+        ('DotAnim', 'Search Bones'): '搜尋骨骼',
+        ('DotAnim', 'Select Mapped Bone'): '選取已對應骨骼',
+        ('DotAnim', 'Select Unity .anim files and a finite start frame'): '選取 Unity .anim 檔案並設定有限的起始影格',
+        ('DotAnim', 'Select a JSON mapping preset'): '請選擇 JSON 對應預設',
+        ('DotAnim', 'Select a Unity .anim file to import'): '選取要匯入的 Unity .anim 檔案',
+        ('DotAnim', 'Select a mapping file'): '選取對應檔案',
+        ('DotAnim', 'Select an Action slot'): '請選擇動作槽',
+        ('DotAnim', 'Select an FBX ModelImporter metadata file'): '請選擇 FBX ModelImporter 中繼資料檔案',
+        ('DotAnim', 'Select an active rig bone first'): '請先選取作用中的骨架骨骼',
+        ('DotAnim', 'Select an armature'): '選取一個骨架',
+        ('DotAnim', 'Select an armature and a Unity .anim export path'): '選取骨架及 Unity .anim 匯出路徑',
+        ('DotAnim', 'Select an armature to export'): '選取要匯出的骨架',
+        ('DotAnim', 'Set Scene Frame Range'): '設定場景影格範圍',
+        ('DotAnim', 'Shared ShapeKey {name}: kept {first} and preserved {other} as passthrough'): (
+            '共用形態鍵 {name}：採用 {first}，並將 {other} 保留為直通資料'
+        ),
+        ('DotAnim', 'Show Binding Label'): '顯示綁定標籤',
+        ('DotAnim', 'Skipped'): '含已略過內容',
+        (
+            'DotAnim',
+            "Skipped conflicting transform path '{incoming}' for bone '{bone}' (already bound to '{existing}')",
+        ): '骨骼「{bone}」已綁定至「{existing}」，已略過衝突的變換路徑「{incoming}」',
+        ('DotAnim', 'Snapshot: {count} bones'): '快照：{count} 個骨骼',
+        ('DotAnim', 'Source Snapshot: Active ({kb:.1f} KB)'): '來源快照：已啟用（{kb:.1f} KB）',
+        ('DotAnim', 'Source Snapshot: Curves'): '來源快照：使用曲線',
+        ('DotAnim', 'Source Snapshot: Partial ({kb:.1f} KB)'): '來源快照：部分使用（{kb:.1f} KB）',
+        ('DotAnim', 'Spine'): '脊柱',
+        ('DotAnim', 'Start Clip at 0.0s'): '片段從 0.0 秒開始',
+        ('DotAnim', 'Start Frame'): '起始影格',
+        ('DotAnim', 'Suspicious Humanoid bindings ({bindings})'): '可疑的人形繫結（{bindings}）',
+        ('DotAnim', 'Sync Scene Range'): '同步場景影格範圍',
+        ('DotAnim', 'Synced {name} ({keys} keys, previous version backed up) — switch back to Unity to auto-reload'): (
+            '已同步 {name}（{keys} 個關鍵影格，上一版已備份），切換回 Unity 即可自動重新載入'
+        ),
+        ('DotAnim', 'The Action could not be assigned to its target'): '無法將動作指派給目標',
+        ('DotAnim', 'The Action could not be cleared from its target'): '無法從目標清除動作',
+        ('DotAnim', 'The Action has no compatible OBJECT slot for the armature'): '此動作沒有與骨架相容的物件槽',
+        ('DotAnim', 'The Action has no frame range'): '此動作沒有影格範圍',
+        ('DotAnim', 'The Action slot does not belong to the Action'): '動作槽不屬於該動作',
+        ('DotAnim', 'The Action slot is incompatible with its target'): '動作槽與目標不相容',
+        ('DotAnim', 'The Blender Action keeps its current curves'): 'Blender 動作將保留目前曲線',
+        ('DotAnim', 'The ShapeKey no longer exists'): '形態鍵已不存在',
+        ('DotAnim', 'The active bone has no mirrored counterpart'): '作用中骨骼沒有對應的鏡像骨骼',
+        ('DotAnim', 'The animation frame rate must be positive and finite'): '動畫影格率必須為有限正數',
+        ('DotAnim', 'The armature is not editable'): '此骨架無法編輯',
+        ('DotAnim', 'The armature pose is unavailable in the active view layer'): '作用中視圖層無法存取骨架姿勢',
+        ('DotAnim', 'The clip folder is unavailable'): '剪輯資料夾無法使用',
+        ('DotAnim', 'The clip has no animation tracks or events. The existing .anim was kept.'): (
+            '片段沒有動畫軌道或事件，已保留現有的 .anim 檔案。'
+        ),
+        ('DotAnim', 'The clip has no usable curves, events or passthrough tracks'): '片段沒有可用的曲線、事件或可保留的軌道',
+        ('DotAnim', 'The linked file has changed or has no verified baseline'): '連結檔案已變更或缺少可驗證的原始版本',
+        ('DotAnim', 'The mesh has no ShapeKeys in this view layer'): '目前視圖層中的網格沒有形態鍵',
+        ('DotAnim', 'The target object is hidden or unavailable in this view layer'): '目標物件在目前視圖層中隱藏或無法使用',
+        ('DotAnim', 'This Action appears to be a copy or was renamed'): '此動作似乎是複本或已重新命名',
+        ('DotAnim', 'This Action appears to be a copy or was renamed; confirm before overwriting'): (
+            '此動作似乎是複本或已重新命名，覆寫前請確認'
+        ),
+        ('DotAnim', 'This Action uses a newer clip metadata version'): '此動作使用較新版本的剪輯中繼資料',
+        ('DotAnim', 'This armature has bone constraints. F-Curve export reads direct bone keyframes only.'): (
+            '此骨架含有骨骼約束。F 曲線匯出只讀取直接設定於骨骼的關鍵影格。'
+        ),
+        ('DotAnim', 'This slot has no existing rig bone'): '此插槽沒有對應的現有骨骼',
+        ('DotAnim', 'Top Left'): '左上',
+        ('DotAnim', 'Top Right'): '右上',
+        (
+            'DotAnim',
+            'Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).',
+        ): '變換軌道 {path!r} 的 m_RotationOrder={rotation_order} 超出範圍，改用 ZXY (4)。',
+        ('DotAnim', 'Translate DoF'): '平移自由度',
+        ('DotAnim', 'Type'): '類型',
+        ('DotAnim', 'Type pending import'): '匯入後確定類型',
+        ('DotAnim', 'Unity 2022.3+ (v7)'): 'Unity 2022.3+（v7）',
+        ('DotAnim', 'Unity 6 (v8)'): 'Unity 6（v8）',
+        ('DotAnim', 'Unity AnimationClip (.anim)'): 'Unity 動畫片段 (.anim)',
+        ('DotAnim', 'Unity AnimationClip or Avatar Mapping'): 'Unity 動畫片段或 Avatar 對應',
+        ('DotAnim', 'Unity AnimationClip serializedVersion must be an integer, got {value!r}'): (
+            'Unity AnimationClip 的 serializedVersion 必須為整數，實際為 {value!r}'
+        ),
+        ('DotAnim', 'Unity YAML Version'): 'Unity YAML 版本',
+        ('DotAnim', 'Unity keyframes require time and value'): 'Unity 關鍵影格必須包含時間和值',
+        ('DotAnim', 'Unity vector curve at {path!r} requires equal component key counts'): (
+            '路徑 {path!r} 的 Unity 向量曲線要求各分量的關鍵影格數量相同'
+        ),
+        ('DotAnim', 'Unity vector curve at {path!r} requires matching key times and tangent modes'): (
+            '路徑 {path!r} 的 Unity 向量曲線要求各分量的關鍵影格時間和切線模式一致'
+        ),
+        ('DotAnim', 'Unknown'): '未知',
+        ('DotAnim', 'Unknown Unity AnimationClip serializedVersion {version}. Defaulting to 7.'): (
+            '未知的 Unity AnimationClip serializedVersion {version}，使用預設版本 7。'
+        ),
+        ('DotAnim', 'Unknown export evaluation mode {mode!r}'): '未知的匯出求值模式 {mode!r}',
+        ('DotAnim', 'Unknown frame range mode {mode!r}'): '未知的影格範圍模式 {mode!r}',
+        ('DotAnim', 'Unmapped'): '未對應',
+        ('DotAnim', 'Unmatched BlendShapes'): '未配對的混合形狀',
+        ('DotAnim', 'Unmatched transforms: {count}'): '未配對的變換：{count}',
+        ('DotAnim', 'Unsupported AnimationClip extension: {suffix!r}'): '不支援的 AnimationClip 副檔名：{suffix!r}',
+        ('DotAnim', 'Unsupported Unity Euler rotation_order: {rotation_order}'): '不支援的 Unity 歐拉角旋轉順序：{rotation_order}',
+        ('DotAnim', 'Unsupported Unity YAML version: {version}'): '不支援的 Unity YAML 版本：{version}',
+        ('DotAnim', 'Unsynced edits · {name}'): '有未同步的編輯 · {name}',
+        ('DotAnim', 'Updates Humanoid mapping only; preserves GUID and other FBX settings'): (
+            '只更新 Humanoid 對應，保留 GUID 和其他 FBX 設定'
+        ),
+        ('DotAnim', 'UpperChest'): '上胸部',
+        ('DotAnim', 'Use Clip FPS'): '使用片段影格率',
+        ('DotAnim', 'Use Mirrored Bone'): '使用鏡像骨骼',
+        ('DotAnim', 'Use Snapshot'): '使用快照',
+        ('DotAnim', 'Virtual T-Pose'): '虛擬 T 姿勢',
+        ('DotAnim', 'Written humanDescription does not match the requested Avatar mapping'): (
+            '寫入的 humanDescription 與要求的 Avatar 對應不一致'
+        ),
+        ('DotAnim', 'directory'): '目錄',
+        ('DotAnim', 'empty'): '空白',
+        ('DotAnim', 'filepath'): '檔案路徑',
+        ('DotAnim', 'f{frame:g} · {name}'): '第 {frame:g} 格 · {name}',
+        ('DotAnim', 'human_bone'): '人形骨骼',
+        ('DotAnim', 'max_bytes must be a positive integer'): 'max_bytes 必須為正整數',
+        ('DotAnim', '{count} BlendShapes'): '{count} 個混合形狀',
+        ('DotAnim', '{count} bones'): '{count} 個骨骼',
+        ('DotAnim', '{count} clips selected'): '已選取 {count} 個片段',
+        ('DotAnim', '{count} events'): '{count} 個事件',
+        ('DotAnim', '{count} hierarchy issues: {issues}'): '{count} 項階層問題：{issues}',
+        ('DotAnim', '{count} missing required: {bindings}'): '缺少 {count} 項必需的繫結：{bindings}',
+        ('DotAnim', '{count} unmatched: {bindings}'): '{count} 項未配對：{bindings}',
+        ('DotAnim', '{duration:g} s'): '{duration:g} 秒',
+        ('DotAnim', '{human} ({bone}) must descend from {ancestor} ({parent})'): (
+            '{human}（{bone}）必須是 {ancestor}（{parent}）的後代'
+        ),
+        ('DotAnim', '{minimum:g}% → {maximum:g}%'): '{minimum:g}% → {maximum:g}%',
+        ('DotAnim', '{name} Diagnostics'): '{name} 診斷資訊',
+        ('DotAnim', '{name} · {kind}'): '{name} · {kind}',
+        ('DotAnim', '{name}: Unsupported sections skipped: {sections}'): '{name}：已略過不支援的區段：{sections}',
+        ('DotAnim', '{name}: UpperChest is unmapped; omitting UpperChestTDOF channels'): (
+            '{name}：未對應上胸部，已省略 UpperChestTDOF 通道'
+        ),
+        ('DotAnim', '{name}: {error}'): '{name}：{error}',
+        ('DotAnim', '{operation}: {category}'): '{operation}：{category}',
+        ('DotAnim', '{rate:g} FPS'): '{rate:g} FPS',
+        ('DotAnim', '{req}/{req_total} Req · {mapped}/{total}'): '必需 {req}/{req_total} · {mapped}/{total}',
+        ('DotAnim', '{start:g}–{end:g}f'): '第 {start:g}–{end:g} 格',
+        ('DotAnim', '×'): '×',
+    },
+    'ja_JP': {
+        ('DotAnim', 'Cannot overwrite the linked source with skipped sections ({sections}). Export to a different path.'): (
+            'リンク元にはスキップされたセクション（{sections}）があるため、上書きできません。別のパスにエクスポートしてください。'
+        ),
+        ('DotAnim', 'Skipped malformed clip metadata in {key}'): (
+            '{key} の不正なクリップメタデータをスキップしました'
+        ),
+        ('DotAnim', 'Unity curve at {path!r} requires {count} components'): (
+            'パス {path!r} の Unity カーブには {count} 個の成分が必要です'
+        ),
+        ('DotAnim', 'Invalid Unity object reference: {value!r}'): (
+            '無効な Unity オブジェクト参照：{value!r}'
+        ),
+        ('DotAnim', 'Animation exceeds the decoded {field} limit ({count})'): (
+            'デコード後のアニメーションの {field} が上限（{count}）を超えています'
+        ),
+        ('DotAnim', 'Invalid Unity YAML flow collection'): 'Unity YAML のフローコレクションが無効です',
+        ('DotAnim', 'Expected a Unity YAML flow collection'): 'Unity YAML のフローコレクションが必要です',
+        ('DotAnim', 'Expected a Unity YAML mapping entry'): 'Unity YAML のマッピング項目が必要です',
+        ('DotAnim', 'Source Snapshot: Unchecked'): 'ソーススナップショット：未確認',
+        ('DotAnim', 'Exit NLA Tweak Mode before changing clips'): 'クリップを切り替えたり削除したりする前に NLA 調整モードを終了してください',
+        ('DotAnim', 'Source Snapshot: Invalid'): (
+            'ソーススナップショット：無効'
+        ),
+        ('DotAnim', 'Action has multiple layers. F-Curve export reads layers in order. Later curves take precedence.'): (
+            'アクションに複数のレイヤーがあります。F カーブはレイヤー順に読み込まれ、後のカーブが優先されます。'
+        ),
+        ('DotAnim', 'Unity YAML version {version} cannot preserve the clip binding metadata'): (
+            'Unity YAML バージョン {version} ではクリップのバインディングメタデータを保持できません'
+        ),
+        ('DotAnim', 'Managed storage path is unsafe: {path}'): '管理対象の保存先パスは安全ではありません：{path}',
+        ('DotAnim', 'Destination file is busy; try again shortly'): '保存先ファイルは使用中です。少し待ってから再試行してください',
+        ('DotAnim', 'The FBX metadata changed on disk; reopen it before exporting'): 'ディスク上の FBX メタデータが変更されました。開き直してからエクスポートしてください',
+        ('DotAnim', 'Updates humanDescription and may change animationType and avatarSetup'): 'humanDescription を更新し、animationType と avatarSetup も変更する場合があります',
+        ('DotAnim', 'The Action is read-only; make it local before exporting'): 'アクションは読み取り専用です。ローカル化してからエクスポートしてください',
+        ('DotAnim', 'The linked export must resolve to an .anim file'): 'リンクされたエクスポート先は .anim ファイルを指す必要があります',
+        ('DotAnim', 'The linked export destination changed; review the path again'): 'リンクされたエクスポート先が変更されました。パスを再確認してください',
+        ('DotAnim', 'Confirm the linked export destination for this Blender session'): '現在の Blender セッションで使用するリンク先を確認してください',
+        ('DotAnim', 'The armature or Action changed; reopen the file picker'): 'アーマチュアまたはアクションが変わりました。ファイルブラウザーを開き直してください',
+        ('DotAnim', 'The armature changed; select the clip again'): 'アーマチュアが変わりました。クリップを選び直してください',
+        ('DotAnim', 'More presets may be available in the file browser'): 'ファイルブラウザーに他のプリセットがある場合があります',
+        ('DotAnim', 'Select a JSON mapping preset in the user presets folder'): 'ユーザープリセットフォルダー内の JSON マッピングプリセットを選択してください',
+        ('DotAnim', 'The preset path changed; select the preset again'): 'プリセットのパスが変更されました。プリセットを選び直してください',
+        ('*', 'Also infer bones left unmapped in Unity metadata'): 'Unity メタデータで未割り当てのボーンも推定',
+        ('*', 'Apply the saved T-pose snapshot to preview it on the active rig'): (
+            '保存した T ポーズのスナップショットを現在のリグに適用してプレビューします'
+        ),
+        ('*', 'Assign an Action to the armature'): 'アーマチュアにアクションを割り当ててください',
+        ('*', 'Assign the selected Action to the active armature'): '選択したアクションをアクティブなアーマチュアに割り当てます',
+        ('*', 'Automatically detect and save Humanoid bone bindings when the active armature has no mapping'): (
+            'アクティブなアーマチュアに割り当てがない場合、Humanoid ボーンの割り当てを自動検出して保存します'
+        ),
+        ('*', "Calibrate the rig's rest pose to Unity's neutral T-pose"): 'リグのレストポーズを Unity の基準 T ポーズに合わせる',
+        (
+            '*',
+            'Capture final evaluated pose including ARP, Rigify, IK constraints and drivers without modifying the rig',
+        ): 'リグを変更せずに、ARP、Rigify、IK 制約、ドライバーを適用した最終ポーズを記録します',
+        ('*', 'Choose an existing export folder'): '既存のエクスポート先フォルダーを選択してください',
+        ('*', 'Choose the original Action to re-export'): '元のアクションを選択して再エクスポートしてください',
+        ('*', 'Choose which Blender frames to export'): 'エクスポートする Blender のフレームを選択します',
+        ('*', "Clear the active armature's bindings, leaving editable rows."): 'アクティブなアーマチュアの割り当てを解除し、編集用の行を残します。',
+        ('*', 'Clear the last DotAnim notice from the panel'): 'パネルに表示された直近の DotAnim 通知を消します',
+        ('*', 'Cleared source snapshot; export will solve directly from Blender curves'): (
+            '元のスナップショットを消去しました。エクスポート時は Blender のカーブから直接計算します'
+        ),
+        ('*', 'Click to bind the active bone. Shift+Click to bind its mirrored bone.'): (
+            'クリックでアクティブボーンを、Shift+クリックで反対側のボーンを割り当てます。'
+        ),
+        ('*', 'Copy Humanoid bone assignments from one side of the rig to the other'): (
+            'リグの片側の Humanoid ボーン割り当てを反対側にミラーコピーします'
+        ),
+        ('*', 'Copy sanitized support information to the clipboard'): '個人情報を除いた診断情報をクリップボードにコピーします',
+        ('*', 'Copy the selected name to the clipboard'): '選択した名前をクリップボードにコピーします',
+        ('*', 'Could not access the user presets folder.'): 'ユーザープリセットフォルダーにアクセスできませんでした。',
+        ('*', 'Delete the selected JSON Humanoid mapping preset.'): '選択した JSON Humanoid マッピングプリセットを削除します。',
+        ('*', 'Diagnostic info copied to the clipboard.'): '診断情報をクリップボードにコピーしました。',
+        ('*', 'Disable Loop Time, for example for a jump'): 'ループタイムを無効にします。例：単発のジャンプ',
+        ('*', 'Discard the saved T-pose and resume normal calibration.'): '保存した T ポーズを破棄し、通常のキャリブレーションに戻します。',
+        ('*', 'Discard the saved original keyframe snapshot and export directly from Blender curves'): (
+            '保存した元のキーフレームを破棄し、Blender のカーブから直接エクスポートします'
+        ),
+        ('*', 'Drop Unity .anim, .ht or .meta files'): 'Unity の .anim、.ht、.meta ファイルをドロップしてください',
+        ('*', 'Enable Blender Fake User to keep the Action in the file when unused'): (
+            'Blender のフェイクユーザーを有効にして未使用のアクションをファイルに保持します'
+        ),
+        ('*', 'Enable Loop Time, for example for a walk cycle'): 'ループタイムを有効にします。例：歩行サイクル',
+        ('*', 'Estimate Unity T-pose from the rig rest pose'): 'リグのレストポーズから Unity の T ポーズを推定',
+        ('*', 'Evaluate Action F-Curves directly'): 'アクションの F カーブを直接評価',
+        ('*', 'Export as Unity Generic transform curves'): 'Unity Generic のトランスフォームカーブとして出力',
+        ('*', 'Export as Unity Legacy transform curves'): 'Unity Legacy のトランスフォームカーブとして出力',
+        (
+            '*',
+            'Export bone shifts for Chest, UpperChest, Neck, Shoulders and UpperLegs (requires Translate DoF '
+            'enabled on Unity Avatar)',
+        ): '胸、上胸、首、肩、太ももの移動をエクスポートします（Unity の Avatar で Translate DoF を有効にしてください）',
+        ('*', 'Export every Action shown in the clip list as a Unity .anim in the chosen folder'): (
+            'クリップ一覧に表示されるすべてのアクションを指定のフォルダーに Unity .anim 形式で出力します'
+        ),
+        ('*', 'Export mapped bone rotations as Unity muscle curves'): '割り当て済みボーンの回転を Unity マッスルカーブとして出力',
+        ('*', "Export the active armature's Action as a Unity .anim."): 'アクティブなアーマチュアのアクションを Unity .anim に出力します。',
+        ('*', 'Export the full Action range'): 'アクションの全範囲をエクスポートします',
+        ('*', 'Export the preview range or fall back to the scene range'): 'プレビュー範囲をエクスポートし、無効ならシーン範囲を使用します',
+        ('*', 'Export the scene start and end frames'): 'シーンの開始フレームから終了フレームまでをエクスポートします',
+        ('*', 'Fit the scene range to the imported clip, for example frames 1–61'): (
+            'シーンの範囲をインポートしたクリップに合わせます。例：1～61 フレーム'
+        ),
+        ('*', 'Import a Unity .anim as an Action on the active armature.'): (
+            'Unity の .anim をアクティブなアーマチュアのアクションとしてインポートします。'
+        ),
+        ('*', 'Import avatar bindings before importing any clips dropped with them.'): (
+            '同時にドロップしたクリップより先に Avatar の割り当てを読み込みます。'
+        ),
+        ('*', 'Include Humanoid hand and foot IK tracks, for example LeftFootT'): (
+            'Humanoid の手足の IK トラックを含めます。例：LeftFootT'
+        ),
+        ('*', 'Include facial curves, for example blendShape.Blink'): '表情カーブを含めます。例：blendShape.Blink',
+        ('*', 'Include transform curves, for example a keyed accessory bone'): 'トランスフォームカーブを含めます。例：キー付きのアクセサリーボーン',
+        ('*', 'Keep the Action in the blend file even if no object uses it'): (
+            'オブジェクトから参照されていなくても .blend ファイルにアクションを保存します'
+        ),
+        ('*', 'Load a Humanoid mapping from a Unity template or FBX metadata.'): (
+            'Unity テンプレートまたは FBX メタデータから Humanoid マッピングを読み込みます。'
+        ),
+        ('*', 'Load a JSON Humanoid mapping preset into the active rig.'): 'JSON のヒューマノイドマッピングプリセットをアクティブリグに読み込みます。',
+        ('*', "Load the rig's saved settings or initialize its controls."): 'リグの保存済み設定を読み込むか、操作項目を初期化します。',
+        ('*', 'Map Humanoid bones by name and hierarchy.'): '名前と階層に基づいてヒューマノイドボーンを割り当てます。',
+        ('*', 'Move the scene playhead to the selected Unity animation event'): (
+            'シーンの再生ヘッドを選択した Unity アニメーションイベントに移動します'
+        ),
+        ('*', 'Mute or unmute the clip’s ShapeKey curves for the selected mesh'): (
+            '選択したメッシュのシェイプキーのカーブをミュートまたはミュート解除します'
+        ),
+        ('*', 'Name copied to the clipboard'): '名前をクリップボードにコピーしました',
+        ('*', 'No matching backup is available'): '該当するバックアップがありません',
+        ('*', 'No previous .anim path is saved on this Action'): 'このアクションには前回の .anim パスが保存されていません',
+        ('*', 'ON: "Armature/Hips/Spine" · OFF: "Hips/Spine"'): 'オン："Armature/Hips/Spine" · オフ："Hips/Spine"',
+        ('*', 'ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene FPS'): (
+            'オン：60 FPS の 1 秒は 60 フレーム · オフ：シーンの FPS を使用'
+        ),
+        ('*', 'Open the linked Unity clip’s folder in the system file browser'): (
+            'リンクされた Unity クリップのフォルダーをシステムのファイルブラウザーで開きます'
+        ),
+        ('*', 'Remove invalid bone assignments from the active rig’s Humanoid map'): (
+            '現在のリグの Humanoid マップから無効なボーン割り当てを解除します'
+        ),
+        ('*', 'Remove the bone binding from the selected Humanoid slot'): '選択した Humanoid スロットのボーン割り当てを解除します',
+        ('*', 'Remove the selected Action from the active rig or delete it for all users'): (
+            '選択したアクションを現在のリグから解除するか、すべてのユーザーから削除します'
+        ),
+        ('*', 'Rescan the active clip after editing curves in Blender'): 'Blender でカーブを編集した後にアクティブなクリップを再スキャン',
+        ('*', 'Reset the active rig to its neutral pose'): '現在のリグをニュートラルポーズに戻します',
+        ('*', 'Restore the previous .anim file from DotAnim backup storage outside Unity Assets'): (
+            'Unity の Assets 外にある DotAnim のバックアップから前の .anim ファイルを復元します'
+        ),
+        ('*', 'Reuse the imported Loop Time value'): 'インポートしたクリップのループタイム設定を使用します',
+        ('*', 'Reuse the imported clip type, or use Generic for a Blender-authored Action'): (
+            'インポート元のクリップタイプを使い、Blender で作成したアクションは Generic として出力'
+        ),
+        ('*', 'Reveal and select the animated bone on the active rig'): '現在のリグでアニメーションのあるボーンを表示して選択します',
+        ('*', 'Reveal and select the mapped bone, entering Pose Mode when needed.'): (
+            '割り当て済みボーンを表示して選択します。必要に応じてポーズモードに切り替えます。'
+        ),
+        ('*', "Save the active rig's Humanoid mapping as JSON."): 'アクティブリグのヒューマノイドマッピングを JSON で保存します。',
+        ('*', 'Save these frame settings as defaults on this armature'): 'このフレーム設定をアーマチュアの既定値として保存します',
+        ('*', 'Select Unity .anim files and a finite start frame'): 'Unity .anim ファイルと有限の開始フレームを指定してください',
+        ('*', 'Select a Unity .anim file to import'): 'インポートする Unity .anim ファイルを選択してください',
+        ('*', 'Select a mapping file'): 'マッピングファイルを選択してください',
+        ('*', 'Select an Action slot'): 'アクションスロットを選択してください',
+        ('*', 'Select an armature'): 'アーマチュアを選択',
+        ('*', 'Select an armature and a Unity .anim export path'): 'アーマチュアと Unity .anim の出力先を指定してください',
+        ('*', 'Select an armature to export'): '出力するアーマチュアを選択してください',
+        ('*', 'Select and activate the chosen armature in the current view layer'): (
+            '現在のビューレイヤーで指定したアーマチュアを選択し、アクティブにします'
+        ),
+        ('*', 'Select or bind a joint in the 2D Humanoid map.'): '2D ヒューマノイドマップで関節を選択または割り当てます。',
+        ('*', 'Select the mesh and make its specified ShapeKey active'): 'メッシュを選択し、指定したシェイプキーをアクティブにします',
+        ('*', 'Set the scene start and end frames to the active Action range'): 'シーンの開始と終了フレームをアクティブなアクションの範囲に合わせます',
+        ('*', 'Shift cropped clip timing to start at 0.0s without moving the character in 3D space'): (
+            'キャラクターの空間位置を保ったまま、切り出したクリップの開始時刻を 0.0 秒にします'
+        ),
+        ('*', "Show or hide the current rig's 2D Humanoid map."): '現在のリグの 2D ヒューマノイドマップを表示または非表示にします。',
+        ('*', 'Switch the 2D Humanoid map tab or hide the map.'): '2D ヒューマノイドマップのタブを切り替えるか、マップを非表示にします。',
+        ('*', 'The Action has no source snapshot'): 'このアクションにソーススナップショットがありません',
+        ('*', 'Unity AnimationClip or Avatar Mapping'): 'Unity アニメーションクリップまたは Avatar マッピング',
+        ('*', 'Use F-Curves on clean rigs and evaluate visual motion for constraints and drivers'): (
+            '通常のリグでは F カーブを使い、制約やドライバーがある場合は評価後の動きをサンプリングします'
+        ),
+        ('*', 'Use a captured armature-space T-pose'): '記録したアーマチュア空間の T ポーズを使う',
+        ('*', 'Use the currently evaluated pose as the virtual T-pose.'): '現在の評価済みポーズを仮想 T ポーズとして使います。',
+        ('*', 'Use the imported Unity avatar mapping and calibration data'): (
+            'インポートした Unity Avatar マッピングとキャリブレーションデータを使う'
+        ),
+        ('*', 'Use the rig rest pose as Unity T-pose'): 'リグのレストポーズを Unity の T ポーズとして使う',
+        ('*', 'Write Unity 6 serializedVersion 8 assets with metaData fields'): (
+            'metaData フィールドを含む Unity 6 serializedVersion 8 アセットを書き出します'
+        ),
+        ('*', 'Write Unity serializedVersion 7 assets without reserialization diff'): (
+            'Unity serializedVersion 7 でアセットを書き出し、再シリアル化による形式の差分を防ぎます'
+        ),
+        ('*', 'Write changes back to the linked .anim file (previous file is backed up outside Assets)'): (
+            '変更をリンク先の .anim ファイルに書き戻します（前のファイルは Assets の外にバックアップします）'
+        ),
+        ('*', 'Write legacy serializedVersion 6 assets for older Unity editors'): (
+            '旧バージョンの Unity エディター向けに serializedVersion 6 アセットを書き出します'
+        ),
+        ('*', "Write the active rig's mapping as a Unity HumanTemplate."): (
+            'アクティブリグのマッピングを Unity HumanTemplate として保存します。'
+        ),
+        ('*', 'Write the active rig’s Humanoid mapping as Unity FBX metadata.'): (
+            'アクティブなリグの Humanoid マッピングを Unity の FBX メタデータに書き出します。'
+        ),
+        ('DotAnim', ' · {rate:g} FPS'): ' · {rate:g} FPS',
+        ('DotAnim', '2D Map'): '2D ボーンマップ',
+        ('DotAnim', '2D Map Tab'): '2D ボーンマップのタブ',
+        ('DotAnim', 'Action Range'): 'アクション範囲',
+        ('DotAnim', 'Action also used by {names}'): 'このアクションは {names} でも使用されています',
+        ('DotAnim', 'Action: {name} · {frames}'): 'アクション：{name} · {frames}',
+        ('DotAnim', 'Advanced'): '詳細設定',
+        ('DotAnim', 'All'): 'すべて',
+        ('DotAnim', 'Animation export exceeds the sampling limit ({count} samples)'): (
+            'アニメーションのエクスポートがサンプリング上限（{count} サンプル）を超えました'
+        ),
+        ('DotAnim', 'Animation import exceeds the sampling limit ({count} samples)'): (
+            'アニメーションのインポートがサンプリング上限（{count} サンプル）を超えました'
+        ),
+        ('DotAnim', 'Animation keyframe values must be finite'): 'アニメーションのキーフレーム値は有限値である必要があります',
+        ('DotAnim', 'Animation sample rate must be a positive finite number'): 'アニメーションのサンプルレートは有限の正数である必要があります',
+        ('DotAnim', 'Animation timing is outside the supported Blender frame range'): (
+            'アニメーションの時間が Blender の対応フレーム範囲外です'
+        ),
+        ('DotAnim', 'Animation timing must be finite ({field})'): 'アニメーションの時間情報は有限値である必要があります（{field}）',
+        ('DotAnim', 'AnimationClip file exceeds the size limit ({size} > {limit} bytes)'): (
+            'AnimationClip ファイルがサイズ上限を超えています（{size} > {limit} バイト）'
+        ),
+        ('DotAnim', 'AnimationClip path must be a regular file'): 'AnimationClip のパスは通常のファイルを指している必要があります',
+        ('DotAnim', 'AnimationClip preview unavailable'): 'AnimationClip をプレビューできません',
+        ('DotAnim', 'Armature'): 'アーマチュア',
+        ('DotAnim', 'Armature Bone Count'): 'アーマチュアのボーン数',
+        ('DotAnim', 'Armature has no Humanoid mapping'): 'アーマチュアに有効な Humanoid 割り当てがありません',
+        ('DotAnim', 'Assign an Action to the armature'): 'アーマチュアにアクションを割り当ててください',
+        ('DotAnim', 'Auto'): '自動',
+        ('DotAnim', 'Auto T-Pose'): '自動 T ポーズ',
+        ('DotAnim', 'Auto → {type}'): '自動 → {type}',
+        ('DotAnim', 'Auto-Map'): '自動マッピング',
+        ('DotAnim', 'Auto-Map Bones'): 'ボーンを自動マッピング',
+        ('DotAnim', 'Auto-Map on Import'): 'インポート時に自動割り当て',
+        ('DotAnim', 'Auto-map is off; map Hips before importing'): '自動割り当てはオフです。インポート前に Hips を割り当ててください',
+        ('DotAnim', 'Auto-map will bind {count} Humanoid bones on import'): 'インポート時に {count} 本の Humanoid ボーンを自動で割り当てます',
+        ('DotAnim', 'Avatar setting {field} must be finite'): 'Avatar の設定 {field} は有限値である必要があります',
+        ('DotAnim', 'Backup checksum verification failed'): 'バックアップのチェックサムが一致しません',
+        ('DotAnim', 'Backup storage must be outside Unity Assets and the clip folder'): (
+            'バックアップは Unity の Assets とクリップのフォルダーの外に保存してください'
+        ),
+        ('DotAnim', 'Bind the active bone, or its opposite-side counterpart with Shift.'): (
+            'アクティブボーンを割り当てます。Shift を押すと反対側のボーンを割り当てます。'
+        ),
+        ('DotAnim', 'BlendShapes'): 'ブレンドシェイプ',
+        ('DotAnim', 'Blender Version'): 'Blender バージョン',
+        ('DotAnim', 'Body'): '体',
+        ('DotAnim', 'Bone Region'): 'ボーンの部位',
+        ('DotAnim', 'Bone mapping names must be valid UTF-8 strings'): 'ボーン割り当ての名前は有効な UTF-8 文字列である必要があります',
+        ('DotAnim', 'Bones'): 'ボーン',
+        ('DotAnim', 'Bottom Left'): '左下',
+        ('DotAnim', 'Bottom Right'): '右下',
+        ('DotAnim', 'Calibration'): 'キャリブレーション',
+        ('DotAnim', 'Calibration needs mapped Hips and unique rig bone names'): (
+            'キャリブレーションには Hips の割り当てと重複しないリグボーン名が必要です'
+        ),
+        (
+            'DotAnim',
+            'Cannot Quick Re-Export: original clip had skipped sections ({sections}); use Export to save a new file',
+        ): '元のクリップにスキップしたセクション（{sections}）があるためクイック再エクスポートできません。「エクスポート」で新しいファイルに保存してください',
+        ('DotAnim', 'Cannot invert a singular transform'): '特異な変換は逆変換できません',
+        ('DotAnim', 'Cannot write keyframes to sampled F-Curve {data_path}[{index}]'): (
+            'サンプリング済みの F カーブ {data_path}[{index}] にキーフレームを書き込めません'
+        ),
+        ('DotAnim', 'Captured {count} bones'): 'ボーンを {count} 本記録しました',
+        ('DotAnim', 'Chest'): '胸',
+        ('DotAnim', 'Choose a Unity Humanoid slot'): 'Unity ヒューマノイドスロットを選択してください',
+        ('DotAnim', 'Choose a finite event frame'): '有限のイベントフレームを指定してください',
+        ('DotAnim', 'Choose an existing Action'): '既存のアクションを選択してください',
+        ('DotAnim', 'Choose an existing export folder'): '既存のエクスポート先フォルダーを選択してください',
+        ('DotAnim', 'Choose the original Action to re-export'): '元のアクションを選択して再エクスポートしてください',
+        ('DotAnim', 'Clear'): 'クリア',
+        ('DotAnim', 'Clear Invalid'): '無効な割り当てを解除',
+        ('DotAnim', 'Clear Mapping'): 'マッピングをクリア',
+        ('DotAnim', 'Clear Snapshot'): 'スナップショットをクリア',
+        ('DotAnim', 'Cleared source snapshot; export will solve directly from Blender curves'): (
+            '元のスナップショットを消去しました。エクスポート時は Blender のカーブから直接計算します'
+        ),
+        ('DotAnim', 'Cleared {count} invalid bindings'): '無効な割り当てを {count} 件解除しました',
+        ('DotAnim', 'Click: Select{sep}Shift/Ctrl: Multi{sep}Alt: Mirror{sep}Right-Click: Bind Active Bone'): (
+            'クリック：選択{sep}Shift/Ctrl：複数選択{sep}Alt：ミラー選択{sep}右クリック：アクティブボーンを割り当て'
+        ),
+        ('DotAnim', 'Clip Content'): 'クリップの内容',
+        ('DotAnim', 'Clip Filter'): 'クリップフィルター',
+        ('DotAnim', 'Content'): '内容',
+        ('DotAnim', 'Copy Diagnostic Info'): '診断情報をコピー',
+        ('DotAnim', 'Could not access the backup folder'): 'バックアップフォルダーにアクセスできません',
+        ('DotAnim', 'Could not access the user presets folder.'): 'ユーザープリセットフォルダーにアクセスできませんでした。',
+        ('DotAnim', 'Could not enter Object Mode'): 'オブジェクトモードに切り替えられませんでした',
+        ('DotAnim', 'Could not enter Pose Mode'): 'ポーズモードに切り替えられませんでした',
+        ('DotAnim', 'Could not open the clip folder'): 'クリップのフォルダーを開けませんでした',
+        ('DotAnim', 'Current disk contents are saved as a recoverable backup'): '現在のファイル内容は復元可能なバックアップに保存されます',
+        ('DotAnim', 'Cycle in rig parent map at {rig!r}'): 'リグの親子関係で {rig!r} に循環があります',
+        ('DotAnim', 'Delete Clip'): 'クリップを削除',
+        ('DotAnim', 'Delete Mapping Preset'): 'マッピングプリセットを削除',
+        ('DotAnim', 'Delete from all objects'): 'すべてのオブジェクトから削除',
+        ('DotAnim', 'Delete the Action {name}?'): 'アクション {name} を削除しますか？',
+        ('DotAnim', 'Delete the preset file {name}?'): 'プリセットファイル {name} を削除しますか？',
+        ('DotAnim', 'Diagnostic info copied to the clipboard.'): '診断情報をクリップボードにコピーしました。',
+        ('DotAnim', 'Direction'): '方向',
+        ('DotAnim', 'Dock Corner'): '表示位置',
+        ('DotAnim', 'DotAnim: 2D Humanoid Map Tab'): 'DotAnim: 2D ヒューマノイドマップのタブ',
+        ('DotAnim', 'DotAnim: Auto-Map Bones'): 'DotAnim: ボーンを自動割り当て',
+        ('DotAnim', 'DotAnim: Clear Invalid Bindings'): 'DotAnim: 無効な割り当てを解除',
+        ('DotAnim', 'DotAnim: Clear Mapping'): 'DotAnim: 割り当てを解除',
+        ('DotAnim', 'DotAnim: Clear Slot'): 'DotAnim: スロットをクリア',
+        ('DotAnim', 'DotAnim: Clear Snapshot'): 'DotAnim: スナップショットを消去',
+        ('DotAnim', 'DotAnim: Clear Source Snapshot'): 'DotAnim：元のスナップショットを消去',
+        ('DotAnim', 'DotAnim: Copy Diagnostic Info'): 'DotAnim: 診断情報をコピー',
+        ('DotAnim', 'DotAnim: Copy Name'): 'DotAnim: 名前をコピー',
+        ('DotAnim', 'DotAnim: Delete Clip'): 'DotAnim: クリップを削除',
+        ('DotAnim', 'DotAnim: Delete Mapping Preset'): 'DotAnim: 割り当てプリセットを削除',
+        ('DotAnim', 'DotAnim: Dismiss Notice'): 'DotAnim: 通知を閉じる',
+        ('DotAnim', 'DotAnim: Export All to Folder'): 'DotAnim: すべてフォルダーにエクスポート',
+        ('DotAnim', 'DotAnim: Export Unity .anim'): 'DotAnim: Unity .anim をエクスポート',
+        ('DotAnim', 'DotAnim: Focus Animated Bone'): 'DotAnim: アニメーション付きボーンを選択',
+        ('DotAnim', 'DotAnim: Focus ShapeKey'): 'DotAnim: シェイプキーを選択',
+        ('DotAnim', 'DotAnim: Freeze Snapshot'): 'DotAnim: スナップショットを記録',
+        ('DotAnim', 'DotAnim: Import Dropped Unity Files'): 'DotAnim: ドロップした Unity ファイルをインポート',
+        ('DotAnim', 'DotAnim: Import Unity .anim'): 'DotAnim: Unity .anim をインポート',
+        ('DotAnim', 'DotAnim: Jump to Event Frame'): 'DotAnim: イベントフレームに移動',
+        ('DotAnim', 'DotAnim: Load Mapping Preset'): 'DotAnim: 割り当てプリセットを読み込む',
+        ('DotAnim', 'DotAnim: Load Unity Bone Mapping'): 'DotAnim: Unity ボーン割り当てを読み込む',
+        ('DotAnim', 'DotAnim: Mirror Mapping'): 'DotAnim: 割り当てを左右反転',
+        ('DotAnim', 'DotAnim: Mute ShapeKey Animation'): 'DotAnim: シェイプキーアニメーションをミュート',
+        ('DotAnim', 'DotAnim: Open Clip Folder'): 'DotAnim: クリップのフォルダーを開く',
+        ('DotAnim', 'DotAnim: Pick Active Bone'): 'DotAnim: アクティブボーンを割り当て',
+        ('DotAnim', 'DotAnim: Preview Snapshot'): 'DotAnim: スナップショットをプレビュー',
+        ('DotAnim', 'DotAnim: Quick Re-Export'): 'DotAnim: クイック再エクスポート',
+        ('DotAnim', 'DotAnim: Reset Neutral Pose'): 'DotAnim: ニュートラルポーズに戻す',
+        ('DotAnim', 'DotAnim: Restore Previous Export'): 'DotAnim：前のエクスポートを復元',
+        ('DotAnim', 'DotAnim: Save FBX Metadata (.fbx.meta)'): 'DotAnim: FBX メタデータ (.fbx.meta) を保存',
+        ('DotAnim', 'DotAnim: Save Mapping Preset'): 'DotAnim: 割り当てプリセットを保存',
+        ('DotAnim', 'DotAnim: Save Unity Template (.ht)'): 'DotAnim: Unity テンプレート (.ht) を保存',
+        ('DotAnim', 'DotAnim: Select Mapped Bone'): 'DotAnim: 割り当て済みボーンを選択',
+        ('DotAnim', 'DotAnim: Select Scene Armature'): 'DotAnim: シーンのアーマチュアを選択',
+        ('DotAnim', 'DotAnim: Switch Clip'): 'DotAnim: クリップを切り替え',
+        ('DotAnim', 'DotAnim: Sync Scene Range'): 'DotAnim: シーンのフレーム範囲を同期',
+        ('DotAnim', 'DotAnim: Toggle 2D Humanoid Map'): 'DotAnim: 2D ヒューマノイドマップの表示切替',
+        ('DotAnim', 'DotAnim: Toggle Fake User'): 'DotAnim: フェイクユーザーを切り替え',
+        ('DotAnim', 'Drop Unity .anim, .ht or .meta files'): 'Unity の .anim、.ht、.meta ファイルをドロップしてください',
+        ('DotAnim', 'Duration'): '長さ',
+        ('DotAnim', 'Each Bezier point needs one keyframe type'): '各ベジェ点にキーフレームの種類が 1 つ必要です',
+        ('DotAnim', 'Evaluation'): '評価',
+        ('DotAnim', 'Events'): 'イベント',
+        ('DotAnim', 'Events ({count})'): 'イベント ({count})',
+        ('DotAnim', 'Exit NLA Tweak Mode before visual export.'): 'ビジュアルエクスポートの前に NLA 調整モードを終了してください。',
+        ('DotAnim', 'Expected a Humanoid clip'): 'ヒューマノイドクリップが必要です',
+        ('DotAnim', 'Expected a JSON preset with a bone_map of human names to rig bone names'): (
+            'ヒューマノイド名とリグのボーン名を結ぶ bone_map を含む JSON プリセットが必要です'
+        ),
+        ('DotAnim', 'Expected a Unity vector mapping, got {text!r}'): 'Unity のベクトルマッピングが必要です。入力は {text!r} です',
+        ('DotAnim', 'Expected a block dictionary in m_BoneTemplate'): 'm_BoneTemplate にはブロック形式の辞書が必要です',
+        ('DotAnim', 'Expected a finite HumanLimit length'): 'HumanLimit の長さは有限値である必要があります',
+        ('DotAnim', 'Expected a vector of {size} finite numbers'): '有限値を {size} 個含むベクトルが必要です',
+        ('DotAnim', 'Expected an armature object'): 'アーマチュアオブジェクトが必要です',
+        ('DotAnim', 'Expected exactly one {key} field in ModelImporter'): 'ModelImporter には {key} フィールドが 1 つだけ必要です',
+        ('DotAnim', 'Expected exactly one {key} field in humanDescription'): (
+            'humanDescription には {key} フィールドが 1 つだけ必要です'
+        ),
+        ('DotAnim', 'Export'): 'エクスポート',
+        ('DotAnim', 'Export All…'): 'すべてエクスポート…',
+        ('DotAnim', 'Export Bone Translation'): 'ボーンの移動をエクスポート',
+        ('DotAnim', 'Export Clip Type'): '出力クリップタイプ',
+        ('DotAnim', 'Export Folder'): 'エクスポート先フォルダー',
+        ('DotAnim', 'Export Frame Range'): 'エクスポートするフレーム範囲',
+        ('DotAnim', 'Export Unity .anim'): 'Unity .anim をエクスポート',
+        ('DotAnim', 'Export Visually'): '評価後の動きでエクスポート',
+        ('DotAnim', 'Export frame range must be finite and in chronological order'): (
+            'エクスポートするフレーム範囲には有限の値を時系列順に指定してください'
+        ),
+        ('DotAnim', 'Exported clip contains no animation tracks or events.'): 'エクスポートしたクリップにアニメーショントラックやイベントはありません。',
+        ('DotAnim', 'Exported {exported}, failed {failed}'): 'エクスポート {exported} 件、失敗 {failed} 件',
+        ('DotAnim', 'Exported {name} ({keys} keys) — switch back to Unity to auto-reload'): (
+            '{name} をエクスポートしました（キー {keys} 個）。Unity に戻ると自動で再読み込みします'
+        ),
+        ('DotAnim', 'Extension ID'): '拡張機能 ID',
+        ('DotAnim', 'Extension Name'): '拡張機能名',
+        ('DotAnim', 'Extension Version'): '拡張機能のバージョン',
+        ('DotAnim', 'External Avatar'): '外部 Avatar',
+        ('DotAnim', 'External Avatar loaded'): '外部アバター読み込み済み',
+        ('DotAnim', 'F-Curve Fast Path'): 'F カーブで高速評価',
+        ('DotAnim', 'FPS'): 'FPS',
+        ('DotAnim', 'FPS must be positive and value scale must be nonzero (both finite)'): (
+            'FPS は正の数、値のスケール係数はゼロ以外で、いずれも有限値である必要があります'
+        ),
+        ('DotAnim', 'Face'): '顔',
+        ('DotAnim', 'File Path'): 'ファイルパス',
+        ('DotAnim', 'File access error'): 'ファイルアクセスエラー',
+        ('DotAnim', 'File exceeds the size limit ({size} > {limit} bytes)'): 'ファイルがサイズ上限を超えています（{size} > {limit} バイト）',
+        ('DotAnim', 'Fill Missing Bones'): '不足するボーンを補完',
+        ('DotAnim', 'Follow Clip Metadata'): 'クリップのメタデータに従う',
+        ('DotAnim', 'Frame'): 'フレーム',
+        ('DotAnim', 'Frames'): 'フレーム範囲',
+        ('DotAnim', 'Freeze Snapshot'): 'スナップショットを固定',
+        ('DotAnim', 'GPU Backend'): 'GPU バックエンド',
+        ('DotAnim', 'Generic'): '汎用',
+        ('DotAnim', 'Hands'): '手',
+        ('DotAnim', 'Head'): '頭',
+        ('DotAnim', 'Hips'): '腰',
+        ('DotAnim', 'Human Bone'): 'ヒューマノイドボーン',
+        ('DotAnim', 'Humanoid'): 'ヒューマノイド',
+        ('DotAnim', 'Humanoid Mapping'): 'Humanoid ボーンマッピング',
+        ('DotAnim', 'Humanoid sync requires Hips mapped to an existing rig bone'): 'ヒューマノイド同期には Hips の割り当てが必要です',
+        ('DotAnim', 'Import'): 'インポート',
+        ('DotAnim', 'Import & Export'): 'インポートとエクスポート',
+        ('DotAnim', 'Import Dropped Unity Files'): 'ドロップした Unity ファイルをインポート',
+        ('DotAnim', 'Import Unity .anim'): 'Unity .anim をインポート',
+        ('DotAnim', "Imported '{name}'"): '「{name}」をインポートしました',
+        ('DotAnim', "Imported '{name}' ({content})"): '「{name}」をインポートしました（{content}）',
+        ('DotAnim', "Imported '{name}' · {keys} keys"): '「{name}」をインポート · キー {keys} 個',
+        ('DotAnim', 'Imported (.anim)'): 'インポート済み (.anim)',
+        ('DotAnim', 'Imported {count} clips · {keys} keys'): 'クリップ {count} 件をインポート · キー {keys} 個',
+        ('DotAnim', 'Imported {imported}, failed {failed}'): 'インポート {imported} 件、失敗 {failed} 件',
+        ('DotAnim', 'Include Armature Prefix'): 'アーマチュアの接頭辞を含める',
+        ('DotAnim', 'Include BlendShapes'): 'ブレンドシェイプを含める',
+        ('DotAnim', 'Include Extra Transforms'): '追加のトランスフォームを含める',
+        ('DotAnim', 'Include Humanoid IK Goals'): 'ヒューマノイド IK ターゲットを含める',
+        ('DotAnim', 'Include Transform Animation'): 'トランスフォームアニメーションを含める',
+        ('DotAnim', 'Inferred Rig Type'): '推定リグタイプ',
+        ('DotAnim', 'Initialize'): '初期化',
+        ('DotAnim', 'Initialize Rig Settings'): 'リグ設定を初期化',
+        ('DotAnim', 'Inspect Clip'): 'クリップを検査',
+        ('DotAnim', 'Invalid'): '無効',
+        ('DotAnim', 'Invalid YAML escape: {escape!r}'): '無効な YAML エスケープシーケンスです：{escape!r}',
+        ('DotAnim', 'Invalid boolean value: {text!r}'): '無効な真偽値：{text!r}',
+        ('DotAnim', 'Invalid input'): '無効な入力',
+        ('DotAnim', 'Invalid quoted YAML string: {text!r}'): '無効な YAML の引用符付き文字列です：{text!r}',
+        ('DotAnim', 'Invalid stored Avatar {field}: {error}'): '保存済み Avatar の {field} が無効です：{error}',
+        ('DotAnim', 'Invalid {count}'): '無効 {count} 件',
+        ('DotAnim', 'Jaw'): '顎',
+        ('DotAnim', 'Keep Action in File'): 'アクションをファイルに保持',
+        ('DotAnim', 'Last Error'): '直近のエラー',
+        ('DotAnim', 'Last Notice'): '最新の通知',
+        ('DotAnim', 'Left to Right'): '左から右',
+        ('DotAnim', 'LeftEye'): '左目',
+        ('DotAnim', 'LeftFoot'): '左足',
+        ('DotAnim', 'LeftHand'): '左手',
+        ('DotAnim', 'LeftIndexDistal'): '左人差し指末節',
+        ('DotAnim', 'LeftIndexIntermediate'): '左人差し指中節',
+        ('DotAnim', 'LeftIndexProximal'): '左人差し指基節',
+        ('DotAnim', 'LeftLittleDistal'): '左小指末節',
+        ('DotAnim', 'LeftLittleIntermediate'): '左小指中節',
+        ('DotAnim', 'LeftLittleProximal'): '左小指基節',
+        ('DotAnim', 'LeftLowerArm'): '左前腕',
+        ('DotAnim', 'LeftLowerLeg'): '左すね',
+        ('DotAnim', 'LeftMiddleDistal'): '左中指末節',
+        ('DotAnim', 'LeftMiddleIntermediate'): '左中指中節',
+        ('DotAnim', 'LeftMiddleProximal'): '左中指基節',
+        ('DotAnim', 'LeftRingDistal'): '左薬指末節',
+        ('DotAnim', 'LeftRingIntermediate'): '左薬指中節',
+        ('DotAnim', 'LeftRingProximal'): '左薬指基節',
+        ('DotAnim', 'LeftShoulder'): '左肩',
+        ('DotAnim', 'LeftThumbDistal'): '左親指末節',
+        ('DotAnim', 'LeftThumbIntermediate'): '左親指中節',
+        ('DotAnim', 'LeftThumbProximal'): '左親指基節',
+        ('DotAnim', 'LeftToes'): '左足指',
+        ('DotAnim', 'LeftUpperArm'): '左上腕',
+        ('DotAnim', 'LeftUpperLeg'): '左太もも',
+        ('DotAnim', 'Legacy'): 'レガシー',
+        ('DotAnim', 'Legacy 2019-2021 (v6)'): '旧バージョン 2019–2021（v6）',
+        ('DotAnim', 'Linked'): 'リンク済み',
+        ('DotAnim', 'Linked · {name}'): 'リンク済み · {name}',
+        ('DotAnim', 'Load Avatar'): 'Avatar を読み込む',
+        ('DotAnim', 'Load JSON'): 'JSON を読み込む',
+        ('DotAnim', 'Load Mapping Preset'): 'マッピングプリセットを読み込む',
+        ('DotAnim', 'Load Unity Bone Mapping'): 'Unity ボーンマッピングを読み込む',
+        ('DotAnim', 'Loop'): 'ループ',
+        ('DotAnim', 'Loop Off'): 'ループを無効化',
+        ('DotAnim', 'Loop On'): 'ループを有効化',
+        ('DotAnim', 'Loop Time'): 'ループタイム',
+        ('DotAnim', 'Manual Snapshot'): '手動スナップショット',
+        ('DotAnim', 'Map Opacity'): 'マップの不透明度',
+        ('DotAnim', 'Map Scale'): 'マップの拡大率',
+        ('DotAnim', 'Mapped'): '割り当て済み',
+        ('DotAnim', 'Mapped bone scale requires visual Humanoid evaluation.'): (
+            '割り当てたボーンのスケールには Humanoid のビジュアル評価が必要です。'
+        ),
+        ('DotAnim', 'Mapped {count} Humanoid bones'): 'ヒューマノイドボーンを {count} 本割り当てました',
+        ('DotAnim', 'Mapped {count} bones'): 'ボーンを {count} 本割り当てました',
+        ('DotAnim', 'Mapped {mapped}/{total} · Required {required}/{required_total}'): (
+            '割り当て済み {mapped}/{total} · 必須 {required}/{required_total}'
+        ),
+        ('DotAnim', 'Mapping'): 'マッピング',
+        ('DotAnim', 'Mapping Presets'): '割り当てプリセット',
+        ('DotAnim', 'Mapping State'): 'マッピング状態',
+        ('DotAnim', 'Mirror L→R'): 'ミラー 左→右',
+        ('DotAnim', 'Mirror R→L'): 'ミラー 右→左',
+        ('DotAnim', 'Mirrored {count} bindings'): '{count} 件の割り当てを反対側にコピーしました',
+        ('DotAnim', 'Missing'): '未割り当て',
+        ('DotAnim', 'Missing HumanTemplate m_BoneTemplate dictionary'): 'HumanTemplate に m_BoneTemplate 辞書がありません',
+        ('DotAnim', 'Missing {axis!r} in Unity vector: {text!r}'): 'Unity ベクトルに {axis!r} 成分がありません：{text!r}',
+        ('DotAnim', 'Multiple files selected: Fake User is enabled automatically'): (
+            '複数のファイルが選択されているため、フェイクユーザーを自動で有効にします'
+        ),
+        ('DotAnim', 'Mute'): 'ミュート',
+        ('DotAnim', 'Name copied to the clipboard'): '名前をクリップボードにコピーしました',
+        ('DotAnim', 'Neck'): '首',
+        ('DotAnim', 'Neutral'): 'ニュートラル',
+        ('DotAnim', 'New Rig Defaults'): '新規リグの初期設定',
+        ('DotAnim', 'No Action'): 'アクションなし',
+        ('DotAnim', 'No AnimationClip mapping found in Unity YAML'): 'Unity YAML に AnimationClip マッピングが見つかりません',
+        ('DotAnim', 'No Armature'): 'アーマチュアなし',
+        ('DotAnim', 'No BlendShapes'): 'ブレンドシェイプなし',
+        ('DotAnim', 'No Humanoid bindings in the metadata match the active armature'): (
+            'メタデータにアクティブなアーマチュアと一致する割り当てがありません'
+        ),
+        ('DotAnim', 'No IK Goals'): 'IK ゴールなし',
+        ('DotAnim', 'No Prefix'): '接頭辞なし',
+        ('DotAnim', 'No T-pose snapshot is captured on this armature'): 'このアーマチュアには T ポーズのスナップショットがありません',
+        ('DotAnim', 'No Transforms'): 'トランスフォームなし',
+        ('DotAnim', 'No humanDescription mapping found in Unity metadata'): 'Unity メタデータに humanDescription マッピングがありません',
+        ('DotAnim', 'No mapping presets saved'): '保存された割り当てプリセットはありません',
+        ('DotAnim', 'No matching backup is available'): '該当するバックアップがありません',
+        ('DotAnim', 'No previous .anim path is saved on this Action'): 'このアクションには前回の .anim パスが保存されていません',
+        ('DotAnim', 'No template bones match the active armature ({bindings})'): (
+            'テンプレートのどのボーンもアクティブなアーマチュアに一致しません（{bindings}）'
+        ),
+        ('DotAnim', 'No usable animation after skipping unsupported sections: {sections}'): (
+            '未対応のセクションをスキップすると使用できるアニメーションがありません：{sections}'
+        ),
+        ('DotAnim', 'None'): 'なし',
+        ('DotAnim', 'Not captured'): '未記録',
+        ('DotAnim', 'Not loaded'): '未読み込み',
+        ('DotAnim', 'OS'): 'OS',
+        ('DotAnim', 'Off'): 'オフ',
+        ('DotAnim', 'Online Manual'): 'オンラインマニュアル',
+        ('DotAnim', 'Only Legacy and Generic clips are supported'): 'Legacy と Generic のクリップに対応しています',
+        ('DotAnim', 'Only files in the {name} user presets folder can be deleted'): (
+            '{name} のユーザープリセットフォルダー内のファイルのみ削除できます'
+        ),
+        ('DotAnim', 'Operation failed'): '操作に失敗しました',
+        ('DotAnim', 'Overwrite'): '上書き',
+        ('DotAnim', 'Overwrite {name}?'): '{name} を上書きしますか？',
+        ('DotAnim', 'Path must be a regular file'): 'パスは通常のファイルを指している必要があります',
+        ('DotAnim', 'Pick Active Bone'): 'アクティブボーンを割り当てる',
+        ('DotAnim', 'Pick Humanoid Joint'): 'ヒューマノイドの関節を選択',
+        ('DotAnim', 'Preserved {count} IK goal tracks; no skeletal pose curves were authored'): (
+            'IK ゴールトラックを {count} 本保持しました。骨格ポーズカーブは作成されていません'
+        ),
+        ('DotAnim', 'Presets'): 'プリセット',
+        ('DotAnim', 'Preview Range'): 'プレビュー範囲',
+        ('DotAnim', 'Preview Range is disabled. Exporting the Scene Range.'): 'プレビュー範囲が無効のため、シーン範囲をエクスポートします。',
+        ('DotAnim', 'Preview Snapshot'): 'スナップショットをプレビュー',
+        ('DotAnim', 'Previewing {count} snapshot bones'): 'スナップショットの {count} ボーンをプレビューしました',
+        ('DotAnim', 'Quick Re-Export'): 'クイック再エクスポート',
+        ('DotAnim', 'Range export exceeds the limit of {count} output keys'): '範囲エクスポートのキー数が上限 {count} を超えています',
+        ('DotAnim', 'Refresh'): '更新',
+        ('DotAnim', 'Refresh Clip Summary'): 'クリップの概要を更新',
+        ('DotAnim', 'Remove the Action {name} from this rig?'): 'このリグからアクション {name} を解除しますか？',
+        ('DotAnim', 'Report a Bug'): '不具合を報告',
+        ('DotAnim', 'Required'): '必須',
+        ('DotAnim', 'Rest Pose'): 'レストポーズ',
+        ('DotAnim', 'Restore Previous Export'): '以前のエクスポートを復元',
+        ('DotAnim', 'Restore {name} from {time}?'): '{name} を {time} の版に戻しますか？',
+        ('DotAnim', 'Restored previous {name} — switch back to Unity to auto-reload'): (
+            '前の {name} を復元しました。Unity に戻ると自動で再読み込みします'
+        ),
+        ('DotAnim', 'Rig Bone'): 'リグのボーン',
+        ('DotAnim', 'Rig bone {name} does not exist'): 'リグボーン {name} がありません',
+        ('DotAnim', 'Rig bone {name} is bound to multiple slots'): 'リグボーン {name} が複数のスロットに割り当てられています',
+        ('DotAnim', 'Rig: {name} · {type}'): 'リグ：{name} · {type}',
+        ('DotAnim', 'Right to Left'): '右から左',
+        ('DotAnim', 'RightEye'): '右目',
+        ('DotAnim', 'RightFoot'): '右足',
+        ('DotAnim', 'RightHand'): '右手',
+        ('DotAnim', 'RightIndexDistal'): '右人差し指末節',
+        ('DotAnim', 'RightIndexIntermediate'): '右人差し指中節',
+        ('DotAnim', 'RightIndexProximal'): '右人差し指基節',
+        ('DotAnim', 'RightLittleDistal'): '右小指末節',
+        ('DotAnim', 'RightLittleIntermediate'): '右小指中節',
+        ('DotAnim', 'RightLittleProximal'): '右小指基節',
+        ('DotAnim', 'RightLowerArm'): '右前腕',
+        ('DotAnim', 'RightLowerLeg'): '右すね',
+        ('DotAnim', 'RightMiddleDistal'): '右中指末節',
+        ('DotAnim', 'RightMiddleIntermediate'): '右中指中節',
+        ('DotAnim', 'RightMiddleProximal'): '右中指基節',
+        ('DotAnim', 'RightRingDistal'): '右薬指末節',
+        ('DotAnim', 'RightRingIntermediate'): '右薬指中節',
+        ('DotAnim', 'RightRingProximal'): '右薬指基節',
+        ('DotAnim', 'RightShoulder'): '右肩',
+        ('DotAnim', 'RightThumbDistal'): '右親指末節',
+        ('DotAnim', 'RightThumbIntermediate'): '右親指中節',
+        ('DotAnim', 'RightThumbProximal'): '右親指基節',
+        ('DotAnim', 'RightToes'): '右足指',
+        ('DotAnim', 'RightUpperArm'): '右上腕',
+        ('DotAnim', 'RightUpperLeg'): '右太もも',
+        ('DotAnim', 'Root'): 'ルート',
+        ('DotAnim', 'Sample Final Pose (Rig / Constraints)'): '最終ポーズをサンプリング（リグ / 制約）',
+        ('DotAnim', 'Save FBX Metadata (.fbx.meta)'): 'FBX メタデータを保存 (.fbx.meta)',
+        ('DotAnim', 'Save JSON'): 'JSON を保存',
+        ('DotAnim', 'Save Mapping Preset'): 'マッピングプリセットを保存',
+        ('DotAnim', 'Save Unity Template (.ht)'): 'Unity テンプレートを保存 (.ht)',
+        ('DotAnim', 'Save as Rig Default'): 'リグの既定値として保存',
+        ('DotAnim', 'Scene Range'): 'シーン範囲',
+        ('DotAnim', 'Search BlendShapes'): 'ブレンドシェイプを検索',
+        ('DotAnim', 'Search Bones'): 'ボーンを検索',
+        ('DotAnim', 'Select Mapped Bone'): 'マッピング済みボーンを選択',
+        ('DotAnim', 'Select Unity .anim files and a finite start frame'): 'Unity .anim ファイルと有限の開始フレームを指定してください',
+        ('DotAnim', 'Select a JSON mapping preset'): 'JSON マッピングプリセットを選択してください',
+        ('DotAnim', 'Select a Unity .anim file to import'): 'インポートする Unity .anim ファイルを選択してください',
+        ('DotAnim', 'Select a mapping file'): 'マッピングファイルを選択してください',
+        ('DotAnim', 'Select an Action slot'): 'アクションスロットを選択してください',
+        ('DotAnim', 'Select an FBX ModelImporter metadata file'): 'FBX ModelImporter のメタデータファイルを選択してください',
+        ('DotAnim', 'Select an active rig bone first'): '先にリグのアクティブボーンを選択してください',
+        ('DotAnim', 'Select an armature'): 'アーマチュアを選択',
+        ('DotAnim', 'Select an armature and a Unity .anim export path'): 'アーマチュアと Unity .anim の出力先を指定してください',
+        ('DotAnim', 'Select an armature to export'): '出力するアーマチュアを選択してください',
+        ('DotAnim', 'Set Scene Frame Range'): 'シーンのフレーム範囲を設定',
+        ('DotAnim', 'Shared ShapeKey {name}: kept {first} and preserved {other} as passthrough'): (
+            '共有シェイプキー {name} には {first} を使用し、{other} はパススルーデータとして保持しました'
+        ),
+        ('DotAnim', 'Show Binding Label'): '割り当てラベルを表示',
+        ('DotAnim', 'Skipped'): '一部スキップ',
+        (
+            'DotAnim',
+            "Skipped conflicting transform path '{incoming}' for bone '{bone}' (already bound to '{existing}')",
+        ): 'ボーン「{bone}」は「{existing}」に割り当て済みのため、競合するトランスフォームパス「{incoming}」をスキップしました',
+        ('DotAnim', 'Snapshot: {count} bones'): 'スナップショット：{count} ボーン',
+        ('DotAnim', 'Source Snapshot: Active ({kb:.1f} KB)'): '元のスナップショット：有効（{kb:.1f} KB）',
+        ('DotAnim', 'Source Snapshot: Curves'): '元のスナップショット：カーブを使用',
+        ('DotAnim', 'Source Snapshot: Partial ({kb:.1f} KB)'): '元のスナップショット：一部を使用（{kb:.1f} KB）',
+        ('DotAnim', 'Spine'): '脊椎',
+        ('DotAnim', 'Start Clip at 0.0s'): 'クリップを 0.0 秒から開始',
+        ('DotAnim', 'Start Frame'): '開始フレーム',
+        ('DotAnim', 'Suspicious Humanoid bindings ({bindings})'): '確認が必要なヒューマノイド割り当て（{bindings}）',
+        ('DotAnim', 'Sync Scene Range'): 'シーンのフレーム範囲を同期',
+        ('DotAnim', 'Synced {name} ({keys} keys, previous version backed up) — switch back to Unity to auto-reload'): (
+            '{name} を同期しました（キー {keys} 個、前の版をバックアップ済み）。Unity に戻ると自動で再読み込みします'
+        ),
+        ('DotAnim', 'The Action could not be assigned to its target'): 'アクションを対象に割り当てられませんでした',
+        ('DotAnim', 'The Action could not be cleared from its target'): '対象からアクションを解除できませんでした',
+        ('DotAnim', 'The Action has no compatible OBJECT slot for the armature'): 'アーマチュアに対応するオブジェクトスロットがアクションにありません',
+        ('DotAnim', 'The Action has no frame range'): 'アクションにフレーム範囲がありません',
+        ('DotAnim', 'The Action slot does not belong to the Action'): 'アクションスロットがこのアクションに属していません',
+        ('DotAnim', 'The Action slot is incompatible with its target'): 'アクションスロットが対象と互換性を持ちません',
+        ('DotAnim', 'The Blender Action keeps its current curves'): 'Blender のアクションのカーブは保持されます',
+        ('DotAnim', 'The ShapeKey no longer exists'): 'シェイプキーが見つかりません',
+        ('DotAnim', 'The active bone has no mirrored counterpart'): 'アクティブボーンに対応する対称ボーンがありません',
+        ('DotAnim', 'The animation frame rate must be positive and finite'): 'アニメーションの FPS には有限の正の値が必要です',
+        ('DotAnim', 'The armature is not editable'): 'このアーマチュアは編集できません',
+        ('DotAnim', 'The armature pose is unavailable in the active view layer'): 'アクティブなビューレイヤーでアーマチュアのポーズを取得できません',
+        ('DotAnim', 'The clip folder is unavailable'): 'クリップのフォルダーにアクセスできません',
+        ('DotAnim', 'The clip has no animation tracks or events. The existing .anim was kept.'): (
+            'クリップにアニメーショントラックやイベントがないため、既存の .anim を保持しました。'
+        ),
+        ('DotAnim', 'The clip has no usable curves, events or passthrough tracks'): (
+            'クリップに使用できるカーブ、イベント、または保持できるトラックがありません'
+        ),
+        ('DotAnim', 'The linked file has changed or has no verified baseline'): 'リンク先のファイルが変更されたか、照合用の記録がありません',
+        ('DotAnim', 'The mesh has no ShapeKeys in this view layer'): 'このビューレイヤーのメッシュにシェイプキーがありません',
+        ('DotAnim', 'The target object is hidden or unavailable in this view layer'): '対象オブジェクトはこのビューレイヤーで非表示か使用できません',
+        ('DotAnim', 'This Action appears to be a copy or was renamed'): 'このアクションは複製またはリネームされた可能性があります',
+        ('DotAnim', 'This Action appears to be a copy or was renamed; confirm before overwriting'): (
+            'このアクションは複製またはリネームされた可能性があります。上書き前に確認してください'
+        ),
+        ('DotAnim', 'This Action uses a newer clip metadata version'): 'このアクションのクリップメタデータは新しいバージョンです',
+        ('DotAnim', 'This armature has bone constraints. F-Curve export reads direct bone keyframes only.'): (
+            'このアーマチュアにはボーンコンストレイントがあります。F カーブのエクスポートでは、ボーンに直接設定されたキーフレームのみを読み取ります。'
+        ),
+        ('DotAnim', 'This slot has no existing rig bone'): 'このスロットに既存のリグボーンが割り当てられていません',
+        ('DotAnim', 'Top Left'): '左上',
+        ('DotAnim', 'Top Right'): '右上',
+        (
+            'DotAnim',
+            'Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).',
+        ): 'トランスフォームトラック {path!r} の m_RotationOrder={rotation_order} は範囲外です。ZXY (4) を使用します。',
+        ('DotAnim', 'Translate DoF'): '移動の自由度',
+        ('DotAnim', 'Type'): 'タイプ',
+        ('DotAnim', 'Type pending import'): 'インポート時にタイプが確定',
+        ('DotAnim', 'Unity 2022.3+ (v7)'): 'Unity 2022.3+（v7）',
+        ('DotAnim', 'Unity 6 (v8)'): 'Unity 6（v8）',
+        ('DotAnim', 'Unity AnimationClip (.anim)'): 'Unity アニメーションクリップ (.anim)',
+        ('DotAnim', 'Unity AnimationClip or Avatar Mapping'): 'Unity アニメーションクリップまたは Avatar マッピング',
+        ('DotAnim', 'Unity AnimationClip serializedVersion must be an integer, got {value!r}'): (
+            'Unity AnimationClip の serializedVersion は整数である必要があります。指定値は {value!r} です'
+        ),
+        ('DotAnim', 'Unity YAML Version'): 'Unity YAML バージョン',
+        ('DotAnim', 'Unity keyframes require time and value'): 'Unity のキーフレームには時刻と値が必要です',
+        ('DotAnim', 'Unity vector curve at {path!r} requires equal component key counts'): (
+            'パス {path!r} の Unity ベクトルカーブでは、各成分のキー数が同じである必要があります'
+        ),
+        ('DotAnim', 'Unity vector curve at {path!r} requires matching key times and tangent modes'): (
+            'パス {path!r} の Unity ベクトルカーブでは、各成分のキー時刻と接線モードが一致する必要があります'
+        ),
+        ('DotAnim', 'Unknown'): '不明',
+        ('DotAnim', 'Unknown Unity AnimationClip serializedVersion {version}. Defaulting to 7.'): (
+            '不明な Unity AnimationClip serializedVersion {version} です。既定のバージョン 7 を使用します。'
+        ),
+        ('DotAnim', 'Unknown export evaluation mode {mode!r}'): '不明な出力評価モード {mode!r}',
+        ('DotAnim', 'Unknown frame range mode {mode!r}'): '不明なフレーム範囲モード {mode!r}',
+        ('DotAnim', 'Unmapped'): '未割り当て',
+        ('DotAnim', 'Unmatched BlendShapes'): '未対応のブレンドシェイプ',
+        ('DotAnim', 'Unmatched transforms: {count}'): '未対応のトランスフォーム：{count}',
+        ('DotAnim', 'Unsupported AnimationClip extension: {suffix!r}'): '未対応の AnimationClip ファイル拡張子です：{suffix!r}',
+        ('DotAnim', 'Unsupported Unity Euler rotation_order: {rotation_order}'): (
+            '未対応の Unity オイラー回転順序です：{rotation_order}'
+        ),
+        ('DotAnim', 'Unsupported Unity YAML version: {version}'): '未対応の Unity YAML バージョンです：{version}',
+        ('DotAnim', 'Unsynced edits · {name}'): '未同期の編集 · {name}',
+        ('DotAnim', 'Updates Humanoid mapping only; preserves GUID and other FBX settings'): (
+            'Humanoid の割り当てのみ更新し、GUID と他の FBX 設定は保持します'
+        ),
+        ('DotAnim', 'UpperChest'): '上胸',
+        ('DotAnim', 'Use Clip FPS'): 'クリップの FPS を使う',
+        ('DotAnim', 'Use Mirrored Bone'): '左右対称のボーンを使う',
+        ('DotAnim', 'Use Snapshot'): 'スナップショットを使う',
+        ('DotAnim', 'Virtual T-Pose'): '仮想 T ポーズ',
+        ('DotAnim', 'Written humanDescription does not match the requested Avatar mapping'): (
+            '書き込んだ humanDescription が指定した Avatar マッピングと一致しません'
+        ),
+        ('DotAnim', 'directory'): 'ディレクトリ',
+        ('DotAnim', 'empty'): '空',
+        ('DotAnim', 'filepath'): 'ファイルパス',
+        ('DotAnim', 'f{frame:g} · {name}'): '{frame:g} フレーム · {name}',
+        ('DotAnim', 'human_bone'): 'ヒューマノイドボーン',
+        ('DotAnim', 'max_bytes must be a positive integer'): 'max_bytes は正の整数である必要があります',
+        ('DotAnim', '{count} BlendShapes'): '{count} ブレンドシェイプ',
+        ('DotAnim', '{count} bones'): '{count} ボーン',
+        ('DotAnim', '{count} clips selected'): '{count} 件のクリップを選択中',
+        ('DotAnim', '{count} events'): '{count} イベント',
+        ('DotAnim', '{count} hierarchy issues: {issues}'): '階層の問題 {count} 件：{issues}',
+        ('DotAnim', '{count} missing required: {bindings}'): '必須の割り当てが {count} 件不足：{bindings}',
+        ('DotAnim', '{count} unmatched: {bindings}'): '未一致 {count} 件：{bindings}',
+        ('DotAnim', '{duration:g} s'): '{duration:g} 秒',
+        ('DotAnim', '{human} ({bone}) must descend from {ancestor} ({parent})'): (
+            '{human}（{bone}）は {ancestor}（{parent}）の子孫ボーンである必要があります'
+        ),
+        ('DotAnim', '{minimum:g}% → {maximum:g}%'): '{minimum:g}% → {maximum:g}%',
+        ('DotAnim', '{name} Diagnostics'): '{name} 診断情報',
+        ('DotAnim', '{name} · {kind}'): '{name} · {kind}',
+        ('DotAnim', '{name}: Unsupported sections skipped: {sections}'): '{name}：未対応のセクションをスキップ：{sections}',
+        ('DotAnim', '{name}: UpperChest is unmapped; omitting UpperChestTDOF channels'): (
+            '{name}：上胸の割り当てがないため UpperChestTDOF チャンネルを省略します'
+        ),
+        ('DotAnim', '{name}: {error}'): '{name}：{error}',
+        ('DotAnim', '{operation}: {category}'): '{operation}：{category}',
+        ('DotAnim', '{rate:g} FPS'): '{rate:g} FPS',
+        ('DotAnim', '{req}/{req_total} Req · {mapped}/{total}'): '必須 {req}/{req_total} · {mapped}/{total}',
+        ('DotAnim', '{start:g}–{end:g}f'): '{start:g}～{end:g} フレーム',
+        ('DotAnim', '×'): '×',
+    },
 }
-_LIMBS = {
-    'Upper Leg': ('大腿', '大腿', '太もも'),
-    'Lower Leg': ('小腿', '小腿', 'すね'),
-    'Foot': ('脚', '足部', '足'),
-    'Toes': ('脚趾', '腳趾', '足指'),
-    'Shoulder': ('肩部', '肩部', '肩'),
-    'Upper Arm': ('上臂', '上臂', '上腕'),
-    'Lower Arm': ('前臂', '前臂', '前腕'),
-    'Hand': ('手', '手', '手'),
-    'Eye': ('眼睛', '眼睛', '目'),
-}
-_FINGERS = {
-    'Thumb': ('拇指', '拇指', '親指'),
-    'Index': ('食指', '食指', '人差し指'),
-    'Middle': ('中指', '中指', '中指'),
-    'Ring': ('无名指', '無名指', '薬指'),
-    'Little': ('小指', '小指', '小指'),
-}
-
-_FINGER_SEGMENTS = (
-    ('Proximal', ('近节', '近節', '基節')),
-    ('Intermediate', ('中节', '中節', '中節')),
-    ('Distal', ('远节', '遠節', '末節')),
-)
-_SIDES = (('Left', ('左', '左', '左')), ('Right', ('右', '右', '右')))
-
-
-def _combine(*terms: tuple[str, ...], separator: str = '') -> tuple[str, ...]:
-    return tuple(separator.join(words) for words in zip(*terms, strict=True))
-
-
-def _bone_rows() -> dict[str, tuple[str, ...]]:
-    entries = dict(_BONES)
-    for side, prefix in _SIDES:
-        for name, labels in _LIMBS.items():
-            entries[side + name.replace(' ', '')] = _combine(prefix, labels)
-        for finger, labels in _FINGERS.items():
-            for segment, joint in _FINGER_SEGMENTS:
-                entries[f'{side}{finger}{segment}'] = _combine(prefix, labels, joint)
-    return entries
-
-
-def _build_translations() -> dict[str, dict[tuple[str, str], str]]:
-    locales = ('zh_HANS', 'zh_HANT', 'ja_JP')
-    catalog: dict[str, dict[tuple[str, str], str]] = {locale: {} for locale in locales}
-    for message, translations in _bone_rows().items():
-        for locale, text in zip(locales, translations, strict=True):
-            catalog[locale][CONTEXT, message] = text
-    for context, rows in ((CONTEXT, _UI_ROWS), ('*', _TOOLTIP_ROWS)):
-        for line in rows.splitlines():
-            message, *translations = line.split('|')
-            for locale, text in zip(locales, translations, strict=True):
-                catalog[locale][context, message] = text
-    catalog.update({alias: catalog[locale] for alias, locale in _ALIASES.items()})
-    return catalog
-
-
-TRANSLATIONS_DICT = _build_translations()

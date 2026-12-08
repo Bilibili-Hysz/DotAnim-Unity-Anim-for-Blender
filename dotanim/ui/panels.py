@@ -15,15 +15,15 @@ from ..pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY
 from ..pipeline.source_fidelity import inspect_source_fidelity
 from ..platform.action_io import active_action_slot
 from ..platform.backup_store import has_backup
-from ..platform.gpu_hud import is_overlay_active
+from ..platform.gpu_hud import is_overlay_active, overlay_tab
 from ..platform.i18n_catalog import CONTEXT
-from ..platform.lifecycle import action_sync_status
+from ..platform.session_state import action_sync_status
 from ..platform.namespace import RIG_PROPERTY, rig_options
 from ..state.rig_settings import HUD_TAB_ITEMS
 from ..state.session_notice import get_notice
 from .common import (
     active_armature, bone_in_region, draw_properties, label_joined, label_multiline, mapping_status,
-    rig_action, scene_fps, transform_export_label,
+    rig_action, scene_fps, transform_export_label, translate_message,
 )
 
 _BONE_STATES = {
@@ -98,14 +98,14 @@ def _draw_wrapped(layout, context, message, *, icon='NONE', translated=False):
                     ui_scale=context.preferences.system.ui_scale, translated=translated)
 
 
-def _draw_hud_controls(layout, rig, settings):
-    active = is_overlay_active(rig.session_uid)
+def _draw_hud_controls(layout, context, rig, settings):
+    active = is_overlay_active(rig.session_uid, context=context)
     row = layout.row(align=True)
     row.operator_context = 'INVOKE_DEFAULT'
     row.operator('dotanim.toggle_hud', text='2D Map', text_ctxt=CONTEXT, depress=active)
     for tab, label, _ in HUD_TAB_ITEMS:
         row.operator('dotanim.silhouette_tab', text=label, text_ctxt=CONTEXT,
-                     depress=active and settings.hud_tab == tab).tab = tab
+                     depress=active and overlay_tab() == tab).tab = tab
     if active:
         row = layout.row(align=True)
         row.prop(settings, 'hud_dock_corner', text='')
@@ -116,16 +116,25 @@ def _draw_hud_controls(layout, rig, settings):
 def _draw_mapping(layout, context, rig, settings):
     states, reasons = mapping_status(rig, settings.bone_mappings)
     health = layout.box()
-    health.label(text=bpy.app.translations.pgettext_iface('Mapped {mapped}/{total} · Required {required}/{required_total}', CONTEXT).format(
-                          mapped=sum(state == 'MAPPED' for state in states.values()),
-                          total=len(HUMAN_BONES),
-                          required=sum(states.get(bone) == 'MAPPED' for bone in REQUIRED_HUMAN_BONES),
-                          required_total=len(REQUIRED_HUMAN_BONES),
-                      ), translate=False)
+    health.label(
+        text=bpy.app.translations.pgettext_iface(
+            "Mapped {mapped}/{total} · Required {required}/{required_total}", CONTEXT
+        ).format(
+            mapped=sum(state == "MAPPED" for state in states.values()),
+            total=len(HUMAN_BONES),
+            required=sum(states.get(bone) == "MAPPED" for bone in REQUIRED_HUMAN_BONES),
+            required_total=len(REQUIRED_HUMAN_BONES),
+        ),
+        translate=False,
+    )
     if reasons:
         alert = health.row()
         alert.alert = True
-        alert.label(text=bpy.app.translations.pgettext_iface('Invalid {count}', CONTEXT).format(count=len(reasons)), icon='ERROR', translate=False)
+        alert.label(
+            text=bpy.app.translations.pgettext_iface("Invalid {count}", CONTEXT).format(count=len(reasons)),
+            icon="ERROR",
+            translate=False,
+        )
 
     row = layout.row(align=True)
     row.operator_context = 'INVOKE_DEFAULT'
@@ -168,7 +177,11 @@ def _foldout(layout, settings, name, label, *, translated=False):
 
 
 def _frame_range_text(bounds):
-    return bpy.app.translations.pgettext_iface('{start:g}–{end:g}f', CONTEXT).format(start=bounds[0], end=bounds[1]) if bounds else '—'
+    return (
+        bpy.app.translations.pgettext_iface("{start:g}–{end:g}f", CONTEXT).format(start=bounds[0], end=bounds[1])
+        if bounds
+        else "—"
+    )
 
 
 def _draw_advanced(layout, settings, clip_type):
@@ -207,7 +220,8 @@ def _draw_notice(layout, context):
     row.alert = notice.level == 'ERROR'
     row.label(text='Last Notice', text_ctxt=CONTEXT, icon='ERROR' if notice.level in {'WARNING', 'ERROR'} else 'INFO')
     row.operator('dotanim.dismiss_notice', text='', icon='X')
-    _draw_wrapped(box, context, notice.message, translated=True)
+    message = translate_message(notice.template, bpy.app.translations.pgettext_iface, params=notice.params)
+    _draw_wrapped(box, context, message, translated=True)
     if notice.fix_operator:
         box.operator_context = 'INVOKE_DEFAULT'
         fix = box.operator(notice.fix_operator, text=notice.fix_label, text_ctxt=CONTEXT)
@@ -229,12 +243,9 @@ class DOTANIM_PT_main(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'DotAnim'
-    bl_label = ''
+    bl_label = 'Import & Export'
     bl_translation_context = CONTEXT
     bl_order = 0
-
-    def draw_header(self, context: bpy.types.Context) -> None:
-        self.layout.label(text='Import & Export', text_ctxt=CONTEXT)
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
@@ -245,12 +256,17 @@ class DOTANIM_PT_main(bpy.types.Panel):
             return
         settings = rig_options(rig) if rig.is_property_set(RIG_PROPERTY) else None
         action = rig_action(rig)
-        clip_type = export_clip_type(action, settings)
+        slot = active_action_slot(rig)
+        clip_type = export_clip_type(action, settings, slot=slot, cached_only=True)
         kind = bpy.app.translations.pgettext_iface(clip_type.value.title(), CONTEXT)
         if settings is None or settings.export_clip_type == 'AUTO':
             kind = bpy.app.translations.pgettext_iface('Auto → {type}', CONTEXT).format(type=kind)
         summary = layout.box().column(align=True)
-        summary.label(text=bpy.app.translations.pgettext_iface('Rig: {name} · {type}', CONTEXT).format(name=rig.name, type=kind), icon='ARMATURE_DATA', translate=False)
+        summary.label(
+            text=bpy.app.translations.pgettext_iface("Rig: {name} · {type}", CONTEXT).format(name=rig.name, type=kind),
+            icon="ARMATURE_DATA",
+            translate=False,
+        )
         if action:
             inspected = cached_clip_summary(rig, action, scene_fps=scene_fps(context.scene))
             bounds = inspected.frame_range if inspected else None
@@ -262,11 +278,10 @@ class DOTANIM_PT_main(bpy.types.Panel):
             )
         else:
             summary.label(text='No Action', icon='ACTION', text_ctxt=CONTEXT)
-        slot = active_action_slot(rig)
         source_path = get_source_path(action, slot, cached_only=True) if action else None
         if source_path:
             status = summary.row(align=True)
-            dirty = action_sync_status(action, slot) == 'DIRTY'
+            dirty = action_sync_status(action, slot, cached_only=True) == 'DIRTY'
             label = 'Unsynced edits · {name}' if dirty else 'Linked · {name}'
             status.alert = dirty
             status.label(text=bpy.app.translations.pgettext_iface(label, CONTEXT).format(name=source_path.name),
@@ -303,13 +318,20 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
     def draw_filter(self, context, layout):
         layout.prop(self, 'filter_name', text='', icon='VIEWZOOM')
 
+    _last_filter = None
+
     def filter_items(self, context, data, propname):
         rig = active_armature(context)
         actions = getattr(data, propname)
         if rig is None:
             return [0] * len(actions), []
-        mask = cached_rig_action_mask(rig, actions, query=self.filter_name)
-        return [self.bitflag_filter_item if show else 0 for show in mask], []
+        mask = cached_rig_action_mask(rig, actions, query=self.filter_name, scene=context.scene)
+        previous = DOTANIM_UL_rig_clips._last_filter
+        bitflag = self.bitflag_filter_item
+        if previous is None or previous[0] is not mask or previous[1] != bitflag:
+            previous = mask, bitflag, [bitflag if show else 0 for show in mask]
+            DOTANIM_UL_rig_clips._last_filter = previous
+        return previous[2], []
 
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index, flt_flag):
         rig = active_armature(context)
@@ -317,8 +339,9 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
             return
         row = layout.row(align=True)
         row.operator_context = 'EXEC_DEFAULT'
-        row.operator('dotanim.switch_clip', text=item.name, icon='ACTION', translate=False,
-                     depress=item == rig_action(rig)).action_name = item.name
+        switch = row.operator('dotanim.switch_clip', text=item.name, icon='ACTION', translate=False,
+                              depress=item == rig_action(rig))
+        switch.action_uid, switch.rig_uid = str(item.session_uid), str(rig.session_uid)
         summary = cached_clip_summary(rig, item, scene_fps=scene_fps(context.scene))
         if summary and (summary.rig.has_root_transform or summary.rig.bones):
             row.label(text='', icon='BONE_DATA')
@@ -326,8 +349,9 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
             row.label(text='', icon='SHAPEKEY_DATA')
         if summary and summary.events:
             row.label(text=str(len(summary.events)), icon='MARKER', translate=False)
-        row.operator('dotanim.toggle_clip_fake_user', text='',
-                     icon='FAKE_USER_ON' if item.use_fake_user else 'FAKE_USER_OFF').action_name = item.name
+        fake_user = row.operator('dotanim.toggle_clip_fake_user', text='',
+                                 icon='FAKE_USER_ON' if item.use_fake_user else 'FAKE_USER_OFF')
+        fake_user.action_uid, fake_user.rig_uid = str(item.session_uid), str(rig.session_uid)
 
 
 def _draw_armature(layout, settings, rig_summary):
@@ -345,8 +369,13 @@ def _draw_armature(layout, settings, rig_summary):
             box.operator('dotanim.focus_animated_bone', text=bone.name, icon='BONE_DATA',
                          translate=False).bone_name = bone.name
     if rig_summary.unmatched_transforms:
-        box.label(text=bpy.app.translations.pgettext_iface('Unmatched transforms: {count}', CONTEXT).format(count=len(rig_summary.unmatched_transforms)),
-                  translate=False, icon='INFO')
+        box.label(
+            text=bpy.app.translations.pgettext_iface("Unmatched transforms: {count}", CONTEXT).format(
+                count=len(rig_summary.unmatched_transforms)
+            ),
+            translate=False,
+            icon="INFO",
+        )
 
 
 def _mute_control(layout, mesh_name, *, muted, key_name=''):
@@ -398,16 +427,13 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'DotAnim'
-    bl_label = ''
+    bl_label = 'Clip Content'
     bl_translation_context = CONTEXT
     bl_order = 1
 
     @classmethod
     def poll(cls, context):
         return active_armature(context) is not None
-
-    def draw_header(self, context):
-        self.layout.label(text='Clip Content', text_ctxt=CONTEXT)
 
     def draw(self, context):
         rig = active_armature(context)
@@ -428,8 +454,12 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
         row.operator('dotanim.batch_export_clips', text='Export All…', text_ctxt=CONTEXT)
         delete = row.row(align=True)
         delete.enabled = action is not None
-        delete.operator('dotanim.delete_clip', text='', icon='TRASH').action_name = action.name if action else ''
-        layout.template_list(DOTANIM_UL_rig_clips.__name__, '', bpy.data, 'actions', settings, 'clip_list_index', rows=4)
+        delete_clip = delete.operator('dotanim.delete_clip', text='', icon='TRASH')
+        delete_clip.action_uid = str(action.session_uid) if action is not None else ''
+        delete_clip.rig_uid = str(rig.session_uid)
+        layout.template_list(
+            DOTANIM_UL_rig_clips.__name__, "", bpy.data, "actions", settings, "clip_list_index", rows=4
+        )
         if action is None:
             return
         fps = scene_fps(context.scene)
@@ -438,18 +468,35 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
             layout.operator('dotanim.refresh_clip_summary', text='Inspect Clip', text_ctxt=CONTEXT, icon='FILE_REFRESH')
         else:
             clip_type = bpy.app.translations.pgettext_iface(summary.clip_type, CONTEXT)
-            loop = bpy.app.translations.pgettext_iface('Loop' if summary.loop_time else 'Loop Off', CONTEXT)
-            rate = bpy.app.translations.pgettext_iface('{rate:g} FPS', CONTEXT).format(rate=summary.fps or fps)
-            layout.label(text=' · '.join((clip_type, loop, _frame_range_text(summary.frame_range), rate)), translate=False)
+            loop = bpy.app.translations.pgettext_iface("Loop" if summary.loop_time else "Loop Off", CONTEXT)
+            rate = bpy.app.translations.pgettext_iface("{rate:g} FPS", CONTEXT).format(rate=summary.fps or fps)
+            layout.label(
+                text=" · ".join((clip_type, loop, _frame_range_text(summary.frame_range), rate)), translate=False
+            )
         slot = active_action_slot(rig)
-        snapshot = inspect_source_fidelity(action, slot, is_dirty=action_sync_status(action, slot) == 'DIRTY', cached_only=True)
+        snapshot = inspect_source_fidelity(
+            action, slot, is_dirty=action_sync_status(action, slot, cached_only=True) == "DIRTY", cached_only=True,
+        )
         row = layout.row(align=True)
         if snapshot.state == 'NONE':
             row.label(text='Source Snapshot: Curves', text_ctxt=CONTEXT)
-        else:
-            label = 'Source Snapshot: Active ({kb:.1f} KB)' if snapshot.state == 'ACTIVE' else 'Source Snapshot: Partial ({kb:.1f} KB)'
-            row.label(text=bpy.app.translations.pgettext_iface(label, CONTEXT).format(kb=snapshot.size_bytes / 1024), translate=False)
+        elif snapshot.state == 'INVALID':
+            row.label(text='Source Snapshot: Invalid', text_ctxt=CONTEXT, icon='ERROR')
             row.operator('dotanim.clear_source_snapshot', text='Clear', text_ctxt=CONTEXT)
+        elif snapshot.state == 'UNCHECKED':
+            row.label(text='Source Snapshot: Unchecked', text_ctxt=CONTEXT)
+            row.operator('dotanim.clear_source_snapshot', text='Clear', text_ctxt=CONTEXT)
+        else:
+            label = (
+                "Source Snapshot: Active ({kb:.1f} KB)"
+                if snapshot.state == "ACTIVE"
+                else "Source Snapshot: Partial ({kb:.1f} KB)"
+            )
+            row.label(
+                text=bpy.app.translations.pgettext_iface(label, CONTEXT).format(kb=snapshot.size_bytes / 1024),
+                translate=False,
+            )
+            row.operator("dotanim.clear_source_snapshot", text="Clear", text_ctxt=CONTEXT)
         if summary is None:
             return
         _draw_armature(layout, settings, summary.rig)
@@ -473,7 +520,7 @@ class DOTANIM_PT_rig_setup(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'DotAnim'
-    bl_label = ''
+    bl_label = 'Humanoid Mapping'
     bl_translation_context = CONTEXT
     bl_options = {'DEFAULT_CLOSED'}
     bl_order = 2
@@ -482,16 +529,13 @@ class DOTANIM_PT_rig_setup(bpy.types.Panel):
     def poll(cls, context: bpy.types.Context) -> bool:
         return active_armature(context) is not None
 
-    def draw_header(self, context: bpy.types.Context) -> None:
-        self.layout.label(text='Humanoid Mapping', text_ctxt=CONTEXT)
-
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         rig = active_armature(context)
         settings = _editable_settings(layout, rig)
         if settings is None:
             return
-        _draw_hud_controls(layout, rig, settings)
+        _draw_hud_controls(layout, context, rig, settings)
         _draw_mapping(layout, context, rig, settings)
         files = layout.column(align=True)
         files.operator_context = 'INVOKE_DEFAULT'

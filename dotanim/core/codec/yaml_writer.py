@@ -3,17 +3,19 @@
 
 from collections.abc import Iterator
 from io import StringIO
+from dataclasses import replace
 from itertools import chain
 from math import isnan
 import os
+import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TextIO
 
 from ..diagnostics import Message
-from ..ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack, is_valid_document_file_id
-from .yaml_bindings import TRANSFORM_BINDINGS, binding_hash, float_binding
-from .yaml_lexer import (
+from ..ir import AnimClipIR, ClipBinding, ClipType, FloatTrack, Keyframe, TransformTrack, is_valid_document_file_id
+from .yaml_bindings import TRANSFORM_BINDINGS, binding_hash, float_binding, script_binding_key
+from ..yaml_lexer import (
     CLIP_FIELDS, CURVE_FIELDS, EVENT_FIELDS, RAW_REFERENCE_FIELDS, SETTINGS_FIELDS, TRANSFORM_SECTIONS, format_scalar,
 )
 
@@ -29,6 +31,9 @@ def _curve_value(keys: tuple[Keyframe, ...], axes: str, field: str) -> str:
 
 def _emit_curve(target: TextIO, track: FloatTrack | TransformTrack,
                 channels: tuple[list[Keyframe], ...], axes: str, component: str = "") -> None:
+    if len(channels) != (len(axes) or 1):
+        raise ValueError(Message('Unity curve at {path!r} requires {count} components',
+                                 path=track.path, count=len(axes) or 1))
     if any(len(channel) != len(channels[0]) for channel in channels):
         raise ValueError(Message("Unity vector curve at {path!r} requires equal component key counts", path=track.path))
     target.write("      serializedVersion: 2\n")
@@ -63,41 +68,87 @@ def _emit_curve(target: TextIO, track: FloatTrack | TransformTrack,
             target.write(f"      {field}: {getattr(track, attribute)}\n")
 
 
+_REFERENCE_FIELD = re.compile(r'[ \t]*(fileID|guid|type)[ \t]*:[ \t]*(-?[0-9]+|[a-fA-F0-9]+)[ \t]*')
+
+
+def is_valid_object_reference(value: object) -> bool:
+    if not isinstance(value, str) or not value.startswith('{') or not value.endswith('}'):
+        return False
+    fields = {}
+    for entry in value[1:-1].split(','):
+        match = _REFERENCE_FIELD.fullmatch(entry)
+        if match is None or match[1] in fields:
+            return False
+        fields[match[1]] = match[2]
+    if (fields.keys() not in ({'fileID'}, {'fileID', 'guid', 'type'})
+            or any(not re.fullmatch(r'-?[0-9]+', fields[name]) for name in ('fileID', 'type') if name in fields)
+            or ('guid' in fields and not re.fullmatch(r'[0-9a-fA-F]{32}', fields['guid']))):
+        return False
+    file_id = fields['fileID']
+    digits = file_id.removeprefix('-').lstrip('0') or '0'
+    if len(digits) > 19:
+        return False
+    fid = -int(digits) if file_id.startswith('-') else int(digits)
+    return -(1 << 63) <= fid < (1 << 63)
+
+
+def _object_reference(value: str) -> str:
+    if not is_valid_object_reference(value):
+        raise ValueError(Message('Invalid Unity object reference: {value!r}', value=value))
+    return value
+
+
 def _normalized_script(script: str) -> str:
-    return script.strip() or "{fileID: 0}"
+    if isinstance(script, str):
+        script = script.strip() or "{fileID: 0}"
+    return _object_reference(script)
 
 
-def _bindings(clip: AnimClipIR) -> Iterator[tuple[int, int, int, int, str, bool]]:
+def _bindings(clip: AnimClipIR) -> Iterator[ClipBinding]:
     for track in clip.transform_tracks:
         for field, attribute_id in TRANSFORM_BINDINGS.items():
             if getattr(track, field) is not None:
-                yield binding_hash(track.path), attribute_id, 4, (4 if field == "euler" else 0), "{fileID: 0}", False
+                yield ClipBinding(binding_hash(track.path), attribute_id, 4, 4 if field == "euler" else 0)
     for track in clip.float_tracks:
-        yield binding_hash(track.path), *float_binding(track), _normalized_script(track.script), track.is_int_curve
+        yield ClipBinding(binding_hash(track.path), *float_binding(track),
+                          _normalized_script(track.script), track.is_int_curve)
+
+
+def _binding_key(binding: ClipBinding) -> tuple:
+    return binding.path, binding.attribute, binding.class_id, script_binding_key(_normalized_script(binding.script))
+
+
+def _merged_bindings(clip: AnimClipIR) -> Iterator[ClipBinding]:
+    saved = {_binding_key(binding): binding for binding in clip.bindings}
+    for binding in _bindings(clip):
+        original = saved.pop(_binding_key(binding), None)
+        yield replace(original, is_int_curve=binding.is_int_curve or original.is_int_curve) if original else binding
+    yield from saved.values()
 
 
 def _emit_bindings(target: TextIO, clip: AnimClipIR, version: int) -> None:
     target.write("  m_ClipBindingConstant:\n")
-    bindings = _bindings(clip)
+    bindings = _merged_bindings(clip)
     first = next(bindings, None)
     if first is None:
         target.write("    genericBindings: []\n")
     else:
         target.write("    genericBindings:\n")
-        for path, attribute, class_id, custom_type, script, is_int in chain((first,), bindings):
+        for binding in chain((first,), bindings):
             target.write(
                 f"    - serializedVersion: 2\n"
-                f"      path: {path}\n"
-                f"      attribute: {attribute}\n"
-                f"      script: {script}\n"
-                f"      typeID: {class_id}\n"
-                f"      customType: {custom_type}\n"
+                f"      path: {binding.path}\n"
+                f"      attribute: {binding.attribute}\n"
+                f"      script: {_normalized_script(binding.script)}\n"
+                f"      typeID: {binding.class_id}\n"
+                f"      customType: {binding.custom_type}\n"
                 f"      isPPtrCurve: 0\n"
             )
             if version >= 7:
-                target.write(f"      isIntCurve: {int(is_int)}\n      isSerializeReferenceCurve: 0\n")
+                target.write(f"      isIntCurve: {int(binding.is_int_curve)}\n"
+                             f"      isSerializeReferenceCurve: {int(binding.is_serialize_reference_curve)}\n")
             if version == 8:
-                target.write("      metaData: 0\n")
+                target.write(f"      metaData: {binding.metadata:d}\n")
     target.write("    pptrCurveMapping: []\n")
 
 
@@ -105,6 +156,14 @@ def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> No
     version = clip.yaml_version if yaml_version is None else yaml_version
     if version not in (6, 7, 8):
         raise ValueError(Message("Unsupported Unity YAML version: {version}", version=version))
+
+    if any(
+        binding.metadata and version < 8 or binding.is_serialize_reference_curve and version < 7
+        for binding in clip.bindings
+    ):
+        raise ValueError(
+            Message("Unity YAML version {version} cannot preserve the clip binding metadata", version=version)
+        )
 
     def emit_clip_field(field: str) -> None:
         target.write(f"  {field}: {format_scalar(getattr(clip, CLIP_FIELDS[field]))}\n")
@@ -166,7 +225,9 @@ def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> No
     target.write("  m_AnimationClipSettings:\n    serializedVersion: 2\n")
     for field, attribute in SETTINGS_FIELDS.items():
         value = latest_key if field == "m_StopTime" and latest_key is not None else getattr(clip.settings, attribute)
-        target.write(f"    {field}: {value if attribute in RAW_REFERENCE_FIELDS else format_scalar(value)}\n")
+        target.write(
+            f"    {field}: {_object_reference(value) if attribute in RAW_REFERENCE_FIELDS else format_scalar(value)}\n"
+        )
 
     # Unity regenerates these editor-only scalar caches from the runtime curves.
     target.write("  m_EditorCurves: []\n  m_EulerEditorCurves: []\n")
@@ -177,7 +238,8 @@ def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> No
         for field, attribute in EVENT_FIELDS.items():
             prefix = "  - " if field == "time" else "    "
             value = getattr(event, attribute)
-            target.write(f"{prefix}{field}: {value if attribute in RAW_REFERENCE_FIELDS else format_scalar(value)}\n")
+            scalar = _object_reference(value) if attribute in RAW_REFERENCE_FIELDS else format_scalar(value)
+            target.write(f"{prefix}{field}: {scalar}\n")
 
 
 def write_anim_text(clip: AnimClipIR, *, yaml_version: int | None = None) -> str:

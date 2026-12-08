@@ -160,7 +160,12 @@ def _aligned_meta_positions(skeleton: Mapping[str, SkeletonBonePose], bone_map: 
             meta[rig] = (matrix[0][3], matrix[1][3], matrix[2][3])
     checked_vertical = False
     # The leg span also detects a heading change on a nearly vertical skeleton.
-    for start, end in (('Hips', 'Head'), ('Hips', 'LeftFoot'), ('Hips', 'RightFoot'), ('LeftUpperLeg', 'RightUpperLeg')):
+    for start, end in (
+        ("Hips", "Head"),
+        ("Hips", "LeftFoot"),
+        ("Hips", "RightFoot"),
+        ("LeftUpperLeg", "RightUpperLeg"),
+    ):
         if start in bone_map and end in bone_map:
             rest_dir = _joint_direction(positions, bone_map[start], bone_map[end])
             meta_dir = _joint_direction(meta, bone_map[start], bone_map[end])
@@ -433,9 +438,17 @@ def _fit_rig(
     center, body_rotation = body_frame({human: positions[rig] for human, rig in bone_map.items()})
     parent = parents[hips]
     return HumanoidCalibration(
-        dict(bone_map), inverse_map, bones, max(.05, center[1] - ground) if min(center[1], position[1]) > ground else 1.,
-        position, rest_world[hips], "UpperChest" in bones, "Neck" in bones, body_rotation,
-        positions[parent] if parent else (0., 0., 0.), rest_world[parent] if parent else _IDENTITY,
+        dict(bone_map),
+        inverse_map,
+        bones,
+        max(0.05, center[1] - ground) if min(center[1], position[1]) > ground else 1.0,
+        position,
+        rest_world[hips],
+        "UpperChest" in bones,
+        "Neck" in bones,
+        body_rotation,
+        positions[parent] if parent else (0.0, 0.0, 0.0),
+        rest_world[parent] if parent else _IDENTITY,
         _twist_fraction(human_description, "upper_arm_twist"),
         _twist_fraction(human_description, "lower_arm_twist"),
         _twist_fraction(human_description, "upper_leg_twist"),

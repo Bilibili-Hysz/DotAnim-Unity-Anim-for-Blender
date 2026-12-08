@@ -8,7 +8,7 @@ from os import PathLike
 from pathlib import Path
 from stat import S_ISREG
 
-from ..diagnostics import Message
+from .diagnostics import Message
 
 TRANSFORM_SECTIONS = {
     "m_RotationCurves": ("rotation", "xyzw"),
@@ -145,6 +145,11 @@ def read_bounded_text(path: str | PathLike[str], *, max_bytes: int | None, encod
     return data.decode(encoding).replace('\r\n', '\n').replace('\r', '\n')
 
 
+def is_block_scalar(text: str) -> bool:
+    """Recognize a YAML block scalar indicator, including indentation and chomping."""
+    return re.fullmatch(r'[|>](?:[1-9][-+]?|[-+][1-9]?)?', plain_scalar(text)) is not None
+
+
 def parse_string(text: str) -> str:
     """Read a single-line Unity YAML string scalar."""
     if text.startswith('"'):
@@ -254,7 +259,9 @@ def parse_vector(text: str, axes: str) -> tuple[float, ...]:
     try:
         return tuple(components[axis] for axis in axes)
     except KeyError as error:
-        raise ValueError(Message("Missing {axis!r} in Unity vector: {text!r}", axis=error.args[0], text=text)) from error
+        raise ValueError(
+            Message("Missing {axis!r} in Unity vector: {text!r}", axis=error.args[0], text=text)
+        ) from error
 
 
 def format_scalar(value: str | float | int | bool) -> str:

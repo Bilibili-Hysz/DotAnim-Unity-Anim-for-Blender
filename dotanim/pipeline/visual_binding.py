@@ -12,7 +12,7 @@ from ..core.diagnostics import Message
 from ..platform.action_io import (
     active_action_slot,
     assign_action_slot,
-    is_curve_muted,
+    is_curve_muted, is_modifier_only,
     iter_slot_fcurves,
     set_action_slot,
     supports_slotted_actions,
@@ -44,7 +44,7 @@ def slot_fcurves(action: bpy.types.Action | None, slot: bpy.types.ActionSlot | N
     return {
         (curve.data_path, curve.array_index): curve
         for curve in iter_slot_fcurves(action, slot)
-        if not curve.is_empty and not is_curve_muted(curve)
+        if (not curve.is_empty or is_modifier_only(curve)) and not is_curve_muted(curve)
     }
 
 
@@ -54,15 +54,12 @@ def _visual_binding(
     action: bpy.types.Action | None,
     slot: bpy.types.ActionSlot | None,
 ) -> Iterator[None]:
-    if action is None:
+    if slot is None:
         if owner.animation_data is None:
             yield
         else:
             with suspended_action(owner):
                 yield
-        return
-    if slot is None:
-        yield
         return
     created = owner.animation_data is None
     ad = owner.animation_data_create()
@@ -183,7 +180,7 @@ def visual_evaluation(
         stack.enter_context(_object_mode_for_sampling(armature))
         stack.callback(scene.frame_set, current, subframe=subframe)
         for owner, (action, slot) in bindings.items():
-            # Disable NLA on unbound ShapeKeys during single-action export.
+            # Keep unbound owners out of single-Action evaluation.
             ad = owner.animation_data
             if slot is None and ad and ad.use_nla and ad.nla_tracks:
                 stack.callback(setattr, ad, 'use_nla', True)

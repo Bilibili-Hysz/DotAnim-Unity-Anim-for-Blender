@@ -3,16 +3,19 @@
 
 import re
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
+from hashlib import sha256
 from io import StringIO
 from math import isfinite
-from os import PathLike
+from os import PathLike, fstat, name as os_name
 from pathlib import Path
+from stat import S_IMODE, S_ISREG
 from tempfile import NamedTemporaryFile
 from typing import cast
 from uuid import uuid4
 
-from ..codec.yaml_lexer import (
+from ..yaml_lexer import (
     Lines, format_scalar, mapping, parse_bool, parse_float, parse_string, parse_vector, plain_scalar,
     read_bounded_text, sequence,
 )
@@ -256,12 +259,38 @@ def _human_entries(bone_map: dict[str, str], source: HumanDescription, indent: i
         if not (bone := bone_map.get(human)):
             continue
         limit = source.limits.get(human, default_limit) if source.bone_map.get(human) == bone else default_limit
-        entries.extend((f'{prefix}- boneName: {format_scalar(bone)}',
-                        f'{prefix}  humanName: {format_scalar(unity_human_bone_name(human))}', prefix + '  limit:'))
-        for name in ('min', 'max', 'value'):
-            entries.append(f'{prefix}    {name}: {_format_vector("xyz", getattr(limit, name))}')
-        entries.extend((f'{prefix}    length: {format_scalar(limit.length)}', f'{prefix}    modified: {int(limit.modified)}'))
-    return entries if len(entries) > 1 else [prefix + 'human: []']
+        entries.extend(
+            (
+                f"{prefix}- boneName: {format_scalar(bone)}",
+                f"{prefix}  humanName: {format_scalar(unity_human_bone_name(human))}",
+                prefix + "  limit:",
+            )
+        )
+        for name in ("min", "max", "value"):
+            entries.append(f"{prefix}    {name}: {_format_vector('xyz', getattr(limit, name))}")
+        entries.extend(
+            (f"{prefix}    length: {format_scalar(limit.length)}", f"{prefix}    modified: {int(limit.modified)}")
+        )
+    return entries if len(entries) > 1 else [prefix + "human: []"]
+
+
+def _read_meta_source(destination):
+    try:
+        info = destination.stat()
+        if not S_ISREG(info.st_mode):
+            raise ValueError(Message('Path must be a regular file'))
+        if info.st_size > _MAX_META_BYTES:
+            raise ValueError(Message('File exceeds the size limit ({size} > {limit} bytes)',
+                                     size=info.st_size, limit=_MAX_META_BYTES))
+        with destination.open('rb') as stream:
+            raw = stream.read(_MAX_META_BYTES + 1)
+            info = fstat(stream.fileno())
+    except FileNotFoundError:
+        return b'', None
+    if len(raw) > _MAX_META_BYTES:
+        raise ValueError(Message('File exceeds the size limit ({size} > {limit} bytes)',
+                                 size=len(raw), limit=_MAX_META_BYTES))
+    return raw, (info.st_size, info.st_mtime_ns, sha256(raw).digest())
 
 
 def write_fbx_meta_file(
@@ -269,11 +298,12 @@ def write_fbx_meta_file(
     has_translation_dof: bool = False,
 ) -> None:
     """Write Humanoid mapping metadata, preserving the target's GUID and other importer settings."""
-    destination = Path(path)
-    try:
-        text = read_bounded_text(destination, max_bytes=_MAX_META_BYTES)
-    except FileNotFoundError:
+    destination = Path(path).resolve()
+    raw, stamp = _read_meta_source(destination)
+    if stamp is None:
         text = f'fileFormatVersion: 2\nguid: {uuid4().hex}\nModelImporter:\n  serializedVersion: 22200\n'
+    else:
+        text = raw.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
     lines = text.removesuffix('\n').split('\n')
     importer = _find_mapping_span(lines, 'ModelImporter', 0)
     if importer is None or plain_scalar(lines[importer.start]) != 'ModelImporter:':
@@ -288,9 +318,11 @@ def write_fbx_meta_file(
         source = description or parse_human_description_text('\n'.join(block[span]))
     payload = block[span]
     field_depth = _field_indent(payload, depth + 2)
-    prefix = ' ' * field_depth
-    _set_mapping(payload, 'human', field_depth, _human_entries(bone_map, source, field_depth))
-    _set_mapping(payload, 'hasTranslationDoF', field_depth, [f'{prefix}hasTranslationDoF: {int(bool(has_translation_dof))}'])
+    prefix = " " * field_depth
+    _set_mapping(payload, "human", field_depth, _human_entries(bone_map, source, field_depth))
+    _set_mapping(
+        payload, "hasTranslationDoF", field_depth, [f"{prefix}hasTranslationDoF: {int(bool(has_translation_dof))}"]
+    )
     block[span] = payload
     _set_mapping(block, 'animationType', depth, [' ' * depth + 'animationType: 3'])
     setup = _find_mapping_span(block, 'avatarSetup', depth)
@@ -312,11 +344,30 @@ def write_fbx_meta_file(
     if check.bone_map != expected or check.has_translation_dof != bool(has_translation_dof):
         raise ValueError('Written humanDescription does not match the requested Avatar mapping')
 
+    if stamp is None:
+        try:
+            with destination.open('x', encoding='utf-8', newline='\n') as output:
+                output.write(candidate)
+        except FileExistsError as error:
+            raise ValueError(Message('The FBX metadata changed on disk; reopen it before exporting')) from error
+        return
+
     temporary = None
     try:
-        with NamedTemporaryFile(mode='w', dir=destination.parent, encoding='utf-8', newline='\n', delete=False) as output:
+        with NamedTemporaryFile(
+            mode="w", dir=destination.parent, encoding="utf-8", newline="\n", delete=False
+        ) as output:
             temporary = Path(output.name)
             output.write(candidate)
+        if os_name != 'nt':
+            with suppress(OSError):
+                temporary.chmod(S_IMODE(destination.stat().st_mode))
+        try:
+            _, live_stamp = _read_meta_source(destination)
+        except (OSError, ValueError) as error:
+            raise ValueError(Message('The FBX metadata changed on disk; reopen it before exporting')) from error
+        if live_stamp != stamp:
+            raise ValueError(Message('The FBX metadata changed on disk; reopen it before exporting'))
         temporary.replace(destination)
     finally:
         if temporary is not None:

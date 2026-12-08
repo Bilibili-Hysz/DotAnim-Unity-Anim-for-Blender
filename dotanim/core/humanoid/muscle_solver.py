@@ -178,9 +178,14 @@ def _forward_kinematics(transforms: _Pose, calib: HumanoidCalibration, hips_pos:
         offset = rotate_vector(parent_q, bone.ancestor_offset)
         if position is not None:
             delta = cast(Vec3, tuple(value - rest for value, rest in zip(position, bone.rest_local_pos, strict=True)))
-            offset = cast(Vec3, tuple(value + shift for value, shift in zip(offset, rotate_vector(parent_frame, delta), strict=True)))
-        world[human] = (cast(Vec3, tuple(origin + shift for origin, shift in zip(parent_pos, offset, strict=True))),
-                        quat_mul(parent_frame, rotation))
+            offset = cast(
+                Vec3,
+                tuple(value + shift for value, shift in zip(offset, rotate_vector(parent_frame, delta), strict=True)),
+            )
+        world[human] = (
+            cast(Vec3, tuple(origin + shift for origin, shift in zip(parent_pos, offset, strict=True))),
+            quat_mul(parent_frame, rotation),
+        )
     return world
 
 
@@ -198,8 +203,14 @@ def posed_humanoid_world(transforms: _Pose, calib: HumanoidCalibration) -> dict[
 
 def _posed_body(transforms: _Pose, calib: HumanoidCalibration) -> tuple[Vec3, Quat]:
     """FK relative to the Hips origin with the Hips held at its rest orientation."""
-    return body_frame({human: position for human, (position, _) in
-                       _forward_kinematics(transforms, calib, _ZERO, calib.hips_tpose_q or calib.hips_rest_rot_unity).items()})
+    return body_frame(
+        {
+            human: position
+            for human, (position, _) in _forward_kinematics(
+                transforms, calib, _ZERO, calib.hips_tpose_q or calib.hips_rest_rot_unity
+            ).items()
+        }
+    )
 
 
 def _translation_frame(bone: BoneCalibration, calib: HumanoidCalibration) -> Quat:
@@ -237,7 +248,10 @@ def solve_humanoid_frame_forward(muscles: dict[str, float], root_t: Vec3 | None,
             if calib.has_translation_dof or any(name in muscles for name in channels):
                 delta = cast(Vec3, tuple(muscles.get(name, 0.) * calib.human_scale for name in channels))
                 offset = rotate_vector(_translation_frame(bone, calib), delta)
-                position = cast(Vec3, tuple(rest + shift for rest, shift in zip(position or bone.rest_local_pos, offset, strict=True)))
+                position = cast(
+                    Vec3,
+                    tuple(rest + shift for rest, shift in zip(position or bone.rest_local_pos, offset, strict=True)),
+                )
         result[bone.rig_bone] = position, quat_mul(inherited.get(human, _IDENTITY), rotation)
         if child:
             inherited[child] = _carry(bone, calib.bones[child], share, values[0])
@@ -267,9 +281,17 @@ def solve_humanoid_frame_inverse(bone_local_transforms_unity: _Pose, calib: Huma
             continue
         position, local = bone_local_transforms_unity[bone.rig_bone]
         if human in TDOF_BONES and position is not None:
-            delta = cast(Vec3, tuple(value - rest for value, rest in zip(position, bone.tpose_local_pos or bone.rest_local_pos, strict=True)))
-            for axis, value in zip('xyz', rotate_vector(quat_conjugate(_translation_frame(bone, calib)), delta), strict=True):
-                muscles[f'{human}TDOF.{axis}'] = value / calib.human_scale
+            delta = cast(
+                Vec3,
+                tuple(
+                    value - rest
+                    for value, rest in zip(position, bone.tpose_local_pos or bone.rest_local_pos, strict=True)
+                ),
+            )
+            for axis, value in zip(
+                "xyz", rotate_vector(quat_conjugate(_translation_frame(bone, calib)), delta), strict=True
+            ):
+                muscles[f"{human}TDOF.{axis}"] = value / calib.human_scale
         rotation = quat_mul(quat_conjugate(inherited.get(human, _IDENTITY)), local)
         child, share = links.get(human, ('', 1.))
         values = bone_local_quat_to_muscles(human, rotation, bone, twist_fraction=share)
@@ -291,6 +313,18 @@ def solve_humanoid_frame_inverse(bone_local_transforms_unity: _Pose, calib: Huma
     if position is None:
         world = calib.hips_rest_pos_unity
     else:
-        world = cast(Vec3, tuple(origin + shift for origin, shift in zip(calib.hips_parent_pos, rotate_vector(parent, position), strict=True)))
-    root_t = cast(Vec3, tuple((origin + shift) / calib.human_scale for origin, shift in zip(world, rotate_vector(delta, center), strict=True)))
+        world = cast(
+            Vec3,
+            tuple(
+                origin + shift
+                for origin, shift in zip(calib.hips_parent_pos, rotate_vector(parent, position), strict=True)
+            ),
+        )
+    root_t = cast(
+        Vec3,
+        tuple(
+            (origin + shift) / calib.human_scale
+            for origin, shift in zip(world, rotate_vector(delta, center), strict=True)
+        ),
+    )
     return muscles, root_t, quat_normalize(root_q)

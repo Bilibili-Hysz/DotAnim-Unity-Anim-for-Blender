@@ -39,6 +39,8 @@ def _package_imports(path, tree, modules):
             base = resolve_name('.' * node.level + (node.module or ''), package)
             names = []
             for alias in node.names:
+                if node.module is None and alias.name == '__package__':
+                    continue  # The package metadata exists before its initializer runs.
                 candidate = f'{base}.{alias.name}'
                 names.append(candidate if candidate in modules or node.module is None else base)
         else:
@@ -89,9 +91,9 @@ class StaticGuards(unittest.TestCase):
     def test_dependency_layers(self):
         blender_imports = {
             'core': set(),
-            'platform': {'bpy', 'gpu', 'gpu_extras', 'blf', 'mathutils'},
+            'platform': {'bpy', 'gpu', 'gpu_extras', 'blf', 'mathutils', 'idprop'},
             'state': {'bpy'},
-            'pipeline': {'bpy', 'mathutils'},
+            'pipeline': {'bpy', 'mathutils', 'idprop'},
             'ui': {'bpy'},
             '__init__': {'bpy'},
         }
@@ -116,17 +118,59 @@ class StaticGuards(unittest.TestCase):
         TopologicalSorter(graph).prepare()
 
     def test_reload_order_contains_every_submodule(self):
-        tree = self.trees[Path('__init__.py')]
-        order = next(node.value for node in tree.body if isinstance(node, ast.Assign)
-                     and any(isinstance(t, ast.Name) and t.id == '_SUBMODULES' for t in node.targets))
-        names = [f'dotanim.{ast.unparse(element)}' for element in order.elts]
-        self.assertCountEqual(names, self.modules.keys() - {'dotanim'})
-        positions = {name: i for i, name in enumerate(names)}
-        for name in names:
-            path = self.modules[name]
+        packages = {name for name, path in self.modules.items() if path.name == '__init__.py'}
+        self.assertEqual(len(packages), 8)
+        order = []
+
+        def visit(name):
+            if name in packages:
+                tree = self.trees[self.modules[name]]
+                check = next(node for node in tree.body if isinstance(node, ast.Assign)
+                             and ast.unparse(node.targets[0]) == '_needs_reload')
+                imports = next(node for node in tree.body if isinstance(node, ast.ImportFrom)
+                               and node.level == 1 and node.module is None)
+                reload_block = next(node for node in tree.body if isinstance(node, ast.If)
+                                    and ast.unparse(node.test) == '_needs_reload')
+                children = [alias.name for alias in imports.names]
+                with self.subTest(package=name):
+                    self.assertCountEqual(
+                        [f'{name}.{child}' for child in children],
+                        [module for module in self.modules if module.rpartition('.')[0] == name],
+                    )
+                    sentinel = 'bpy' if name == 'dotanim' else children[0]
+                    self.assertEqual(ast.unparse(check.value), f'{sentinel!r} in locals()')
+                    self.assertLess(check.lineno, imports.lineno)
+                    self.assertLess(imports.lineno, reload_block.lineno)
+                    self.assertEqual(
+                        [ast.unparse(node) for node in reload_block.body],
+                        ['import importlib', *(f'{child} = importlib.reload({child})' for child in children)],
+                    )
+                    for node in tree.body:
+                        if isinstance(node, ast.ImportFrom) and node.module in children:
+                            self.assertGreater(node.lineno, reload_block.end_lineno)
+                for child in children:
+                    visit(f'{name}.{child}')
+            order.append(name)
+
+        visit('dotanim')
+        self.assertCountEqual(order, self.modules)
+        positions = {name: index for index, name in enumerate(order)}
+        for name, path in self.modules.items():
             for line, dependency in _package_imports(path, self.trees[path], self.modules):
                 with self.subTest(path=path, line=line, dependency=dependency):
                     self.assertLess(positions[dependency], positions[name])
+        self.assertNotIn(b'_SUBMODULES', self.sources[Path('__init__.py')])
+
+    def test_no_hardcoded_extension_repository_namespace(self):
+        for path in PACKAGE.rglob('*'):
+            if path.is_file() and '__pycache__' not in path.parts:
+                with self.subTest(path=path.relative_to(PACKAGE)):
+                    self.assertNotRegex(path.read_bytes(), rb'bl_ext|user_default')
+
+    def test_diagnostics_has_no_platform_module_calls(self):
+        path = Path('platform/diagnostics_env.py')
+        self.assertNotIn('platform', set(_imported_modules(self.trees[path])))
+        self.assertNotIn(b'platform.system', self.sources[path])
 
     def test_extension_review_restrictions(self):
         self.assertFalse((PACKAGE / 'addon.py').exists())
@@ -238,11 +282,28 @@ class StaticGuards(unittest.TestCase):
                 self.assertTrue(source.startswith(b'# SPDX-License-Identifier: '))
                 self.assertNotIn(b'\r', source)
 
+    def test_final_polish_messages_are_translated(self):
+        for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
+            for message in ('Invalid Unity YAML flow collection', 'Expected a Unity YAML mapping entry',
+                            'Source Snapshot: Unchecked', 'Exit NLA Tweak Mode before changing clips'):
+                with self.subTest(locale=locale, message=message):
+                    self.assertNotEqual(TRANSLATIONS_DICT[locale][CONTEXT, message], message)
+
     def test_native_translation_catalog(self):
         catalog = TRANSLATIONS_DICT
-        self.assertEqual(set(catalog), {'zh_HANS', 'zh_HANT', 'ja_JP', 'zh_CN', 'zh_TW'})
-        self.assertEqual(catalog['zh_CN'], catalog['zh_HANS'])
-        self.assertEqual(catalog['zh_TW'], catalog['zh_HANT'])
+        self.assertEqual(set(catalog), {'zh_HANS', 'zh_HANT', 'ja_JP'})
+        path = Path('platform/i18n_catalog.py')
+        source = self.sources[path].decode('utf-8', errors='strict')
+        self.assertNotRegex(source, r'\?\?|\ufffd')
+        context, translations = self.trees[path].body
+        self.assertEqual(ast.unparse(context), "CONTEXT = 'DotAnim'")
+        self.assertIsInstance(translations, ast.AnnAssign)
+        self.assertEqual(ast.unparse(translations.target), 'TRANSLATIONS_DICT')
+        self.assertIsInstance(translations.value, ast.Dict)
+        self.assertEqual(ast.literal_eval(translations.value), catalog)
+        for locale_dict in translations.value.values:
+            self.assertIsInstance(locale_dict, ast.Dict)
+            self.assertEqual(len(locale_dict.keys), len(catalog['ja_JP']))
         formatter = Formatter()
 
         def fields(text):
@@ -265,6 +326,51 @@ class StaticGuards(unittest.TestCase):
                     text = entries[CONTEXT, message]
                     self.assertRegex(text, r'[\u3040-\u30ff\u3400-\u9fff]')
                     self.assertNotRegex(text, r'[?\ufffd\ue000-\uf8ff]')
+
+    def test_message_labels_use_native_interface_translation(self):
+        tree = self.trees[Path('ui/common.py')]
+        for name in ('label_joined', 'label_multiline'):
+            with self.subTest(function=name):
+                function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+                calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)]
+                self.assertTrue(any(ast.unparse(call.func) == 'translate_message' for call in calls))
+                self.assertTrue(any(isinstance(node, ast.Attribute) and node.attr == 'pgettext_iface'
+                                    for node in ast.walk(function)))
+                for call in calls:
+                    if isinstance(call.func, ast.Attribute) and call.func.attr == 'label':
+                        flags = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords if kw.arg == 'translate'}
+                        self.assertEqual(flags, {'translate': False})
+
+    def test_operators_define_descriptions_and_native_strings(self):
+        native = set()
+        operators = []
+        for path, tree in self.trees.items():
+            if path.parts[0] != 'ui':
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef) and any(ast.unparse(base) == 'bpy.types.Operator'
+                                                          for base in node.bases):
+                    with self.subTest(operator=node.name):
+                        description = next((item.value for item in node.body if isinstance(item, ast.Assign)
+                                            and ast.unparse(item.targets[0]) == 'bl_description'), None)
+                        self.assertIsNotNone(description)
+                        value = ast.get_docstring(node) if ast.unparse(description) == '__doc__' else ast.literal_eval(description)
+                        self.assertTrue(value and value.strip())
+                        self.assertNotIn('undocumented operator', value.lower())
+                        operators.append(node.name)
+                        native.add(value)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
+                    text = node.args[-1]
+                    if node.func.attr == 'poll_message_set':
+                        self.assertIsInstance(text, ast.Constant)
+                    if node.func.attr in {'report', 'poll_message_set'} and isinstance(text, ast.Constant):
+                        native.add(text.value)
+                    if node.func.attr == 'report' and isinstance(text, ast.Call):
+                        self.assertFalse(ast.unparse(text.func).endswith('.pgettext_rpt'), 'Use a native fixed report')
+        self.assertTrue(operators)
+        native.add('Unity AnimationClip or Avatar Mapping')
+        for entries in TRANSLATIONS_DICT.values():
+            self.assertLessEqual({('*', message) for message in native}, entries.keys())
 
     def test_native_rna_tooltips_use_the_default_context(self):
         constants = {target.id: node.value.value for tree in self.trees.values() for node in tree.body

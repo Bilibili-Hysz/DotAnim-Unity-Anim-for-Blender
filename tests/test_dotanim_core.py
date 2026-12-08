@@ -19,7 +19,7 @@ from dotanim.core.codec import (
     AnimHeaderPreview, inspect_anim_header, inspect_anim_preview, parse_anim_file, parse_anim_text, parse_clip,
     write_anim_file, write_anim_text,
 )
-from dotanim.core.codec.yaml_lexer import parse_bool, parse_float, parse_vector, read_bounded_text
+from dotanim.core.yaml_lexer import parse_bool, parse_float, parse_vector, read_bounded_text
 from dotanim.core.diagnostics import Message
 from dotanim.core.evaluator import align_keys, bezier_parameter, evaluate_curve
 from dotanim.core.humanoid import (
@@ -917,28 +917,31 @@ class CoreRoundTrips(unittest.TestCase):
     classID: 114
     script:
       fileID: 11500000
-      guid: abc123
+      guid: abc12300000000000000000000000000
       type: 3
   m_AnimationClipSettings:
     m_AdditiveReferencePoseClip:
       fileID: 7400000
-      guid: def456 # Pose clip
+      guid: def45611111111111111111111111111 # Pose clip
       type: 2
     m_HasAdditiveReferencePose: 1
   m_Events:
   - objectReferenceParameter:
       fileID: 2100000
-      guid: fed321
+      guid: fed32122222222222222222222222222
       type: 2
     functionName: ApplyReference
 ''')
         event, = clip.events
         track, = clip.float_tracks
-        self.assertEqual(event.object_reference_parameter, '{fileID: 2100000, guid: fed321, type: 2}')
-        self.assertEqual(clip.settings.additive_reference_pose_clip, '{fileID: 7400000, guid: def456, type: 2}')
+        self.assertEqual(event.object_reference_parameter,
+                         '{fileID: 2100000, guid: fed32122222222222222222222222222, type: 2}')
+        self.assertEqual(clip.settings.additive_reference_pose_clip,
+                         '{fileID: 7400000, guid: def45611111111111111111111111111, type: 2}')
         self.assertTrue(clip.settings.has_additive_reference_pose)
         self.assertEqual(event.function_name, 'ApplyReference')
-        self.assertEqual(track.script, '{fileID: 11500000, guid: abc123, type: 3}')
+        self.assertEqual(track.script,
+                         '{fileID: 11500000, guid: abc12300000000000000000000000000, type: 3}')
         self.assertEqual(parse_anim_text(write_anim_text(clip)), clip)
 
     def test_multiline_flow_object_references_strip_only_comments(self):
@@ -961,7 +964,8 @@ class CoreRoundTrips(unittest.TestCase):
         self.assertEqual(clip.float_tracks[0].script, '{fileID: 11500000, guid: deadbeef, type: 3}')
         self.assertEqual(clip.settings.additive_reference_pose_clip, '{fileID: 7400000, guid: "abc #def}", type: 2}')
         self.assertEqual(clip.events[0].object_reference_parameter, "{fileID: 2100000, guid: 'fed'' #321}', type: 2}")
-        self.assertEqual(parse_anim_text(write_anim_text(clip)), clip)
+        with self.assertRaisesRegex(ValueError, 'Invalid Unity object reference'):
+            write_anim_text(clip)
 
     def test_new_diagnostics_are_available_in_four_languages(self):
         messages = (
@@ -1050,6 +1054,44 @@ class CoreRoundTrips(unittest.TestCase):
 
 
 class AvatarMetadata(unittest.TestCase):
+    def test_fbx_meta_exclusive_creation_preserves_concurrent_unity_guid(self):
+        from dotanim.core.humanoid import avatar_meta
+
+        path = Path(self.enterContext(TemporaryDirectory())) / 'Model.fbx.meta'
+        concurrent = b'fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nModelImporter:\n'
+        read_source = avatar_meta._read_meta_source
+
+        def create_after_read(destination):
+            raw, stamp = read_source(destination)
+            self.assertIsNone(stamp)
+            path.write_bytes(concurrent)
+            return raw, stamp
+
+        with patch.object(avatar_meta, '_read_meta_source', side_effect=create_after_read):
+            with self.assertRaisesRegex(ValueError, 'metadata changed on disk'):
+                write_fbx_meta_file({'Hips': 'Pelvis'}, path)
+        self.assertEqual(path.read_bytes(), concurrent)
+
+    def test_fbx_meta_write_detects_concurrent_changes_even_with_matching_mtime(self):
+        from dotanim.core.humanoid import avatar_meta
+
+        path = Path(self.enterContext(TemporaryDirectory())) / 'Model.fbx.meta'
+        write_fbx_meta_file({'Hips': 'Pelvis'}, path)
+        concurrent = path.read_bytes().replace(b'Pelvis', b'Edited')
+        before = path.stat()
+        temporary_file = avatar_meta.NamedTemporaryFile
+
+        def modify_source(*args, **kwargs):
+            path.write_bytes(concurrent)
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            return temporary_file(*args, **kwargs)
+
+        with patch.object(avatar_meta, 'NamedTemporaryFile', side_effect=modify_source):
+            with self.assertRaisesRegex(ValueError, 'metadata changed on disk'):
+                write_fbx_meta_file({'Hips': 'Updated'}, path)
+        self.assertEqual(path.read_bytes(), concurrent)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_numeric_settings_are_finite_in_text_and_constructed_descriptions(self):
         for field, attribute in (('armStretch', 'arm_stretch'), ('legStretch', 'leg_stretch'),
                                  ('upperArmTwist', 'upper_arm_twist'), ('lowerArmTwist', 'lower_arm_twist'),
@@ -1240,3 +1282,131 @@ otherTopLevel: keep
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Wave3CodecTests(unittest.TestCase):
+    def test_populated_flow_collections_that_require_block_yaml_are_unsupported(self):
+        for section in ('m_Events', 'm_PositionCurves', 'm_RotationCurves', 'm_ScaleCurves',
+                        'm_FloatCurves', 'm_EulerCurves'):
+            for value in (' [{path: Test}]', '\n  - {path: Test}', '\n  - [Test]'):
+                with self.subTest(section=section, value=value):
+                    text = f'AnimationClip:\n  serializedVersion: 8\n  {section}:{value}\n'
+                    self.assertEqual(parse_anim_text(text).unsupported_sections, (section,))
+        for section, value in (
+            ('m_AnimationClipSettings', ' {m_LoopTime: 1}'),
+            ('m_ClipBindingConstant', ' {genericBindings: [{path: 1}]}'),
+            ('m_ClipBindingConstant', '\n    genericBindings: [{path: 1, attribute: 2, typeID: 114}]'),
+            ('m_ClipBindingConstant', '\n    genericBindings:\n    - {path: 1, attribute: 2, typeID: 114}'),
+        ):
+            with self.subTest(section=section, value=value):
+                text = f'AnimationClip:\n  serializedVersion: 8\n  {section}:{value}\n'
+                self.assertEqual(parse_anim_text(text).unsupported_sections, (section,))
+
+    def test_next_line_flow_sections_are_reported_and_empty_collections_are_ignored(self):
+        sections = {
+            'm_Events': '[{time: 0, functionName: Notify}]',
+            'm_PositionCurves': '[{path: Root}]',
+            'm_RotationCurves': '[{path: Root}]',
+            'm_ScaleCurves': '[{path: Root}]',
+            'm_EulerCurves': '[{path: Root}]',
+            'm_FloatCurves': '[{path: Root}]',
+            'm_AnimationClipSettings': '{m_LoopTime: 1}',
+            'm_ClipBindingConstant': '{genericBindings: [{path: 1}]}',
+        }
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'flow.anim'
+            for section, populated in sections.items():
+                for value in (populated, '[ ]', '{ }', '[\n    ]', '{\n    }'):
+                    with self.subTest(section=section, value=value):
+                        text = f'AnimationClip:\n  {section}: # next line\n    {value}\n  m_Name: After\n'
+                        expected = (section,) if value == populated else ()
+                        parsed = parse_anim_text(text)
+                        self.assertEqual(parsed.unsupported_sections, expected)
+                        self.assertEqual(parsed.name, 'After')
+                        path.write_text(text, encoding='utf-8')
+                        self.assertEqual(inspect_anim_preview(path).unsupported_sections, expected)
+
+    def test_writer_enforces_signed_file_id_and_hex_guid(self):
+        for reference in ('{fileID: 1, guid: a, type: 3}', '{fileID: 1, guid: ' + 'g' * 32 + ', type: 3}',
+                          f'{{fileID: {1 << 63}}}', f'{{fileID: {-(1 << 63) - 1}}}'):
+            with self.subTest(reference=reference):
+                with self.assertRaisesRegex(ValueError, 'Invalid Unity object reference'):
+                    write_anim_text(AnimClipIR('Bad reference', events=[
+                        AnimEvent(function_name='Notify', object_reference_parameter=reference),
+                    ]))
+        for file_id in (-(1 << 63), (1 << 63) - 1):
+            with self.subTest(file_id=file_id):
+                reference = f'{{fileID: {file_id}, guid: {"aB12" * 8}, type: 3}}'
+                text = write_anim_text(AnimClipIR('Valid reference', events=[
+                    AnimEvent(function_name='Notify', object_reference_parameter=reference),
+                ]))
+                self.assertEqual(parse_anim_text(text).events[0].object_reference_parameter, reference)
+
+    def test_flow_curve_and_block_scalar_are_marked_without_literal_event_data(self):
+        text = """AnimationClip:
+  m_FloatCurves:
+  - curve:
+      m_Curve: [{time: 0, value: 3}]
+    attribute: Visible
+    classID: 114
+  m_Events:
+  - time: 0
+    functionName: Notify
+    data: |-
+      First line
+      Second line
+"""
+        clip = parse_anim_text(text)
+        self.assertEqual(clip.unsupported_sections, ('m_FloatCurves', 'm_Events'))
+        self.assertEqual(clip.events[0].data, '')
+        empty = text.replace('[{time: 0, value: 3}]', '[]').split('  m_Events:')[0]
+        self.assertEqual(parse_anim_text(empty).unsupported_sections, ())
+
+    def test_v8_binding_metadata_round_trips(self):
+        clip = AnimClipIR('V8', float_tracks=[FloatTrack('', 'value', 114, [Keyframe(0, 1)])], yaml_version=8)
+        text = write_anim_text(clip).replace('isSerializeReferenceCurve: 0', 'isSerializeReferenceCurve: 1')
+        text = text.replace('metaData: 0', 'metaData: 68719476736')
+        parsed = parse_anim_text(text)
+        self.assertEqual(parsed.unsupported_sections, ())
+        binding, = parsed.bindings
+        self.assertTrue(binding.is_serialize_reference_curve)
+        self.assertEqual(binding.metadata, 68719476736)
+        self.assertEqual(parse_anim_text(write_anim_text(parsed)).bindings, parsed.bindings)
+        with self.assertRaisesRegex(ValueError, 'cannot preserve'):
+            write_anim_text(parsed, yaml_version=7)
+
+    def test_decoded_limits_cover_tracks_keys_and_events(self):
+        from dotanim.core.codec import yaml_parser
+
+        track = FloatTrack('', 'value', 114, [Keyframe(0, 1), Keyframe(1, 2)])
+        raw = write_anim_text(AnimClipIR('Limits', float_tracks=[track, track], events=[AnimEvent(), AnimEvent()]))
+        for field, limit in (('MAX_TRACKS', 1), ('MAX_KEYFRAMES', 1), ('MAX_EVENTS', 1)):
+            with self.subTest(field=field), patch.object(yaml_parser, field, limit):
+                with self.assertRaisesRegex(ValueError, 'decoded .* limit'):
+                    parse_anim_text(raw)
+        raw = write_anim_text(AnimClipIR('Vector', transform_tracks=[
+            TransformTrack('', position=tuple([Keyframe(0, 1)] for _ in range(3))),
+        ]))
+        with patch.object(yaml_parser, 'MAX_KEYFRAMES', 2), self.assertRaisesRegex(ValueError, 'decoded keyframes'):
+            parse_anim_text(raw)
+
+    def test_deep_preset_json_is_rejected_as_value_error(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'mapping.json'
+            path.write_text('{"bone_map":' + '[' * 4000 + '0' + ']' * 4000 + '}', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'Expected a JSON preset'):
+                load_bone_map_preset(path)
+
+    def test_writer_rejects_invalid_vector_width_and_raw_reference(self):
+        track = TransformTrack('Hips', position=())
+        with self.assertRaisesRegex(ValueError, 'requires 3 components'):
+            write_anim_text(AnimClipIR('Bad vector', transform_tracks=[track]))
+        bad = '{fileID: 0}\n  m_Name: injected'
+        for clip in (
+            AnimClipIR('Script', float_tracks=[FloatTrack('', 'value', 114, script=bad)]),
+            AnimClipIR('Event', events=[AnimEvent(object_reference_parameter=bad)]),
+            AnimClipIR('Settings', settings=ClipSettings(additive_reference_pose_clip=bad)),
+            AnimClipIR('Extra field', events=[AnimEvent(object_reference_parameter='{fileID: 0, extra: 9}')]),
+        ):
+            with self.subTest(name=clip.name), self.assertRaisesRegex(ValueError, 'Invalid Unity object reference'):
+                write_anim_text(clip)

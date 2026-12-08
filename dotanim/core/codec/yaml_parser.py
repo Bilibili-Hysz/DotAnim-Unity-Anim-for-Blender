@@ -21,12 +21,12 @@ from warnings import warn
 
 from ..diagnostics import Message
 from ..evaluator import curve_value_range, evaluate_curve, evaluate_quaternion_channels
-from ..ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
+from ..ir import AnimClipIR, AnimEvent, ClipBinding, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
 from ..math_utils import UNITY_ROTATION_ORDERS, key_weight, quat_dot, unity_euler_to_quat
 from .yaml_bindings import (
     binding_hash, float_binding, is_blendshape_float_track, is_humanoid_float_track, script_binding_key,
 )
-from .yaml_lexer import (
+from ..yaml_lexer import (
     CLIP_FIELDS,
     CURVE_FIELDS,
     EVENT_FIELDS,
@@ -34,6 +34,7 @@ from .yaml_lexer import (
     SETTINGS_FIELDS,
     TRANSFORM_SECTIONS,
     Lines,
+    is_block_scalar,
     mapping,
     parse_bool,
     parse_float,
@@ -59,6 +60,8 @@ _CLIP_START = re.compile(rb'(?m)^(?:\A\xef\xbb\xbf)?AnimationClip:')
 _MIDDLE_FIELD = re.compile(rb'm_(?:SampleRate|AnimationClipSettings|FloatCurves|EditorCurves):')
 _UNSUPPORTED_SECTIONS = ("m_PPtrCurves", "m_CompressedRotationCurves")
 _EDITOR_SECTIONS = ('m_EditorCurves', 'm_EulerEditorCurves')
+_BLOCK_SECTIONS = ('m_FloatCurves', 'm_Events', 'm_ClipBindingConstant', 'm_Bounds', 'm_AnimationClipSettings',
+                   *TRANSFORM_SECTIONS)
 _EULER_MATCH_DOT = .99995
 _EDITOR_TRANSFORMS = {
     'm_LocalPosition': ('position', 'xyz'),
@@ -72,8 +75,29 @@ _EDITOR_TRANSFORMS = {
 _FLOW_QUOTED = r'''(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')'''
 _FLOW_TOKENS = re.compile(rf'{_FLOW_QUOTED}|[\[\]{{}},]')
 _FLOW_COMMENTS = re.compile(rf'({_FLOW_QUOTED})|(?<!\S)\#[^\n]*')
+MAX_TRACKS = 20_000
+MAX_KEYFRAMES = 5_000_000
+MAX_EVENTS = 50_000
 _TIMING_FIELDS = {"start_time", "stop_time", "time"}
 _REGULAR_FILE_ERROR = 'AnimationClip path must be a regular file'
+
+
+class _DecodedLimitError(ValueError):
+    pass
+
+
+@dataclass(slots=True)
+class _DecodeBudget:
+    tracks: int = 0
+    keyframes: int = 0
+    events: int = 0
+
+    def take(self, field: str, count: int, limit: int) -> None:
+        total = getattr(self, field) + count
+        if total > limit:
+            raise _DecodedLimitError(Message('Animation exceeds the decoded {field} limit ({count})',
+                                             field=field, count=limit))
+        setattr(self, field, total)
 
 
 def _timing_float(text: str, field: str) -> float:
@@ -130,9 +154,10 @@ def _assign(target: AnimClipIR | AnimEvent | ClipSettings | FloatTrack | Transfo
     setattr(target, attribute, value)
 
 
-def _read_keys(lines: Lines, curve_indent: int, axes: str, components: tuple[list[Keyframe], ...]) -> None:
-    for key_indent, first in sequence(lines, curve_indent):
-        fields = dict(mapping(lines, key_indent, first))
+def _read_keys(rows, axes: str, components: tuple[list[Keyframe], ...], budget: _DecodeBudget) -> None:
+    for row in rows:
+        budget.take('keyframes', len(components), MAX_KEYFRAMES)
+        fields = dict(row)
         if not axes:
             components[0].append(_scalar_key(fields))
             continue
@@ -167,20 +192,55 @@ def _scalar_key(fields: dict[str, str]) -> Keyframe:
                     _int(fields.get('tangentMode', '0')), _int(fields.get('weightedMode', '0')), in_weight, out_weight)
 
 
+def _next_flow_value(lines: Lines, indent: int) -> str:
+    if lines.current is None or lines.current[0] <= indent:
+        return ''
+    scalar = plain_scalar(lines.current[1])
+    if not scalar.startswith(('{', '[')):
+        return ''
+    if scalar in ('{', '['):
+        lines.advance()
+        closing = '}' if scalar == '{' else ']'
+        if lines.current is not None and lines.current[0] > indent and plain_scalar(lines.current[1]) == closing:
+            return scalar + closing
+    return scalar
+
+
 def _read_tracks(lines: Lines, indent: int, section: str, clip: AnimClipIR,
-                 transforms: dict[str, TransformTrack]) -> None:
+                 transforms: dict[str, TransformTrack], budget: _DecodeBudget, unsupported: dict[str, None]) -> None:
     attribute, axes = TRANSFORM_SECTIONS.get(section, ("", ""))
     for item_indent, first in sequence(lines, indent):
+        budget.take('tracks', 1, MAX_TRACKS)
+        if _unsupported_flow_row(first):
+            unsupported[section] = None
+            continue
         track = TransformTrack("") if axes else FloatTrack("", "")
         components: tuple[list[Keyframe], ...] = tuple([] for _ in range(len(axes) or 1))
         for key, value in mapping(lines, item_indent, first):
-            if key == "curve" and not plain_scalar(value):
+            if key == "curve":
+                if plain_scalar(value):
+                    unsupported[section] = None
+                    continue
+                if flow := _next_flow_value(lines, item_indent):
+                    if _unsupported_flow_row(flow):
+                        unsupported[section] = None
+                    continue
                 if lines.current is None or lines.current[0] <= item_indent:
                     continue
                 curve_indent = lines.current[0]
                 for curve_key, curve_value in mapping(lines, curve_indent):
-                    if curve_key == "m_Curve" and not plain_scalar(curve_value):
-                        _read_keys(lines, curve_indent, axes, components)
+                    if curve_key == "m_Curve":
+                        if plain_scalar(curve_value):
+                            if ''.join(plain_scalar(curve_value).split()) != '[]':
+                                unsupported[section] = None
+                            continue
+                        if flow := _next_flow_value(lines, curve_indent):
+                            if _unsupported_flow_row(flow):
+                                unsupported[section] = None
+                            continue
+                        rows = (_flow_fields(first) if first.startswith('{') else mapping(lines, depth, first)
+                                for depth, first in sequence(lines, curve_indent))
+                        _read_keys(rows, axes, components, budget)
                     elif curve_key in CURVE_FIELDS:
                         _assign(track, CURVE_FIELDS[curve_key], curve_value, lines, curve_indent)
             elif key == "script":
@@ -214,28 +274,44 @@ _BindingKey = tuple[int, int, int, tuple[str, ...]]
 _FloatIdentity = tuple[str, str, int, tuple[str, ...]]
 
 
-def _read_integer_bindings(lines: Lines, indent: int) -> set[_BindingKey]:
-    bindings = set()
+def _read_bindings(lines: Lines, indent: int, unsupported: dict[str, None]) -> Iterator[ClipBinding]:
+    count = 0
     for name, value in mapping(lines, indent):
-        if name != 'genericBindings' or plain_scalar(value):
+        if name != 'genericBindings':
+            if name == 'pptrCurveMapping' and _populated_section(value, lines, indent):
+                unsupported['m_ClipBindingConstant'] = None
+            continue
+        if plain_scalar(value):
+            if ''.join(plain_scalar(value).split()) != '[]':
+                unsupported['m_ClipBindingConstant'] = None
+            continue
+        if flow := _next_flow_value(lines, indent):
+            if _unsupported_flow_row(flow):
+                unsupported['m_ClipBindingConstant'] = None
             continue
         for depth, first in sequence(lines, indent):
+            count += 1
+            if count > MAX_TRACKS:
+                raise _DecodedLimitError(Message('Animation exceeds the decoded {field} limit ({count})',
+                                                 field='bindings', count=MAX_TRACKS))
+            if _unsupported_flow_row(first):
+                unsupported['m_ClipBindingConstant'] = None
+                continue
             fields = {}
             for field, scalar in mapping(lines, depth, first):
-                if field == 'script':
-                    scalar = _read_reference(scalar, lines, depth)
-                fields[field] = scalar
-            if not parse_bool(fields.get('isIntCurve', '0')) or parse_bool(fields.get('isPPtrCurve', '0')):
+                fields[field] = _read_reference(scalar, lines, depth) if field == 'script' else scalar
+            if parse_bool(fields.get('isPPtrCurve', '0')):
+                unsupported['m_ClipBindingConstant'] = None
                 continue
             if not {'path', 'attribute', 'typeID'}.issubset(fields):
+                unsupported['m_ClipBindingConstant'] = None
                 continue
-            bindings.add((
-                _int(fields['path']) & 0xFFFFFFFF,
-                _int(fields['attribute']) & 0xFFFFFFFF,
-                _int(fields['typeID']),
-                script_binding_key(fields.get('script', '')),
-            ))
-    return bindings
+            yield ClipBinding(
+                _int(fields['path']) & 0xFFFFFFFF, _int(fields['attribute']) & 0xFFFFFFFF,
+                _int(fields['typeID']), _int(fields.get('customType', '0')), fields.get('script') or '{fileID: 0}',
+                parse_bool(fields.get('isIntCurve', '0')), parse_bool(fields.get('isSerializeReferenceCurve', '0')),
+                _int(fields.get('metaData', '0')),
+            )
 
 
 def _flow_items(value: str, opening: str) -> Iterator[str]:
@@ -298,7 +374,8 @@ class _EditorCurve(FloatTrack):
     infinity_fields: frozenset[str] = frozenset()
 
 
-def _editor_entry(fields: Iterable[tuple[str, str]], lines: Lines, indent: int) -> _EditorCurve:
+def _editor_entry(fields: Iterable[tuple[str, str]], lines: Lines, indent: int, budget: _DecodeBudget) -> _EditorCurve:
+    budget.take('tracks', 1, MAX_TRACKS)
     track = _EditorCurve('', '')
     seen = set()
     for key, value in fields:
@@ -329,7 +406,9 @@ def _editor_entry(fields: Iterable[tuple[str, str]], lines: Lines, indent: int) 
                     else:
                         rows = (_flow_fields(first) if first.startswith('{') else mapping(lines, key_depth, first)
                                 for key_depth, first in sequence(lines, depth))
-                    track.keyframes.extend(_editor_key(row) for row in rows)
+                    for row in rows:
+                        budget.take('keyframes', 1, MAX_KEYFRAMES)
+                        track.keyframes.append(_editor_key(row))
                     if not track.keyframes and not plain_scalar(scalar):
                         raise ValueError('Expected a Unity YAML keyframe sequence')
                 elif field in CURVE_FIELDS:
@@ -348,19 +427,23 @@ def _editor_entry(fields: Iterable[tuple[str, str]], lines: Lines, indent: int) 
     return track
 
 
-def _read_editor_bindings(value: str, lines: Lines, indent: int) -> Iterator[_EditorCurve | None]:
+def _read_editor_bindings(
+    value: str, lines: Lines, indent: int, budget: _DecodeBudget
+) -> Iterator[_EditorCurve | None]:
     try:
         if plain_scalar(value):
             if ''.join(plain_scalar(value).split()) == '{}':
                 return
             for item in _flow_sequence(value, lines, indent):
-                yield _editor_entry(_flow_fields(item), lines, indent)
+                yield _editor_entry(_flow_fields(item), lines, indent, budget)
         else:
             for depth, first in sequence(lines, indent):
                 fields = _flow_fields(first) if first.startswith('{') else mapping(lines, depth, first)
-                yield _editor_entry(fields, lines, depth)
+                yield _editor_entry(fields, lines, depth, budget)
         if lines.current and lines.current[0] > indent:
             yield None
+    except _DecodedLimitError:
+        raise
     except ValueError:
         yield None
 
@@ -497,7 +580,9 @@ def _euler_matches_rotation(prefix: str, axes: dict[str, _EditorCurve], track: T
 
 
 def _editor_section_is_backed(
-    bindings: list[_EditorCurve | None], transforms: dict[str, TransformTrack], floats: dict[_FloatIdentity, list[FloatTrack]],
+    bindings: list[_EditorCurve | None],
+    transforms: dict[str, TransformTrack],
+    floats: dict[_FloatIdentity, list[FloatTrack]],
 ) -> bool:
     euler_groups: dict[tuple[str, str], dict[str, _EditorCurve]] = {}
     for editor in bindings:
@@ -531,7 +616,14 @@ def _editor_section_is_backed(
         elif (not runtime or not _infinity_matches(editor, pre, post)
               or not _keys_match(keys, runtime[axes.index(axis)], tol=1e-2 if channel == 'euler' else 1e-3)):
             return False
-    return all(_euler_matches_rotation(prefix, group, transforms[path]) for (path, prefix), group in euler_groups.items())
+    return all(
+        _euler_matches_rotation(prefix, group, transforms[path]) for (path, prefix), group in euler_groups.items()
+    )
+
+
+def _unsupported_flow_row(value: str) -> bool:
+    scalar = plain_scalar(value)
+    return scalar.startswith(('{', '[')) and ''.join(scalar.split()) not in ('{}', '[]')
 
 
 def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
@@ -540,8 +632,14 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
     unsupported: dict[str, None] = {}
     editor_bindings: dict[str, list[_EditorCurve | None]] = {}
     integer_bindings: set[_BindingKey] = set()
+    special_bindings = []
+    budget = _DecodeBudget()
     legacy = False
     for key, value in mapping(lines, indent):
+        if key in _BLOCK_SECTIONS and not plain_scalar(value) and (flow := _next_flow_value(lines, indent)):
+            if _unsupported_flow_row(flow):
+                unsupported[key] = None
+            continue
         if key in CLIP_FIELDS:
             _assign(clip, CLIP_FIELDS[key], value, lines, indent)
         elif key == "serializedVersion":
@@ -554,7 +652,9 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
                 clip.yaml_version = version
             else:
                 warn(
-                    Message('Unknown Unity AnimationClip serializedVersion {version}. Defaulting to 7.', version=version),
+                    Message(
+                        "Unknown Unity AnimationClip serializedVersion {version}. Defaulting to 7.", version=version
+                    ),
                     stacklevel=4,
                 )
                 clip.yaml_version = 7
@@ -562,20 +662,37 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
             legacy = parse_bool(value)
         elif key in TRANSFORM_SECTIONS or key == "m_FloatCurves":
             if not plain_scalar(value):
-                _read_tracks(lines, indent, key, clip, transforms)
-        elif key == 'm_ClipBindingConstant' and lines.current and lines.current[0] > indent:
-            integer_bindings = _read_integer_bindings(lines, lines.current[0])
+                _read_tracks(lines, indent, key, clip, transforms, budget, unsupported)
+            elif ''.join(plain_scalar(value).split()) != '[]':
+                unsupported[key] = None
+        elif key == 'm_ClipBindingConstant':
+            if plain_scalar(value):
+                if _populated_section(value, lines, indent):
+                    unsupported[key] = None
+                continue
+            if lines.current is None or lines.current[0] <= indent:
+                continue
+            for binding in _read_bindings(lines, lines.current[0], unsupported):
+                if binding.is_int_curve:
+                    integer_bindings.add((binding.path, binding.attribute, binding.class_id,
+                                          script_binding_key(binding.script)))
+                if binding.is_serialize_reference_curve or binding.metadata:
+                    special_bindings.append(binding)
         elif key in _UNSUPPORTED_SECTIONS:
             if _populated_section(value, lines, indent):
                 unsupported[key] = None
         elif key in _EDITOR_SECTIONS:
             # Standard Unity editor curves are scalar mirrors of runtime tracks. Unity
             # regenerates those mirrors, so only unbacked keyed curves are unsupported.
-            bindings = list(_read_editor_bindings(value, lines, indent))
+            bindings = list(_read_editor_bindings(value, lines, indent, budget))
             if bindings:
                 unsupported[key] = None
                 editor_bindings.setdefault(key, []).extend(bindings)
         elif key in ("m_Bounds", "m_AnimationClipSettings"):
+            if plain_scalar(value):
+                if _populated_section(value, lines, indent):
+                    unsupported[key] = None
+                continue
             if lines.current is None or lines.current[0] <= indent:
                 continue
             field_indent = lines.current[0]
@@ -587,11 +704,21 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
                     _assign(clip.settings, SETTINGS_FIELDS[field], scalar, lines, field_indent)
                     if field == 'm_StopTime':
                         clip.settings._preserve_zero_stop = clip.settings.stop_time == 0.
-        elif key == "m_Events" and not plain_scalar(value):
+        elif key == "m_Events":
+            if plain_scalar(value):
+                if ''.join(plain_scalar(value).split()) != '[]':
+                    unsupported[key] = None
+                continue
             for event_indent, first in sequence(lines, indent):
+                budget.take('events', 1, MAX_EVENTS)
+                if _unsupported_flow_row(first):
+                    unsupported[key] = None
+                    continue
                 event = AnimEvent()
                 for field, scalar in mapping(lines, event_indent, first):
-                    if field in EVENT_FIELDS:
+                    if field == 'data' and is_block_scalar(scalar):
+                        unsupported[key] = None
+                    elif field in EVENT_FIELDS:
                         _assign(event, EVENT_FIELDS[field], scalar, lines, event_indent)
                 clip.events.append(event)
     clip.transform_tracks.extend(transforms.values())
@@ -607,6 +734,7 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
         for section, bindings in editor_bindings.items():
             if _editor_section_is_backed(bindings, transforms, floats):
                 del unsupported[section]
+    clip.bindings = tuple(special_bindings)
     clip.unsupported_sections = tuple(unsupported)
     if legacy:
         clip.clip_type = ClipType.LEGACY
@@ -752,7 +880,7 @@ def _preview_float_tracks(lines: Lines, indent: int, *, at_eof: bool) -> Iterabl
 
 
 def _populated_section(value: str, lines: Lines, indent: int) -> bool:
-    scalar = plain_scalar(value)
+    scalar = plain_scalar(value) or _next_flow_value(lines, indent)
     if scalar:
         return ''.join(scalar.split()) not in ('[]', '{}')
     return bool(lines.current and lines.current[0] >= indent and (
@@ -944,6 +1072,10 @@ def _read_anim_preview(source: BinaryIO, name: str) -> AnimHeaderPreview:
             for key, value in mapping(lines, indent):
                 if lines is head:
                     seen_in_head.add(key)
+                if key in _BLOCK_SECTIONS and not plain_scalar(value) and (flow := _next_flow_value(lines, indent)):
+                    if _unsupported_flow_row(flow):
+                        unsupported[key] = None
+                    continue
                 if key == 'm_Name':
                     name = parse_string(value)
                 elif key == 'm_SampleRate':

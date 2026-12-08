@@ -6,14 +6,15 @@ from pathlib import Path
 
 import bpy
 
+from ..core.diagnostics import Message
 from ..pipeline import clip_switcher
 from ..pipeline.clip_inspector import clear_inspector_cache, inspect_rig_clip, refresh_clip_list_cache
 from ..pipeline.clip_metadata import get_source_path
 from ..pipeline.source_fidelity import SOURCE_FIDELITY_KEY, clear_source_fidelity
-from ..platform.action_io import action_frame_range, active_action_slot, other_action_users, set_shapekey_curves_mute
+from ..platform.action_io import action_frame_range, active_action_slot, set_shapekey_curves_mute
 from ..platform.backup_store import has_backup
 from ..platform.i18n_catalog import CONTEXT
-from ..platform.lifecycle import bump_cache_revision, mark_action_dirty, refresh_action_sync_status
+from ..platform.session_state import bump_cache_revision, mark_action_dirty
 from ..platform.rig_inspector import inspect_armature
 from .common import (
     activate_object, active_armature, focus_rig_bone, format_report, rig_action, scene_fps, set_scene_frame_range,
@@ -27,19 +28,44 @@ class _ClipCommand:
 
     @classmethod
     def poll(cls, context):
-        return active_armature(context) is not None
+        if active_armature(context) is None:
+            cls.poll_message_set('Select an armature')
+            return False
+        return True
 
     def execute(self, context):
         try:
             self.run(context, prepare_rig(active_armature(context)))
-        except (OSError, ValueError, OverflowError, RuntimeError) as error:
+        except (AttributeError, OSError, ValueError, OverflowError, RuntimeError) as error:
             self.report({'WARNING'}, format_report(error))
             return {'CANCELLED'}
         return {'FINISHED'}
 
 
+class _ClipRowCommand(_ClipCommand):
+    action_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    action_uid: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    rig_uid: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def row_action(self, rig):
+        uid = getattr(self, 'action_uid', '')
+        rig_uid = getattr(self, 'rig_uid', '')
+        if rig_uid and rig_uid != str(rig.session_uid):
+            raise ValueError(Message('The armature changed; select the clip again'))
+        if uid:
+            action = next((item for item in bpy.data.actions if str(item.session_uid) == uid), None)
+            if action is None:
+                raise ValueError(Message('Choose an existing Action'))
+            return action
+        return _named_action(self.action_name, rig)
+
+
 def _named_action(name, rig):
-    action = bpy.data.actions.get(name) if name else rig_action(rig)
+    if name:
+        matches = [item for item in bpy.data.actions if item.name == name]
+        action = matches[0] if len(matches) == 1 else None
+    else:
+        action = rig_action(rig)
     if action is None:
         raise ValueError('Choose an existing Action')
     return action
@@ -52,15 +78,15 @@ def _mesh_keys(context, name):
     return mesh, mesh.data.shape_keys
 
 
-class DOTANIM_OT_switch_clip(_ClipCommand, bpy.types.Operator):
+class DOTANIM_OT_switch_clip(_ClipRowCommand, bpy.types.Operator):
     bl_idname = 'dotanim.switch_clip'
     bl_label = 'DotAnim: Switch Clip'
-    action_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    bl_description = 'Assign the selected Action to the active armature'
     sync_scene_range: bpy.props.BoolProperty(name='Sync Scene Range', translation_context=CONTEXT,
                                             default=False, options={'SKIP_SAVE'})
 
     def run(self, context, rig):
-        action = _named_action(self.action_name, rig)
+        action = _ClipRowCommand.row_action(self, rig)
         clip_switcher.switch_rig_action(rig, action, scene=context.scene,
                                         sync_scene_range=self.sync_scene_range)
         inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene))
@@ -75,12 +101,10 @@ class DOTANIM_OT_refresh_clip_summary(_ClipCommand, bpy.types.Operator):
     def run(self, context, rig):
         action = rig_action(rig)
         slot = active_action_slot(rig)
-        if action is not None:
-            refresh_action_sync_status(action, slot)
         bump_cache_revision()
         clear_inspector_cache()
         if action is not None:
-            inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene))
+            inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene), force=True)
             if (source_path := get_source_path(action, slot)) is not None:
                 has_backup(source_path)
         refresh_clip_list_cache(rig)
@@ -94,15 +118,21 @@ class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
+        if not super().poll(context):
+            return False
         rig = active_armature(context)
         action = rig_action(rig)
         if action is None:
+            cls.poll_message_set('Assign an Action to the armature')
             return False
         slot = active_action_slot(rig)
         if slot is None and hasattr(action, 'slots'):
-            cls.poll_message_set(bpy.app.translations.pgettext_iface('Select an Action slot', CONTEXT))
+            cls.poll_message_set('Select an Action slot')
             return False
-        return SOURCE_FIDELITY_KEY in action
+        if SOURCE_FIDELITY_KEY not in action:
+            cls.poll_message_set('The Action has no source snapshot')
+            return False
+        return True
 
     def run(self, context, rig):
         action, slot = _named_action('', rig), active_action_slot(rig)
@@ -112,13 +142,13 @@ class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
         bump_cache_revision()
         clear_inspector_cache()
         inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene))
-        self.report({'INFO'}, bpy.app.translations.pgettext_rpt('Cleared source snapshot; export will solve directly from Blender curves', CONTEXT))
+        self.report({'INFO'}, 'Cleared source snapshot; export will solve directly from Blender curves')
 
 
-class DOTANIM_OT_delete_clip(_ClipCommand, bpy.types.Operator):
+class DOTANIM_OT_delete_clip(_ClipRowCommand, bpy.types.Operator):
     bl_idname = 'dotanim.delete_clip'
     bl_label = 'DotAnim: Delete Clip'
-    action_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    bl_description = 'Remove the selected Action from the active rig or delete it for all users'
     delete_for_all_users: bpy.props.BoolProperty(name='Delete from all objects', translation_context=CONTEXT,
                                                default=False, options={'SKIP_SAVE'})
     _other_users: tuple[str, ...] = ()
@@ -126,9 +156,12 @@ class DOTANIM_OT_delete_clip(_ClipCommand, bpy.types.Operator):
     def invoke(self, context, event):
         try:
             rig = prepare_rig(active_armature(context))
-            action = _named_action(self.action_name, rig)
-            self._other_users = tuple(other_action_users(action, rig, inspect_armature(rig).meshes.values()))
+            action = _ClipRowCommand.row_action(self, rig)
+            scene = getattr(context, 'scene', None)
+            meshes = inspect_armature(rig, scene=scene).meshes.values()
+            self._other_users = clip_switcher.other_clip_users(action, rig, meshes, scene=scene)
             self.action_name = action.name
+            self.action_uid, self.rig_uid = str(action.session_uid), str(rig.session_uid)
         except ValueError as error:
             self.report({'WARNING'}, format_report(error))
             return {'CANCELLED'}
@@ -138,26 +171,40 @@ class DOTANIM_OT_delete_clip(_ClipCommand, bpy.types.Operator):
     def draw(self, context):
         users = self._other_users
         if users:
-            self.layout.label(text=bpy.app.translations.pgettext_iface('Remove the Action {name} from this rig?', CONTEXT).format(name=self.action_name),
-                              translate=False)
-            names = ', '.join(users[:3])
+            self.layout.label(
+                text=bpy.app.translations.pgettext_iface("Remove the Action {name} from this rig?", CONTEXT).format(
+                    name=self.action_name
+                ),
+                translate=False,
+            )
+            names = ", ".join(users[:3])
             if len(users) > 3:
                 names += f' +{len(users) - 3}'
             row = self.layout.row()
             row.alert = True
-            row.label(text=bpy.app.translations.pgettext_iface('Action also used by {names}', CONTEXT).format(names=names), icon='ERROR', translate=False)
-            self.layout.prop(self, 'delete_for_all_users')
+            row.label(
+                text=bpy.app.translations.pgettext_iface("Action also used by {names}", CONTEXT).format(names=names),
+                icon="ERROR",
+                translate=False,
+            )
+            self.layout.prop(self, "delete_for_all_users")
         else:
-            self.layout.label(text=bpy.app.translations.pgettext_iface('Delete the Action {name}?', CONTEXT).format(name=self.action_name), translate=False)
+            self.layout.label(
+                text=bpy.app.translations.pgettext_iface("Delete the Action {name}?", CONTEXT).format(
+                    name=self.action_name
+                ),
+                translate=False,
+            )
 
     def run(self, context, rig):
-        clip_switcher.delete_rig_action(rig, _named_action(self.action_name, rig),
-                                        force_remove_shared=self.delete_for_all_users)
+        clip_switcher.delete_rig_action(rig, _ClipRowCommand.row_action(self, rig),
+                                        force_remove_shared=self.delete_for_all_users, scene=context.scene)
 
 
 class DOTANIM_OT_sync_scene_range(_ClipCommand, bpy.types.Operator):
     bl_idname = 'dotanim.sync_scene_range'
     bl_label = 'DotAnim: Sync Scene Range'
+    bl_description = 'Set the scene start and end frames to the active Action range'
 
     def run(self, context, rig):
         bounds = action_frame_range(_named_action('', rig), object_slot=active_action_slot(rig))
@@ -166,22 +213,22 @@ class DOTANIM_OT_sync_scene_range(_ClipCommand, bpy.types.Operator):
         set_scene_frame_range(context.scene, floor(bounds[0]), ceil(bounds[1]))
 
 
-class DOTANIM_OT_toggle_clip_fake_user(_ClipCommand, bpy.types.Operator):
+class DOTANIM_OT_toggle_clip_fake_user(_ClipRowCommand, bpy.types.Operator):
     bl_idname = 'dotanim.toggle_clip_fake_user'
     bl_label = 'DotAnim: Toggle Fake User'
     bl_description = 'Keep the Action in the blend file even if no object uses it'
-    action_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
 
     def run(self, context, rig):
-        action = _named_action(self.action_name, rig)
+        action = _ClipRowCommand.row_action(self, rig)
         action.use_fake_user = not action.use_fake_user
 
 
 class DOTANIM_OT_toggle_shapekey_mute(_ClipCommand, bpy.types.Operator):
     bl_idname = 'dotanim.toggle_shapekey_mute'
     bl_label = 'DotAnim: Mute ShapeKey Animation'
-    mesh_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
-    key_name: bpy.props.StringProperty(default='', options={'SKIP_SAVE'})
+    bl_description = 'Mute or unmute the clip’s ShapeKey curves for the selected mesh'
+    mesh_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    key_name: bpy.props.StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
     mute: bpy.props.BoolProperty(name='Mute', translation_context=CONTEXT, options={'SKIP_SAVE'})
 
     def run(self, context, rig):
@@ -197,8 +244,9 @@ class DOTANIM_OT_toggle_shapekey_mute(_ClipCommand, bpy.types.Operator):
 class DOTANIM_OT_focus_shapekey(_ClipCommand, bpy.types.Operator):
     bl_idname = 'dotanim.focus_shapekey'
     bl_label = 'DotAnim: Focus ShapeKey'
-    mesh_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
-    key_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    bl_description = 'Select the mesh and make its specified ShapeKey active'
+    mesh_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    key_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def run(self, context, rig):
         mesh, keys = _mesh_keys(context, self.mesh_name)
@@ -212,7 +260,8 @@ class DOTANIM_OT_focus_shapekey(_ClipCommand, bpy.types.Operator):
 class DOTANIM_OT_focus_animated_bone(_ClipCommand, bpy.types.Operator):
     bl_idname = 'dotanim.focus_animated_bone'
     bl_label = 'DotAnim: Focus Animated Bone'
-    bone_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    bl_description = 'Reveal and select the animated bone on the active rig'
+    bone_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def run(self, context, rig):
         focus_rig_bone(context, rig, self.bone_name)
@@ -221,6 +270,7 @@ class DOTANIM_OT_focus_animated_bone(_ClipCommand, bpy.types.Operator):
 class DOTANIM_OT_jump_to_event_frame(_ClipCommand, bpy.types.Operator):
     bl_idname = 'dotanim.jump_to_event_frame'
     bl_label = 'DotAnim: Jump to Event Frame'
+    bl_description = 'Move the scene playhead to the selected Unity animation event'
     frame: bpy.props.FloatProperty(name='Frame', translation_context=CONTEXT, options={'SKIP_SAVE'})
 
     def run(self, context, rig):
@@ -237,16 +287,18 @@ class DOTANIM_OT_jump_to_event_frame(_ClipCommand, bpy.types.Operator):
 class DOTANIM_OT_reset_neutral_pose(_ClipCommand, bpy.types.Operator):
     bl_idname = 'dotanim.reset_neutral_pose'
     bl_label = 'DotAnim: Reset Neutral Pose'
+    bl_description = 'Reset the active rig to its neutral pose'
 
     def run(self, context, rig):
-        clip_switcher.reset_rig_neutral(rig)
+        clip_switcher.reset_rig_neutral(rig, scene=context.scene)
 
 
 class DOTANIM_OT_reveal_clip_folder(_ClipCommand, bpy.types.Operator):
     bl_idname = 'dotanim.reveal_clip_folder'
     bl_label = 'DotAnim: Open Clip Folder'
+    bl_description = 'Open the linked Unity clip’s folder in the system file browser'
     bl_options = set()
-    directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'SKIP_SAVE'})
+    directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):

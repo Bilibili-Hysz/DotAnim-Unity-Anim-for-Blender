@@ -12,7 +12,7 @@ from unicodedata import normalize
 
 from .avatar_meta import HumanDescription
 from .human_trait import HUMAN_BONE_PARENTS, HUMAN_BONES, REQUIRED_HUMAN_BONES
-from ..codec.yaml_lexer import read_bounded_text
+from ..yaml_lexer import read_bounded_text
 from ..diagnostics import Message
 
 _MAX_PRESET_BYTES = 16 * 1024 * 1024
@@ -32,8 +32,31 @@ _COMPOUND_HELPER = re.compile(r"twist|metacarpal|corrective|eyelid|eyebrow|eyela
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _NAME_BOUNDARIES = re.compile(r'[\W_]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
 _ACCESSORY_TOKENS = {
-    'hair', 'bang', 'bangs', 'ahoge', 'ribbon', 'skirt', 'coat', 'cloak', 'cape', 'dress', 'apron', 'tail',
-    'wing', 'wings', 'cloth', 'sleeve', 'frill', 'scarf', 'hairpin', 'ponytail', 'twintail', 'ear', 'ears', 'bow', 'hat',
+    "hair",
+    "bang",
+    "bangs",
+    "ahoge",
+    "ribbon",
+    "skirt",
+    "coat",
+    "cloak",
+    "cape",
+    "dress",
+    "apron",
+    "tail",
+    "wing",
+    "wings",
+    "cloth",
+    "sleeve",
+    "frill",
+    "scarf",
+    "hairpin",
+    "ponytail",
+    "twintail",
+    "ear",
+    "ears",
+    "bow",
+    "hat",
 }
 _JAPANESE_ACCESSORY_TERMS = ('髪', 'スカート', 'リボン', '尻尾', 'しっぽ', 'ケモミミ', '羽根', 'マント')
 _SEGMENT_SEPARATOR = re.compile(r"[\W_\d]+")
@@ -309,9 +332,12 @@ def auto_map_humanoid_bones(
             continue
         # Prefer primary keys, deform bones, non-ORG bones, then alias order.
         # Exact human names win ties, followed by case-folded and original bone names.
-        options = [(fallback, non_deform, org, index, bone.casefold() != human.casefold(), bone.casefold(), bone)
-                   for index, alias in enumerate(aliases) for fallback, non_deform, org, bone in candidates.get(alias, ())
-                   if bone not in used]
+        options = [
+            (fallback, non_deform, org, index, bone.casefold() != human.casefold(), bone.casefold(), bone)
+            for index, alias in enumerate(aliases)
+            for fallback, non_deform, org, bone in candidates.get(alias, ())
+            if bone not in used
+        ]
         if options:
             bone = min(options)[-1]
             mapping[human] = bone
@@ -405,10 +431,14 @@ def save_bone_map_preset(bone_map: dict[str, str], path: str | PathLike[str], *,
     destination = Path(path)
     temporary = None
     try:
-        with NamedTemporaryFile(mode='w', dir=destination.parent, encoding='utf-8', newline='\n', delete=False) as output:
+        with NamedTemporaryFile(
+            mode="w", dir=destination.parent, encoding="utf-8", newline="\n", delete=False
+        ) as output:
             temporary = Path(output.name)
-            json.dump({'rig_name': rig_name, 'bone_map': bone_map}, output, ensure_ascii=False, indent=2, sort_keys=True)
-            output.write('\n')
+            json.dump(
+                {"rig_name": rig_name, "bone_map": bone_map}, output, ensure_ascii=False, indent=2, sort_keys=True
+            )
+            output.write("\n")
         replace(temporary, destination)
     finally:
         if temporary is not None:
@@ -419,8 +449,12 @@ def load_bone_map_preset(path: str | PathLike[str]) -> dict[str, str]:
     """Read and validate the mapping in a JSON preset."""
     invalid = 'Expected a JSON preset with a bone_map of human names to rig bone names'
     try:
-        preset = json.loads(read_bounded_text(path, max_bytes=_MAX_PRESET_BYTES))
-    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        text = read_bounded_text(path, max_bytes=_MAX_PRESET_BYTES)
+    except UnicodeDecodeError as error:
+        raise ValueError(Message(invalid)) from error
+    try:
+        preset = json.loads(text)
+    except (ValueError, RecursionError) as error:
         raise ValueError(Message(invalid)) from error
     mapping = preset.get("bone_map") if isinstance(preset, dict) else None
     if not isinstance(mapping, dict) or any(human not in HUMAN_BONES or not isinstance(bone, str) or not bone

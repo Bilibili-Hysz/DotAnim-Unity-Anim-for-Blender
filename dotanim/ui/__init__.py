@@ -1,2 +1,28 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """DotAnim user interface resources."""
+
+_needs_reload = "common" in locals()
+from . import (  # noqa: E402
+    common,
+    support,
+    preferences,
+    file_browser,
+    ops_mapping,
+    ops_clip,
+    ops_hud,
+    ops_io,
+    panels,
+)
+
+if _needs_reload:
+    import importlib
+
+    common = importlib.reload(common)
+    support = importlib.reload(support)
+    preferences = importlib.reload(preferences)
+    file_browser = importlib.reload(file_browser)
+    ops_mapping = importlib.reload(ops_mapping)
+    ops_clip = importlib.reload(ops_clip)
+    ops_hud = importlib.reload(ops_hud)
+    ops_io = importlib.reload(ops_io)
+    panels = importlib.reload(panels)

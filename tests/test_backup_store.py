@@ -2,11 +2,13 @@
 """Verify backup isolation, retention and sync stamps without a Blender runtime."""
 
 from hashlib import sha256
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -15,26 +17,28 @@ from _core_import import expose_dotanim
 expose_dotanim()
 
 from dotanim.platform import backup_store as store
+from dotanim.platform import presets
 
 
 class BackupStoreTests(unittest.TestCase):
     def setUp(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
-        self.root = directory / 'extension' / 'backups'
+        self.root = directory / 'extension'
+        self.backups = self.root / 'backups'
         self.source = directory / 'Unity' / 'Assets' / 'Walk.anim'
         self.source.parent.mkdir(parents=True)
         self.addCleanup(store.clear_backup_cache)
 
     def save(self, data, limit=1):
         self.source.write_bytes(data)
-        return store.save_rolling_backup(self.source, max_backups=limit, root=self.root)
+        return store.commit_file_with_backup(self.source, data, max_backups=limit, root=self.root).backup
 
     def test_retention_deduplication_and_isolation(self):
         self.assertFalse(store.has_backup(self.source, root=self.root))
         self.assertEqual(store.list_backups(self.source, root=self.root), ())
         self.assertFalse(self.root.exists())
         self.assertIsNone(self.save(b'ignored', 0))
-        self.assertFalse(self.root.exists())
+        self.assertFalse(self.backups.exists())
         first = self.save(b'first')
         second = self.save(b'second')
         self.assertFalse(first.path.exists())
@@ -42,9 +46,9 @@ class BackupStoreTests(unittest.TestCase):
         self.assertTrue(store.has_backup(self.source, root=self.root))
         entries = [self.save(bytes([i]), 3) for i in range(4)]
         self.assertEqual(store.list_backups(self.source, root=self.root), tuple(reversed(entries[1:])))
-        self.assertEqual(set(self.root.rglob('*.anim')), {e.path for e in entries[1:]})
+        self.assertEqual(set(self.backups.rglob('*.anim')), {e.path for e in entries[1:]})
         self.assertEqual(self.save(bytes([3]), 1), entries[-1])
-        self.assertEqual(set(self.root.rglob('*.anim')), {entries[-1].path})
+        self.assertEqual(set(self.backups.rglob('*.anim')), {entries[-1].path})
         self.assertEqual(list(self.source.parent.iterdir()), [self.source])
 
     def test_restore_verifies_the_bytes_before_replacing(self):
@@ -52,27 +56,27 @@ class BackupStoreTests(unittest.TestCase):
         self.save(b'new', 3)
         self.source.write_bytes(b'changed')
         with patch.object(os, 'replace', wraps=os.replace) as replace:
-            self.assertEqual(store.restore_backup(self.source, old.backup_id, root=self.root), old)
+            self.assertEqual(store.restore_backup_with_stamp(self.source, old.backup_id, root=self.root)[0], old)
         [(temporary, target)] = [call.args for call in replace.call_args_list if call.args[1] == self.source]
         self.assertEqual((temporary.parent, target), (self.source.parent, self.source))
         self.assertEqual(self.source.read_bytes(), b'old')
         displaced = store.latest_backup(self.source, root=self.root)
         self.assertEqual(displaced.path.read_bytes(), b'changed')
         self.assertIn(old, store.list_backups(self.source, root=self.root))
-        self.assertEqual(store.restore_backup(self.source, root=self.root), displaced)
+        self.assertEqual(store.restore_backup_with_stamp(self.source, root=self.root)[0], displaced)
         self.assertEqual(self.source.read_bytes(), b'changed')
         recoverable = store.latest_backup(self.source, root=self.root)
         self.assertEqual(recoverable.path.read_bytes(), b'old')
         recoverable.path.write_bytes(b'bad')
         with self.assertRaisesRegex(ValueError, 'checksum'):
-            store.restore_backup(self.source, recoverable.backup_id, root=self.root)
+            store.restore_backup_with_stamp(self.source, recoverable.backup_id, root=self.root)
         self.assertEqual(self.source.read_bytes(), b'changed')
         self.assertEqual(list(self.source.parent.iterdir()), [self.source])
 
     def test_rejects_backup_storage_inside_assets(self):
         self.source.write_bytes(b'clip')
         with self.assertRaises(OSError):
-            store.save_rolling_backup(self.source, root=self.source.parent / 'backups')
+            store.commit_file_with_backup(self.source, b'new', root=self.source.parent / 'backups')
         self.assertEqual(list(self.source.parent.iterdir()), [self.source])
 
     def test_failed_restore_preserves_source_and_both_backups(self):
@@ -119,7 +123,7 @@ class BackupStoreTests(unittest.TestCase):
         with patch.object(os, 'replace', side_effect=fail_index), self.assertRaises(PermissionError):
             self.save(b'next')
         self.assertEqual(store.latest_backup(self.source, root=self.root), first)
-        self.assertEqual(set(self.root.rglob('*.anim')), {first.path})
+        self.assertEqual(set(self.backups.rglob('*.anim')), {first.path})
 
     def test_external_conflict_fast_path_and_content_changes(self):
         self.assertIsNone(store.capture_sync_stamp(self.source))
@@ -175,14 +179,14 @@ class BackupStoreTests(unittest.TestCase):
                 store.commit_file_with_backup(self.source, b'new', root=self.root)
             self.assertEqual(self.source.read_bytes(), b'on disk')
             self.assertEqual(store.list_backups(self.source, root=self.root), (prior,))
-            self.assertEqual(set(self.root.rglob('*.anim')), {prior.path})
+            self.assertEqual(set(self.backups.rglob('*.anim')), {prior.path})
 
     def test_explicit_refresh_and_independent_cache_entries(self):
         self.assertFalse(store.has_backup(self.source, root=self.root))
         prior = self.save(b'one')
         other = self.source.with_name('Other.anim')
         other.write_bytes(b'two')
-        store.save_rolling_backup(other, root=self.root)
+        store.commit_file_with_backup(other, b'two', root=self.root)
         self.assertTrue(store.has_backup(self.source, root=self.root, cached_only=True))
         store.clear_backup_cache()
         index = prior.path.with_name('index.json')
@@ -198,32 +202,35 @@ class BackupStoreTests(unittest.TestCase):
         extended = Path(chr(92) * 2 + '?' + chr(92) + str(self.source))
         self.assertEqual(store.canonical_path_str(extended), store.canonical_path_str(self.source))
         self.assertEqual(store.latest_backup(extended, root=self.root), entry)
-        legacy = self.root / sha256(os.path.normcase(str(extended)).encode()).hexdigest()[:16]
+        legacy = self.backups / sha256(os.path.normcase(str(extended)).encode()).hexdigest()[:16]
         entry.path.parent.rename(legacy)
         self.assertEqual(store.latest_backup(self.source, root=self.root).path.parent, legacy)
         with patch.object(Path, 'resolve', lambda p: p):
             unc = Path('//server/share/Walk.anim')
             self.assertEqual(store.canonical_path_str(Path('//?/UNC/server/share/Walk.anim')), store.canonical_path_str(unc))
 
-    def test_other_package_process_shares_default_destination_lock(self):
+    def test_other_package_process_shares_trusted_destination_lock(self):
         self.source.write_bytes(b'original')
         child = """
 import sys, types
 from pathlib import Path
-package = types.ModuleType('dotanim_studio')
-package.__path__ = [str(Path('dotanim').resolve())]
-sys.modules[package.__name__] = package
+root = Path('dotanim').resolve()
+for name, directory in (('dotanim_studio', root), ('dotanim_studio.platform', root / 'platform')):
+    package = types.ModuleType(name)
+    package.__path__ = [str(directory)]
+    sys.modules[name] = package
 from dotanim_studio.platform import backup_store as store
 source = Path(sys.argv[1])
 stamp = store.capture_sync_stamp(source)
 print('ready', flush=True)
 try:
-    store.commit_file_with_backup(source, b'wrong', require_stamp_match=True, expected_stamp=stamp, max_backups=0)
+    store.commit_file_with_backup(source, b'wrong', require_stamp_match=True, expected_stamp=stamp,
+                                  max_backups=0, root=Path(sys.argv[2]))
 except store.ExternalConflictError:
     print('conflict')
 """
-        with store._destination_lock(self.source, None):
-            proc = subprocess.Popen([sys.executable, '-c', child, str(self.source)], stdout=subprocess.PIPE,
+        with store._destination_lock(self.source, self.root):
+            proc = subprocess.Popen([sys.executable, '-c', child, str(self.source), str(self.root)], stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True)
             self.addCleanup(proc.kill)
             self.assertEqual(proc.stdout.readline().strip(), 'ready')
@@ -234,3 +241,119 @@ except store.ExternalConflictError:
         self.assertEqual(proc.returncode, 0, err)
         self.assertEqual(out.strip(), 'conflict')
         self.assertEqual(self.source.read_bytes(), b'changed')
+
+    def test_rejects_redirected_managed_directories(self):
+        self.root.mkdir()
+        outside = self.root.parent / 'outside'
+        outside.mkdir()
+        self.source.write_bytes(b'clip')
+        for name, operation in (
+            ('backups', lambda: store.list_backups(self.source, root=self.root)),
+            ('presets', lambda: presets.preset_directory(root=self.root)),
+            ('locks', lambda: store.commit_file_with_backup(self.source, b'new', root=self.root)),
+        ):
+            with self.subTest(directory=name):
+                link = self.root / name
+                if os.name == 'nt':
+                    from _winapi import CreateJunction
+                    CreateJunction(str(outside), str(link))
+                else:
+                    link.symlink_to(outside, target_is_directory=True)
+                try:
+                    with self.assertRaisesRegex(OSError, 'Managed storage path is unsafe'):
+                        operation()
+                    self.assertEqual(list(outside.iterdir()), [])
+                finally:
+                    link.rmdir() if os.name == 'nt' else link.unlink()
+
+    def test_ordinary_preset_selection_checks_nested_and_sibling_components(self):
+        outside = self.root.parent / 'outside'
+        outside.mkdir()
+        (outside / 'nested').mkdir()
+        (outside / 'nested' / 'load.json').write_text('{}', encoding='utf8')
+        directory = presets.preset_directory(root=self.root)
+        self.assertEqual(presets.preset_file(directory / 'valid.json', root=self.root), directory / 'valid.json')
+        for link in (directory / 'custom', self.root / 'other'):
+            with self.subTest(link=link):
+                if os.name == 'nt':
+                    from _winapi import CreateJunction
+                    CreateJunction(str(outside), str(link))
+                else:
+                    link.symlink_to(outside, target_is_directory=True)
+                try:
+                    for filename in ('load.json', 'save.json'):
+                        with self.assertRaisesRegex(OSError, 'Managed storage path is unsafe'):
+                            presets.preset_file(link / 'nested' / filename, root=self.root)
+                finally:
+                    link.rmdir() if os.name == 'nt' else link.unlink()
+
+    def test_backup_index_byte_row_and_file_limits(self):
+        entry = self.save(b'clip')
+        index = entry.path.with_name('index.json')
+        with index.open('wb') as stream:
+            stream.truncate(1024 * 1024 + 1)
+        with patch.object(Path, 'open', side_effect=AssertionError('oversized index read')):
+            self.assertEqual(store.list_backups(self.source, root=self.root), ())
+        rows = [dict(created_ns=entry.created_ns + offset, size=4, sha256=entry.sha256)
+                for offset in range(1, 258)]
+        for row in rows:
+            index.with_name(f"{row['created_ns']}_{entry.sha256[:8]}.anim").write_bytes(b'clip')
+        index.write_text(json.dumps(rows), encoding='utf-8')
+        found = store.list_backups(self.source, root=self.root)
+        self.assertEqual(len(found), 256)
+        self.assertEqual(found[0].created_ns, entry.created_ns + 256)
+        rows[0]['created_ns'] = 10 ** 100
+        rows[1]['created_ns'] = float('inf')
+        index.write_text(json.dumps(rows), encoding='utf-8')
+        self.assertEqual(len(store.list_backups(self.source, root=self.root)), 254)
+        with self.source.open('wb') as stream:
+            stream.truncate(256 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(OSError, 'size limit'):
+            store.commit_file_with_backup(self.source, b'new', root=self.root)
+
+    def test_backup_index_timestamp_bounds(self):
+        entry = self.save(b'clip')
+        index = entry.path.with_name('index.json')
+        floor = 86_400 * 10**9
+        ceiling = 32_503_680_000 * 10**9
+        timestamps = (0, floor - 1, floor, ceiling, ceiling + 1, 10**100)
+        for timestamp in timestamps:
+            index.with_name(f'{timestamp}_{entry.sha256[:8]}.anim').write_bytes(b'clip')
+        index.write_text(json.dumps([
+            dict(created_ns=timestamp, size=4, sha256=entry.sha256) for timestamp in timestamps
+        ]), encoding='utf8')
+        self.assertEqual([row.created_ns for row in store.list_backups(self.source, root=self.root)], [ceiling, floor])
+
+    def test_exclusive_fallback_retries_a_race_without_overwriting(self):
+        occupied = self.source.with_name('Batch.anim')
+
+        def link(_temporary, target):
+            if target == occupied:
+                target.write_bytes(b'other writer')
+            raise OSError('Hard links unavailable')
+
+        with patch.object(store.os, 'link', side_effect=link):
+            target, _ = store.commit_new_file(self.source.parent, 'Batch', set(), b'export')
+        self.assertEqual(target.name, 'Batch_2.anim')
+        self.assertEqual(occupied.read_bytes(), b'other writer')
+        self.assertEqual(target.read_bytes(), b'export')
+        self.assertFalse(list(target.parent.glob('.dotanim_*.tmp')))
+
+    def test_lock_times_out_and_can_be_reacquired(self):
+        with store._destination_lock(self.source, self.root):
+            start = monotonic()
+            with self.assertRaisesRegex(TimeoutError, 'Destination file is busy'):
+                with store._destination_lock(self.source, self.root):
+                    self.fail('Second lock unexpectedly acquired')
+            self.assertLess(monotonic() - start, 3)
+        with store._destination_lock(self.source, self.root):
+            self.assertTrue((self.root / 'locks').is_dir())
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX file modes')
+    def test_replacement_preserves_existing_file_mode(self):
+        self.source.write_bytes(b'old')
+        self.source.chmod(0o640)
+        store.commit_file_with_backup(self.source, b'new', root=self.root)
+        self.assertEqual(self.source.stat().st_mode & 0o777, 0o640)
+        store.restore_backup_with_stamp(self.source, root=self.root)[0]
+        self.assertEqual(self.source.stat().st_mode & 0o777, 0o640)

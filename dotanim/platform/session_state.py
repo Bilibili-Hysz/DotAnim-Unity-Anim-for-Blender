@@ -4,14 +4,32 @@
 from pathlib import Path
 
 from .action_io import action_channel_signature, companion_actions, object_slot_count, slot_binding_key
+from .clip_properties import clip_metadata_digest
 
 _cache_revision = 0
 _sync_states: dict[int, dict[str, str]] = {}
-_synced_signatures: dict[int, dict[str, tuple[int, ...]]] = {}
+_synced_signatures: dict[int, dict[str, tuple]] = {}
 _slot_counts: dict[int, tuple[int, int]] = {}
 _companion_owners: dict[int, set[int]] = {}
 _owner_companions: dict[int, set[int]] = {}
 _io_directory: Path | None = None
+_approved_exports: dict[tuple[int, str], str] = {}
+
+
+def approve_export_path(action, slot, resolved_path: Path) -> None:
+    _approved_exports[action.session_uid, slot_binding_key(action, slot)] = str(resolved_path)
+
+
+def is_export_path_approved(action, slot, resolved_path: Path) -> bool:
+    key = action.session_uid, slot_binding_key(action, slot)
+    if _approved_exports.get(key) == str(resolved_path) and resolved_path.is_file():
+        return True
+    _approved_exports.pop(key, None)
+    return False
+
+
+def clear_export_path_approvals() -> None:
+    _approved_exports.clear()
 
 
 def remember_io_directory(path: Path | str | None) -> None:
@@ -41,6 +59,11 @@ def preferred_io_directory(source_path: str | Path | None = None) -> Path | None
     return last_io_directory()
 
 
+def _export_signature(action, slot):
+    channels = action_channel_signature(action, object_slot=slot)
+    return channels, clip_metadata_digest(action, slot)
+
+
 def mark_action_synced(action, slot=None) -> None:
     states = _sync_states.setdefault(action.session_uid, {})
     if slot is None and hasattr(action, 'slots'):
@@ -49,8 +72,8 @@ def mark_action_synced(action, slot=None) -> None:
             return
         slot = next(iter(objects), None)
     key = slot_binding_key(action, slot)
-    states[key] = 'SYNCED'
-    _synced_signatures.setdefault(action.session_uid, {})[key] = action_channel_signature(action, object_slot=slot)
+    states[key] = "SYNCED"
+    _synced_signatures.setdefault(action.session_uid, {})[key] = _export_signature(action, slot)
     index_action_bindings((action,))
 
 
@@ -61,33 +84,46 @@ def mark_action_dirty(action, slot=None, *, clear_baseline: bool = False) -> Non
     else:
         handles = [str(s.handle) for s in getattr(action, 'slots', ()) if s.target_id_type == 'OBJECT'] or ['']
     states.update(dict.fromkeys(handles, 'DIRTY'))
-    if clear_baseline and (baselines := _synced_signatures.get(action.session_uid)):
-        for handle in handles:
-            baselines.pop(handle, None)
+    if clear_baseline:
+        if baselines := _synced_signatures.get(action.session_uid):
+            for handle in handles:
+                baselines.pop(handle, None)
     for uid in _companion_owners.get(action.session_uid, ()):
         owners = _sync_states.setdefault(uid, {})
         owners.update(dict.fromkeys(owners or [''], 'DIRTY'))
 
 
-def action_sync_status(action, slot=None) -> str:
-    states = _sync_states.get(action.session_uid, {}) if action is not None else {}
+def action_sync_status(action, slot=None, *, cached_only=False) -> str:
+    """Read sync status, optionally limiting the lookup to the last cached operation state."""
+    if action is None:
+        return 'UNKNOWN'
+    states = _sync_states.get(action.session_uid, {})
+    key = slot_binding_key(action, slot)
     if slot is None and len(states) == 1 and not has_multiple_object_slots(action, cached_only=True):
-        return next(iter(states.values()))
-    return states.get(slot_binding_key(action, slot), 'UNKNOWN')
+        key = next(iter(states))
+    state = states.get(key, 'UNKNOWN')
+    if not cached_only and state == 'SYNCED':
+        baseline = _synced_signatures.get(action.session_uid, {}).get(key)
+        if slot is None and key:
+            slot = next((candidate for candidate in action.slots if str(candidate.handle) == key), None)
+        if baseline is not None and _export_signature(action, slot) != baseline:
+            return 'DIRTY'
+    return state
 
 
 def refresh_action_sync_status(action, slot=None) -> str:
     if action is None:
         return 'UNKNOWN'
     if slot is None and not has_multiple_object_slots(action):
-        slot = next((candidate for candidate in getattr(action, 'slots', ()) if candidate.target_id_type == 'OBJECT'), None)
+        slot = next(
+            (candidate for candidate in getattr(action, "slots", ()) if candidate.target_id_type == "OBJECT"), None
+        )
     key = slot_binding_key(action, slot)
     baseline = _synced_signatures.get(action.session_uid, {}).get(key)
     if baseline is not None:
-        if action_channel_signature(action, object_slot=slot) == baseline:
-            _sync_states.setdefault(action.session_uid, {})[key] = 'SYNCED'
-        else:
-            mark_action_dirty(action, slot)
+        result = 'SYNCED' if _export_signature(action, slot) == baseline else 'DIRTY'
+        _sync_states.setdefault(action.session_uid, {})[key] = result
+        return result
     return action_sync_status(action, slot)
 
 
@@ -103,10 +139,12 @@ def has_multiple_object_slots(action, *, cached_only=False) -> bool:
     slots = getattr(action, 'slots', ())
     if len(slots) <= 1:
         return False
+    cached = _slot_counts.get(action.session_uid)
     if cached_only:
-        cached = _slot_counts.get(action.session_uid)
         return not cached or cached[0] != len(slots) or cached[1] > 1
-    return object_slot_count(action) > 1
+    count = object_slot_count(action)
+    _slot_counts[action.session_uid] = len(slots), count
+    return count > 1
 
 
 def index_legacy_snapshot_slots(action) -> None:

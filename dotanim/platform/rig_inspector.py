@@ -44,7 +44,7 @@ class RigInfo:
     meshes: dict[str, bpy.types.Object]
 
 
-def inspect_armature(armature_obj: bpy.types.Object) -> RigInfo:
+def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene | None = None) -> RigInfo:
     """Collect bone rest matrices, hierarchy paths, and linked meshes."""
     if armature_obj.type != 'ARMATURE':
         raise ValueError("Expected an armature object")
@@ -58,12 +58,18 @@ def inspect_armature(armature_obj: bpy.types.Object) -> RigInfo:
         rest = cast(Mat4, tuple(tuple(row) for row in bone.matrix_local))
         bones[bone.name] = BoneInfo(bone.name, parent.name if parent else None, path, rest, use_deform=bone.use_deform)
 
-    descendants = set(armature_obj.children_recursive)
-    meshes = {
-        obj.name: obj for obj in bpy.data.objects if obj.type == 'MESH' and (
-            obj in descendants or any(mod.type == 'ARMATURE' and mod.object == armature_obj for mod in obj.modifiers)
-        )
-    }
+    scene = scene if scene is not None else getattr(bpy.context, 'scene', None)
+    meshes = {}
+    for obj in scene.objects if scene is not None else ():
+        if obj.type != 'MESH':
+            continue
+        parent = obj.parent
+        while parent is not None and parent != armature_obj:
+            parent = parent.parent
+        if parent == armature_obj or any(
+            mod.type == "ARMATURE" and mod.object == armature_obj for mod in obj.modifiers
+        ):
+            meshes[obj.name] = obj
     return RigInfo(armature_obj.name, bones, {bone.path: bone.name for bone in bones.values()}, meshes)
 
 

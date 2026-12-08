@@ -58,7 +58,11 @@ def float_binding(track: FloatTrack) -> tuple[int, int, int]:
     if is_humanoid_float_track(track):
         return HUMANOID_ATTRIBUTES[track.attribute], 95, 8
     if is_blendshape_float_track(track):
-        return binding_hash(track.attribute.removeprefix("blendShape.")), 137 if track.class_id == 0 else track.class_id, 20
+        return (
+            binding_hash(track.attribute.removeprefix("blendShape.")),
+            137 if track.class_id == 0 else track.class_id,
+            20,
+        )
     custom_type = 24 if track.class_id == 114 else 0
     return binding_hash(track.attribute), track.class_id, custom_type
 

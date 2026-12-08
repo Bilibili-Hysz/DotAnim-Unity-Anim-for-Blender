@@ -17,7 +17,7 @@ from mathutils import Euler, Matrix, Quaternion
 from ..core.codec.yaml_bindings import is_blendshape_float_track
 from ..core.diagnostics import Message
 from ..core.evaluator import align_quaternion_keys, curve_value_range, evaluate_curve
-from ..core.ir import AnimClipIR, FloatTrack, Keyframe, TransformTrack
+from ..core.ir import AnimClipIR, FloatTrack, Keyframe, TransformTrack, iter_keyframe_channels
 from ..core.math_utils import (
     Mat4,
     Quat,
@@ -39,7 +39,7 @@ from ..core.math_utils import (
     unity_quat_to_blender,
     unity_scale_to_blender,
 )
-from .clip_metadata import BLENDSHAPE_FROM_UNITY, BLENDSHAPE_PATHS, CONFLICTING_BONE_PATHS, TRANSFORM_FLOAT_ATTRS
+from .clip_metadata import BLENDSHAPE_FROM_UNITY, TRANSFORM_FLOAT_ATTRS
 from .curve_export import ExportGrid, encode_curve, encode_scalar_fcurve, quat_to_xyzw
 from .curve_infinity import CLAMPED, Infinity, curve_infinity, shared_curve_infinity
 from .curve_import import (
@@ -55,9 +55,12 @@ from .curve_import import (
 )
 from .visual_binding import FCurves, active_driver_channels, slot_fcurves
 from ..platform.action_io import (
-    LEGACY_SLOT_NAME, ensure_slot_channelbag, find_action_slot, find_key_action_slot,
-    is_curve_muted, iter_slot_fcurves, pose_bone_from_path, slot_metadata_owner,
+    Channelbag,
+    LEGACY_SLOT_NAME, action_owns_key_binding, ensure_slot_channelbag, find_action_slot, find_key_action_slot,
+    is_curve_muted, is_modifier_only, iter_slot_fcurves, pose_bone_from_path,
+    record_key_slot_owner, slot_metadata_owner,
 )
+from ..platform.clip_properties import BLENDSHAPE_PATHS, CONFLICTING_BONE_PATHS, set_clip_property
 from ..platform.rig_inspector import BoneInfo, RigInfo, resolve_bone_name, resolve_mesh_object
 
 _UNIT_SCALE: Vec3 = (1.0, 1.0, 1.0)
@@ -102,7 +105,7 @@ def has_visual_animation(
     if action is not None:
         slot = find_action_slot(action, armature, 'OBJECT')
         for curve in iter_slot_fcurves(action, slot):
-            if curve.is_empty or is_curve_muted(curve):
+            if (curve.is_empty and not is_modifier_only(curve)) or is_curve_muted(curve):
                 continue
             if curve.data_path in OBJECT_DELTA_CHANNELS:
                 return True
@@ -164,6 +167,7 @@ def _sample_channels(
     *,
     track: TransformTrack,
     editable_rate: float | None = None,
+    axis_modes: dict[str, tuple[Infinity | None, ...]],
 ) -> tuple[float, ...]:
     if channels is None:
         return defaults
@@ -172,13 +176,23 @@ def _sample_channels(
         if field
         else (track.pre_infinity, track.post_infinity, track.rotation_order)
     )
-    if editable_rate is not None:
-        return tuple(editable_value(keys, time, pre, post, editable_rate) if keys else default
-                     for keys, default in zip(channels, defaults, strict=True))
-    return tuple(
-        evaluate_curve(keys, time, pre, post) if keys else default
-        for keys, default in zip(channels, defaults, strict=True)
-    )
+    modes = axis_modes.get(field, (None,) * len(channels))
+    values = []
+    for keys, default, mode in zip(channels, defaults, modes, strict=True):
+        pre_axis, post_axis = mode or (pre, post)
+        if not keys:
+            values.append(default)
+        elif editable_rate is not None:
+            values.append(editable_value(keys, time, pre_axis, post_axis, editable_rate))
+        else:
+            values.append(evaluate_curve(keys, time, pre_axis, post_axis))
+    return tuple(values)
+
+
+def _section_axis_modes(axis_modes, location_path, rotation_path, scale_path, *, euler):
+    return {path: axis_modes[field] for path, field in (
+        (location_path, 'position'), (rotation_path, 'euler' if euler else 'rotation'), (scale_path, 'scale'),
+    ) if field in axis_modes}
 
 
 def _is_non_identity(mat: Mat4) -> bool:
@@ -280,11 +294,12 @@ def _import_transform(
     pose_bone: bpy.types.PoseBone,
     bone: BoneInfo,
     parent_rest: Mat4 | None,
-    bag: bpy.types.ActionChannelbag,
+    bag: Channelbag,
     rate: float,
     frame_start: float,
     clip_bounds: tuple[float, float],
     *,
+    axis_modes: dict[str, tuple[Infinity | None, ...]],
     assign: bool,
     rotation_mode: str | None,
     dense_rate: float | None,
@@ -312,7 +327,8 @@ def _import_transform(
         pose_bone.path_from_id(prop) for prop in ('location', rot_channel, 'scale')
     )
 
-    read = partial(_sample_channels, track=track, editable_rate=rate if linear_samples else None)
+    read = partial(_sample_channels, track=track, axis_modes=axis_modes,
+                   editable_rate=rate if linear_samples else None)
 
     def sample(time: float) -> PoseChannels:
         pos = cast(Vec3, read(track.position, time, default_pos, "position"))
@@ -342,9 +358,11 @@ def _import_transform(
         pose_bone.rotation_mode = mode
     sections = _transform_sections(track, location_path, rotation_path, scale_path, rotation, euler)
     if not include_integer_ticks and dense_rate is None:
-        if has_position:
-            _transfer_affine_axes(bag, sections, location_path, _position_rows(inverse_rest), default_pos, rate, frame_start)
-        if has_scale:
+        if has_position and "position" not in axis_modes:
+            _transfer_affine_axes(
+                bag, sections, location_path, _position_rows(inverse_rest), default_pos, rate, frame_start
+            )
+        if has_scale and "scale" not in axis_modes:
             _transfer_affine_axes(bag, sections, scale_path, _scale_rows(), default_scale, rate, frame_start)
     write_transform(
         bag, sections, rate, frame_start, sample,
@@ -352,6 +370,7 @@ def _import_transform(
                            blender_euler if rot_channel == 'rotation_euler' else None),
         clip_bounds, dense_rate=dense_rate, include_integer_ticks=include_integer_ticks,
         linear_samples=linear_samples,
+        axis_modes=_section_axis_modes(axis_modes, location_path, rotation_path, scale_path, euler=euler is not None),
     )
 
 
@@ -390,11 +409,12 @@ def _object_delta_rotation(obj: bpy.types.Object, mode: str) -> Quat:
 def _import_object_transform(
     track: TransformTrack,
     obj: bpy.types.Object,
-    bag: bpy.types.ActionChannelbag,
+    bag: Channelbag,
     rate: float,
     frame_start: float,
     clip_bounds: tuple[float, float],
     *,
+    axis_modes: dict[str, tuple[Infinity | None, ...]],
     assign: bool,
     rotation_mode: str | None,
     dense_rate: float | None,
@@ -446,7 +466,8 @@ def _import_object_transform(
     )
     default_scale = blender_scale_to_unity(scl_def_b)
 
-    read = partial(_sample_channels, track=track, editable_rate=rate if linear_samples else None)
+    read = partial(_sample_channels, track=track, axis_modes=axis_modes,
+                   editable_rate=rate if linear_samples else None)
 
     def sample(time: float) -> PoseChannels:
         pos = cast(Vec3, read(track.position, time, default_pos, "position"))
@@ -490,10 +511,10 @@ def _import_object_transform(
         sections.setdefault('location', (channels, CLAMPED))
         sections.setdefault('scale', (channels, CLAMPED))
     if not include_integer_ticks and dense_rate is None:
-        if has_pos:
+        if has_pos and 'position' not in axis_modes:
             _transfer_affine_axes(bag, sections, 'location', _position_rows(inv_parent_inv, delta_location),
                                   default_pos, rate, frame_start)
-        if has_scale:
+        if has_scale and 'scale' not in axis_modes:
             factors = (_parent_scale_factors(inv_parent_inv, unity_quat_to_blender(default_rot), has_rot,
                                              track.scale, default_scale) if has_parent_inv else _UNIT_SCALE)
             if factors is not None:
@@ -509,6 +530,7 @@ def _import_object_transform(
         TransformRotation(rot_channel, blender_euler_order),
         clip_bounds, dense_rate=dense_rate, include_integer_ticks=include_integer_ticks,
         linear_samples=linear_samples, coupled=has_linear_inverse,
+        axis_modes=_section_axis_modes(axis_modes, 'location', rot_channel, 'scale', euler=euler is not None),
     )
 
 
@@ -519,7 +541,7 @@ def _scalar_float_transform_tracks(
     exclude: set[str],
     consumed_floats: set[int] | None,
     claim: Callable[[str, FloatTrack], bool],
-) -> list[tuple[str, TransformTrack]]:
+) -> list[tuple[str, TransformTrack, dict[str, tuple[Infinity | None, ...]]]]:
     by_path: dict[tuple[str, str], dict[str, dict[int, FloatTrack]]] = {}
     for track in clip.float_tracks:
         if track.class_id != 4 or not track.keyframes or track.attribute not in TRANSFORM_FLOAT_ATTRS:
@@ -534,12 +556,15 @@ def _scalar_float_transform_tracks(
     tracks = []
     for (name, path), fields in by_path.items():
         merged = TransformTrack(path)
+        modes = {}
         for field, count in (("position", 3), ("rotation", 4), ("euler", 3), ("scale", 3)):
             if comps := fields.get(field):
                 setattr(
                     merged, field, tuple(comps[i].keyframes if i in comps else [] for i in range(count))
                 )
                 first = next(iter(comps.values()))
+                modes[field] = tuple((comps[i].pre_infinity, comps[i].post_infinity) if i in comps else None
+                                     for i in range(count))
                 merged.section_meta[field] = (
                     first.pre_infinity,
                     first.post_infinity,
@@ -547,7 +572,7 @@ def _scalar_float_transform_tracks(
                 )
                 if field == "euler":
                     merged.rotation_order = first.rotation_order
-        tracks.append((name, merged))
+        tracks.append((name, merged, modes))
     return tracks
 
 
@@ -572,7 +597,7 @@ def import_extra_transforms(
     clip: AnimClipIR,
     armature_obj: bpy.types.Object,
     rig: RigInfo,
-    bag: bpy.types.ActionChannelbag,
+    bag: Channelbag,
     rate: float,
     frame_start: float,
     *,
@@ -587,6 +612,7 @@ def import_extra_transforms(
     consumed_floats: set[int] | None = None,
     unmatched_transforms: list[TransformTrack | FloatTrack] | None = None,
     action: bpy.types.Action | None = None,
+    slot=None,
 ) -> set[str]:
     if include_integer_ticks is None:
         include_integer_ticks = not exact_source
@@ -597,15 +623,24 @@ def import_extra_transforms(
 
     def claim(name, track):
         existing = claimed_paths.setdefault(name, track.path)
+        if name:
+            path = rig.bones[name].path
+            prefixed = f'{rig.armature_name}/{path}'
+            if existing != track.path or existing not in (path, prefixed):
+                export_paths[name] = existing
         if existing != track.path:
-            if name:
-                # The Blender hierarchy can differ from both Unity paths. Restore the winner on export.
-                path = rig.bones[name].path
-                export_paths[path] = export_paths[f'{rig.armature_name}/{path}'] = existing
             if unmatched_transforms is not None:
                 unmatched_transforms.append(track)
-            warnings.warn(Message("Skipped conflicting transform path '{incoming}' for bone '{bone}' (already bound to '{existing}')",
-                                  incoming=track.path, bone=name, existing=existing), UserWarning, stacklevel=2)
+            warnings.warn(
+                Message(
+                    "Skipped conflicting transform path '{incoming}' for bone '{bone}' (already bound to '{existing}')",
+                    incoming=track.path,
+                    bone=name,
+                    existing=existing,
+                ),
+                UserWarning,
+                stacklevel=2,
+            )
             return False
         return True
 
@@ -638,12 +673,25 @@ def import_extra_transforms(
             continue
         if claim(name, track):
             bind(name, track)
-    for name, track in _scalar_float_transform_tracks(clip, rig, import_root_object, exclude, consumed_floats, claim):
+    differing_modes = {}
+    for name, track, modes in _scalar_float_transform_tracks(
+        clip, rig, import_root_object, exclude, consumed_floats, claim
+    ):
         bind(name, track)
+        bound = by_bone[name]
+        for field, axes in modes.items():
+            pre, post, _ = bound.curve_meta(field)
+            if any(mode is not None and mode != (pre, post) for mode in axes):
+                differing_modes.setdefault(name, {})[field] = axes
     if export_paths and action is not None:
-        action[CONFLICTING_BONE_PATHS] = json.dumps(export_paths)
+        set_clip_property(action, slot, CONFLICTING_BONE_PATHS, json.dumps(export_paths))
 
-    clip_bounds = (clip.settings.start_time, clip.settings.stop_time)
+    first, last = clip.settings.start_time, clip.settings.stop_time
+    if differing_modes:
+        for keys in iter_keyframe_channels(clip):
+            if keys:
+                first, last = min(first, keys[0].time), max(last, keys[-1].time)
+    clip_bounds = first, last
     for name, track in by_bone.items():
         if not name:
             _import_object_transform(
@@ -653,8 +701,12 @@ def import_extra_transforms(
                 rate,
                 frame_start,
                 clip_bounds,
-                assign=assign, rotation_mode=rotation_mode, dense_rate=dense_rate,
-                include_integer_ticks=include_integer_ticks, linear_samples=linear_samples,
+                axis_modes=differing_modes.get(name, {}),
+                assign=assign,
+                rotation_mode=rotation_mode,
+                dense_rate=dense_rate,
+                include_integer_ticks=include_integer_ticks,
+                linear_samples=linear_samples,
             )
         else:
             bone = rig.bones[name]
@@ -667,8 +719,12 @@ def import_extra_transforms(
                 rate,
                 frame_start,
                 clip_bounds,
-                assign=assign, rotation_mode=rotation_mode, dense_rate=dense_rate,
-                include_integer_ticks=include_integer_ticks, linear_samples=linear_samples,
+                axis_modes=differing_modes.get(name, {}),
+                assign=assign,
+                rotation_mode=rotation_mode,
+                dense_rate=dense_rate,
+                include_integer_ticks=include_integer_ticks,
+                linear_samples=linear_samples,
             )
     return by_bone.keys() - {''}
 
@@ -682,6 +738,7 @@ def import_blendshapes(
     bindings: dict[bpy.types.ID, bpy.types.ActionSlot | None] | None,
     rollback: ExitStack,
     *,
+    outgoing_action: bpy.types.Action | None = None,
     consumed_floats: set[int] | None = None,
     dense_rate: float | None = None,
 ) -> None:
@@ -717,14 +774,18 @@ def import_blendshapes(
             saved_paths.setdefault(owner, {}).setdefault(slot_key, {})[path] = track.path
             if consumed_floats is not None:
                 consumed_floats.add(id(track))
-            if bindings is not None:
+            record_key_slot_owner(keys, owner, shape_slot, rollback=rollback)
+            if bindings is not None and (
+                keys.animation_data is None or keys.animation_data.action is None
+                or outgoing_action is not None and action_owns_key_binding(outgoing_action, keys)
+            ):
                 bindings[keys] = shape_slot
     for owner, paths in saved_paths.items():
         owner[BLENDSHAPE_PATHS] = json.dumps(paths)
-    if bindings is not None:
+    if bindings is not None and outgoing_action is not None:
         for mesh in rig.meshes.values():
             keys = mesh.data.shape_keys
-            if keys is not None and keys not in bindings and keys.animation_data and keys.animation_data.action:
+            if keys is not None and keys not in bindings and action_owns_key_binding(outgoing_action, keys):
                 bindings[keys] = None
 
 
@@ -784,6 +845,7 @@ def _encode_transform_fields(
     start: float,
     *,
     convert_rotation: bool,
+    frame_range: tuple[float, float] | None,
 ) -> TransformTrack:
     track = TransformTrack(path)
     shared_grid = None
@@ -794,13 +856,13 @@ def _encode_transform_fields(
                 shared_grid = ExportGrid.from_curves(
                     dict.fromkeys(curve for curves, _ in fields.values() for curve in curves),
                     eval_quat=fields['rotation'][1] if convert_rotation else None,
-                    force_cubic=convert_rotation, rate=rate, start=start,
+                    force_cubic=convert_rotation, rate=rate, start=start, frame_range=frame_range,
                 )
             grid = shared_grid
         else:
             cubic = convert_rotation and field == 'rotation'
             grid = ExportGrid.from_curves(curves, eval_quat=evaluate if cubic else None, force_cubic=cubic,
-                                         rate=rate, start=start)
+                                         rate=rate, start=start, frame_range=frame_range)
             track.section_meta[field] = (*infinity, track.rotation_order)
         samples = [evaluate(frame, grid.held_values.get(i)) for i, frame in enumerate(grid.probes)]
         keys = encode_curve(grid, samples, rate, start, quaternion=field == 'rotation')
@@ -816,6 +878,7 @@ def _export_transform(
     rate: float,
     start: float,
     path: str,
+    frame_range: tuple[float, float] | None,
 ) -> TransformTrack | None:
     rotation = rotation_channel(pose_bone)
     groups = {name: bone_channels(pose_bone, name, BONE_CHANNELS[name], fcurves)
@@ -853,13 +916,8 @@ def _export_transform(
         )
         if enabled
     }
-    return _encode_transform_fields(path, fields, rate, start, convert_rotation=non_quat_rot) if fields else None
-
-
-def _active_object_rotation_channel(obj: bpy.types.Object) -> str:
-    return {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(
-        obj.rotation_mode, "rotation_euler"
-    )
+    return (_encode_transform_fields(path, fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range)
+            if fields else None)
 
 
 def export_object_transform(
@@ -867,8 +925,10 @@ def export_object_transform(
     fcurves: FCurves,
     rate: float,
     start: float,
+    *,
+    frame_range: tuple[float, float] | None = None,
 ) -> TransformTrack | None:
-    rot_channel = _active_object_rotation_channel(obj)
+    rot_channel = rotation_channel(obj)
     active_names = ("location", rot_channel, "scale")
     groups = {
         name: tuple(fcurves.get((name, index)) for index in range(BONE_CHANNELS[name]))
@@ -921,7 +981,7 @@ def export_object_transform(
         )
         if enabled
     }
-    return _encode_transform_fields('', fields, rate, start, convert_rotation=non_quat_rot)
+    return _encode_transform_fields('', fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range)
 
 
 def export_extra_transforms(
@@ -933,6 +993,7 @@ def export_extra_transforms(
     include_armature_prefix: bool,
     *,
     exclude: set[str] | None = None,
+    frame_range: tuple[float, float] | None = None,
 ) -> list[TransformTrack]:
     tracks = []
     for bone in rig.bones.values():
@@ -947,6 +1008,7 @@ def export_extra_transforms(
             rate,
             frame_start,
             path,
+            frame_range,
         )
         if track is not None:
             tracks.append(track)
@@ -963,6 +1025,7 @@ def export_blendshapes(
     is_active: bool = True,
     include_live_shapekeys: bool = True,
     frame_range: tuple[float, float] | None = None,
+    modifier_frame_range: tuple[float, float] | None = None,
 ) -> list[FloatTrack]:
     tracks = []
     represented = set()
@@ -980,7 +1043,10 @@ def export_blendshapes(
                 continue
             path = block.path_from_id('value')
             if (curve := fcurves.get((path, 0))) is not None:
-                keyframes = encode_scalar_fcurve(curve, rate, frame_start, BLENDSHAPE_FROM_UNITY, frame_range)
+                keyframes = encode_scalar_fcurve(
+                    curve, rate, frame_start, BLENDSHAPE_FROM_UNITY, frame_range,
+                    modifier_frame_range=modifier_frame_range,
+                )
                 if keyframes:
                     unity_path = unity_paths.get(path, mesh.name)
                     infinity = curve_infinity(curve) or CLAMPED
@@ -996,12 +1062,16 @@ def blendshape_paths(action: bpy.types.Action | None, slot: bpy.types.ActionSlot
     if slot is None:
         return {}
     owner, slot_key = slot_metadata_owner(action, slot)
-    paths = json.loads(owner.get(BLENDSHAPE_PATHS, '{}'))
-    if slot_key in paths:
-        return paths[slot_key]
-    if LEGACY_SLOT_NAME in owner:
-        return paths.get('', paths.get(owner[LEGACY_SLOT_NAME], {}))
-    return {}
+    try:
+        paths = json.loads(owner.get(BLENDSHAPE_PATHS, '{}'))
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    if not isinstance(paths, dict):
+        return {}
+    raw = paths.get(slot_key)
+    if raw is None and LEGACY_SLOT_NAME in owner:
+        raw = paths.get('', paths.get(owner[LEGACY_SLOT_NAME]))
+    return {key: value for key, value in raw.items() if isinstance(value, str)} if isinstance(raw, dict) else {}
 
 
 def shape_key_binding(

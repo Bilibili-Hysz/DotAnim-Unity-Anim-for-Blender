@@ -14,6 +14,7 @@ from struct import pack, unpack
 import bpy
 
 from ..core.diagnostics import Message
+from ..core.evaluator import CYCLE_INFINITY
 from ..core.ir import Keyframe
 from ..core.math_utils import (
     Quat,
@@ -22,9 +23,10 @@ from ..core.math_utils import (
     ensure_quat_continuity,
     quat_dot,
 )
+from .clip_metadata import clip_timing_range
 from .curve_import import KeyframeChannels
 from .curve_infinity import curve_infinity
-from ..platform.action_io import action_has_multiple_layers, read_fcurve_bezier
+from ..platform.action_io import action_frame_range, action_has_multiple_layers, is_modifier_only, read_fcurve_bezier
 
 _MAX_EXPORT_SAMPLES = 100_000
 
@@ -55,6 +57,23 @@ def quat_to_xyzw(quat: Quat) -> Quat:
 def curve_frames(curve: bpy.types.FCurve) -> set[float]:
     points = curve.keyframe_points if curve.keyframe_points else curve.sampled_points
     return {point.co[0] for point in points}
+
+
+def repeated_jump_times(time, cycle_start, cycle_end, pre, post, first, last):
+    """Project an authored jump onto repeated cycles in (first, last]."""
+    span = cycle_end - cycle_start
+    if span <= 0 or (pre not in CYCLE_INFINITY and post not in CYCLE_INFINITY):
+        return
+    earliest = floor((first - time) / span) + 1
+    latest = floor((last - time) / span)
+    for start, end in (
+        (earliest, min(-1, latest)) if pre in CYCLE_INFINITY else (0, -1),
+        (max(1, earliest), latest) if post in CYCLE_INFINITY else (0, -1),
+    ):
+        for cycle in range(start, end + 1):
+            projected = time + cycle * span
+            if first < projected <= last:
+                yield projected
 
 
 def _linear_keys(
@@ -117,7 +136,7 @@ def _previous_float32(value: float) -> float:
     return unpack('<f', pack('<I', previous))[0]
 
 
-def _jump_guard_time(start: float, end: float, rate: float) -> float | None:
+def jump_guard_time(start: float, end: float, rate: float) -> float | None:
     """Place the approach key strictly between its neighbors at Unity's time precision."""
     guard = end - min(1e-3 / rate, 0.05 * (end - start))
     guard32 = _float32(guard)
@@ -253,12 +272,17 @@ class ExportGrid:
         start: float,
         eval_quat: Callable[[float], Quat] | None = None,
         force_cubic: bool = False,
+        frame_range: tuple[float, float] | None = None,
     ) -> 'ExportGrid':
         curves = list(curves)
-        frames = sample_frames({f for c in curves for f in curve_frames(c)})
+        knots = {f for c in curves for f in curve_frames(c)}
+        modifier_only = any(is_modifier_only(curve) for curve in curves)
+        if modifier_only and frame_range is not None:
+            knots.update(sample_frames(set(frame_range)))
+        frames = sample_frames(knots)
         # Check segment-start keys rather than trailing endpoints so a single final
         # BEZIER key doesn't push an otherwise linear action onto the probe path.
-        cubic = force_cubic or any(
+        cubic = force_cubic or modifier_only or any(
             a.interpolation not in {'LINEAR', 'CONSTANT'}
             for c in curves
             for a, _ in pairwise(c.keyframe_points)
@@ -294,7 +318,9 @@ class ExportGrid:
         return grid
 
     @classmethod
-    def from_knots(cls, frames: list[float], jumps: Set[float], *, cubic: bool, rate: float, start: float) -> 'ExportGrid':
+    def from_knots(
+        cls, frames: list[float], jumps: Set[float], *, cubic: bool, rate: float, start: float
+    ) -> "ExportGrid":
         """Build interpolation probes between the supplied sorted output knots."""
         _check_sample_count(len(frames))
         if not all(isfinite(frame) for frame in frames):
@@ -312,7 +338,7 @@ class ExportGrid:
                 if b in jumps:
                     pre_jump_probe[i] = len(probes)
                     probes.append(_before_jump_frame(a, b))
-                    guard = _jump_guard_time((a - start) / rate, (b - start) / rate, rate)
+                    guard = jump_guard_time((a - start) / rate, (b - start) / rate, rate)
                     if guard is not None:
                         guards[i] = len(probes)
                         probes.append(start + guard * rate)
@@ -337,7 +363,7 @@ class ExportGrid:
             dt = (b - a) / rate
             probe = self.pre_jump_probe.get(i)
             guard = self.guard_probe.get(i)
-            tg = _jump_guard_time(ta, tb, rate) if guard is not None else None
+            tg = jump_guard_time(ta, tb, rate) if guard is not None else None
             first = 3 * i
             x1, x2 = ((_float32(f) - a) / (b - a) for f in self.probes[first + 1:first + 3])
             for keys, values in zip(channels, series_list, strict=True):
@@ -425,8 +451,19 @@ def encode_vector(
     return tuple(encode_scalar(grid, values, rate, start) for values in channels)
 
 
+def direct_frame_range(action, slot, scene, explicit=None) -> tuple[float, float]:
+    """Choose bounds for modifier-only channels in direct export."""
+    if explicit is not None:
+        return explicit
+    if action.use_frame_range:
+        return tuple(action.frame_range)
+    return (action_frame_range(action, object_slot=slot) or clip_timing_range(action, slot)
+            or (scene.frame_start, scene.frame_end))
+
+
 def encode_scalar_fcurve(curve: bpy.types.FCurve, rate: float, start: float, scale: float = 1.0,
-                         frame_range: tuple[float, float] | None = None, *, bake_modifiers: bool = False) -> list[Keyframe]:
+                         frame_range: tuple[float, float] | None = None, *, bake_modifiers: bool = False,
+                         modifier_frame_range: tuple[float, float] | None = None) -> list[Keyframe]:
     """Transfer scalar handles, or bake evaluated samples for other Blender representations."""
     transfer = (not any(m.is_valid and not m.mute for m in curve.modifiers) if bake_modifiers
                 else curve_infinity(curve) is not None)
@@ -434,6 +471,8 @@ def encode_scalar_fcurve(curve: bpy.types.FCurve, rate: float, start: float, sca
             and all(key.interpolation in {'BEZIER', 'LINEAR', 'CONSTANT'} for key in curve.keyframe_points)):
         return blender_bezier_to_unity_keyframes(read_fcurve_bezier(curve), rate, start, scale)
     knots = curve_frames(curve)
+    if frame_range is None and is_modifier_only(curve):
+        frame_range = modifier_frame_range
     if frame_range is not None:
         first, last = frame_range
         knots = {t for t in knots if first <= t <= last} | {first, last}
@@ -458,29 +497,9 @@ def warn_fcurve(
             )
         )
     if action_has_multiple_layers(action):
-        emit_warning(Message('Action has multiple layers. F-Curve export reads the primary layer.'))
-
-
-def strip_knot_frames(strip: bpy.types.NlaStrip, knots: Iterable[float],
-                     bounds: tuple[float, float] | None) -> set[float]:
-    """Map Action knots through a trimmed, scaled, reversed or repeated NLA strip."""
-    first, last = strip.frame_start, strip.frame_end
-    if bounds:
-        first, last = max(first, bounds[0]), min(last, bounds[1])
-    a, b = strip.action_frame_start, strip.action_frame_end
-    period = (b - a) * strip.scale
-    frames = set()
-    if last < first or period <= 0 or strip.use_animated_time:
-        return frames
-    for knot in knots:
-        if a <= knot <= b:
-            initial = strip.frame_start + (b - knot if strip.use_reverse else knot - a) * strip.scale
-            low = max(0, ceil((first - initial) / period))
-            high = min(ceil(strip.repeat) - 1, floor((last - initial) / period))
-            _check_sample_count(high - low + 1)
-            frames.update(initial + i * period for i in range(low, high + 1))
-            _check_sample_count(len(frames))
-    return frames
+        emit_warning(Message(
+            'Action has multiple layers. F-Curve export reads layers in order. Later curves take precedence.'
+        ))
 
 
 def visual_grid(
@@ -491,17 +510,12 @@ def visual_grid(
     *,
     start: float,
     cycle_bounds: Iterable[float] = (),
-    extra_frames: Iterable[float] = (),
-    extra_jumps: Iterable[float] = (),
     frame_range: tuple[float, float] | None = None,
 ) -> ExportGrid:
     ranges = [curve.range() for curve in curves if curve.keyframe_points or curve.sampled_points]
-    frames = set(extra_frames)
-    if frames:
-        ranges.append((min(frames), max(frames)))
+    frames = set()
     if frame_range is not None:
         first, last = frame_range
-        frames = {frame for frame in frames if first <= frame <= last}
     elif ranges:
         first = min(start for start, _ in ranges)
         last = max(end for _, end in ranges)
@@ -511,14 +525,20 @@ def visual_grid(
     _check_sample_count(3 * intervals + 1)
     count = ceil(intervals)
     ticks = (first + i * fps / rate for i in range(count))
-    jumps = {
-        b.co.x
-        for fc in curves
-        for a, b in pairwise(fc.keyframe_points)
-        if first < b.co.x <= last and a.interpolation == 'CONSTANT' and a.co.y != b.co.y
-    }
-    jumps.update(frame for frame in extra_jumps if first < frame <= last)
-    _check_sample_count(len(jumps))
+    jumps = set()
+    for curve in curves:
+        infinity = curve_infinity(curve)
+        for left, right in pairwise(curve.keyframe_points):
+            if left.interpolation != 'CONSTANT' or left.co.y == right.co.y:
+                continue
+            time = right.co.x
+            if first < time <= last:
+                jumps.add(time)
+            if infinity is not None and any(mode in CYCLE_INFINITY for mode in infinity):
+                for projected in repeated_jump_times(time, *curve.range(), *infinity, first, last):
+                    jumps.add(projected)
+                    _check_sample_count(len(jumps))
+        _check_sample_count(len(jumps))
     frames.update(t for curve in curves for t in curve_frames(curve) if first <= t <= last)
     frames.update(t for t in cycle_bounds if first <= t <= last)
     frames.update((first, last, *jumps, *(t for t in ticks if t < last - 1e-8)))
