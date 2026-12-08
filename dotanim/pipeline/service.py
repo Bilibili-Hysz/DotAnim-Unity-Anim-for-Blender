@@ -8,7 +8,7 @@ import json
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import replace
 from itertools import pairwise
 from math import ceil, floor, inf, isfinite
@@ -20,7 +20,7 @@ import warnings
 
 import bpy
 
-from ..core.codec import parse_anim_bytes, read_anim_bytes, write_anim_text
+from ..core.codec import parse_anim_bytes, parse_anim_file, read_anim_bytes, write_anim_text
 from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.diagnostics import Message
 from ..core.evaluator import evaluate_curve, evaluate_quaternion_channels, stepped_interval
@@ -31,16 +31,18 @@ from ..platform.action_io import (
 )
 from ..platform.backup_store import (
     ExternalConflictError, SyncStamp, capture_sync_stamp, capture_sync_stamp_from_bytes, commit_file_with_backup,
-    restore_backup_with_stamp,
+    commit_new_file, has_backup, restore_backup_with_stamp,
 )
-from ..platform.lifecycle import bump_scene_epoch, mark_action_dirty, mark_action_synced
+from ..platform.lifecycle import bump_cache_revision, mark_action_dirty, mark_action_synced
 from ..platform.namespace import rig_options
 from ..platform.rig_inspector import inspect_armature
 from ..state import rig_profile
 from .clip_metadata import (
     IK_GOAL_ATTRS, PASSTHROUGH_FLOATS, ensure_clip_metadata_version, export_clip_type, export_origin, get_skipped_sections, get_source_path,
-    CLIP_METADATA_SCHEMA_VERSION, get_sync_stamp, is_derived_action, read_clip_metadata_schema_version, set_source_path, set_sync_stamp,
+    CLIP_METADATA_SCHEMA_VERSION, get_linked_action_name, get_sync_stamp, is_copied_or_renamed_action, is_derived_action,
+    read_clip_metadata_schema_version, set_linked_action_name, set_skipped_sections, set_source_path, set_sync_stamp,
 )
+from .clip_inspector import refresh_clip_list_cache
 from .generic_pipeline import export_generic_clip, import_generic_clip
 from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
 from .options import BatchExportResult, ExportOptions, ExportResult, ImportOptions, ImportResult
@@ -170,7 +172,7 @@ def import_anim_file(
                 rig_profile.set_stored_bone_map(armature, auto_mapping)
             channels = collect_action_channel_summary(action, armature, inspect_armature(armature).meshes)
             key_count = authored_key_count(action)
-            bump_scene_epoch()
+            bump_cache_revision()
             set_sync_stamp(action, stamp, slot)
             bpy.context.view_layer.update()
             mark_action_synced(action, slot)
@@ -180,6 +182,8 @@ def import_anim_file(
             error.warnings = _import_warnings(captured)
             error.info = info
             raise
+    has_backup(source, use_cache=True)
+    refresh_clip_list_cache(armature)
     return ImportResult(action, clip, frame_range, _import_warnings(captured), info,
                         len(channels.bone_channels), len(channels.shapekeys), len(clip.events), key_count)
 
@@ -378,24 +382,20 @@ def export_anim_file(
                                              require_stamp_match=require_stamp_match,
                                              allow_overwrite_conflict=allow_overwrite_conflict)
         else:
-            target = _reserve_batch_target(target.parent, target.stem, _batch_names)
-            try:
-                reservation = capture_sync_stamp_from_bytes(target, b'', target.stat())
-                result = commit_file_with_backup(target, payload, expected_stamp=reservation,
-                                                 require_stamp_match=True, max_backups=0)
-            finally:
-                with suppress(FileNotFoundError):
-                    if target.stat().st_size == 0:
-                        target.unlink()
+            target, result = commit_new_file(target.parent, target.stem, _batch_names, payload)
         ensure_clip_metadata_version(action, slot)
         set_source_path(action, target.resolve(), slot)
+        set_skipped_sections(action, (), slot)
         set_sync_stamp(action, result.stamp, slot)
         bpy.context.view_layer.update()
         mark_action_synced(action, slot)
-        bump_scene_epoch()
+        bump_cache_revision()
     except (OSError, ValueError, RuntimeError) as error:
         error.warnings = tuple(warnings)
         raise
+    has_backup(target, use_cache=True)
+    if _batch_names is None:
+        refresh_clip_list_cache(armature)
     key_count = sum(len(keys) for keys in iter_keyframe_channels(clip))
     return ExportResult(clip, target, tuple(warnings), key_count=key_count, backup_saved=result.backup is not None)
 
@@ -405,11 +405,20 @@ def restore_previous_export(action: bpy.types.Action, slot=None, *, backup_id=No
     if target is None:
         raise FileNotFoundError(Message('No previous .anim path is saved on this Action'))
     previous = get_sync_stamp(action, slot)
+    linked_name = get_linked_action_name(action, slot)
     restored, stamp = restore_backup_with_stamp(target, backup_id)
+    try:
+        restored_skipped = parse_anim_file(target).unsupported_sections
+    except (ValueError, OSError):
+        pass
+    else:
+        set_skipped_sections(action, restored_skipped, slot)
     set_sync_stamp(action, stamp, slot)
+    set_linked_action_name(action, linked_name, slot)
     if previous is None or previous.sha256 != restored.sha256:
-        mark_action_dirty(action, slot)
-    bump_scene_epoch()
+        mark_action_dirty(action, slot, clear_baseline=True)
+    bump_cache_revision()
+    has_backup(target, use_cache=True)
     return target
 
 
@@ -421,8 +430,8 @@ def quick_reexport_action(
     """Export again to the Action's last saved Unity file path."""
     if is_derived_action(action):
         raise ValueError(Message('Choose the original Action to re-export'))
-    slot = active_action_slot(armature) if armature.animation_data and armature.animation_data.action == action else None
-    if skipped := get_skipped_sections(action):
+    slot = find_action_slot(action, armature, 'OBJECT')
+    if skipped := get_skipped_sections(action, slot):
         raise ValueError(Message(
             'Cannot Quick Re-Export: original clip had skipped sections ({sections}); use Export to save a new file',
             sections=', '.join(skipped),
@@ -430,6 +439,8 @@ def quick_reexport_action(
     target = get_source_path(action, slot)
     if target is None or target.is_dir() or not target.parent.is_dir():
         raise FileNotFoundError(Message('No previous .anim path is saved on this Action'))
+    if not allow_overwrite_conflict and confirmed_stamp is ... and is_copied_or_renamed_action(action, slot):
+        raise ValueError(Message('This Action appears to be a copy or was renamed; confirm before overwriting'))
     # A scripted overwrite captures the current bytes before serialization. A dialog supplies its earlier review.
     if allow_overwrite_conflict and confirmed_stamp is ...:
         confirmed_stamp = capture_sync_stamp(target)
@@ -445,23 +456,6 @@ def action_filename_stem(name: str) -> str:
     return stem
 
 
-def _reserve_batch_target(target_dir: Path, stem: str, used: set[str]) -> Path:
-    suffix = 1
-    while True:
-        candidate = stem if suffix == 1 else f'{stem}_{suffix}'
-        suffix += 1
-        folded = candidate.casefold()
-        target = target_dir / f'{candidate}.anim'
-        if folded in used or target.exists():
-            continue
-        try:
-            target.touch(exist_ok=False)
-        except FileExistsError:
-            continue
-        used.add(folded)
-        return target
-
-
 def batch_export_actions(
     actions: Iterable[bpy.types.Action], armature: bpy.types.Object, target_dir: Path, *, options: ExportOptions,
     scene: bpy.types.Scene | None = None,
@@ -470,7 +464,7 @@ def batch_export_actions(
     try:
         used = {entry.stem.casefold() for entry in target_dir.iterdir() if entry.suffix.casefold() == '.anim'}
     except OSError as error:
-        return BatchExportResult((), tuple((action.name, str(error)) for action in actions), ())
+        return BatchExportResult((), tuple((action.name, _batch_error(error)) for action in actions), ())
     options = replace(options, include_live_shapekeys=False)
     exported, failed, messages = [], [], []
     for action in actions:
@@ -479,9 +473,16 @@ def batch_export_actions(
             target = target_dir / f'{action_filename_stem(name)}.anim'
             result = export_anim_file(action, armature, target, options=options, scene=scene, _batch_names=used)
         except (OSError, ValueError, RuntimeError) as error:
-            failed.append((name, str(error)))
+            failed.append((name, _batch_error(error)))
             messages.extend(getattr(error, 'warnings', ()))
         else:
             exported.append(result.path)
             messages.extend(result.warnings)
+    refresh_clip_list_cache(armature)
     return BatchExportResult(tuple(exported), tuple(failed), tuple(messages))
+
+
+def _batch_error(error: OSError | ValueError | RuntimeError) -> Message | str:
+    if len(error.args) == 1 and isinstance(error.args[0], Message):
+        return error.args[0]
+    return str(error)

@@ -17,10 +17,12 @@ from ..platform.action_io import (
     find_key_action_slot, object_slot_for_export, other_action_users, record_key_slot_owner,
     remove_action_and_unused_companions, remove_clip_nla_strips, reset_shapekey_values, stage_action_binding, staged_import_action,
 )
-from ..platform.lifecycle import bump_scene_epoch
+from ..platform.lifecycle import bump_cache_revision
+from ..platform.backup_store import has_backup
 from ..platform.namespace import rig_options
 from ..platform.rig_inspector import inspect_armature
-from .clip_inspector import clear_inspector_cache
+from .clip_inspector import clear_inspector_cache, refresh_clip_list_cache
+from .clip_metadata import get_source_path
 
 _NEUTRAL_POSE_CHANNELS = (
     ('location', (0.0, 0.0, 0.0)),
@@ -107,12 +109,15 @@ def switch_rig_action(
             else:
                 clear_action_binding(keys)
             reset_shapekey_values(keys, keep=action_slot_keys_animated(action, keys, key_slot), rollback=rollback)
-        if sync_scene_range and scene is not None and (bounds := action_frame_range(target_action)) is not None:
+        if (sync_scene_range and scene is not None
+                and (bounds := action_frame_range(target_action, object_slot=slot)) is not None):
             rollback.callback(_set_scene_range, scene, scene.frame_start, scene.frame_end)
             frame_range = _set_scene_range(scene, floor(bounds[0]), ceil(bounds[1]))
         rollback.pop_all()
-    bump_scene_epoch()
+    bump_cache_revision()
     clear_inspector_cache()
+    has_backup(get_source_path(target_action, slot), use_cache=True)
+    refresh_clip_list_cache(armature)
     return frame_range
 
 
@@ -140,8 +145,9 @@ def delete_rig_action(
         if remove:
             remove_action_and_unused_companions(target_action)
         rollback.pop_all()
-    bump_scene_epoch()
+    bump_cache_revision()
     clear_inspector_cache()
+    refresh_clip_list_cache(armature)
     return remove
 
 

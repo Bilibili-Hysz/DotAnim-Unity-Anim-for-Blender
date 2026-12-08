@@ -12,11 +12,12 @@ from pathlib import Path
 import bpy
 
 from ..core.codec import inspect_anim_preview
+from ..core.diagnostics import Message
 from ..core.humanoid import auto_map_humanoid_bones
 from ..pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY, stored_avatar_description
-from ..platform.i18n import t, tf
+from ..platform.i18n_catalog import CONTEXT
 from ..state import rig_profile
-from .common import active_armature, label_multiline, scene_fps
+from .common import active_armature, label_joined, label_multiline, scene_fps
 
 
 def _probe_auto_map_count(rig, signature) -> int:
@@ -68,7 +69,7 @@ class ImportFilePicker(FilePicker):
         stamp = getattr(self, '_preview_stamp', None)
         data, new_stamp, summary = None, None, ''
         if len(self.files) > 1:
-            summary = tf('{count} clips selected', count=len(self.files))
+            summary = bpy.app.translations.pgettext_iface('{count} clips selected', CONTEXT).format(count=len(self.files))
         else:
             paths = selected_paths(self.filepath, self.directory, self.files)
             if paths and (path := paths[0]).suffix.casefold() == '.anim':
@@ -76,12 +77,12 @@ class ImportFilePicker(FilePicker):
                     info = path.stat()
                     new_stamp = str(path), info.st_mtime_ns, info.st_size
                     data = previous if new_stamp == stamp else inspect_anim_preview(path)
-                    summary = tf('{name} · {kind}', name=data.name, kind=t(data.clip_type))
+                    summary = bpy.app.translations.pgettext_iface('{name} · {kind}', CONTEXT).format(name=data.name, kind=bpy.app.translations.pgettext_iface(data.clip_type, CONTEXT))
                     if data.sample_rate is not None:
-                        summary += tf(' · {rate:g} FPS', rate=data.sample_rate)
+                        summary += bpy.app.translations.pgettext_iface(' · {rate:g} FPS', CONTEXT).format(rate=data.sample_rate)
                 except (OSError, ValueError):
                     new_stamp = None
-                    summary = t('AnimationClip preview unavailable')
+                    summary = bpy.app.translations.pgettext_iface('AnimationClip preview unavailable', CONTEXT)
         self._preview_data, self._preview_stamp = data, new_stamp
         changed = stamp != new_stamp or self.metadata_preview != summary
         if self.metadata_preview != summary:
@@ -107,24 +108,22 @@ class ImportFilePicker(FilePicker):
     def draw_preview(self, context: bpy.types.Context) -> None:
         if len(self.files) > 1:
             self.layout.box().label(
-                text=tf('{count} clips selected', count=len(self.files)), icon='ACTION', translate=False,
+                text=bpy.app.translations.pgettext_iface('{count} clips selected', CONTEXT).format(count=len(self.files)), icon='ACTION', translate=False,
             )
             return
         preview = getattr(self, '_preview_data', None)
         if preview is None:
             if self.metadata_preview:
-                self.layout.box().label(
-                    text=t('AnimationClip preview unavailable') if self.filepath else self.metadata_preview,
-                    icon='ACTION', translate=False,
-                )
+                if self.filepath or self.files:
+                    self.layout.box().label(text='AnimationClip preview unavailable', icon='ACTION', text_ctxt=CONTEXT)
+                else:
+                    self.layout.box().label(text=self.metadata_preview, icon='ACTION', translate=False)
             return
         card = self.layout.box()
         card.row().label(text=preview.name, icon='ACTION', translate=False)
-        kind = t(preview.clip_type)
-        if preview.loop_time:
-            kind += f" · {t('Loop')}"
-        fps_label = tf('{rate:g} FPS', rate=preview.sample_rate) if preview.sample_rate is not None else '—'
-        rows = [('Type', kind), ('FPS', fps_label)]
+        kind = [preview.clip_type, 'Loop'] if preview.loop_time else [preview.clip_type]
+        fps_label = Message('{rate:g} FPS', rate=preview.sample_rate) if preview.sample_rate is not None else '—'
+        rows = [('Type', kind), ('FPS', [fps_label])]
         if (preview.start_time is not None and preview.stop_time is not None
                 and isfinite(preview.start_time) and isfinite(preview.stop_time)
                 and preview.stop_time >= preview.start_time):
@@ -134,22 +133,22 @@ class ImportFilePicker(FilePicker):
             start = self.frame_start + preview.start_time * rate
             end = self.frame_start + preview.stop_time * rate
             if isfinite(duration) and isfinite(start) and isfinite(end):
-                rows.append(('Duration', tf('{duration:g} s', duration=duration)))
-                rows.append(('Frames', f'{floor(start)}–{ceil(end)}'))
+                rows.append(('Duration', [Message('{duration:g} s', duration=duration)]))
+                rows.append(('Frames', [Message('{start}–{end}', start=floor(start), end=ceil(end))]))
         tags = []
         if preview.has_bones:
-            tags.append(t('Bones'))
+            tags.append('Bones')
         if preview.has_blendshapes:
-            tags.append(t('BlendShapes'))
+            tags.append('BlendShapes')
         if preview.event_count:
-            tags.append(tf('Events ({count})', count=preview.event_count))
+            tags.append(Message('Events ({count})', count=preview.event_count))
         if preview.unsupported_sections:
-            tags.append(t('Skipped'))
-        rows.append(('Content', ' · '.join(tags) or '—'))
-        for name, value in rows:
+            tags.append('Skipped')
+        rows.append(('Content', tags or ['—']))
+        for name, values in rows:
             split = card.split(factor=0.38)
-            split.label(text=t(name), translate=False)
-            split.label(text=value, translate=False)
+            split.label(text=name, text_ctxt=CONTEXT)
+            label_joined(split, values)
         rig = active_armature(context)
         if preview.clip_type == 'Humanoid' and rig is not None:
             bindings = rig_profile.peek_stored_bone_map(rig)
@@ -160,7 +159,8 @@ class ImportFilePicker(FilePicker):
                 auto_map_count = probe[1] if probe and probe[0][:2] == (rig.session_uid, rig.mode) and not bindings else 0
                 notice = self.layout.row()
                 if getattr(self, 'auto_map_unmapped', True) and auto_map_count:
-                    text, icon = tf('Auto-map will bind {count} Humanoid bones on import', count=auto_map_count), 'INFO'
+                    text = Message('Auto-map will bind {count} Humanoid bones on import', count=auto_map_count)
+                    icon = 'INFO'
                 else:
                     notice.alert = True
                     text = ('Armature has no Humanoid mapping' if self.auto_map_unmapped

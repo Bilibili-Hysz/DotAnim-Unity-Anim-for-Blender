@@ -4,6 +4,10 @@
 from math import cos, radians, sin
 import unittest
 
+from _core_import import expose_dotanim
+
+expose_dotanim()
+
 from dotanim.core.humanoid import (
     ForearmTwistMetrics, calibrate_humanoid_rig, measure_parallel_twist_error, rebalance_parallel_distal_twist,
     resolve_effective_limb_rotations,

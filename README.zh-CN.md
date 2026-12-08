@@ -14,7 +14,7 @@
    - **离线安装包**：从 [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) 下载 `dotanim-<version>.zip`（**无需解压**），在 Blender 4.2+ 中打开 **编辑 → 偏好设置 → 获取扩展** → 右上角菜单 → **从磁盘安装**。
    - **远程扩展源（可选，支持 Blender 内在线更新）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`（在 **获取扩展 → 仓库 → + → 添加远程仓库** 中添加）。
 2. 选中任意骨架，打开 3D 视图侧边栏（`N` 键）中的 **DotAnim** 标签页即可使用。
-3. 在扩展偏好设置中可跟随 Blender 语言，或实时切换 **简体中文**、**繁體中文**、**English** 与 **日本語**（仅作用于本扩展界面，不改动 Blender 全局语言设置）。
+3. DotAnim 原生接入 Blender 翻译系统，自动跟随 Blender 界面语言（**编辑 → 偏好设置 → 界面 → 翻译**），内置 **简体中文**、**繁體中文**、**English** 与 **日本語** 界面与悬浮提示（Tooltip）。
 
 ---
 
@@ -26,7 +26,7 @@ DotAnim 是一款完全独立、免费开源的 Blender ↔ Unity `.anim` 双向
 - **Unity YAML `v7` / `v8` / `v6` 协议兼容**：默认导出 Unity 2022.3（`serializedVersion: 7`），并可切换 Unity 6（`v8`）或旧版（`v6`），均经真实 Unity 编辑器样本校验。
 - **表情与 BlendShape 同步**：自动同步形态键（支持 Blender 4.4–5.3+ 原生 `KEY` 槽位、4.2–4.3 伴生动作与旧工程兼容读取，以及网格上独立动画化的形态键动作）。
 - **2D 人形骨骼图、自动映射与校准**：一键 **自动映射** 支持 Unity FBX、VRChat / BOOTH / VRoid、PMX / MMD（日文 / `mmd_tools` / 简体中文）、UE4 / UE5 / MetaHuman、Rigify、Character Creator、Daz Genesis、Mixamo 与 Auto-Rig Pro 变形骨过滤及并联前臂扭转解码；内置交互式 **2D 人形骨骼图 HUD**、55 骨手动编辑、`.ht` 模板与 `.fbx.meta` 导入导出及 JSON 映射预设。
-- **片段内容切换、帧范围导出与安全快速回写**：在统一面板中切换身体/表情片段与跳转动画事件、查看或清除源快照；支持按 **动作 / 场景 / 预览范围** 采样导出（可选从 `0.0s` 起算）；快速重新导出会自动检测编辑状态并在覆盖前将上一份 `.anim` 备份到 Blender 扩展用户目录（`extension_path_user`，绝不污染 Unity `Assets/`）。
+- **片段内容切换、帧范围导出与安全快速回写**：在统一面板中切换身体/表情片段与跳转动画事件、查看或清除源快照，手动编辑曲线后可随时点击刷新；支持按 **动作 / 场景 / 预览范围** 采样导出（可选从 `0.0s` 起算）；快速重新导出前会校验磁盘外部改动与复制/重命名动作并在覆盖前将上一份 `.anim` 备份到 Blender 扩展用户目录（`extension_path_user`，绝不污染 Unity `Assets/`）。
 - **视觉依赖图导出（Visual Depsgraph）**：导出动作时支持 **自动**、**F 曲线** 与 **视觉依赖图** 三种采样模式，带约束、IK 与驱动器的骨架也能直接导出正确动画。
 - **纯离线、零外部依赖与四语界面**：纯 Python 3.11–3.13 标准库实现，100% 离线运行，原生支持 Blender 4.2 LTS–5.3+ 及四语界面。[GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) 随版本附带中/英/日三语全彩 PDF 基本版使用说明书。
 

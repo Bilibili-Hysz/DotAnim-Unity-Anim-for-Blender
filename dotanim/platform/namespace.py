@@ -10,13 +10,13 @@ if TYPE_CHECKING:
 
 EXTENSION_ID = "dotanim"
 DISPLAY_NAME = "DotAnim"
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 WEBSITE = "https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender"
 
 # Blender identifies installed extensions by their repository-qualified module name.
 EXTENSION_MODULE = __package__.rpartition('.')[0] if __package__.startswith('bl_ext.') else EXTENSION_ID
 CLASS_PREFIX = EXTENSION_ID.upper()
-RIG_PROPERTY = f'{EXTENSION_ID}_rig'
+RIG_PROPERTY = 'dotanim_settings'
 
 
 def rig_options(armature: bpy.types.Object) -> bpy.types.PropertyGroup | None:

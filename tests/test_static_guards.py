@@ -11,11 +11,15 @@ from sys import stdlib_module_names
 import tomllib
 import unittest
 
-from dotanim.platform.i18n_catalog import TRANSLATIONS
+from _core_import import expose_dotanim
+
+expose_dotanim()
+
+from dotanim.platform.i18n_catalog import CONTEXT, TRANSLATIONS_DICT
 
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'dotanim'
-LAYERS = ('core', 'platform', 'state', 'pipeline', 'ui', 'addon')
+LAYERS = ('core', 'platform', 'state', 'pipeline', 'ui', '__init__')
 
 
 def _imported_modules(tree):
@@ -89,8 +93,7 @@ class StaticGuards(unittest.TestCase):
             'state': {'bpy'},
             'pipeline': {'bpy', 'mathutils'},
             'ui': {'bpy'},
-            'addon': {'bpy'},
-            '__init__': set(),
+            '__init__': {'bpy'},
         }
         for path, tree in self.trees.items():
             layer = path.parts[0] if len(path.parts) > 1 else path.stem
@@ -112,20 +115,49 @@ class StaticGuards(unittest.TestCase):
         }
         TopologicalSorter(graph).prepare()
 
-    def test_reload_order_contains_every_adapter_dependency(self):
-        order = next(ast.literal_eval(node.value) for node in self.trees[Path('addon.py')].body
-                     if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '_RELOAD_ORDER'
-                                                             for t in node.targets))
-        names = [f'dotanim.{name}' for name in order]
-        self.assertCountEqual(names, self.modules.keys() - {'dotanim', 'dotanim.addon'})
-        layers = [LAYERS.index(name.split('.')[0]) for name in order]
-        self.assertEqual(layers, sorted(layers))
+    def test_reload_order_contains_every_submodule(self):
+        tree = self.trees[Path('__init__.py')]
+        order = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == '_SUBMODULES' for t in node.targets))
+        names = [f'dotanim.{ast.unparse(element)}' for element in order.elts]
+        self.assertCountEqual(names, self.modules.keys() - {'dotanim'})
         positions = {name: i for i, name in enumerate(names)}
         for name in names:
             path = self.modules[name]
             for line, dependency in _package_imports(path, self.trees[path], self.modules):
                 with self.subTest(path=path, line=line, dependency=dependency):
                     self.assertLess(positions[dependency], positions[name])
+
+    def test_extension_review_restrictions(self):
+        self.assertFalse((PACKAGE / 'addon.py').exists())
+        self.assertFalse((PACKAGE / 'platform/registry.py').exists())
+        self.assertFalse((PACKAGE / 'platform/i18n.py').exists())
+        for path, tree in self.trees.items():
+            forbidden = {'bpy.app.timers', 'bpy.msgbus', 'sys.modules', 'import_module',
+                         'depsgraph_update_post', 'undo_post', 'redo_post', 'language_override', 'localized_enum'}
+            if path != Path('__init__.py'):
+                forbidden.add('bpy.app.handlers')
+            for node in ast.walk(tree):
+                with self.subTest(path=path, line=getattr(node, 'lineno', None)):
+                    if isinstance(node, (ast.Name, ast.Attribute)):
+                        name = ast.unparse(node)
+                        self.assertNotIn(name, forbidden)
+                        self.assertNotIn(name.rsplit('.', 1)[-1], forbidden)
+                        self.assertFalse(name.endswith('keymaps.new'))
+                    if isinstance(node, (ast.FunctionDef, ast.alias)):
+                        self.assertNotIn(node.name, forbidden)
+                    if isinstance(node, ast.AnnAssign):
+                        self.assertNotIn(ast.unparse(node.target), forbidden)
+                    if isinstance(node, ast.Call):
+                        keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+                        translate = keywords.get('translate')
+                        if isinstance(translate, ast.Constant) and translate.value is False:
+                            self.assertNotIsInstance(keywords.get('text'), ast.Constant)
+                            self.assertNotIn('text_ctxt', keywords)
+                        function = ast.unparse(node.func)
+                        self.assertNotEqual(function, 'globals')
+                        if path != Path('__init__.py') and function in {'setattr', 'delattr'} and node.args:
+                            self.assertFalse(ast.unparse(node.args[0]).startswith('bpy.types'))
 
     def test_legacy_package_is_removed_and_module_names_are_public(self):
         self.assertFalse((PACKAGE / 'blender_io').exists())
@@ -206,32 +238,75 @@ class StaticGuards(unittest.TestCase):
                 self.assertTrue(source.startswith(b'# SPDX-License-Identifier: '))
                 self.assertNotIn(b'\r', source)
 
-    def test_catalog_has_four_complete_languages(self):
-        self.assertEqual(set(TRANSLATIONS), {'en_US', 'zh_HANS', 'zh_HANT', 'ja_JP', 'zh_CN', 'zh_TW'})
-        self.assertEqual(TRANSLATIONS['zh_CN'], TRANSLATIONS['zh_HANS'])
-        self.assertEqual(TRANSLATIONS['zh_TW'], TRANSLATIONS['zh_HANT'])
-        english = TRANSLATIONS['en_US']
+    def test_native_translation_catalog(self):
+        catalog = TRANSLATIONS_DICT
+        self.assertEqual(set(catalog), {'zh_HANS', 'zh_HANT', 'ja_JP', 'zh_CN', 'zh_TW'})
+        self.assertEqual(catalog['zh_CN'], catalog['zh_HANS'])
+        self.assertEqual(catalog['zh_TW'], catalog['zh_HANT'])
         formatter = Formatter()
 
         def fields(text):
             return sorted(field for _, field, _, _ in formatter.parse(text) if field is not None)
 
-        self.assertTrue(english)
+        for locale, entries in catalog.items():
+            with self.subTest(locale=locale):
+                self.assertEqual(entries.keys(), catalog['ja_JP'].keys())
+                self.assertTrue(entries)
+                for (context, message), text in entries.items():
+                    self.assertIn(context, {'*', CONTEXT})
+                    self.assertTrue(text.strip(), message)
+                    self.assertNotIn('??', text, message)
+                    self.assertEqual(fields(text), fields(message), message)
+                for message in (
+                    'Inspect Clip',
+                    'This Action appears to be a copy or was renamed',
+                    'This Action appears to be a copy or was renamed; confirm before overwriting',
+                ):
+                    text = entries[CONTEXT, message]
+                    self.assertRegex(text, r'[\u3040-\u30ff\u3400-\u9fff]')
+                    self.assertNotRegex(text, r'[?\ufffd\ue000-\uf8ff]')
+
+    def test_native_rna_tooltips_use_the_default_context(self):
+        constants = {target.id: node.value.value for tree in self.trees.values() for node in tree.body
+                     if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                     for target in node.targets if isinstance(target, ast.Name)}
+
+        def string(node):
+            return constants[node.id] if isinstance(node, ast.Name) else ast.literal_eval(node)
+
+        tooltips = set()
+        for path, tree in self.trees.items():
+            if path.parts[0] not in {'state', 'ui'}:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef):
+                    for assignment in node.body:
+                        if isinstance(assignment, ast.Assign) and any(
+                            isinstance(target, ast.Name) and target.id == 'bl_description'
+                            for target in assignment.targets
+                        ):
+                            value = assignment.value
+                            tooltips.add(ast.get_docstring(node) if ast.unparse(value) == '__doc__' else string(value))
+                elif isinstance(node, ast.Call) and ast.unparse(node.func).startswith('bpy.props.'):
+                    tooltips.update(string(keyword.value) for keyword in node.keywords if keyword.arg == 'description')
+                elif isinstance(node, ast.Tuple) and len(node.elts) >= 3:
+                    identifier, label, description = node.elts[:3]
+                    if (all(isinstance(item, ast.Constant) and isinstance(item.value, str)
+                            for item in (identifier, label, description)) and identifier.value.isupper()):
+                        tooltips.add(description.value)
+        tooltips.discard('')
+        self.assertTrue(tooltips)
         for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
             with self.subTest(locale=locale):
-                translated = TRANSLATIONS[locale]
-                self.assertEqual(translated.keys(), english.keys())
-                for key, text in translated.items():
-                    self.assertTrue(text.strip(), key)
-                    self.assertEqual(fields(text), fields(english[key]), key)
+                self.assertLessEqual({('*', message) for message in tooltips}, TRANSLATIONS_DICT[locale].keys())
 
     def test_audit_messages_and_manifest(self):
         messages = ('Linked', 'Linked \u00b7 {name}', 'Unsynced edits \u00b7 {name}', 'Overwrite', 'Overwrite {name}?',
                     'Restore {name} from {time}?', 'Select an Action slot', 'This Action uses a newer clip metadata version',
                     'The linked file has changed or has no verified baseline', 'Keep Action in File', 'Export Bone Translation',
                     'Current disk contents are saved as a recoverable backup', 'The Blender Action keeps its current curves')
-        for locale in ('en_US', 'zh_HANS', 'zh_HANT', 'ja_JP'):
-            self.assertTrue(all(('*', message) in TRANSLATIONS[locale] for message in messages))
+        for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
+            self.assertTrue(all((CONTEXT, message) in TRANSLATIONS_DICT[locale] for message in messages))
         manifest = PACKAGE / 'blender_manifest.toml'
         self.assertIn(b'SPDX-License-Identifier:', manifest.read_bytes().splitlines()[0])
         self.assertIn(b'SPDX-License-Identifier:', (PACKAGE / 'NOTICE.md').read_bytes().splitlines()[0])
@@ -247,13 +322,6 @@ class StaticGuards(unittest.TestCase):
                 self.assertFalse({'curves', 'authoring', 'ecosystems'} & set(path.parts))
         from dotanim.core.evaluator import align_keys
         self.assertTrue(callable(align_keys))
-        order = next(ast.literal_eval(node.value) for node in self.trees[Path('addon.py')].body
-                     if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '_RELOAD_ORDER'
-                                                             for t in node.targets))
-        self.assertLess(order.index('core.humanoid.visual_pose'), order.index('core.humanoid.parallel_twist'))
-        self.assertLess(order.index('core.humanoid.parallel_twist'), order.index('core.humanoid'))
-        self.assertLess(order.index('pipeline.track_codec'), order.index('pipeline.source_fidelity'))
-        self.assertLess(order.index('pipeline.source_fidelity'), order.index('pipeline.humanoid_pipeline'))
 
     def test_extension_has_no_multi_edition_terms(self):
         forbidden = re.compile(rb'dotanim_pro|_edition|\bis_pro\b|workspace_yielded', re.IGNORECASE)

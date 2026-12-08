@@ -4,7 +4,6 @@
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from json import dumps, loads
-from logging import getLogger
 from math import isfinite
 
 import bpy
@@ -15,7 +14,8 @@ from ..platform.namespace import RIG_PROPERTY, rig_options
 
 MANUAL_SNAPSHOT_MODE = 2
 PROFILE_KEY = 'dotanim_rig_profile_v1'
-_LEGACY_PROPERTY = 'unity_anim_rig'
+_LEGACY_SETTINGS = ('dotanim_rig', 'unity_anim_rig')
+_LEGACY_PROFILE_KEY = 'dotanim_rig_profile'
 _LOADED_PROFILE = '_dotanim_loaded_profile'
 
 CALIBRATION_SOURCES = (
@@ -120,13 +120,9 @@ def persist_rig_profile(armature: bpy.types.Object) -> None:
 
 
 def _legacy_profile(armature: bpy.types.Object) -> dict:
-    legacy = armature.get(_LEGACY_PROPERTY)
-    if not hasattr(legacy, 'get'):
-        if not hasattr(bpy.types.Object, _LEGACY_PROPERTY) or not armature.is_property_set(
-            _LEGACY_PROPERTY
-        ):
-            return {}
-        legacy = getattr(armature, _LEGACY_PROPERTY)
+    legacy = next((value for key in _LEGACY_SETTINGS if hasattr(value := armature.get(key), 'get')), None)
+    if legacy is None:
+        return {}
     mode = legacy.get('calibration_source')
     auto = bool(legacy.get('auto_tpose', True))
     if not isinstance(mode, int) or not 0 <= mode < len(CALIBRATION_SOURCES):
@@ -177,8 +173,8 @@ def _profile_bone_map(mapping: object) -> dict[str, str]:
 def _peek_pending_profile(armature: bpy.types.Object, settings: bpy.types.PropertyGroup | None) -> dict:
     if _restoring_profile.active or not getattr(armature, 'is_editable', armature.library is None):
         return {}
-    raw = armature.get(PROFILE_KEY)
-    if (raw is None and _LEGACY_PROPERTY not in armature
+    raw = armature.get(PROFILE_KEY, armature.get(_LEGACY_PROFILE_KEY))
+    if (raw is None and not any(key in armature for key in _LEGACY_SETTINGS)
             or settings is not None and raw is not None and raw == settings.get(_LOADED_PROFILE)):
         return {}
     return _read_profile(armature, raw)[0]
@@ -215,7 +211,7 @@ def profile_snapshot(profile):
     return None
 
 
-def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = False) -> bool:
+def hydrate_rig_profile(armature: bpy.types.Object) -> bool:
     """Initialize the settings from a shared or legacy profile and report whether it loaded."""
     settings = rig_options(armature)
     if (
@@ -224,8 +220,8 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
         or not getattr(armature, 'is_editable', armature.library is None)
     ):
         return False
-    raw = armature.get(PROFILE_KEY)
-    if raw is None and not read_legacy_rna and _LEGACY_PROPERTY not in armature:
+    raw = armature.get(PROFILE_KEY, armature.get(_LEGACY_PROFILE_KEY))
+    if raw is None and not any(key in armature for key in _LEGACY_SETTINGS):
         return False
     if raw is not None and raw == settings.get(_LOADED_PROFILE):
         return False
@@ -259,42 +255,11 @@ def hydrate_rig_profile(armature: bpy.types.Object, *, read_legacy_rna: bool = F
             for name, matrix in valid_snapshots.items():
                 item = settings.tpose_snapshot.add()
                 item.name, item.matrix = name, matrix
-    if migrated:
+    if migrated or PROFILE_KEY not in armature:
         persist_rig_profile(armature)
     else:
         settings[_LOADED_PROFILE] = raw
     return True
-
-
-def restore_rig_profiles(
-    objects: Iterable[bpy.types.Object], *, legacy_settings_type: type | None = None
-) -> None:
-    """Restore saved armatures, including legacy RNA storage in Blender 5.x files."""
-    armatures = [obj for obj in objects if obj.type == 'ARMATURE' and getattr(obj, 'is_editable', obj.library is None)]
-    if not armatures:
-        return
-    # Temporarily expose unity_anim_rig when loading pre-1.4 .blend files.
-    # Blender 5.x separates RNA storage from IDProperties. A future major release
-    # can remove this migration when it drops support for the old storage format.
-    if legacy_settings_type is None:
-        legacy_settings_type = getattr(bpy.types, 'DOTANIM_PG_rig_settings', None)
-    temporary_rna = legacy_settings_type is not None and not hasattr(bpy.types.Object, _LEGACY_PROPERTY)
-    if temporary_rna:
-        setattr(
-            bpy.types.Object,
-            _LEGACY_PROPERTY,
-            bpy.props.PointerProperty(type=legacy_settings_type),
-        )
-    try:
-        for armature in armatures:
-            try:
-                hydrate_rig_profile(armature, read_legacy_rna=True)
-                restore_mapping_names(armature)
-            except (KeyError, TypeError, ValueError, OverflowError, RuntimeError, ReferenceError) as error:
-                getLogger(__name__).warning('Could not restore profile for %s: %s', armature.name, error)
-    finally:
-        if temporary_rna:
-            delattr(bpy.types.Object, _LEGACY_PROPERTY)
 
 
 def get_stored_bone_map(armature_obj: bpy.types.Object) -> dict[str, str]:
@@ -425,10 +390,3 @@ def set_bone_binding(armature_obj: bpy.types.Object, human: str, name: str) -> N
         return
     row.name = human
     row.rig_bone = name
-
-
-def restore_mapping_names(armature_obj: bpy.types.Object) -> None:
-    """Populate collection keys for mappings saved in the previous format."""
-    for item in rig_options(armature_obj).bone_mappings:
-        if item.name != item.human_bone:
-            item.name = item.human_bone

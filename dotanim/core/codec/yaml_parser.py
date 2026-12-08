@@ -5,10 +5,13 @@ Each merged transform path takes its shared curve metadata from the first
 transform curve encountered for that path.
 """
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from io import BufferedReader, BytesIO, RawIOBase, StringIO, TextIOWrapper
-from math import isfinite, isnan
+from itertools import pairwise
+from math import isfinite, isnan, remainder
 from os import SEEK_END, PathLike, fstat
 from pathlib import Path
 import re
@@ -17,7 +20,9 @@ from typing import BinaryIO
 from warnings import warn
 
 from ..diagnostics import Message
+from ..evaluator import curve_value_range, evaluate_curve, evaluate_quaternion_channels
 from ..ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
+from ..math_utils import UNITY_ROTATION_ORDERS, key_weight, quat_dot, unity_euler_to_quat
 from .yaml_bindings import (
     binding_hash, float_binding, is_blendshape_float_track, is_humanoid_float_track, script_binding_key,
 )
@@ -53,6 +58,20 @@ _MIDDLE_SETTINGS_WINDOW = 4096
 _CLIP_START = re.compile(rb'(?m)^(?:\A\xef\xbb\xbf)?AnimationClip:')
 _MIDDLE_FIELD = re.compile(rb'm_(?:SampleRate|AnimationClipSettings|FloatCurves|EditorCurves):')
 _UNSUPPORTED_SECTIONS = ("m_PPtrCurves", "m_CompressedRotationCurves")
+_EDITOR_SECTIONS = ('m_EditorCurves', 'm_EulerEditorCurves')
+_EULER_MATCH_DOT = .99995
+_EDITOR_TRANSFORMS = {
+    'm_LocalPosition': ('position', 'xyz'),
+    'm_LocalRotation': ('rotation', 'xyzw'),
+    'm_LocalScale': ('scale', 'xyz'),
+    **{name: ('euler', 'xyz') for name in (
+        'localEulerAnglesRaw', 'localEulerAngles', 'localEulerAnglesBaked',
+        'm_LocalEulerAngles', 'm_LocalEulerAnglesRaw', 'm_LocalEulerAnglesBaked',
+    )},
+}
+_FLOW_QUOTED = r'''(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')'''
+_FLOW_TOKENS = re.compile(rf'{_FLOW_QUOTED}|[\[\]{{}},]')
+_FLOW_COMMENTS = re.compile(rf'({_FLOW_QUOTED})|(?<!\S)\#[^\n]*')
 _TIMING_FIELDS = {"start_time", "stop_time", "time"}
 _REGULAR_FILE_ERROR = 'AnimationClip path must be a regular file'
 
@@ -114,35 +133,38 @@ def _assign(target: AnimClipIR | AnimEvent | ClipSettings | FloatTrack | Transfo
 def _read_keys(lines: Lines, curve_indent: int, axes: str, components: tuple[list[Keyframe], ...]) -> None:
     for key_indent, first in sequence(lines, curve_indent):
         fields = dict(mapping(lines, key_indent, first))
+        if not axes:
+            components[0].append(_scalar_key(fields))
+            continue
         if "time" not in fields or "value" not in fields:
             raise ValueError("Unity keyframes require time and value")
         time = _timing_float(fields["time"], 'time')
         tangent = _int(fields.get("tangentMode", "0"))
         weighted = _int(fields.get("weightedMode", "0"))
-        if not axes:
-            value, in_slope, out_slope = (parse_float(fields.get(key, "0")) for key in _KEY_NUMBERS[:3])
-            in_weight = parse_float(fields["inWeight"]) if "inWeight" in fields else 1.0 / 3.0
-            out_weight = parse_float(fields["outWeight"]) if "outWeight" in fields else 1.0 / 3.0
-            _validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
-            components[0].append(Keyframe(
-                time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight,
-            ))
-        else:
-            numbers = []
-            for index, key in enumerate(_KEY_NUMBERS):
-                if key not in fields:
-                    values = ((0.0 if index < 3 else 1.0 / 3.0),) * len(axes)
-                elif fields[key].startswith("{"):
-                    values = parse_vector(fields[key], axes)
-                else:
-                    values = (parse_float(fields[key]),) * len(axes)
-                numbers.append(values)
-            for channel, values in zip(components, zip(*numbers, strict=True), strict=True):
-                value, in_slope, out_slope, in_weight, out_weight = values
-                _validate_key_numbers(*values)
-                channel.append(Keyframe(
-                    time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight,
-                ))
+        numbers = []
+        for index, key in enumerate(_KEY_NUMBERS):
+            if key not in fields:
+                values = ((0.0 if index < 3 else 1.0 / 3.0),) * len(axes)
+            elif fields[key].startswith("{"):
+                values = parse_vector(fields[key], axes)
+            else:
+                values = (parse_float(fields[key]),) * len(axes)
+            numbers.append(values)
+        for channel, values in zip(components, zip(*numbers, strict=True), strict=True):
+            value, in_slope, out_slope, in_weight, out_weight = values
+            _validate_key_numbers(*values)
+            channel.append(Keyframe(time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight))
+
+
+def _scalar_key(fields: dict[str, str]) -> Keyframe:
+    if 'time' not in fields or 'value' not in fields:
+        raise ValueError('Unity keyframes require time and value')
+    value, in_slope, out_slope = (parse_float(fields.get(key, '0')) for key in _KEY_NUMBERS[:3])
+    in_weight = parse_float(fields['inWeight']) if 'inWeight' in fields else 1.0 / 3.0
+    out_weight = parse_float(fields['outWeight']) if 'outWeight' in fields else 1.0 / 3.0
+    _validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
+    return Keyframe(_timing_float(fields['time'], 'time'), value, in_slope, out_slope,
+                    _int(fields.get('tangentMode', '0')), _int(fields.get('weightedMode', '0')), in_weight, out_weight)
 
 
 def _read_tracks(lines: Lines, indent: int, section: str, clip: AnimClipIR,
@@ -189,6 +211,7 @@ def _read_tracks(lines: Lines, indent: int, section: str, clip: AnimClipIR,
 
 
 _BindingKey = tuple[int, int, int, tuple[str, ...]]
+_FloatIdentity = tuple[str, str, int, tuple[str, ...]]
 
 
 def _read_integer_bindings(lines: Lines, indent: int) -> set[_BindingKey]:
@@ -215,10 +238,307 @@ def _read_integer_bindings(lines: Lines, indent: int) -> set[_BindingKey]:
     return bindings
 
 
+def _flow_items(value: str, opening: str) -> Iterator[str]:
+    """Split a Unity flow collection at its outer commas, leaving nested values intact."""
+    value = _FLOW_COMMENTS.sub(lambda match: match[1] or '', value).strip() if '#' in value else value.strip()
+    if not value.startswith(opening):
+        raise ValueError('Expected a Unity YAML flow collection')
+    closers = {'[': ']', '{': '}'}
+    stack = [closers[opening]]
+    start = 1
+    for match in _FLOW_TOKENS.finditer(value, start):
+        token = match[0]
+        if token in closers:
+            stack.append(closers[token])
+        elif token in (']', '}'):
+            if token != stack.pop():
+                break
+            if not stack:
+                if plain_scalar(value[match.end():]):
+                    break
+                if item := value[start:match.start()].strip():
+                    yield item
+                return
+        elif token == ',' and len(stack) == 1:
+            yield value[start:match.start()].strip()
+            start = match.end()
+    raise ValueError('Invalid Unity YAML flow collection')
+
+
+def _flow_fields(value: str) -> Iterator[tuple[str, str]]:
+    for item in _flow_items(value, '{'):
+        quoted = re.match(_FLOW_QUOTED, item)
+        offset = quoted.end() if quoted else 0
+        head, separator, scalar = item[offset:].partition(':')
+        key = item[:offset] + head
+        if not separator:
+            raise ValueError('Expected a Unity YAML mapping entry')
+        yield parse_string(key.strip()), scalar.strip()
+
+
+def _flow_sequence(value: str, lines: Lines, indent: int) -> Iterator[str]:
+    parts = [value]
+    while lines.current and lines.current[0] > indent:
+        parts.append(lines.current[1])
+        lines.advance()
+    yield from _flow_items('\n'.join(parts), '[')
+
+
+def _editor_key(fields: Iterable[tuple[str, str]]) -> Keyframe:
+    scalars = {}
+    for field, scalar in fields:
+        if field in scalars or not plain_scalar(scalar):
+            raise ValueError('Expected a Unity YAML scalar keyframe field')
+        scalars[field] = scalar
+    return _scalar_key(scalars)
+
+
+@dataclass(slots=True)
+class _EditorCurve(FloatTrack):
+    infinity_fields: frozenset[str] = frozenset()
+
+
+def _editor_entry(fields: Iterable[tuple[str, str]], lines: Lines, indent: int) -> _EditorCurve:
+    track = _EditorCurve('', '')
+    seen = set()
+    for key, value in fields:
+        if key in seen:
+            raise ValueError('Duplicate Unity editor curve field')
+        seen.add(key)
+        if key == 'path' or key in _TRACK_FIELDS:
+            _assign(track, _TRACK_FIELDS.get(key, key), value, lines, indent)
+        elif key == 'script':
+            track.script = _read_reference(value, lines, indent)
+        elif key == 'curve':
+            depth = indent
+            if plain_scalar(value):
+                curve = _flow_fields(value)
+            elif lines.current and lines.current[0] > indent:
+                depth = lines.current[0]
+                curve = mapping(lines, depth)
+            else:
+                raise ValueError('Expected a Unity YAML curve mapping')
+            curve_fields = set()
+            for field, scalar in curve:
+                if field in curve_fields:
+                    raise ValueError('Duplicate Unity editor curve field')
+                curve_fields.add(field)
+                if field == 'm_Curve':
+                    if plain_scalar(scalar):
+                        rows = (_flow_fields(item) for item in _flow_sequence(scalar, lines, depth))
+                    else:
+                        rows = (_flow_fields(first) if first.startswith('{') else mapping(lines, key_depth, first)
+                                for key_depth, first in sequence(lines, depth))
+                    track.keyframes.extend(_editor_key(row) for row in rows)
+                    if not track.keyframes and not plain_scalar(scalar):
+                        raise ValueError('Expected a Unity YAML keyframe sequence')
+                elif field in CURVE_FIELDS:
+                    _assign(track, CURVE_FIELDS[field], scalar, lines, depth)
+                elif field != 'serializedVersion' or not scalar:
+                    raise ValueError('Expected a Unity YAML curve mapping')
+            if 'm_Curve' not in curve_fields:
+                raise ValueError('Unity editor curve is missing m_Curve')
+            track.infinity_fields = frozenset(curve_fields & {'m_PreInfinity', 'm_PostInfinity'})
+        elif key != 'serializedVersion' or not value:
+            raise ValueError('Expected a Unity YAML editor curve mapping')
+    if not {'path', 'attribute', 'classID', 'curve'}.issubset(seen) or not track.attribute:
+        raise ValueError('Unity editor curve is missing its binding or keyframes')
+    if any(a.time >= b.time for a, b in pairwise(track.keyframes)):
+        raise ValueError('Unity editor keyframes must be in chronological order')
+    return track
+
+
+def _read_editor_bindings(value: str, lines: Lines, indent: int) -> Iterator[_EditorCurve | None]:
+    try:
+        if plain_scalar(value):
+            if ''.join(plain_scalar(value).split()) == '{}':
+                return
+            for item in _flow_sequence(value, lines, indent):
+                yield _editor_entry(_flow_fields(item), lines, indent)
+        else:
+            for depth, first in sequence(lines, indent):
+                fields = _flow_fields(first) if first.startswith('{') else mapping(lines, depth, first)
+                yield _editor_entry(fields, lines, depth)
+        if lines.current and lines.current[0] > indent:
+            yield None
+    except ValueError:
+        yield None
+
+
+def _float_identity(track: FloatTrack) -> _FloatIdentity:
+    return track.path, track.attribute, track.class_id, script_binding_key(track.script)
+
+
+def _keys_match(editor_keys: list[Keyframe], runtime_keys: list[Keyframe], *, tol=1e-3) -> bool:
+    if not editor_keys or len(editor_keys) != len(runtime_keys):
+        return False
+    for editor, runtime in zip(editor_keys, runtime_keys, strict=True):
+        if abs(editor.time - runtime.time) > 1e-4 or abs(editor.value - runtime.value) > tol:
+            return False
+        for a, b in ((editor.in_slope, runtime.in_slope), (editor.out_slope, runtime.out_slope)):
+            if a != b and not (isfinite(a) and isfinite(b)):
+                return False
+
+    # Unity shares the weighted mode across vector components. Compare the
+    # resulting motion when a scalar mirror has different tangent data.
+    for (el, er), (rl, rr) in zip(pairwise(editor_keys), pairwise(runtime_keys), strict=True):
+        if rr.time <= rl.time:
+            return False
+        if (el.out_slope == rl.out_slope and er.in_slope == rr.in_slope
+                and el.weighted_mode == rl.weighted_mode and er.weighted_mode == rr.weighted_mode
+                and key_weight(el, 2) == key_weight(rl, 2) and key_weight(er, 1) == key_weight(rr, 1)):
+            continue
+        editor_segment, runtime_segment = [el, er], [rl, rr]
+        for u in (.25, .5, .75):
+            editor_value = evaluate_curve(editor_segment, el.time + u * (er.time - el.time))
+            runtime_value = evaluate_curve(runtime_segment, rl.time + u * (rr.time - rl.time))
+            if not abs(editor_value - runtime_value) <= 1e-3:
+                return False
+    return True
+
+
+def _infinity_matches(editor: _EditorCurve, pre: int, post: int) -> bool:
+    return (('m_PreInfinity' not in editor.infinity_fields or editor.pre_infinity == pre)
+            and ('m_PostInfinity' not in editor.infinity_fields or editor.post_infinity == post))
+
+
+def _baked_euler_angles(curves: list[list[Keyframe]], index: int, time: float, order: int) -> list[float]:
+    """Evaluate the closest equivalent Euler branch across two baked knots."""
+    left, right = zip(*(keys[index:index + 2] for keys in curves), strict=True)
+    middle = 'xyz'.index(UNITY_ROTATION_ORDERS[order][1].lower())
+    deltas = [remainder(b.value - a.value, 360.0) for a, b in zip(left, right, strict=True)]
+    # At the middle axis singularity the two outer axes can jump by 180
+    # together. The other Euler branch reflects the middle axis and its tangent.
+    alternate = [remainder((180.0 - b.value if i == middle else b.value + 180.0) - a.value, 360.0)
+                 for i, (a, b) in enumerate(zip(left, right, strict=True))]
+    flip = sum(delta * delta for delta in alternate) < sum(delta * delta for delta in deltas)
+    angles = []
+    for i, (a, b, delta) in enumerate(zip(left, right, alternate if flip else deltas, strict=True)):
+        slope = -b.in_slope if flip and i == middle else b.in_slope
+        angles.append(evaluate_curve([a, replace(b, value=a.value + delta, in_slope=slope)], time))
+    return angles
+
+
+def _orientation_matches(angles, rotation, order: int) -> bool:
+    return (all(map(isfinite, angles))
+            and abs(quat_dot(unity_euler_to_quat(*angles, order), rotation)) >= _EULER_MATCH_DOT)
+
+
+def _euler_matches_rotation(prefix: str, axes: dict[str, _EditorCurve], track: TransformTrack) -> bool:
+    if not track.rotation or not all(track.rotation) or prefix == 'm_LocalEulerAnglesRaw':
+        return False
+    order = next(iter(axes.values())).rotation_order
+    if not 0 <= order < len(UNITY_ROTATION_ORDERS) or any(curve.rotation_order != order for curve in axes.values()):
+        return False
+    pre, post, _ = track.curve_meta('rotation')
+    if not all(_infinity_matches(curve, pre, post) for curve in axes.values()):
+        return False
+    if prefix == 'localEulerAnglesRaw':
+        for curve in axes.values():
+            for left, right in pairwise(curve.keyframes):
+                low, high = curve_value_range([left, right])
+                if high - low >= 360.0 - 1e-3:
+                    return False
+    channels = [(curve.keyframes, curve.pre_infinity, curve.post_infinity) if (curve := axes.get(axis)) else ([], 2, 2)
+                for axis in 'xyz']
+    euler_times = sorted({key.time for keys, _, _ in channels for key in keys})
+    # Unity's baked display curves can wrap at the +/-180 boundary. Unwrap
+    # only complete baked triplets sampled at the runtime rotation knots.
+    curves = [keys for keys, _, _ in channels]
+    unwrap = (
+        prefix != 'localEulerAnglesRaw' and len(axes) == 3 and all(curve.flags == 0 for curve in axes.values())
+        and euler_times == [key.time for key in track.rotation[0]]
+        and all([key.time for key in keys] == euler_times and all(abs(key.value) <= 180.0 for key in keys)
+                for keys in curves)
+    )
+    baked = (
+        unwrap and prefix == 'localEulerAngles'
+        and all([key.time for key in keys] == euler_times for keys in track.rotation[1:])
+        and all(not (key.tangent_mode or key.weighted_mode) for keys in curves for key in keys)
+    )
+    # Float32 display angles can round to opposite sides of the signed seam.
+    # Preserve full-turn detection, including near-full turns in authored curves.
+    full_turn = 360.0 if baked else 360.0 - 1e-3
+    if any(abs(a.value - b.value) >= full_turn for keys in curves for a, b in pairwise(keys)):
+        return False
+    times = sorted(set(euler_times) | {key.time for keys in track.rotation for key in keys})
+    sample_times = set(times)
+    for knots in (times, euler_times, *([key.time for key in keys] for keys in curves)):
+        sample_times.update(a / 2 + b / 2 for a, b in pairwise(knots))
+    # Sample off-center as well so an Euler tangent excursion cannot hide at
+    # a midpoint where the incoming and outgoing tangent effects cancel.
+    for a, b in pairwise(times):
+        sample_times.update((.75 * a + .25 * b, .25 * a + .75 * b))
+    samples = sorted(sample_times)
+    rotations = evaluate_quaternion_channels([(keys, pre, post) for keys in track.rotation], samples)
+    for time, (x, y, z, w) in zip(samples, rotations, strict=True):
+        rotation = (w, x, y, z)
+        angles = [evaluate_curve(keys, time, before, after) for keys, before, after in channels]
+        if _orientation_matches(angles, rotation, order):
+            continue
+        if not unwrap or not euler_times[0] < time < euler_times[-1]:
+            return False
+        index = bisect_right(euler_times, time) - 1
+        if time == euler_times[index]:
+            return False
+        if _orientation_matches(_baked_euler_angles(curves, index, time, order), rotation, order):
+            continue
+        # Unity's generated Euler display curves share the quaternion knots, but
+        # their cubic interpolation can diverge between knots where the pose turns.
+        # Still check every knot and require motion in the runtime segment.
+        if not baked:
+            return False
+        first = bisect_left(samples, euler_times[index])
+        last = bisect_left(samples, euler_times[index + 1])
+        if all(abs(quat_dot(rotations[first], sample)) >= _EULER_MATCH_DOT
+               for sample in rotations[first + 1:last + 1]):
+            return False
+    return True
+
+
+def _editor_section_is_backed(
+    bindings: list[_EditorCurve | None], transforms: dict[str, TransformTrack], floats: dict[_FloatIdentity, list[FloatTrack]],
+) -> bool:
+    euler_groups: dict[tuple[str, str], dict[str, _EditorCurve]] = {}
+    for editor in bindings:
+        if editor is None:
+            return False
+        keys = editor.keyframes
+        if any(_infinity_matches(editor, track.pre_infinity, track.post_infinity)
+               and _keys_match(keys, track.keyframes) for track in floats.get(_float_identity(editor), ())):
+            continue
+        prefix, _, axis = editor.attribute.rpartition('.')
+        transform = _EDITOR_TRANSFORMS.get(prefix) if editor.class_id == 4 else None
+        track = transforms.get(editor.path)
+        if not keys:
+            # Unity emits explicit empty baked Euler placeholders alongside authored runtime Euler curves.
+            if (transform == ('euler', 'xyz') and prefix == 'm_LocalEulerAngles' and axis in ('x', 'y', 'z')
+                    and not script_binding_key(editor.script) and track and any(track.euler or ())):
+                continue
+            return False
+        if transform is None:
+            return False
+        channel, axes = transform
+        if track is None or len(axis) != 1 or axis not in axes or script_binding_key(editor.script):
+            return False
+        runtime = getattr(track, channel)
+        pre, post, _ = track.curve_meta(channel)
+        if channel == 'euler' and not any(runtime or ()):
+            group = euler_groups.setdefault((editor.path, prefix), {})
+            if axis in group:
+                return False
+            group[axis] = editor
+        elif (not runtime or not _infinity_matches(editor, pre, post)
+              or not _keys_match(keys, runtime[axes.index(axis)], tol=1e-2 if channel == 'euler' else 1e-3)):
+            return False
+    return all(_euler_matches_rotation(prefix, group, transforms[path]) for (path, prefix), group in euler_groups.items())
+
+
 def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
     clip = AnimClipIR("")
     transforms: dict[str, TransformTrack] = {}
-    unsupported = []
+    unsupported: dict[str, None] = {}
+    editor_bindings: dict[str, list[_EditorCurve | None]] = {}
     integer_bindings: set[_BindingKey] = set()
     legacy = False
     for key, value in mapping(lines, indent):
@@ -246,8 +566,15 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
         elif key == 'm_ClipBindingConstant' and lines.current and lines.current[0] > indent:
             integer_bindings = _read_integer_bindings(lines, lines.current[0])
         elif key in _UNSUPPORTED_SECTIONS:
-            if _populated_section(value, lines, indent) and key not in unsupported:
-                unsupported.append(key)
+            if _populated_section(value, lines, indent):
+                unsupported[key] = None
+        elif key in _EDITOR_SECTIONS:
+            # Standard Unity editor curves are scalar mirrors of runtime tracks. Unity
+            # regenerates those mirrors, so only unbacked keyed curves are unsupported.
+            bindings = list(_read_editor_bindings(value, lines, indent))
+            if bindings:
+                unsupported[key] = None
+                editor_bindings.setdefault(key, []).extend(bindings)
         elif key in ("m_Bounds", "m_AnimationClipSettings"):
             if lines.current is None or lines.current[0] <= indent:
                 continue
@@ -272,6 +599,14 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
         attribute, class_id, _ = float_binding(track)
         binding = (binding_hash(track.path), attribute, class_id, script_binding_key(track.script))
         track.is_int_curve = binding in integer_bindings
+    if editor_bindings:
+        floats: dict[_FloatIdentity, list[FloatTrack]] = {}
+        for track in clip.float_tracks:
+            if track.keyframes:
+                floats.setdefault(_float_identity(track), []).append(track)
+        for section, bindings in editor_bindings.items():
+            if _editor_section_is_backed(bindings, transforms, floats):
+                del unsupported[section]
     clip.unsupported_sections = tuple(unsupported)
     if legacy:
         clip.clip_type = ClipType.LEGACY
@@ -558,7 +893,7 @@ def _preview_settings(lines: Lines, indent: int, timing: _PreviewTiming) -> _Pre
 
 
 def inspect_anim_preview(path: str | PathLike[str]) -> AnimHeaderPreview:
-    """Read clip facts without decoding curve keys or traversing a large file."""
+    """Read clip facts and check editor mirrors when the clip fits in the preview window."""
     path = Path(path)
     regular_file_size(path, error=_REGULAR_FILE_ERROR)
     with path.open('rb') as source:
@@ -595,6 +930,7 @@ def _read_anim_preview(source: BinaryIO, name: str) -> AnimHeaderPreview:
     legacy, legacy_seen, humanoid = False, False, False
     transforms, blendshapes, float_curves_empty, event_count = False, False, False, 0
     unsupported: dict[str, None] = {}
+    check_editor_curves = False
     if head.current is not None and head.current[0] > 0:
         indent = head.current[0]
         seen_in_head: set[str] = set()
@@ -628,6 +964,10 @@ def _read_anim_preview(source: BinaryIO, name: str) -> AnimHeaderPreview:
                             pass
                 elif key in _UNSUPPORTED_SECTIONS and _populated_section(value, lines, indent):
                     unsupported[key] = None
+                elif key in _EDITOR_SECTIONS and size <= _PREVIEW_WINDOW:
+                    check_editor_curves |= _populated_section(value, lines, indent) or bool(
+                        lines.current and lines.current[0] > indent
+                    )
                 elif key == 'm_AnimationClipSettings':
                     timing = _preview_settings(lines, indent, timing)
 
@@ -663,6 +1003,11 @@ def _read_anim_preview(source: BinaryIO, name: str) -> AnimHeaderPreview:
         kind = 'Humanoid'
     else:
         kind = 'Generic' if complete or float_curves_empty else 'Type pending import'
+    if check_editor_curves:
+        # The bytes are already in memory. Leave malformed runtime data to full import.
+        with suppress(ValueError):
+            sections = parse_anim_bytes(chunk).unsupported_sections
+            unsupported.update(dict.fromkeys(section for section in sections if section in _EDITOR_SECTIONS))
     return AnimHeaderPreview(
         name, kind, rate, *timing, transforms or humanoid, blendshapes,
         event_count, tuple(unsupported), complete,

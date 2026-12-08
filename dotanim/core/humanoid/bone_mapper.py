@@ -5,7 +5,9 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from os import PathLike
+from os import PathLike, replace
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from unicodedata import normalize
 
 from .avatar_meta import HumanDescription
@@ -400,9 +402,17 @@ def validate_bone_map(bone_map: dict[str, str], rig_bones: Iterable[str], *,
 
 def save_bone_map_preset(bone_map: dict[str, str], path: str | PathLike[str], *, rig_name: str = "") -> None:
     """Write a portable, UTF-8 JSON mapping preset."""
-    with open(path, "w", encoding="utf-8", newline="\n") as target:
-        json.dump({"rig_name": rig_name, "bone_map": bone_map}, target, ensure_ascii=False, indent=2, sort_keys=True)
-        target.write("\n")
+    destination = Path(path)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode='w', dir=destination.parent, encoding='utf-8', newline='\n', delete=False) as output:
+            temporary = Path(output.name)
+            json.dump({'rig_name': rig_name, 'bone_map': bone_map}, output, ensure_ascii=False, indent=2, sort_keys=True)
+            output.write('\n')
+        replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def load_bone_map_preset(path: str | PathLike[str]) -> dict[str, str]:

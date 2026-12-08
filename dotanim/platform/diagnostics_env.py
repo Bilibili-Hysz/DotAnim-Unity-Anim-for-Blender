@@ -28,6 +28,11 @@ def get_last_error() -> tuple[str, str] | None:
     return _last_error
 
 
+def clear_last_error() -> None:
+    global _last_error
+    _last_error = None
+
+
 def detect_os_name() -> str | None:
     """Return the display name of a supported operating system."""
     return {'Windows': 'Windows', 'Darwin': 'macOS', 'Linux': 'Linux'}.get(system())

@@ -22,7 +22,7 @@ from ..core.humanoid import (
 )
 from ..core.humanoid.muscle_solver import twist_links
 from ..core.ir import FloatTrack, Keyframe
-from ..platform.action_io import iter_action_slots, slot_metadata_owner
+from ..platform.action_io import curve_modifier_state, iter_action_slots, slot_metadata_owner
 from ..platform.lifecycle import has_multiple_object_slots, index_legacy_snapshot_slots
 from .clip_metadata import IK_GOAL_ATTRS, MOTION_CHANNELS
 from .track_codec import rotation_channel
@@ -128,25 +128,10 @@ def calibration_group_digest(dep_rig_bones: frozenset[str], calibration: Humanoi
                           records))).hexdigest()
 
 
-def _modifier_state(modifier):
-    values = []
-    for prop in modifier.bl_rna.properties:
-        name = prop.identifier
-        if prop.type == 'POINTER' or name in {'active', 'show_expanded'}:
-            continue
-        value = getattr(modifier, name)
-        if prop.type == 'COLLECTION':
-            value = tuple(_modifier_state(point) for point in value)
-        elif getattr(prop, 'is_array', False):
-            value = tuple(value)
-        values.append((name, value))
-    return values
-
-
 def _curve_digest(curve):
     keys, samples = curve.keyframe_points, curve.sampled_points
     digest = sha256(_bytes((curve.mute, curve.extrapolation, curve.auto_smoothing,
-                            [_modifier_state(m) for m in curve.modifiers], len(keys), len(samples))))
+                            [curve_modifier_state(m) for m in curve.modifiers], len(keys), len(samples))))
     for points, props, kind, width in (
         (samples, ('co',), 'f', 2), (keys, ('co', 'handle_left', 'handle_right'), 'f', 2),
         (keys, ('interpolation', 'handle_left_type', 'handle_right_type', 'easing'), 'i', 1),
@@ -251,8 +236,8 @@ def clear_snapshot_size_cache() -> None:
 
 
 def index_loaded_snapshot_sizes(actions) -> None:
-    # Reading an RNA string materializes its bytes in Python. Do that once on
-    # load/undo so even a multi-megabyte legacy payload is cheap to display.
+    # Reading an RNA string materializes its bytes in Python. Cache the length
+    # so even a multi-megabyte legacy payload is cheap to display.
     for action in actions:
         if SOURCE_FIDELITY_KEY not in action:
             continue
@@ -277,7 +262,7 @@ def inspect_source_fidelity(action, slot, *, is_dirty=False, cached_only=False) 
     size = sizes.get(handle, 0)
     if handle and '' in sizes and not has_multiple_object_slots(action, cached_only=cached_only):
         size = sizes['']
-    if size and handle and '' not in sizes and handle not in owner[SOURCE_FIDELITY_KEY]:
+    if not cached_only and size and handle and '' not in sizes and handle not in owner[SOURCE_FIDELITY_KEY]:
         size = 0
     if not size:
         return SourceFidelityStatus('NONE')

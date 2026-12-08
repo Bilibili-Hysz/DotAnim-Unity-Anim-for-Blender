@@ -168,6 +168,7 @@ def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> No
         value = latest_key if field == "m_StopTime" and latest_key is not None else getattr(clip.settings, attribute)
         target.write(f"    {field}: {value if attribute in RAW_REFERENCE_FIELDS else format_scalar(value)}\n")
 
+    # Unity regenerates these editor-only scalar caches from the runtime curves.
     target.write("  m_EditorCurves: []\n  m_EulerEditorCurves: []\n")
     emit_clip_field("m_HasGenericRootTransform")
     emit_clip_field("m_HasMotionFloatCurves")

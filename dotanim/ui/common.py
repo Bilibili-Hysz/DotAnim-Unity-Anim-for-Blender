@@ -9,11 +9,12 @@ from textwrap import wrap
 
 import bpy
 
+from ..core.diagnostics import Message
 from ..core.humanoid import FINGER_BONES, REQUIRED_HUMAN_BONES
 from ..core.humanoid.bone_mapper import BoneHierarchyIssue, validate_bone_map
 from ..core.ir import ClipType
-from ..platform.lifecycle import scene_epoch
-from ..platform.i18n import current_locale, t, tr
+from ..platform.i18n_catalog import CONTEXT
+from ..platform.lifecycle import cache_revision
 from ..platform.namespace import WEBSITE
 
 
@@ -98,8 +99,8 @@ def selection_bone(bone: bpy.types.EditBone | bpy.types.PoseBone) -> bpy.types.B
 def transform_export_label(clip_type: ClipType) -> str:
     """Label the transform switch for the selected Unity clip type."""
     if clip_type is ClipType.HUMANOID:
-        return t('Include Extra Transforms')
-    return t('Include Transform Animation')
+        return 'Include Extra Transforms'
+    return 'Include Transform Animation'
 
 
 def accepts_rig_drop(context: bpy.types.Context) -> bool:
@@ -115,31 +116,63 @@ def draw_properties(
     layout: bpy.types.UILayout, owner: bpy.types.bpy_struct, names: Iterable[str]
 ) -> None:
     """Draw RNA properties with DotAnim's translations."""
-    props = owner.properties if isinstance(owner, bpy.types.Operator) else owner
     for name in names:
-        label = props.bl_rna.properties[name].name
-        layout.prop(owner, name, text=t(label), translate=False)
+        layout.prop(owner, name)
+
+
+def format_report(message: str | Exception) -> str:
+    if isinstance(message, Exception):
+        value = message.args[0] if len(message.args) == 1 else None
+        message = value if isinstance(value, Message) else str(message)
+    if isinstance(message, Message):
+        return bpy.app.translations.pgettext_rpt(message.template, CONTEXT).format(**message.values)
+    return bpy.app.translations.pgettext_rpt(message, CONTEXT)
 
 
 def label_multiline(
     layout: bpy.types.UILayout,
-    text: str,
+    text: str | Message,
     width: float,
     *,
     icon: str = 'NONE',
     ui_scale: float = 1.0,
+    translated: bool = False,
 ) -> None:
     """Wrap translated text into labels sized for the current panel."""
     icon_width = 6 if icon == 'NONE' else 9
     characters = max(4, int(width / max(1.0, ui_scale) / 7) - icon_width)
     column = layout.column(align=True)
-    for index, line in enumerate(wrap(tr(text), width=characters)):
+    source = text if isinstance(text, str) and not translated else None
+    if isinstance(text, Message):
+        text = bpy.app.translations.pgettext_iface(text.template, CONTEXT).format(**text.values)
+    elif not translated:
+        text = bpy.app.translations.pgettext_iface(text, CONTEXT)
+    lines = wrap(text, width=characters)
+    if source is not None and len(lines) == 1:
+        column.label(text=source, text_ctxt=CONTEXT, icon=icon)
+        return
+    for index, line in enumerate(lines):
         line_icon = icon if index == 0 else ('BLANK1' if icon != 'NONE' else 'NONE')
         column.label(text=line, translate=False, icon=line_icon)
 
 
+def label_joined(layout: bpy.types.UILayout, parts: list[str | Message]) -> None:
+    """Draw a native static label or compose a localized list of clip facts."""
+    if len(parts) == 1 and isinstance(parts[0], str):
+        layout.label(text=parts[0], text_ctxt=CONTEXT)
+        return
+    translate = bpy.app.translations.pgettext_iface
+    layout.label(text=' · '.join(translate(part.template, CONTEXT).format(**part.values) if isinstance(part, Message)
+                                 else translate(part, CONTEXT) for part in parts), translate=False)
+
+
 _parent_maps = {}
 _mapping_status = {}
+
+
+def clear_mapping_cache() -> None:
+    _parent_maps.clear()
+    _mapping_status.clear()
 
 
 def mapping_status(
@@ -148,14 +181,15 @@ def mapping_status(
 ) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
     """Validate bindings and retain each invalid row's diagnostic messages."""
     bones = rig.data.edit_bones if rig.mode == 'EDIT' else rig.data.bones
-    key = (rig.data.as_pointer(), len(bones), rig.mode, scene_epoch(), bones.active.name if bones.active else '')
+    key = (rig.data.session_uid, cache_revision(), rig.mode,
+           tuple((bone.name, bone.parent.name if bone.parent else None) for bone in bones))
     parents = _parent_maps.get(key)
     if parents is None:
-        parents = {bone.name: bone.parent.name if bone.parent else None for bone in bones}
+        parents = dict(key[-1])
         _parent_maps.clear()
         _parent_maps[key] = parents
     bindings = tuple((row.human_bone, row.rig_bone) for row in rows)
-    status_key = (key, bindings, current_locale())
+    status_key = (key, bindings)
     if status_key in _mapping_status:
         return _mapping_status[status_key]
     mapping = {human: bone for human, bone in bindings if bone in parents}
@@ -163,7 +197,7 @@ def mapping_status(
     invalid = {}
     for issue in hierarchy:
         if isinstance(issue, BoneHierarchyIssue):
-            invalid.setdefault(issue.human_bone, []).append(tr(issue))
+            invalid.setdefault(issue.human_bone, []).append(issue)
     counts = Counter(mapping.values())
     states = {}
     reasons = {}
@@ -174,9 +208,9 @@ def mapping_status(
         else:
             messages = invalid.get(row.human_bone, []).copy()
             if name not in parents:
-                messages.append(tr('Rig bone {name} does not exist', name=name))
+                messages.append(Message('Rig bone {name} does not exist', name=name))
             if counts[name] > 1:
-                messages.append(tr('Rig bone {name} is bound to multiple slots', name=name))
+                messages.append(Message('Rig bone {name} is bound to multiple slots', name=name))
             state = 'INVALID' if messages else 'MAPPED'
             if messages:
                 reasons[row.human_bone] = tuple(messages)
@@ -200,8 +234,8 @@ def draw_support_links(layout: bpy.types.UILayout) -> None:
     """Link to the online manual and the issue tracker."""
     row = layout.row(align=True)
     row.operator(
-        'wm.url_open', text=t('Online Manual'), translate=False
+        'wm.url_open', text='Online Manual', text_ctxt=CONTEXT
     ).url = f'{WEBSITE}#readme'
     row.operator(
-        'wm.url_open', text=t('Report a Bug'), translate=False
+        'wm.url_open', text='Report a Bug', text_ctxt=CONTEXT
     ).url = f'{WEBSITE}/issues/new'

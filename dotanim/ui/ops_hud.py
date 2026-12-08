@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Connect the Humanoid map to rig settings and handle viewport clicks."""
 
-from contextlib import ExitStack
-
 import bpy
 
 from ..core.humanoid import (
@@ -10,13 +8,14 @@ from ..core.humanoid import (
 )
 from ..platform import gpu_hud
 from ..platform.gpu_hud import HudRenderSnapshot
-from ..platform.i18n import CONTEXT, current_locale, localized_enum, tf, tr
-from ..platform.lifecycle import scene_epoch
+from ..platform.i18n_catalog import CONTEXT
+from ..platform.lifecycle import cache_revision
 from ..platform.namespace import rig_options
 from ..state.rig_profile import get_stored_bone_map, set_stored_bone_map
 from ..state.rig_settings import HUD_TAB_ITEMS
-from .common import active_armature, active_bone, focus_rig_bone, mapping_status, selection_bone
+from .common import active_armature, active_bone, focus_rig_bone, format_report, mapping_status, selection_bone
 from .ops_mapping import MappingOperator, bind_active_bone_to_slot
+from .preferences import prepare_rig
 
 _HINT = 'Click: Select{sep}Shift/Ctrl: Multi{sep}Alt: Mirror{sep}Right-Click: Bind Active Bone'
 _HUD_MODES = {'OBJECT', 'POSE', 'EDIT_ARMATURE'}
@@ -38,11 +37,10 @@ def build_hud_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
     rows = settings.bone_mappings
     bindings = tuple((row.human_bone, row.rig_bone) for row in rows)
     mapping = tuple((human, bone) for human, bone in bindings if bone)
-    locale = current_locale()
     if rig.mode == 'EDIT':
         states = tuple(mapping_status(rig, rows)[0].items())
     else:
-        key = (rig.session_uid, bindings, scene_epoch(), locale)
+        key = (rig.session_uid, bindings, cache_revision())
         if key not in _cached_mapping_states:
             # The overlay displays one rig at a time. Keep only its current revision.
             clear_hud_mapping_cache()
@@ -64,7 +62,7 @@ def build_hud_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
         show_labels=settings.hud_labels, mapping=mapping, states=states, selected_bones=selected,
         active_bone=active, active_human_bone=human, required_mapped=len(mapped & REQUIRED_HUMAN_BONES),
         required_total=len(REQUIRED_HUMAN_BONES), total_mapped=len(mapped), total_bones=len(HUMAN_BONES),
-        status_hint=tf(_HINT, sep=' | '), locale=locale,
+        status_hint=bpy.app.translations.pgettext_iface(_HINT, CONTEXT).format(sep=' | '),
     )
 
 
@@ -109,12 +107,75 @@ class DOTANIM_OT_toggle_hud(MappingOperator, bpy.types.Operator):
     bl_translation_context = CONTEXT
 
     def execute(self, context):
-        rig = active_armature(context)
+        rig = prepare_rig(active_armature(context))
         if gpu_hud.is_overlay_active(rig.session_uid):
             gpu_hud.disable_overlay()
+        elif not bpy.app.background and context.window is None:
+            return {'CANCELLED'}
         else:
-            gpu_hud.enable_overlay(rig.session_uid, build_hud_snapshot)
+            window_ptr = context.window.as_pointer() if context.window else None
+            gpu_hud.enable_overlay(rig.session_uid, build_hud_snapshot, window_ptr=window_ptr)
         return {'FINISHED'}
+
+    def invoke(self, context, event):
+        result = self.execute(context)
+        if result == {'CANCELLED'}:
+            return result
+        rig = active_armature(context)
+        if not bpy.app.background and context.window and gpu_hud.is_overlay_active(rig.session_uid):
+            self._overlay = gpu_hud.overlay_handle()
+            self._window_ptr = context.window.as_pointer()
+            context.window_manager.modal_handler_add(self)
+            return {'RUNNING_MODAL'}
+        return result
+
+    def modal(self, context, event):
+        if self._overlay != gpu_hud.overlay_handle():
+            return {'FINISHED'}
+        # Pass ESC and navigation events through so the docked map does not block viewport edits.
+        if event.type not in {'LEFTMOUSE', 'RIGHTMOUSE'} or event.value != 'PRESS':
+            return {'PASS_THROUGH'}
+        manager = context.window_manager
+        if manager is not None and not any(window.as_pointer() == self._window_ptr for window in manager.windows):
+            gpu_hud.disable_overlay()
+            return {'FINISHED'}
+        window = context.window
+        screen = window.screen if window is not None else None
+        if screen is None or not gpu_hud.is_overlay_window(window):
+            return {'PASS_THROUGH'}
+        for area in screen.areas:
+            if area.type != 'VIEW_3D':
+                continue
+            for region in area.regions:
+                if region.type != 'WINDOW':
+                    continue
+                x, y = event.mouse_x - region.x, event.mouse_y - region.y
+                if 0 <= x < region.width and 0 <= y < region.height:
+                    # The modal handler can receive events outside the region that invoked it.
+                    if any(item.type != 'WINDOW' and item.width > 1 and item.height > 1
+                           and item.x <= event.mouse_x < item.x + item.width
+                           and item.y <= event.mouse_y < item.y + item.height for item in area.regions):
+                        return {'PASS_THROUGH'}
+                    with context.temp_override(area=area, region=region):
+                        hit = _hud_hit(context, event, x, y)
+                        if hit is None:
+                            return {'PASS_THROUGH'}
+                        settings, control, human = hit
+                        if control:
+                            _handle_header(settings, control)
+                        else:
+                            bpy.ops.dotanim.silhouette_picker(
+                                'EXEC_DEFAULT', True, human_bone=human, bind_active=event.type == 'RIGHTMOUSE',
+                                shift=bool(event.shift), ctrl=bool(event.ctrl), alt=bool(event.alt),
+                            )
+                    if not gpu_hud.is_overlay_active():
+                        return {'FINISHED'}
+                    return {'RUNNING_MODAL'}
+        return {'PASS_THROUGH'}
+
+    def cancel(self, context):
+        if self._overlay == gpu_hud.overlay_handle():
+            gpu_hud.disable_overlay()
 
 
 class DOTANIM_OT_silhouette_tab(bpy.types.Operator):
@@ -126,15 +187,25 @@ class DOTANIM_OT_silhouette_tab(bpy.types.Operator):
     bl_translation_context = CONTEXT
     tab: bpy.props.EnumProperty(
         translation_context=CONTEXT, name='2D Map Tab', default=0,
-        items=localized_enum((*HUD_TAB_ITEMS, ('OFF', 'Off', ''))),
+        items=(*HUD_TAB_ITEMS, ('OFF', 'Off', '')),
     )
 
     def execute(self, context):
+        return self._switch(context, 'EXEC_DEFAULT')
+
+    def invoke(self, context, event):
+        return self._switch(context, 'INVOKE_DEFAULT')
+
+    def _switch(self, context, execution):
+        rig = prepare_rig(active_armature(context))
         if self.tab == 'OFF':
             gpu_hud.disable_overlay()
-        elif (rig := active_armature(context)) is not None:
+        elif rig is not None:
             rig_options(rig).hud_tab = self.tab
-            gpu_hud.enable_overlay(rig.session_uid, build_hud_snapshot)
+            if gpu_hud.is_overlay_active(rig.session_uid):
+                gpu_hud.redraw_viewports()
+            else:
+                bpy.ops.dotanim.toggle_hud(execution)
         else:
             return {'CANCELLED'}
         return {'FINISHED'}
@@ -147,79 +218,94 @@ class DOTANIM_OT_silhouette_picker(bpy.types.Operator):
     bl_label = 'Pick Humanoid Joint'
     bl_description = __doc__
     bl_translation_context = CONTEXT
-    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+    bl_options = {'UNDO', 'INTERNAL'}
+    human_bone: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    bind_active: bpy.props.BoolProperty(options={'SKIP_SAVE'}, default=False)
+    shift: bpy.props.BoolProperty(options={'SKIP_SAVE'}, default=False)
+    ctrl: bpy.props.BoolProperty(options={'SKIP_SAVE'}, default=False)
+    alt: bpy.props.BoolProperty(options={'SKIP_SAVE'}, default=False)
+
+    def execute(self, context):
+        return _pick_joint(self, context, self.human_bone, self.bind_active, self)
 
     def invoke(self, context, event):
-        rig = active_armature(context)
-        region = context.region
-        if (
-            rig is None or not gpu_hud.is_overlay_active(rig.session_uid)
-            or context.area is None or context.area.type != 'VIEW_3D'
-            or region is None or region.type != 'WINDOW'
-            or context.mode not in _HUD_MODES
-            or event.type not in {'LEFTMOUSE', 'RIGHTMOUSE'}
-        ):
-            return {'PASS_THROUGH'}
+        return handle_hud_pointer(self, context, event, event.mouse_region_x, event.mouse_region_y)
 
-        settings = rig_options(rig)
-        ui_scale = context.preferences.system.ui_scale or 1.
-        left, bottom, width, height = gpu_hud.hud_rect(
-            region, settings.hud_scale * ui_scale, settings.hud_dock_corner,
-        )
-        u, v = (event.mouse_region_x - left) / width, (event.mouse_region_y - bottom) / height
-        if not (0 <= u <= 1 and 0 <= v <= 1):
-            return {'PASS_THROUGH'}
-        right_click = event.type == 'RIGHTMOUSE'
-        if not right_click and (control := hit_test_header_control(u, v)):
-            if control == 'CLOSE':
-                gpu_hud.disable_overlay()
-            else:
-                settings.hud_tab = control
-                gpu_hud.redraw_viewports()
-            return {'FINISHED'}
 
-        node = hit_test_silhouette_node(settings.hud_tab, u, v)
-        if node is None or (right_click and active_bone(rig) is None):
-            return {'PASS_THROUGH'}
-        human = node.human_bone
-        try:
-            if right_click:
-                bind_active_bone_to_slot(rig, human, mirror=bool(event.shift))
-            else:
-                mapping = get_stored_bone_map(rig)
-                if settings.bone_mappings.find(human) == -1:
-                    set_stored_bone_map(rig, mapping)
-            settings.bone_mapping_index = settings.bone_mappings.find(human)
-        except (ValueError, RuntimeError) as error:
-            self.report({'WARNING'}, tr(error))
-            return {'CANCELLED'}
-        if not right_click:
-            try:
-                _select_joint(context, rig, mapping, human, event)
-            except (ValueError, RuntimeError) as error:
-                self.report({'WARNING'}, tr(error))
-        gpu_hud.redraw_viewports()
+def handle_hud_pointer(operator, context, event, x, y):
+    hit = _hud_hit(context, event, x, y)
+    if hit is None:
+        return {'PASS_THROUGH'}
+    settings, control, human = hit
+    if control:
+        _handle_header(settings, control)
         return {'FINISHED'}
+    return _pick_joint(operator, context, human, event.type == 'RIGHTMOUSE', event)
 
 
-def install_hud_lifecycle(teardown: ExitStack) -> None:
-    """Install the click keymap and register cleanup for the overlay session."""
-    manager = bpy.context.window_manager
-    addon = manager.keyconfigs.addon if manager is not None else None
-    teardown.callback(gpu_hud.disable_overlay)
-    if addon is not None:
-        # Blender dispatches mode keymaps ahead of 3D View. Let the HUD handle
-        # its right-clicks before the native mode context menus can consume them.
-        for name, space, keys in (
-            ('3D View', 'VIEW_3D', ('LEFTMOUSE', 'RIGHTMOUSE')),
-            ('Object Mode', 'EMPTY', ('RIGHTMOUSE',)),
-            ('Pose', 'EMPTY', ('RIGHTMOUSE',)),
-            ('Armature', 'EMPTY', ('RIGHTMOUSE',)),
-        ):
-            keymap = addon.keymaps.new(name=name, space_type=space, region_type='WINDOW')
-            for key in keys:
-                item = keymap.keymap_items.new(DOTANIM_OT_silhouette_picker.bl_idname, key, 'PRESS', any=True)
-                teardown.callback(keymap.keymap_items.remove, item)
+def _hud_hit(context, event, x, y):
+    rig = active_armature(context)
+    region = context.region
+    if (
+        rig is None or not gpu_hud.is_overlay_active(rig.session_uid)
+        or not gpu_hud.is_overlay_window(context.window)
+        or context.area is None or context.area.type != 'VIEW_3D'
+        or region is None or region.type != 'WINDOW'
+        or context.mode not in _HUD_MODES
+        or event.type not in {'LEFTMOUSE', 'RIGHTMOUSE'}
+    ):
+        return None
+
+    settings = rig_options(rig)
+    ui_scale = context.preferences.system.ui_scale or 1.
+    left, bottom, width, height = gpu_hud.hud_rect(
+        region, settings.hud_scale * ui_scale, settings.hud_dock_corner,
+    )
+    u, v = (x - left) / width, (y - bottom) / height
+    if not (0 <= u <= 1 and 0 <= v <= 1):
+        return None
+    right_click = event.type == 'RIGHTMOUSE'
+    if not right_click and (control := hit_test_header_control(u, v)):
+        return settings, control, ''
+
+    node = hit_test_silhouette_node(settings.hud_tab, u, v)
+    if node is None or (right_click and active_bone(rig) is None):
+        return None
+    return settings, '', node.human_bone
+
+
+def _handle_header(settings, control):
+    if control == 'CLOSE':
+        gpu_hud.disable_overlay()
+    else:
+        settings.hud_tab = control
+        gpu_hud.redraw_viewports()
+
+
+def _pick_joint(operator, context, human, right_click, modifiers):
+    rig = active_armature(context)
+    if rig is None or human not in HUMAN_BONES or context.mode not in _HUD_MODES:
+        return {'CANCELLED'}
+    prepare_rig(rig)
+    settings = rig_options(rig)
+    try:
+        if right_click:
+            bind_active_bone_to_slot(rig, human, mirror=bool(modifiers.shift))
+        else:
+            mapping = get_stored_bone_map(rig)
+            if settings.bone_mappings.find(human) == -1:
+                set_stored_bone_map(rig, mapping)
+        settings.bone_mapping_index = settings.bone_mappings.find(human)
+    except (ValueError, RuntimeError) as error:
+        operator.report({'WARNING'}, format_report(error))
+        return {'CANCELLED'}
+    if not right_click:
+        try:
+            _select_joint(context, rig, mapping, human, modifiers)
+        except (ValueError, RuntimeError) as error:
+            operator.report({'WARNING'}, format_report(error))
+    gpu_hud.redraw_viewports()
+    return {'FINISHED'}
 
 
 CLASSES = (DOTANIM_OT_toggle_hud, DOTANIM_OT_silhouette_tab, DOTANIM_OT_silhouette_picker)

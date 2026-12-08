@@ -20,7 +20,7 @@ import bpy
 
 from ..core.codec.yaml_bindings import is_blendshape_float_track, is_empty_script_ref, is_humanoid_float_track
 from ..core.humanoid import TDOF_CHANNELS
-from ..platform.i18n import tr
+from ..platform.i18n_catalog import CONTEXT
 from ..core.ir import (
     AnimClipIR, AnimEvent, ClipBounds, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack,
     is_valid_document_file_id, iter_keyframe_channels,
@@ -44,6 +44,7 @@ CONFLICTING_BONE_PATHS = 'dotanim_conflicting_bone_paths'
 SKIPPED_SECTIONS_KEY = 'dotanim_skipped_sections'
 SOURCE_PATH_KEY = 'dotanim_source_path'
 SYNC_STAMP_KEY = 'dotanim_sync_stamp'
+LINKED_ACTION_NAME_KEY = 'dotanim_linked_action_name'
 CLIP_METADATA_SCHEMA_VERSION = 1
 _SETTINGS = "unity_anim_clip_settings"
 _METADATA = "unity_anim_clip_metadata"
@@ -103,6 +104,16 @@ def _set_binding_value(action, slot, key, value):
         bindings = action[_SLOT_BINDINGS]
         if handle not in bindings:
             bindings[handle] = {}
+        if multiple and key == SKIPPED_SECTIONS_KEY and (legacy := action.get(key)):
+            # A slot added to a legacy Action must preserve the other slots' protection.
+            for other in action.slots:
+                other_handle = slot_binding_key(action, other)
+                if other.target_id_type != 'OBJECT' or other_handle == handle:
+                    continue
+                if other_handle not in bindings:
+                    bindings[other_handle] = {}
+                if key not in bindings[other_handle]:
+                    bindings[other_handle][key] = list(legacy)
         if value is None:
             bindings[handle].pop(key, None)
         else:
@@ -113,12 +124,7 @@ def _set_binding_value(action, slot, key, value):
         action[key] = value
 
 
-def clear_source_path(action):
-    for key in (SOURCE_PATH_KEY, 'dotanim_studio_source_path', SYNC_STAMP_KEY,
-                'dotanim_studio_sync_stamp', _SLOT_BINDINGS, 'dotanim_studio_slot_bindings'):
-        action.pop(key, None)
-
-
+# The dotanim_studio_is_* keys protect originals when opening .blend files from other editions.
 def is_derived_action(action):
     return ('dotanim_backup_source' in action or 'unity_anim_root_preview_source' in action or
             any(action.get(key) for key in ('dotanim_is_backup', 'dotanim_is_preview',
@@ -138,6 +144,31 @@ def set_source_path(action: bpy.types.Action, path: Path, slot=None) -> None:
     if get_source_path(action, slot) != path:
         set_sync_stamp(action, None, slot)
     _set_binding_value(action, slot, SOURCE_PATH_KEY, str(path))
+    if get_source_path(action, slot) is not None:
+        set_linked_action_name(action, action.name, slot)
+
+
+def get_linked_action_name(action: bpy.types.Action, slot=None) -> str | None:
+    name = _binding_value(action, slot, LINKED_ACTION_NAME_KEY)
+    return name if isinstance(name, str) and name else None
+
+
+def set_linked_action_name(action: bpy.types.Action, name: str | None, slot=None) -> None:
+    _set_binding_value(action, slot, LINKED_ACTION_NAME_KEY, name)
+
+
+def is_copied_or_renamed_action(action: bpy.types.Action, slot=None) -> bool:
+    linked = get_linked_action_name(action, slot)
+    if linked is not None and linked != action.name:
+        return True
+    source = get_source_path(action, slot)
+    if source is None:
+        return False
+    return any(
+        get_source_path(other, other_slot) == source
+        for other in bpy.data.actions if other != action
+        for other_slot in (None, *(s for s in getattr(other, 'slots', ()) if s.target_id_type == 'OBJECT'))
+    )
 
 
 def _clip_metadata(action, slot):
@@ -201,22 +232,23 @@ def set_sync_stamp(action: bpy.types.Action, stamp: SyncStamp | None, slot=None)
     value = None if stamp is None else dict(source_path=stamp.source_path, mtime_ns=str(stamp.mtime_ns),
                                             size=str(stamp.size), sha256=stamp.sha256)
     _set_binding_value(action, slot, SYNC_STAMP_KEY, value)
+    if stamp is not None:
+        set_linked_action_name(action, action.name, slot)
 
 
-def set_skipped_sections(action: bpy.types.Action, sections: Iterable[str]) -> None:
-    skipped = list(sections)
-    if skipped:
-        action[SKIPPED_SECTIONS_KEY] = skipped
-    else:
-        action.pop(SKIPPED_SECTIONS_KEY, None)
+def set_skipped_sections(action: bpy.types.Action, sections: Iterable[str], slot=None) -> None:
+    _set_binding_value(action, slot, SKIPPED_SECTIONS_KEY, list(sections) or None)
 
 
-def get_skipped_sections(action: bpy.types.Action) -> tuple[str, ...]:
-    return tuple(action.get(SKIPPED_SECTIONS_KEY, ()))
+def get_skipped_sections(action: bpy.types.Action, slot=None) -> tuple[str, ...]:
+    skipped = _binding_value(action, slot, SKIPPED_SECTIONS_KEY)
+    if skipped is None and not has_multiple_object_slots(action):
+        skipped = action.get(SKIPPED_SECTIONS_KEY)
+    return tuple(skipped or ())
 
 
 def _warn_passthrough(key):
-    logging.getLogger(__name__).warning(tr(Message('Skipped malformed passthrough data in {key}', key=key)))
+    logging.getLogger(__name__).warning(bpy.app.translations.pgettext_rpt('Skipped malformed passthrough data in {key}', CONTEXT).format(key=key))
 
 
 def _json_rows(action: bpy.types.Action, key: str, *, warn=False) -> list[dict]:
@@ -363,7 +395,7 @@ def store_clip_metadata(
     mark_action_dirty(action, slot)
     action[_SETTINGS] = asdict(clip.settings)
     action[_EVENTS] = json.dumps([asdict(event) for event in clip.events])
-    set_skipped_sections(action, clip.unsupported_sections)
+    set_skipped_sections(action, clip.unsupported_sections, slot)
     passthrough = [
         track
         for track in clip.float_tracks

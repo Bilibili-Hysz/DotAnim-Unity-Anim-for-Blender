@@ -3,7 +3,7 @@
 
 import bpy
 
-from ..platform.i18n import CONTEXT, localized_enum
+from ..platform.i18n_catalog import CONTEXT
 from . import rig_profile
 
 EXPORT_EVALUATION_MODES = (
@@ -63,10 +63,6 @@ TRANSFORM_TOOLTIP = 'Include transform curves, for example a keyed accessory bon
 BLENDSHAPE_TOOLTIP = 'Include facial curves, for example blendShape.Blink'
 
 
-def _choices(*options: str) -> list[tuple[str, str, str]]:
-    return [(option, option.replace('_', ' ').title(), '') for option in options]
-
-
 def _mapping_changed(item: bpy.types.PropertyGroup, _context: bpy.types.Context) -> None:
     rig_profile.mapping_changed(item.id_data)
 
@@ -103,17 +99,17 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     bone_mapping_filter: bpy.props.EnumProperty(
         translation_context=CONTEXT,
         name='Mapping State',
-        items=localized_enum(_choices('ALL', 'MAPPED', 'MISSING', 'INVALID')),
+        items=(('ALL', 'All', ''), ('MAPPED', 'Mapped', ''), ('MISSING', 'Missing', ''), ('INVALID', 'Invalid', '')),
     )
     bone_region_filter: bpy.props.EnumProperty(
         translation_context=CONTEXT, name='Bone Region', default=0,
-        items=localized_enum(_choices('ALL', 'REQUIRED', 'BODY', 'HANDS')),
+        items=(('ALL', 'All', ''), ('REQUIRED', 'Required', ''), ('BODY', 'Body', ''), ('HANDS', 'Hands', '')),
     )
     hud_tab: bpy.props.EnumProperty(
-        translation_context=CONTEXT, name='2D Map Tab', default=0, items=localized_enum(HUD_TAB_ITEMS),
+        translation_context=CONTEXT, name='2D Map Tab', default=0, items=HUD_TAB_ITEMS,
     )
     hud_dock_corner: bpy.props.EnumProperty(
-        translation_context=CONTEXT, name='Dock Corner', default=0, items=localized_enum(HUD_DOCK_ITEMS),
+        translation_context=CONTEXT, name='Dock Corner', default=0, items=HUD_DOCK_ITEMS,
     )
     hud_scale: bpy.props.FloatProperty(
         translation_context=CONTEXT, name='Map Scale', default=1.0, min=0.6, max=2.0, subtype='FACTOR',
@@ -124,7 +120,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     hud_labels: bpy.props.BoolProperty(translation_context=CONTEXT, name='Show Binding Label', default=True)
     clip_list_filter: bpy.props.EnumProperty(
         translation_context=CONTEXT, name='Clip Filter', default=0,
-        items=localized_enum((('ALL', 'All', ''), ('IMPORTED', 'Imported (.anim)', ''))),
+        items=(('ALL', 'All', ''), ('IMPORTED', 'Imported (.anim)', '')),
     )
     clip_list_index: bpy.props.IntProperty(min=0)
     show_export_advanced: bpy.props.BoolProperty(translation_context=CONTEXT, name='Advanced', default=False)
@@ -137,7 +133,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     calibration_source: bpy.props.EnumProperty(
         translation_context=CONTEXT,
         name='Calibration',
-        items=localized_enum(rig_profile.CALIBRATION_SOURCES),
+        items=rig_profile.CALIBRATION_SOURCES,
         get=rig_profile.calibration_source,
         set=rig_profile.set_calibration_source,
         update=rig_profile.calibration_changed,
@@ -168,21 +164,21 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     export_evaluation_mode: bpy.props.EnumProperty(
         translation_context=CONTEXT,
         name='Evaluation',
-        items=localized_enum(EXPORT_EVALUATION_MODES),
+        items=EXPORT_EVALUATION_MODES,
         default=0,
     )
     export_yaml_version: bpy.props.EnumProperty(
         translation_context=CONTEXT,
         name='Unity YAML Version',
-        items=localized_enum(EXPORT_YAML_VERSIONS),
+        items=EXPORT_YAML_VERSIONS,
         default=0,
     )
     export_loop_mode: bpy.props.EnumProperty(
-        translation_context=CONTEXT, name='Loop Time', items=localized_enum(EXPORT_LOOP_MODES), default=0,
+        translation_context=CONTEXT, name='Loop Time', items=EXPORT_LOOP_MODES, default=0,
     )
     export_frame_range_mode: bpy.props.EnumProperty(
         translation_context=CONTEXT, name='Export Frame Range', description='Choose which Blender frames to export',
-        items=localized_enum(EXPORT_FRAME_RANGE_MODES), default=0,
+        items=EXPORT_FRAME_RANGE_MODES, default=0,
     )
     export_zero_origin: bpy.props.BoolProperty(
         translation_context=CONTEXT, name='Start Clip at 0.0s', default=True, description=ZERO_ORIGIN_TOOLTIP,
@@ -211,7 +207,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         translation_context=CONTEXT,
         name="Export Clip Type",
         default=0,
-        items=localized_enum(EXPORT_CLIP_TYPES),
+        items=EXPORT_CLIP_TYPES,
     )
 
 CLASSES = (DOTANIM_PG_bone_mapping_item, DOTANIM_PG_pose_matrix, DOTANIM_PG_rig_settings)

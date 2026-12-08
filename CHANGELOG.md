@@ -1,5 +1,14 @@
 # DotAnim changelog
 
+## 1.7.1
+
+- Register translations exclusively through Blender's native `bpy.app.translations` API with proper default-context RNA tooltips, avoiding translation of user datablock names and pre-formatted labels.
+- Adopt Blender's standard `'bpy' in locals()` submodule reload pattern with transactional `register()` rollback and idempotent `unregister()`.
+- Remove all background depsgraph/undo/redo handlers, timers, msgbus subscriptions, and global keymaps; retain only a single `load_post` cache reset handler registered inside `register()`.
+- Keep `Panel.draw()` and `poll()` free of synchronous disk I/O and scene-wide scans, load saved rig profiles on demand, and add a Refresh action in Clip Content to detect manual curve edits.
+- Handle 2D Humanoid map clicks only within the owning window's visible overlay and push dedicated Undo steps through `dotanim.silhouette_picker`.
+- Detect unbacked `m_EditorCurves` / `m_EulerEditorCurves` before Quick Re-Export, require confirmation before re-exporting copied or renamed Actions, preserve ShapeKey slider limits on neutral resets, and use atomic temp-file replacement for `.ht` and JSON preset exports.
+
 ## 1.7.0
 
 - Refactor the extension into dependency-ordered layers and version the clip metadata saved in `.blend` files.

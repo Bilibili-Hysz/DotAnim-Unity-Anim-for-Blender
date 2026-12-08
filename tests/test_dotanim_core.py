@@ -11,6 +11,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from _core_import import expose_dotanim
+
+expose_dotanim()
+
 from dotanim.core.codec import (
     AnimHeaderPreview, inspect_anim_header, inspect_anim_preview, parse_anim_file, parse_anim_text, parse_clip,
     write_anim_file, write_anim_text,
@@ -28,7 +32,7 @@ from dotanim.core.humanoid import (
 )
 from dotanim.core.ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
 from dotanim.core.math_utils import compose_trs, quat_dot, unity_keyframes_to_blender_bezier
-from dotanim.platform.i18n_catalog import lookup_translation
+from dotanim.platform.i18n_catalog import CONTEXT, TRANSLATIONS_DICT
 
 
 class QuaternionSamplingTests(unittest.TestCase):
@@ -287,6 +291,231 @@ class CoreRoundTrips(unittest.TestCase):
                     clip = AnimClipIR('Clip #1', clip_type, 24, float_tracks=tracks)
                     write_anim_file(clip, path)
                     self.assertEqual(inspect_anim_header(path), ('Clip #1', label, 24.0))
+
+    def test_only_unbacked_keyed_editor_curves_are_unsupported(self):
+        position = tuple([Keyframe(0, value)] for value in (0, 1, 2))
+        rotation = tuple([Keyframe(0, value)] for value in (0, 0, 0, 1))
+        runtime = write_anim_text(AnimClipIR('Mirrors', transform_tracks=[
+            TransformTrack('Hips', position=position, rotation=rotation, scale=position),
+        ], float_tracks=[FloatTrack('Face', 'blendShape.Smile', 137, [Keyframe(0, 25)])]))
+
+        def editor(attribute, path='Hips', value=1, class_id=4, keys=None):
+            if keys is None:
+                keys = f'[{{time: 0, value: {value}}}]'
+            return (f'  - curve:\n      m_Curve: {keys}\n    attribute: {attribute}\n'
+                    f'    path: {path}\n    classID: {class_id}\n')
+
+        normal = runtime.replace('  m_EditorCurves: []\n', '  m_EditorCurves:\n'
+                                 + editor('m_LocalPosition.x', value=0) + editor('m_LocalRotation.w')
+                                 + editor('m_LocalScale.y') + editor('blendShape.Smile', 'Face', 25, 137))
+        for name in ('localEulerAnglesRaw', 'localEulerAngles', 'localEulerAnglesBaked',
+                     'm_LocalEulerAngles', 'm_LocalEulerAnglesBaked'):
+            with self.subTest(name=name):
+                text = normal.replace('m_EulerEditorCurves: []', 'm_EulerEditorCurves: [\n'
+                                      f'    {{curve: {{m_Curve: [{{time: 0, value: 0}}]}}, path: Hips, '
+                                      f'attribute: {name}.z, classID: 4}}]')
+                self.assertEqual(parse_anim_text(text).unsupported_sections, ())
+        for section, entry in (('m_EditorCurves', editor('m_LocalPosition.x', 'Missing')),
+                               ('m_EulerEditorCurves', editor('localEulerAngles.x', 'Missing')),
+                               ('m_EditorCurves', editor('m_LocalPosition.w')),
+                               ('m_EditorCurves', editor('m_LocalPosition.x', value=42)),
+                               ('m_EditorCurves', editor('m_LocalPosition.x', keys='[]')),
+                               ('m_EditorCurves', editor('m_LocalPosition.x', keys='[{time: 0}]')),
+                               ('m_EditorCurves', '  - unknown scalar\n')):
+            with self.subTest(section=section, entry=entry):
+                text = runtime.replace(f'{section}: []\n', f'{section}:\n' + entry)
+                self.assertEqual(parse_anim_text(text).unsupported_sections, (section,))
+
+    def test_editor_transform_mirror_rejects_slope_only_change(self):
+        position = tuple([Keyframe(0, 0), Keyframe(1, 0)] for _ in 'xyz')
+        runtime = write_anim_text(AnimClipIR('Editor tangent', transform_tracks=[
+            TransformTrack('Rig', position=position),
+        ]))
+        editor = (
+            'm_EditorCurves:\n  - curve:\n      m_Curve:\n'
+            '      - {time: 0, value: 0, outSlope: 0}\n      - {time: 1, value: 0}\n'
+            '    path: Rig\n    attribute: m_LocalPosition.x\n    classID: 4'
+        )
+        self.assertEqual(parse_anim_text(runtime.replace('m_EditorCurves: []', editor)).unsupported_sections, ())
+        changed = runtime.replace('m_EditorCurves: []', editor.replace('outSlope: 0', 'outSlope: 8'))
+        self.assertEqual(parse_anim_text(changed).unsupported_sections, ('m_EditorCurves',))
+
+    def test_weighted_vector_accepts_unweighted_flat_editor_components(self):
+        position = tuple([
+            Keyframe(0, 0, weighted_mode=3, out_weight=.6 if axis == 'x' else 0),
+            Keyframe(1, int(axis == 'x'), weighted_mode=3, in_weight=.2 if axis == 'x' else 0),
+        ] for axis in 'xyz')
+        runtime = write_anim_text(AnimClipIR('Weighted position', transform_tracks=[
+            TransformTrack('Rig', position=position),
+        ]))
+        editor = 'm_EditorCurves:\n' + ''.join(
+            f'  - curve: {{m_Curve: [{first}, {last}]}}\n'
+            f'    path: Rig\n    attribute: m_LocalPosition.{axis}\n    classID: 4\n'
+            for axis, first, last in (
+                ('x', '{time: 0, value: 0, weightedMode: 3, outWeight: 0.6}',
+                 '{time: 1, value: 1, weightedMode: 3, inWeight: 0.2}'),
+                ('y', '{time: 0, value: 0, weightedMode: 0}', '{time: 1, value: 0, weightedMode: 0}'),
+                ('z', '{time: 0, value: 0, weightedMode: 0}', '{time: 1, value: 0, weightedMode: 0}'),
+            )
+        )
+        text = runtime.replace('m_EditorCurves: []\n', editor)
+        self.assertEqual(parse_anim_text(text).unsupported_sections, ())
+        changed = text.replace('outWeight: 0.6}', 'outWeight: 0.61}')
+        self.assertEqual(parse_anim_text(changed).unsupported_sections, ('m_EditorCurves',))
+
+    def test_editor_scalar_tangent_difference_is_checked_as_segment_motion(self):
+        keys = [Keyframe(0, 0), Keyframe(216, 0)]
+        clip = AnimClipIR('Flat scalar', float_tracks=[FloatTrack('Rig', 'speed', 114, keys)])
+        editor = ('m_EditorCurves:\n  - curve: {m_Curve: [{time: 0, value: 0, outSlope: 0.005}, '
+                  '{time: 216, value: 0}]}\n    path: Rig\n    attribute: speed\n    classID: 114')
+        self.assertAlmostEqual(evaluate_curve([Keyframe(0, 0, out_slope=.005), keys[-1]], 108), .135)
+        text = write_anim_text(clip).replace('m_EditorCurves: []', editor)
+        self.assertEqual(parse_anim_text(text).unsupported_sections, ('m_EditorCurves',))
+
+    def test_scalar_transform_float_curves_back_identical_editor_mirrors(self):
+        for attribute in ('m_LocalPosition.x', 'localEulerAnglesRaw.x'):
+            with self.subTest(attribute=attribute):
+                entry = (
+                    '  - curve:\n      m_Curve:\n'
+                    '      - time: 0\n        value: 0\n'
+                    '        inSlope: -2\n        outSlope: 8\n'
+                    '        weightedMode: 3\n        inWeight: 0.25\n        outWeight: 0.5\n'
+                    '      - time: 1\n        value: 1\n'
+                    '      m_PreInfinity: 2\n      m_PostInfinity: 4\n'
+                    f'    path: Rig\n    attribute: {attribute}\n    classID: 4\n    script: {{fileID: 0}}\n'
+                )
+                text = f'AnimationClip:\n  m_FloatCurves:\n{entry}  m_EditorCurves:\n{entry}'
+                self.assertEqual(parse_anim_text(text).unsupported_sections, ())
+
+    def test_empty_runtime_curves_do_not_back_keyed_editor_curves(self):
+        for runtime, editor, attribute in (
+            ('Position', 'Editor', 'm_LocalPosition.x'),
+            ('Rotation', 'EulerEditor', 'localEulerAngles.x'),
+            ('Float', 'Editor', 'blendShape.Smile'),
+        ):
+            with self.subTest(runtime=runtime):
+                binding = f'    attribute: {attribute}\n    path: Hips\n'
+                text = (f'AnimationClip:\n  m_{runtime}Curves:\n  - curve:\n      m_Curve: []\n'
+                        f'{binding}  m_{editor}Curves:\n  - curve:\n'
+                        f'      m_Curve: [{{time: 0, value: 1}}]\n{binding}')
+                self.assertEqual(parse_anim_text(text).unsupported_sections, (f'm_{editor}Curves',))
+
+    def test_editor_float_mirror_requires_exact_component_identity_and_matching_keys(self):
+        script_a = '{fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}'
+        script_b = script_a.replace('aaaaaaaa', 'bbbbbbbb')
+        runtime = write_anim_text(AnimClipIR('Component identity', float_tracks=[
+            FloatTrack('Rig', 'speed', 114, [Keyframe(0, 1)], script=script_a),
+        ]))
+        for class_id, script, time, value, expected in (
+            (114, script_b, 0, 42, ('m_EditorCurves',)),
+            (114, script_b, 0, 1, ('m_EditorCurves',)),
+            (115, script_a, 0, 1, ('m_EditorCurves',)),
+            (114, script_a, 0, 42, ('m_EditorCurves',)),
+            (114, script_a, .001, 1, ('m_EditorCurves',)),
+            (114, '{type: 3, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, fileID: 11500000}', 0, 1, ()),
+        ):
+            with self.subTest(class_id=class_id, script=script, time=time, value=value):
+                entry = (f'\n  - curve: {{m_Curve: [{{time: {time}, value: {value}}}]}}\n'
+                         f'    path: Rig\n    attribute: speed\n    classID: {class_id}\n    script: {script}')
+                text = runtime.replace('m_EditorCurves: []', f'm_EditorCurves:{entry}')
+                self.assertEqual(parse_anim_text(text).unsupported_sections, expected)
+
+    def test_editor_euler_mirror_matches_runtime_orientations_between_keys(self):
+        identity = tuple([Keyframe(0, value), Keyframe(1, value)] for value in (0, 0, 0, 1))
+        for section in ('m_EditorCurves', 'm_EulerEditorCurves'):
+            for value in (180, 360, 720):
+                with self.subTest(section=section, value=value):
+                    rotation = identity if value != 180 else tuple([Keyframe(0, v)] for v in (0, 0, 1, 0))
+                    runtime = write_anim_text(AnimClipIR('Editor winding', transform_tracks=[
+                        TransformTrack('Rig', rotation=rotation),
+                    ]))
+                    entry = (f'{section}:\n  - curve:\n      m_Curve: [{{time: 0, value: 0}}, '
+                             f'{{time: 1, value: {value}}}]\n    attribute: localEulerAnglesRaw.z\n'
+                             '    classID: 4\n    path: Rig')
+                    text = runtime.replace(f'{section}: []', entry)
+                    self.assertEqual(parse_anim_text(text).unsupported_sections, (section,))
+        # The two authored knots match, but their tangents create a different midpoint.
+        runtime = write_anim_text(AnimClipIR('Editor rotation', transform_tracks=[
+            TransformTrack('Rig', rotation=identity),
+        ]))
+        for tangent, expected in ((0, ()), (720, ('m_EulerEditorCurves',))):
+            entry = f'''m_EulerEditorCurves:
+  - curve:
+      m_Curve:
+      - time: 0
+        value: 0
+        outSlope: {tangent}
+      - time: 1
+        value: 0
+        inSlope: {-tangent}
+    attribute: localEulerAngles.z
+    classID: 4
+    path: Rig'''
+            self.assertEqual(parse_anim_text(runtime.replace('m_EulerEditorCurves: []', entry)).unsupported_sections,
+                             expected)
+
+    def test_editor_euler_excursion_is_not_backed_by_stationary_quaternion(self):
+        rotation = tuple([Keyframe(time, value) for time in (0, .5, 1)] for value in (0, 0, 0, 1))
+        runtime = write_anim_text(AnimClipIR('Stationary rotation', transform_tracks=[
+            TransformTrack('Rig', rotation=rotation),
+        ]))
+        for values in (
+            '{time: 0, value: 0}, {time: 0.5, value: 4}, {time: 1, value: 0}',
+            '{time: 0, value: 0, outSlope: 32}, {time: 0.5, value: 0, inSlope: -32}, {time: 1, value: 0}',
+        ):
+            with self.subTest(values=values):
+                flat = '{time: 0, value: 0}, {time: 0.5, value: 0}, {time: 1, value: 0}'
+                editor = 'm_EulerEditorCurves:\n' + ''.join(
+                    f'  - curve: {{m_Curve: [{values if axis == "z" else flat}]}}\n'
+                    f'    path: Rig\n    attribute: localEulerAngles.{axis}\n    classID: 4\n    flags: 0\n'
+                    for axis in 'xyz'
+                )
+                text = runtime.replace('m_EulerEditorCurves: []\n', editor)
+                self.assertEqual(parse_anim_text(text).unsupported_sections, ('m_EulerEditorCurves',))
+
+    def test_unity_baked_euler_triplet_matches_quaternion_knots(self):
+        from dotanim.core.math_utils import unity_euler_to_quat
+
+        angles = (15, 30, 45)
+        rotation = tuple([Keyframe(0, start), Keyframe(.5, end)] for start, end in
+                         zip((1, 0, 0, 0), unity_euler_to_quat(*angles), strict=True))
+        runtime = write_anim_text(AnimClipIR('Baked triplet', transform_tracks=[
+            TransformTrack('Rig', rotation=(*rotation[1:], rotation[0])),
+        ]))
+        editor = 'm_EulerEditorCurves:\n' + ''.join(
+            f'  - curve: {{m_Curve: [{{time: 0, value: 0}}, {{time: 0.5, value: {angle}}}]}}\n'
+            f'    path: Rig\n    attribute: localEulerAngles.{axis}\n    classID: 4\n    flags: 0\n'
+            for axis, angle in zip('xyz', angles, strict=True)
+        )
+        text = runtime.replace('m_EulerEditorCurves: []\n', editor)
+        self.assertEqual(parse_anim_text(text).unsupported_sections, ())
+
+    def test_baked_euler_mirror_crosses_unitys_signed_angle_boundary(self):
+        from dotanim.core.math_utils import unity_euler_to_quat
+
+        angles = (175, -175)
+        quaternions = [unity_euler_to_quat(0, 0, angle) for angle in angles]
+        rotation = tuple([Keyframe(time, quat[index]) for time, quat in enumerate(quaternions)]
+                         for index in (1, 2, 3, 0))
+        runtime = write_anim_text(AnimClipIR('Baked wrap', transform_tracks=[TransformTrack('Rig', rotation=rotation)]))
+        section = 'm_EulerEditorCurves:\n' + ''.join(
+            f'  - curve: {{m_Curve: [{{time: 0, value: {first}}}, {{time: 1, value: {last}}}]}}\n'
+            f'    path: Rig\n    attribute: localEulerAngles.{axis}\n    classID: 4\n    flags: 0\n'
+            for axis, (first, last) in zip('xyz', ((0, 0), (0, 0), angles), strict=True)
+        )
+        self.assertEqual(parse_anim_text(runtime.replace('m_EulerEditorCurves: []', section)).unsupported_sections, ())
+
+    def test_small_preview_flags_unbacked_editor_curve(self):
+        clip = AnimClipIR('Preview with editor data', float_tracks=[FloatTrack('Rig', 'speed', 114, [Keyframe(0, 1)])])
+        runtime = write_anim_text(clip)
+        editor = ('m_EditorCurves:\n  - curve: {m_Curve: [{time: 0, value: 42}]}\n'
+                  '    path: Rig\n    attribute: speed\n    classID: 114')
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'preview.anim')
+            path.write_text(runtime.replace('m_EditorCurves: []', editor), encoding='utf-8')
+            self.assertEqual(inspect_anim_preview(path).unsupported_sections, ('m_EditorCurves',))
+            path.write_text(runtime.replace('m_EditorCurves: []', editor.replace('42', '1')), encoding='utf-8')
+            self.assertEqual(inspect_anim_preview(path).unsupported_sections, ())
 
     def test_small_preview_reads_complete_clip_facts(self):
         keys = [Keyframe(.25, 0), Keyframe(1.25, 100)]
@@ -751,10 +980,10 @@ class CoreRoundTrips(unittest.TestCase):
             ),
         )
         for message in messages:
-            self.assertEqual(lookup_translation('en_US', message.template).format(**message.values), message)
+            self.assertEqual(message.template.format(**message.values), message)
             for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
                 with self.subTest(locale=locale, template=message.template):
-                    localized = lookup_translation(locale, message.template).format(**message.values)
+                    localized = TRANSLATIONS_DICT[locale].get((CONTEXT, message.template), message.template).format(**message.values)
                     self.assertNotEqual(localized, message)
                     for value in message.values.values():
                         self.assertIn(str(value), localized)

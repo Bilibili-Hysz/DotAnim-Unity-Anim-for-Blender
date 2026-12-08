@@ -2,7 +2,7 @@
 """Draw the Humanoid map from an immutable, UI-provided snapshot."""
 
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import cos, pi, sin, tau
 
@@ -10,13 +10,12 @@ import blf
 import bpy
 import gpu
 from gpu_extras.batch import batch_for_shader
-from mathutils import Matrix
 
 from ..core.humanoid import (
-    HUD_ASPECT_RATIO, HUD_FOOTER_TOP, HUD_HEADER_BOTTOM, HUMAN_BONES, REQUIRED_HUMAN_BONES,
+    HUD_ASPECT_RATIO, HUD_FOOTER_TOP, HUD_HEADER_BOTTOM,
     hud_header_controls, silhouette_contours, silhouette_edges, silhouette_nodes,
 )
-from .i18n import current_locale, lookup_translation
+from .i18n_catalog import CONTEXT
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +38,6 @@ class HudRenderSnapshot:
     total_mapped: int
     total_bones: int
     status_hint: str
-    locale: str
 
 
 _Rect = tuple[float, float, float, float]
@@ -73,6 +71,7 @@ class HumanoidHUDCache:
 _cache = HumanoidHUDCache()
 _draw_handle = None
 _rig_uid: int | None = None
+_window_ptr: int | None = None
 _snapshot_provider: _Provider | None = None
 _hint_workspaces: dict[int, str] = {}
 
@@ -88,6 +87,14 @@ def redraw_viewports() -> None:
 
 def is_overlay_active(rig_uid: int | None = None) -> bool:
     return _draw_handle is not None and (rig_uid is None or rig_uid == _rig_uid)
+
+
+def is_overlay_window(window: bpy.types.Window | None) -> bool:
+    return _window_ptr is None or (window is not None and window.as_pointer() == _window_ptr)
+
+
+def overlay_handle():
+    return _draw_handle
 
 
 def _current_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
@@ -108,7 +115,7 @@ def _set_status_hint(workspace: bpy.types.WorkSpace | None, hint: str) -> None:
         _hint_workspaces.pop(uid, None)
 
 
-def update_status_hint(context: bpy.types.Context) -> None:
+def _update_status_hint(context: bpy.types.Context) -> None:
     """Refresh the active workspace's hint after a context change."""
     workspace = context.workspace
     if workspace is not None and (_snapshot_provider is not None or _hint_workspaces):
@@ -116,23 +123,23 @@ def update_status_hint(context: bpy.types.Context) -> None:
         _set_status_hint(workspace, snapshot.status_hint if snapshot else '')
 
 
-def enable_overlay(rig_uid: int, snapshot_provider: _Provider) -> None:
+def enable_overlay(rig_uid: int, snapshot_provider: _Provider, *, window_ptr: int | None = None) -> None:
     """Show the map for the specified session rig and install one draw handler."""
-    global _draw_handle, _rig_uid, _snapshot_provider
-    if _rig_uid != rig_uid:
+    global _draw_handle, _rig_uid, _snapshot_provider, _window_ptr
+    if _rig_uid != rig_uid or _window_ptr != window_ptr:
         disable_overlay()
     if _draw_handle is None:
         _draw_handle = bpy.types.SpaceView3D.draw_handler_add(_draw_callback, (), 'WINDOW', 'POST_PIXEL')
-    _rig_uid, _snapshot_provider = rig_uid, snapshot_provider
-    update_status_hint(bpy.context)
+    _rig_uid, _snapshot_provider, _window_ptr = rig_uid, snapshot_provider, window_ptr
+    _update_status_hint(bpy.context)
     redraw_viewports()
 
 
 def disable_overlay() -> None:
     """Release draw resources and clear every workspace hint this HUD owns."""
-    global _draw_handle, _rig_uid, _snapshot_provider
+    global _draw_handle, _rig_uid, _snapshot_provider, _window_ptr
     handle, _draw_handle = _draw_handle, None
-    _rig_uid = _snapshot_provider = None
+    _rig_uid = _snapshot_provider = _window_ptr = None
     if handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(handle, 'WINDOW')
     _cache.clear()
@@ -223,9 +230,6 @@ def _build_hud(snapshot: HudRenderSnapshot, rect: _Rect):
         if measured <= available_width * width:
             text.append((value, round(x - align * measured), round(y - glyph_height / 2), size, color))
 
-    def translated(message):
-        return lookup_translation(snapshot.locale, message)
-
     card = _rounded_rect(left, bottom, left + width, bottom + height, 15 * unit)
     add('TRI_FAN', card, (.046, .065, .102, opacity))
     _, header_y, _ = pixel(0, HUD_HEADER_BOTTOM)
@@ -241,7 +245,7 @@ def _build_hud(snapshot: HudRenderSnapshot, rect: _Rect):
         shape = pill(control.x0, control.y0, control.x1, control.y1)
         add('TRI_FAN', shape, (.18, .43, .76, .73 * ink) if active else (.39, .51, .69, .15 * ink))
         outline(shape, (.43, .72, 1., .94 * ink) if active else (.60, .73, .89, .36 * ink))
-        label(translated(control.label), (control.x0 + control.x1) / 2, (control.y0 + control.y1) / 2,
+        label(bpy.app.translations.pgettext_iface(control.label, CONTEXT), (control.x0 + control.x1) / 2, (control.y0 + control.y1) / 2,
               (control.x1 - control.x0) * .86, 15 if close else 12,
               (.96, .98, 1., ink) if active or close else (.76, .83, .93, ink), align=.5)
 
@@ -286,12 +290,12 @@ def _build_hud(snapshot: HudRenderSnapshot, rect: _Rect):
 
     if snapshot.show_labels:
         human = snapshot.active_human_bone
-        unmapped = translated('Unmapped')
-        binding = (f'{translated(human)} → {mapping.get(human) or unmapped}' if human
+        unmapped = bpy.app.translations.pgettext_iface('Unmapped', CONTEXT)
+        binding = (f'{bpy.app.translations.pgettext_iface(human, CONTEXT)} → {mapping.get(human) or unmapped}' if human
                    else f'{snapshot.active_bone} · {unmapped}' if snapshot.active_bone else unmapped)
         label(binding, .047, .099, .906, 12, (.91, .95, 1., ink))
 
-    readout = translated('{req}/{req_total} Req · {mapped}/{total}').format(
+    readout = bpy.app.translations.pgettext_iface('{req}/{req_total} Req · {mapped}/{total}', CONTEXT).format(
         req=snapshot.required_mapped, req_total=snapshot.required_total,
         mapped=snapshot.total_mapped, total=snapshot.total_bones,
     )
@@ -331,53 +335,16 @@ def _draw_hud(geometry) -> None:
 
 def _draw_callback() -> None:
     context = bpy.context
-    if context.region is None or (snapshot := _current_snapshot(context)) is None:
+    window = context.window
+    if not is_overlay_window(window):
+        return
+    if context.region is None:
+        return
+    snapshot = _current_snapshot(context)
+    _set_status_hint(context.workspace, snapshot.status_hint if snapshot else '')
+    if snapshot is None:
         return
     system = context.preferences.system
     rect = hud_rect(context.region, snapshot.scale * (system.ui_scale or 1.), snapshot.corner)
-    _draw_hud(_cache.get((snapshot, rect, system.dpi), lambda: _build_hud(snapshot, rect)))
-    _set_status_hint(context.workspace, snapshot.status_hint)
-
-
-def render_silhouette_offscreen(tab: str = 'BODY', width: int = 320, height: int = 400,
-                                mapped_bones: Mapping[str, str] | None = None,
-                                selected_bones: Collection[str] | None = None) -> tuple[int, int, bytes] | None:
-    """Return bottom-up RGBA8 pixels, or None when Blender has no usable GPU context."""
-    silhouette_nodes(tab)
-    if min(width, height) <= 4:
-        raise ValueError('HUD target must be larger than its border')
-    mapping = tuple((human, bone) for human, bone in (mapped_bones or {}).items() if human in HUMAN_BONES and bone)
-    snapshot = HudRenderSnapshot(
-        rig_uid=0, rig_name='', rig_mode='OBJECT', tab=tab, corner='BOTTOM_LEFT', scale=1., opacity=.86,
-        show_labels=True, mapping=mapping, states=(), selected_bones=tuple(selected_bones or ()), active_bone='',
-        active_human_bone='', required_mapped=sum(human in REQUIRED_HUMAN_BONES for human, _ in mapping),
-        required_total=len(REQUIRED_HUMAN_BONES), total_mapped=len(mapping), total_bones=len(HUMAN_BONES),
-        status_hint='', locale=current_locale(),
-    )
-    card_height = min(height - 4, (width - 4) / HUD_ASPECT_RATIO)
-    card_width = card_height * HUD_ASPECT_RATIO
-    rect = ((width - card_width) / 2, (height - card_height) / 2, card_width, card_height)
-    try:
-        if bpy.app.background:
-            if not hasattr(gpu, 'init'):
-                return None
-            gpu.init()
-        viewport = gpu.state.viewport_get()
-        surface = gpu.types.GPUOffScreen(width, height)
-    except (RuntimeError, SystemError):
-        return None
-    try:
-        with surface.bind(), gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
-            gpu.state.viewport_set(0, 0, width, height)
-            gpu.matrix.load_identity()
-            gpu.matrix.load_projection_matrix(Matrix(((2 / width, 0, 0, -1), (0, 2 / height, 0, -1),
-                                                      (0, 0, 1, 0), (0, 0, 0, 1))))
-            framebuffer = gpu.state.active_framebuffer_get()
-            framebuffer.clear(color=(0., 0., 0., 0.))
-            _draw_hud(_build_hud(snapshot, rect))
-            pixels = framebuffer.read_color(0, 0, width, height, 4, 0, 'UBYTE')
-            pixels.dimensions = width * height * 4
-            return width, height, bytes(pixels)
-    finally:
-        gpu.state.viewport_set(*viewport)
-        surface.free()
+    key = (snapshot, rect, system.dpi, bpy.app.translations.locale, context.preferences.view.use_translate_interface)
+    _draw_hud(_cache.get(key, lambda: _build_hud(snapshot, rect)))

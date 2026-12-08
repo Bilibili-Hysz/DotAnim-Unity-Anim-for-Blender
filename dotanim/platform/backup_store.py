@@ -138,7 +138,8 @@ def _bucket(source: Path, root: Path | None, *, create=False) -> Path:
 
 @contextmanager
 def _destination_lock(destination, root):
-    directory = backup_root(root=root) / '.locks' if root is not None else Path(gettempdir()) / 'dotanim_dest_locks'
+    lock_dir = f'dotanim_dest_locks_{os.getuid()}' if hasattr(os, 'getuid') else 'dotanim_dest_locks'
+    directory = backup_root(root=root) / '.locks' if root is not None else Path(gettempdir()) / lock_dir
     directory.mkdir(parents=True, exist_ok=True)
     key = sha256(canonical_path_str(destination).encode('utf-8')).hexdigest()
     with (directory / key).open('a+b') as stream:
@@ -151,8 +152,8 @@ def _destination_lock(destination, root):
 
 
 @contextmanager
-def _temporary(directory):
-    with NamedTemporaryFile(dir=directory, delete=False) as stream:
+def _temporary(directory, *, prefix=None, suffix=None):
+    with NamedTemporaryFile(dir=directory, prefix=prefix, suffix=suffix, delete=False) as stream:
         path = Path(stream.name)
     try:
         yield path
@@ -189,12 +190,19 @@ def latest_backup(source: Path, *, root: Path | None = None) -> BackupEntry | No
     return entries[0] if entries else None
 
 
-def has_backup(source: Path | None, *, root: Path | None = None, cached_only: bool = False) -> bool:
+def has_backup(
+    source: Path | None, *, root: Path | None = None, cached_only: bool = False, use_cache: bool = False,
+) -> bool:
     if source is None:
         return False
     key = root, Path(_dos_path(str(source)))
-    if not cached_only:
-        _presence[key] = bool(list_backups(source, root=root))
+    if not cached_only and (not use_cache or key not in _presence):
+        try:
+            _presence[key] = bool(list_backups(source, root=root))
+        except OSError:
+            if not use_cache:
+                raise
+            _presence[key] = False
     return _presence.get(key, False)
 
 
@@ -278,6 +286,34 @@ def save_rolling_backup(source: Path, *, max_backups: int = 1, root: Path | None
 class CommitResult:
     stamp: SyncStamp
     backup: BackupEntry | None
+
+
+def commit_new_file(target_dir: Path, stem: str, used: set[str], payload: bytes) -> tuple[Path, CommitResult]:
+    """Publish a complete new clip under the first available batch filename."""
+    if not payload:
+        raise ValueError('Expected a nonempty clip payload')
+    with _temporary(target_dir, prefix='.dotanim_', suffix='.tmp') as temporary:
+        temporary.write_bytes(payload)
+        suffix = 1
+        while True:
+            name = stem if suffix == 1 else f'{stem}_{suffix}'
+            suffix += 1
+            folded = name.casefold()
+            destination = target_dir / f'{name}.anim'
+            if folded in used or os.path.lexists(destination):
+                continue
+            with _destination_lock(destination, None):
+                try:
+                    os.link(temporary, destination)
+                except FileExistsError:
+                    continue
+                except OSError:
+                    if os.path.lexists(destination):
+                        continue
+                    os.replace(temporary, destination)
+                used.add(folded)
+                stamp = capture_sync_stamp_from_bytes(destination, payload, destination.stat())
+                return destination, CommitResult(stamp, None)
 
 
 def commit_file_with_backup(

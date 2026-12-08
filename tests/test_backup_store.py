@@ -10,6 +10,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from _core_import import expose_dotanim
+
+expose_dotanim()
+
 from dotanim.platform import backup_store as store
 
 

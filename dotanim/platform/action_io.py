@@ -9,6 +9,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from math import hypot, inf
 import re
+from types import EllipsisType
 from typing import TYPE_CHECKING, Iterator
 
 import bpy
@@ -134,10 +135,14 @@ def authored_key_count(action: bpy.types.Action) -> int:
                for curve in iter_slot_fcurves(target, slot))
 
 
-def action_frame_range(action: bpy.types.Action) -> tuple[float, float] | None:
+def action_frame_range(action: bpy.types.Action, *, object_slot: ActionSlot | None = None) -> tuple[float, float] | None:
     """Return the frame bounds of populated curves across all the Action's bindings."""
+    if not SUPPORTS_SLOTTED_ACTIONS:
+        object_slot = None
     bounds = None
     for target, slot in _action_bindings(action):
+        if object_slot is not None and slot.target_id_type == 'OBJECT' and slot != object_slot:
+            continue
         for curve in iter_slot_fcurves(target, slot):
             if curve.keyframe_points or curve.sampled_points:
                 start, end = curve.range()
@@ -472,17 +477,12 @@ def reset_shapekey_values(
     keys: bpy.types.Key, *, keep: Collection[str] = (), respect_locks: bool = False,
     rollback: ExitStack | None = None,
 ) -> None:
-    """Reset unused ShapeKeys, allowing zero even when the slider excluded it."""
+    """Reset unused ShapeKeys within the artist's slider limits."""
     for block in keys.key_blocks:
         if block == keys.reference_key or block.name in keep or (respect_locks and getattr(block, 'lock_shape', False)):
             continue
         if rollback is not None:
             rollback.callback(setattr, block, 'value', block.value)
-        for prop, excludes_zero in (('slider_min', block.slider_min > 0), ('slider_max', block.slider_max < 0)):
-            if excludes_zero:
-                if rollback is not None:
-                    rollback.callback(setattr, block, prop, getattr(block, prop))
-                setattr(block, prop, 0.0)
         block.value = 0.0
 
 
@@ -626,27 +626,6 @@ def action_owns_key_binding(action: bpy.types.Action, keys: bpy.types.Key) -> bo
     animation = keys.animation_data
     live = animation.action if animation is not None else None
     return live is not None and (live == action or live in action.get(_LEGACY_KEY_ACTIONS, {}).values())
-
-
-def active_shape_rig_bindings(keys):
-    """Find active rig slots that export this Key through its mesh objects."""
-    mesh_data = keys.user
-    if mesh_data is None:
-        return
-    rigs = set()
-    for obj in bpy.data.user_map(subset={mesh_data}, value_types={'OBJECT'}).get(mesh_data, ()):
-        if obj.type != 'MESH' or obj.data != mesh_data:
-            continue
-        parent = obj.parent
-        while parent is not None:
-            if parent.type == 'ARMATURE':
-                rigs.add(parent)
-            parent = parent.parent
-        rigs.update(mod.object for mod in obj.modifiers if mod.type == 'ARMATURE' and mod.object is not None)
-    for rig in rigs:
-        anim = rig.animation_data
-        if anim and anim.action and action_owns_key_binding(anim.action, keys):
-            yield anim.action, active_action_slot(rig)
 
 
 def remove_action_and_unused_companions(action: bpy.types.Action) -> None:
@@ -849,12 +828,18 @@ def action_slot_animated_bone_components(
     return components
 
 
-def action_channel_signature(action: bpy.types.Action, *, include_shapekey_ranges: bool = True) -> tuple[int, ...]:
-    """Track channel layout, frame bounds, and optionally the displayed ranges of KEY curves."""
+def action_channel_signature(
+    action: bpy.types.Action, *, include_shapekey_ranges: bool = True, object_slot: ActionSlot | None = None,
+) -> tuple[int, ...]:
+    """Track authored curve edits, optionally limiting the scan to one object binding."""
+    if not SUPPORTS_SLOTTED_ACTIONS:
+        object_slot = None
     slots, curves, points, muted = 0, 0, 0, 0
     bounds = None
     details = []
     for target, slot in _action_bindings(action):
+        if object_slot is not None and slot.target_id_type == 'OBJECT' and slot != object_slot:
+            continue
         slots += 1
         if slot.target_id_type == 'KEY':
             owner = _recorded_key_owner(target, slot)
@@ -870,9 +855,45 @@ def action_channel_signature(action: bpy.types.Action, *, include_shapekey_range
             if count or sampled:
                 start, end = curve.range()
                 bounds = (start, end) if bounds is None else (min(bounds[0], start), max(bounds[1], end))
-                if include_shapekey_ranges and slot.target_id_type == 'KEY':
-                    details.append(_shape_curve_range(curve))
+            if (slot.target_id_type != 'KEY' or include_shapekey_ranges) and (count or sampled or curve.modifiers):
+                details.append(_curve_key_signature(curve))
     return slots, curves, points, muted, hash((bounds, tuple(details)))
+
+
+def curve_modifier_state(modifier: bpy.types.bpy_struct) -> tuple:
+    """Read the modifier's evaluation settings, including envelope points."""
+    values = []
+    for prop in modifier.bl_rna.properties:
+        name = prop.identifier
+        if prop.type == 'POINTER' or name in {'active', 'show_expanded'}:
+            continue
+        value = getattr(modifier, name)
+        if prop.type == 'COLLECTION':
+            value = tuple(curve_modifier_state(point) for point in value)
+        elif getattr(prop, 'is_array', False):
+            value = tuple(value)
+        elif isinstance(value, set):
+            value = tuple(sorted(value))
+        values.append((name, value))
+    return tuple(values)
+
+
+def _curve_key_signature(curve: bpy.types.FCurve) -> int:
+    values = []
+    keys = curve.keyframe_points
+    for points, properties, kind, width in (
+        (curve.sampled_points, ('co',), 'f', 2),
+        (keys, ('co', 'handle_left', 'handle_right'), 'f', 2),
+        (keys, ('interpolation', 'easing', 'handle_left_type', 'handle_right_type'), 'i', 1),
+        (keys, ('amplitude', 'back', 'period'), 'f', 1),
+    ):
+        if points:
+            buffer = array(kind, [0]) * (width * len(points))
+            for prop in properties:
+                points.foreach_get(prop, buffer)
+                values.append(hash(buffer.tobytes()))
+    modifiers = tuple(curve_modifier_state(modifier) for modifier in curve.modifiers)
+    return hash((curve.extrapolation, curve.auto_smoothing, tuple(values), modifiers))
 
 
 def _shape_curve_range(curve: bpy.types.FCurve) -> tuple[float, float]:
@@ -888,12 +909,15 @@ def _shape_curve_range(curve: bpy.types.FCurve) -> tuple[float, float]:
 
 def collect_action_channel_summary(
     action: bpy.types.Action, armature: bpy.types.Object, meshes: Mapping[str, bpy.types.Object],
+    *, object_slot: ActionSlot | None | EllipsisType = ...,
 ) -> ActionChannelSummary:
     """Describe populated object, bone and ShapeKey channels for a rig."""
     root = False
     bones: dict[str, set[str]] = {}
     count = 0
-    for curve in iter_slot_fcurves(action, find_action_slot(action, armature, 'OBJECT')):
+    if object_slot is ...:
+        object_slot = find_action_slot(action, armature, 'OBJECT')
+    for curve in iter_slot_fcurves(action, object_slot):
         if curve.is_empty:
             continue
         path = curve.data_path

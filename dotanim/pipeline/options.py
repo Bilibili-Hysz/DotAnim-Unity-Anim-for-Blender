@@ -65,5 +65,5 @@ class ExportResult:
 @dataclass(frozen=True, slots=True)
 class BatchExportResult:
     exported: tuple[Path, ...]
-    failed: tuple[tuple[str, str], ...]
+    failed: tuple[tuple[str, str | Message], ...]
     warnings: tuple[Message, ...]

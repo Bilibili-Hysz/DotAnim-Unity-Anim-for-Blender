@@ -3,9 +3,9 @@
 
 import bpy
 
-from ..platform.i18n import CONTEXT, localized_enum, on_language_updated, t
+from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import EXTENSION_MODULE, RIG_PROPERTY, rig_options
-from ..state.rig_profile import PROFILE_KEY
+from ..state import rig_profile
 from ..state.rig_settings import CLIP_FPS_TOOLTIP, EXPORT_YAML_VERSIONS, FRAME_RANGE_TOOLTIP, PREFIX_TOOLTIP
 from .common import draw_properties, draw_support_links
 
@@ -20,7 +20,7 @@ def import_frame_defaults(armature):
     """Read effective import preferences without seeding properties during file selection."""
     settings = rig_options(armature) if armature.is_property_set(RIG_PROPERTY) else None
     addon = bpy.context.preferences.addons.get(EXTENSION_MODULE)
-    use_preferences = addon is not None and PROFILE_KEY not in armature and armature.is_editable
+    use_preferences = addon is not None and rig_profile.PROFILE_KEY not in armature and armature.is_editable
     return {name: getattr(addon.preferences, preference)
             if use_preferences and (settings is None or not settings.is_property_set(prop))
             else getattr(settings, prop, False)
@@ -30,7 +30,7 @@ def import_frame_defaults(armature):
 def apply_new_rig_defaults(armature: bpy.types.Object, *, include_frames=True) -> None:
     """Seed unset settings once on an editable rig without a saved profile."""
     addon = bpy.context.preferences.addons.get(EXTENSION_MODULE)
-    if addon is None or PROFILE_KEY in armature or not armature.is_editable:
+    if addon is None or rig_profile.PROFILE_KEY in armature or not armature.is_editable:
         return
     settings = rig_options(armature)
     for name, preference in (
@@ -42,23 +42,22 @@ def apply_new_rig_defaults(armature: bpy.types.Object, *, include_frames=True) -
             setattr(settings, name, getattr(addon.preferences, preference))
 
 
+def prepare_rig(armature: bpy.types.Object | None, *, include_frames=True) -> bpy.types.Object | None:
+    """Load saved settings and seed defaults when an operator uses a rig."""
+    if armature is not None:
+        rig_profile.hydrate_rig_profile(armature)
+        apply_new_rig_defaults(armature, include_frames=include_frames)
+    return armature
+
+
 class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
-    """Choose a language for the extension independently of Blender's interface."""
+    """Set preferences for newly configured rigs."""
 
     bl_idname = EXTENSION_MODULE
+    bl_translation_context = CONTEXT
 
-    language_override: bpy.props.EnumProperty(
-        name='Language', translation_context=CONTEXT, default='AUTO', update=on_language_updated,
-        items=(
-            ('AUTO', 'Follow Blender Language', 'Use the language selected in Blender Preferences'),
-            ('en_US', 'English', 'Use English for this extension'),
-            ('zh_HANS', 'Simplified Chinese', 'Use Simplified Chinese for this extension'),
-            ('zh_HANT', 'Traditional Chinese', 'Use Traditional Chinese for this extension'),
-            ('ja_JP', 'Japanese', 'Use Japanese for this extension'),
-        ),
-    )
     default_yaml_version: bpy.props.EnumProperty(
-        name='Unity YAML Version', translation_context=CONTEXT, default=0, items=localized_enum(EXPORT_YAML_VERSIONS),
+        name='Unity YAML Version', translation_context=CONTEXT, default=0, items=EXPORT_YAML_VERSIONS,
     )
     default_use_clip_fps: bpy.props.BoolProperty(
         name='Use Clip FPS', translation_context=CONTEXT, default=False, description=CLIP_FPS_TOOLTIP,
@@ -71,13 +70,12 @@ class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
     )
 
     def draw(self, context) -> None:
-        self.layout.prop(self, 'language_override', text=t('Language'), translate=False)
         defaults = self.layout.box()
-        defaults.label(text=t('New Rig Defaults'), translate=False)
+        defaults.label(text='New Rig Defaults', text_ctxt=CONTEXT)
         draw_properties(defaults, self, (
             'default_yaml_version', 'default_use_clip_fps', 'default_set_frame_range', 'default_include_armature_prefix',
         ))
         self.layout.operator(
-            "dotanim.copy_diagnostic_info", text=t('Copy Diagnostic Info'), translate=False,
+            "dotanim.copy_diagnostic_info", text='Copy Diagnostic Info', text_ctxt=CONTEXT,
         )
         draw_support_links(self.layout)

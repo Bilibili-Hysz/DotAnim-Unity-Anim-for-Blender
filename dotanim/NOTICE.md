@@ -2,7 +2,7 @@
 # DotAnim notices
 
 The DotAnim Blender extension is distributed under GPL-3.0-or-later. Files
-marked `MIT OR GPL-3.0-or-later` in `core/` may be used under either license.
+marked `MIT OR GPL-3.0-or-later` may be used under either license.
 See `LICENSE` and `LICENSE-MIT` for the full license texts.
 
 Hysz Studio reserves the DotAnim trademarks. The licenses grant no
