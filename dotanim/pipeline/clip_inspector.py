@@ -150,6 +150,12 @@ def inspect_rig_clip(
 
     rig = inspect_armature(armature)
     channels = collect_action_channel_summary(action, armature, rig.meshes, object_slot=slot)
+    key_slots = {
+        key_slot
+        for mesh in rig.meshes.values()
+        if (keys := mesh.data.shape_keys) is not None
+        if (key_slot := find_key_action_slot(action, keys)[1]) is not None
+    }
     kind, fps, loop, events, unmatched_shapes, unmatched_transforms = read_clip_inspector_meta(action, slot)
     origin = export_origin(action, 1.0, slot)
     rate = fps if fps is not None else scene_fps
@@ -159,7 +165,7 @@ def inspect_rig_clip(
         kind.title(),
         fps,
         loop,
-        action_frame_range(action, object_slot=slot),
+        action_frame_range(action, object_slot=slot, key_slots=key_slots),
         str(source) if source is not None else "",
         RigContentSummary(
             channels.has_root_transform,

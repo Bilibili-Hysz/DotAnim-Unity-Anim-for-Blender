@@ -1033,6 +1033,52 @@ class CoreRoundTrips(unittest.TestCase):
 
 
 class AvatarMetadata(unittest.TestCase):
+    def test_flow_human_description_is_rejected_without_replacing_importer_settings(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / 'Model.fbx.meta'
+        for value in (b' {armTwist: 0.125}', b'\n    {armTwist: 0.125}'):
+            with self.subTest(value=value):
+                original = b'ModelImporter:\n  humanDescription:' + value + b'\n'
+                path.write_bytes(original)
+                with self.assertRaisesRegex(ValueError, 'Unsupported flow-style humanDescription in FBX metadata'):
+                    write_fbx_meta_file({'Hips': 'pelvis'}, path, description=HumanDescription())
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_flow_limit_survives_update_of_unchanged_bone(self):
+        text = '''ModelImporter:
+  humanDescription:
+    human:
+    - boneName: pelvis
+      humanName: Hips
+      limit: {min: {x: -1, y: -2, z: -3},
+        length: 0.25, modified: 1} # authored
+'''
+        expected = HumanLimit(min=(-1., -2., -3.), length=.25, modified=True)
+        self.assertEqual(parse_human_description_text(text).limits['Hips'], expected)
+        path = Path(self.enterContext(TemporaryDirectory())) / 'Model.fbx.meta'
+        path.write_text(text, encoding='utf-8')
+        write_fbx_meta_file({'Hips': 'pelvis', 'Spine': 'spine'}, path, description=HumanDescription())
+        self.assertEqual(parse_human_description_file(path).limits['Hips'], expected)
+
+    def test_description_ignores_user_data_block_scalar(self):
+        text = '''ModelImporter:
+  userData: |
+    humanDescription:
+      armTwist: 0.35
+'''
+        with self.assertRaisesRegex(ValueError, 'No humanDescription mapping'):
+            parse_human_description_text(text)
+        actual = parse_human_description_text(text + '  humanDescription:\n    armTwist: 0.625\n')
+        self.assertEqual(actual.upper_arm_twist, .625)
+
+    def test_unknown_human_bone_keeps_destination(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / 'Model.fbx.meta'
+        write_fbx_meta_file({'Hips': 'pelvis'}, path)
+        original = path.read_bytes()
+        for value in ('pelvis', ''):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'Unknown human bone.*Hipz'):
+                write_fbx_meta_file({'Hipz': value}, path)
+            self.assertEqual(path.read_bytes(), original)
+
     def test_fbx_meta_exclusive_creation_cleans_up_after_write_or_close_failure(self):
         path = Path(self.enterContext(TemporaryDirectory())) / 'Model.fbx.meta'
         original_open = Path.open
@@ -1217,7 +1263,7 @@ otherTopLevel: keep
             path.write_bytes(source.replace('\n', '\r\n').encode())
             for name, tdof in [('new # pelvis', True), ('final', False)]:
                 mapping = {'Hips': name, 'Spine': 'keep'}
-                write_fbx_meta_file({**mapping, 'Chest': '', 'Unknown': 'skip'}, path, has_translation_dof=tdof)
+                write_fbx_meta_file({**mapping, 'Chest': ''}, path, has_translation_dof=tdof)
                 output = path.read_bytes().decode()
                 self.assertNotIn('\r', output)
                 for key in ('human:', 'hasTranslationDoF:', 'avatarSetup:'):
@@ -1247,16 +1293,14 @@ otherTopLevel: keep
                     self.assertEqual(path.read_bytes(), original)
                     self.assertEqual(list(path.parent.iterdir()), [path])
 
-    def test_readback_mismatch_keeps_destination(self):
-        # The public reader sees the first description. Even unique generated
-        # fields are insufficient if reopening the file will select a different map.
+    def test_description_is_written_to_model_importer(self):
         source = b'other:\n  humanDescription:\n    human: []\nModelImporter:\n  avatarSetup: 2\n'
         with TemporaryDirectory() as tmp:
             path = Path(tmp, 'ambiguous.fbx.meta')
             path.write_bytes(source)
-            with self.assertRaisesRegex(ValueError, 'does not match'):
-                write_fbx_meta_file({'Hips': 'pelvis'}, path)
-            self.assertEqual(path.read_bytes(), source)
+            write_fbx_meta_file({'Hips': 'pelvis'}, path)
+            self.assertTrue(path.read_bytes().startswith(source.split(b'ModelImporter:', 1)[0]))
+            self.assertEqual(parse_human_description_file(path).bone_map, {'Hips': 'pelvis'})
 
     def test_new_and_empty_mapping(self):
         with TemporaryDirectory() as tmp:
@@ -1294,7 +1338,45 @@ if __name__ == '__main__':
     unittest.main()
 
 
+class NamespacedBoneMapping(unittest.TestCase):
+    def test_namespaced_humanoid_bone_names(self):
+        from dotanim.core.humanoid.bone_mapper import auto_map_humanoid_bones
+
+        expected = {human: f'Hero:{human}' for human in HUMAN_BONES}
+        self.assertEqual(auto_map_humanoid_bones(expected.values()), expected)
+
+    def test_rig_specific_aliases(self):
+        from dotanim.core.humanoid.bone_mapper import auto_map_humanoid_bones
+
+        cases = {
+            'Mixamo': {'Hips': 'mixamorig:Hips', 'LeftUpperArm': 'mixamorig:LeftArm'},
+            'Character Creator': {'Spine': 'CC_Base_Waist', 'Chest': 'CC_Base_Spine01'},
+            'PMX': {'Hips': '\u4e0b\u534a\u8eab', 'Head': '\u982d', 'LeftHand': '\u5de6\u624b\u9996'},
+            'Auto-Rig Pro': {'Hips': 'root.x', 'Spine': 'spine_01.x', 'LeftUpperArm': 'arm_stretch.l'},
+        }
+        for rig, expected in cases.items():
+            with self.subTest(rig=rig):
+                self.assertEqual(auto_map_humanoid_bones(expected.values()), expected)
+
+
 class Wave3CodecTests(unittest.TestCase):
+    def test_v8_integer_curves_only_flag_populated_sections(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / 'Door.anim'
+        for value, expected in (
+            (' []', ()),
+            ('\n    [\n    ]', ()),
+            ('\n  - curve:\n      m_Curve:\n      - time: 0\n        value: 7\n'
+             '    attribute: state\n    path: Door', ('m_IntCurves',)),
+            (' [{attribute: state, path: Door}]', ('m_IntCurves',)),
+        ):
+            with self.subTest(value=value):
+                text = f'AnimationClip:\n  serializedVersion: 8\n  m_Name: Door\n  m_IntCurves:{value}\n'
+                path.write_text(text, encoding='utf-8')
+                self.assertEqual(parse_anim_text(text).unsupported_sections, expected)
+                preview = inspect_anim_preview(path)
+                self.assertEqual(preview.unsupported_sections, expected)
+                self.assertEqual(inspect_anim_header(path), (preview.name, preview.clip_type, preview.sample_rate))
+
     def test_populated_flow_collections_that_require_block_yaml_are_unsupported(self):
         for section in ('m_Events', 'm_PositionCurves', 'm_RotationCurves', 'm_ScaleCurves',
                         'm_FloatCurves', 'm_EulerCurves'):

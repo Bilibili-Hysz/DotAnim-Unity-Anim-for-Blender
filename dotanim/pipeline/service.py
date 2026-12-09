@@ -46,6 +46,7 @@ from ..platform.action_io import (
     collect_action_channel_summary,
     find_action_slot,
     object_slot_count,
+    supports_slotted_actions,
 )
 from ..platform.backup_store import (
     ExternalConflictError,
@@ -83,6 +84,7 @@ from .clip_metadata import (
     lossy_sources,
     read_clip_metadata_schema_version,
     read_clip_yaml_version,
+    set_clip_yaml_version,
     set_linked_action_name,
     set_skipped_sections,
     set_source_path,
@@ -542,8 +544,27 @@ def _build_export_clip(
     return clip
 
 
+def _resolve_export_slot(action, armature):
+    animation = armature.animation_data
+    count = object_slot_count(action)
+    if animation is not None and animation.action == action:
+        slot = active_action_slot(armature)
+        if slot is None and count == 1:
+            slot = find_action_slot(action, armature, "OBJECT")
+    else:
+        slot = find_action_slot(action, armature, "OBJECT")
+    if slot is None:
+        if count > 1:
+            raise ValueError("Select an Action slot")
+        # Flat Actions have a synthetic slot count and store their clip metadata on the Action.
+        if count == 1 and supports_slotted_actions():
+            raise ValueError("The Action has no compatible OBJECT slot for the armature")
+    return slot
+
+
 def _update_export_link(action, slot, target, stamp, clip, rig, *, include_armature_prefix):
     ensure_clip_metadata_version(action, slot)
+    set_clip_yaml_version(action, clip.yaml_version, slot)
     store_exported_transform_bindings(action, slot, clip, rig, include_armature_prefix=include_armature_prefix)
     set_source_path(action, target.resolve(), slot)
     set_skipped_sections(action, (), slot)
@@ -583,6 +604,7 @@ def export_anim_file(
 ) -> ExportResult:
     """Export one Action. Failures retain any prior messages in ``warnings``."""
     _require_editable_action(action)
+    slot = _resolve_export_slot(action, armature)
     rig_profile.hydrate_rig_profile(armature)
     settings = rig_options(armature)
     warnings: list[str] = []
@@ -597,13 +619,6 @@ def export_anim_file(
         warn=warnings.append,
         scene=scene,
     )
-    slot = (
-        active_action_slot(armature)
-        if armature.animation_data and armature.animation_data.action == action
-        else find_action_slot(action, armature, "OBJECT")
-    )
-    if slot is None and object_slot_count(action) > 1:
-        raise ValueError("Select an Action slot")
     clip_type = export_clip_type(action, settings, slot=slot, override=options.clip_type)
     overwrites_source = _check_export_destination(
         action,
@@ -631,6 +646,8 @@ def export_anim_file(
             warnings.append(warning)
         _check_integer_curve_downgrade(clip, options.yaml_version, warnings, overwrites_source=overwrites_source)
         payload = write_anim_text(clip, yaml_version=options.yaml_version).encode("utf-8")
+        if options.yaml_version is not None:
+            clip.yaml_version = options.yaml_version
         if _batch_names is None:
             if expected_stamp is ...:
                 expected_stamp = get_sync_stamp(action, slot)
@@ -727,7 +744,7 @@ def quick_reexport_action(
     """Export again to the Action's last saved Unity file path."""
     if is_derived_action(action):
         raise ValueError("Choose the original Action to re-export")
-    slot = find_action_slot(action, armature, "OBJECT")
+    slot = _resolve_export_slot(action, armature)
     if skipped := get_skipped_sections(action, slot):
         raise ValueError(
             f"Cannot Quick Re-Export: original clip had skipped sections ({', '.join(skipped)}); "

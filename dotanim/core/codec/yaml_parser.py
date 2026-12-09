@@ -44,6 +44,8 @@ from ..yaml_lexer import (
     SETTINGS_FIELDS,
     TRANSFORM_SECTIONS,
     Lines,
+    flow_items,
+    flow_mapping,
     is_block_scalar,
     mapping,
     parse_bool,
@@ -76,7 +78,7 @@ _MIDDLE_SCALAR_WINDOW = 256
 _MIDDLE_SETTINGS_WINDOW = 4096
 _CLIP_START = re.compile(rb"(?m)^(?:\A\xef\xbb\xbf)?AnimationClip:")
 _MIDDLE_FIELD = re.compile(rb"m_(?:SampleRate|AnimationClipSettings|FloatCurves|EditorCurves):")
-_UNSUPPORTED_SECTIONS = ("m_PPtrCurves", "m_CompressedRotationCurves")
+_UNSUPPORTED_SECTIONS = ("m_PPtrCurves", "m_CompressedRotationCurves", "m_IntCurves")
 _EDITOR_SECTIONS = ("m_EditorCurves", "m_EulerEditorCurves")
 _BLOCK_SECTIONS = (
     "m_FloatCurves",
@@ -103,9 +105,6 @@ _EDITOR_TRANSFORMS = {
         )
     },
 }
-_FLOW_QUOTED = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')"""
-_FLOW_TOKENS = re.compile(rf"{_FLOW_QUOTED}|[\[\]{{}},]")
-_FLOW_COMMENTS = re.compile(rf"({_FLOW_QUOTED})|(?<!\S)\#[^\n]*")
 MAX_TRACKS = 20_000
 MAX_KEYFRAMES = 5_000_000
 MAX_EVENTS = 50_000
@@ -276,7 +275,7 @@ def _read_track_curve(value, lines, item_indent, track, axes, components, budget
                     unsupported[section] = None
                 continue
             rows = (
-                _flow_fields(first) if first.startswith("{") else mapping(lines, depth, first)
+                flow_mapping(first) if first.startswith("{") else mapping(lines, depth, first)
                 for depth, first in sequence(lines, curve_indent)
             )
             _read_keys(rows, axes, components, budget)
@@ -381,50 +380,12 @@ def _read_bindings(lines: Lines, indent: int, unsupported: dict[str, None]) -> I
             )
 
 
-def _flow_items(value: str, opening: str) -> Iterator[str]:
-    """Split a Unity flow collection at its outer commas, leaving nested values intact."""
-    value = _FLOW_COMMENTS.sub(lambda match: match[1] or "", value).strip() if "#" in value else value.strip()
-    if not value.startswith(opening):
-        raise ValueError("Expected a Unity YAML flow collection")
-    closers = {"[": "]", "{": "}"}
-    stack = [closers[opening]]
-    start = 1
-    for match in _FLOW_TOKENS.finditer(value, start):
-        token = match[0]
-        if token in closers:
-            stack.append(closers[token])
-        elif token in ("]", "}"):
-            if token != stack.pop():
-                break
-            if not stack:
-                if plain_scalar(value[match.end() :]):
-                    break
-                if item := value[start : match.start()].strip():
-                    yield item
-                return
-        elif token == "," and len(stack) == 1:
-            yield value[start : match.start()].strip()
-            start = match.end()
-    raise ValueError("Invalid Unity YAML flow collection")
-
-
-def _flow_fields(value: str) -> Iterator[tuple[str, str]]:
-    for item in _flow_items(value, "{"):
-        quoted = re.match(_FLOW_QUOTED, item)
-        offset = quoted.end() if quoted else 0
-        head, separator, scalar = item[offset:].partition(":")
-        key = item[:offset] + head
-        if not separator:
-            raise ValueError("Expected a Unity YAML mapping entry")
-        yield parse_string(key.strip()), scalar.strip()
-
-
 def _flow_sequence(value: str, lines: Lines, indent: int) -> Iterator[str]:
     parts = [value]
     while lines.current and lines.current[0] > indent:
         parts.append(lines.current[1])
         lines.advance()
-    yield from _flow_items("\n".join(parts), "[")
+    yield from flow_items("\n".join(parts), "[")
 
 
 def _editor_key(fields: Iterable[tuple[str, str]]) -> Keyframe:
@@ -444,7 +405,7 @@ class _EditorCurve(FloatTrack):
 def _read_editor_curve(track: _EditorCurve, value: str, lines: Lines, indent: int, budget: _DecodeBudget) -> None:
     depth = indent
     if plain_scalar(value):
-        curve = _flow_fields(value)
+        curve = flow_mapping(value)
     elif lines.current and lines.current[0] > indent:
         depth = lines.current[0]
         curve = mapping(lines, depth)
@@ -457,10 +418,10 @@ def _read_editor_curve(track: _EditorCurve, value: str, lines: Lines, indent: in
         curve_fields.add(field)
         if field == "m_Curve":
             if plain_scalar(scalar):
-                rows = (_flow_fields(item) for item in _flow_sequence(scalar, lines, depth))
+                rows = (flow_mapping(item) for item in _flow_sequence(scalar, lines, depth))
             else:
                 rows = (
-                    _flow_fields(first) if first.startswith("{") else mapping(lines, key_depth, first)
+                    flow_mapping(first) if first.startswith("{") else mapping(lines, key_depth, first)
                     for key_depth, first in sequence(lines, depth)
                 )
             for row in rows:
@@ -508,10 +469,10 @@ def _read_editor_bindings(
             if "".join(plain_scalar(value).split()) == "{}":
                 return
             for item in _flow_sequence(value, lines, indent):
-                yield _editor_entry(_flow_fields(item), lines, indent, budget)
+                yield _editor_entry(flow_mapping(item), lines, indent, budget)
         else:
             for depth, first in sequence(lines, indent):
-                fields = _flow_fields(first) if first.startswith("{") else mapping(lines, depth, first)
+                fields = flow_mapping(first) if first.startswith("{") else mapping(lines, depth, first)
                 yield _editor_entry(fields, lines, depth, budget)
         if lines.current and lines.current[0] > indent:
             yield None

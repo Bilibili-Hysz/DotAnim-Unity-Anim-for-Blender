@@ -681,11 +681,22 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
         if (existing := by_path.get(track.path)) is None:
             clip.transform_tracks.append(track)
             by_path[track.path] = track
-        elif not (existing.scale and any(existing.scale)) and track.scale:
-            existing.scale = track.scale
-            if "scale" in track.section_meta:
-                existing.section_meta["scale"] = track.section_meta["scale"]
+        else:
+            _restore_transform_channels(existing, track)
     return path_changes
+
+
+def _restore_transform_channels(existing, track):
+    fields = ("position", "scale")
+    if not (any(existing.rotation or ()) or any(existing.euler or ())):
+        fields += ("rotation", "euler")
+    for field in fields:
+        channel = getattr(track, field)
+        if any(channel or ()) and not any(getattr(existing, field) or ()):
+            setattr(existing, field, channel)
+            existing.section_meta[field] = track.curve_meta(field)
+            if field == "euler":
+                existing.rotation_order = track.rotation_order
 
 
 def _restore_floats(
@@ -742,8 +753,19 @@ def _stored_yaml_version(metadata):
 
 
 def read_clip_yaml_version(action, slot=None) -> int | None:
-    """Read the imported Unity YAML version for this Action slot."""
+    """Read the linked Unity YAML version for this Action slot."""
     return _stored_yaml_version(clip_metadata_record(action, slot))
+
+
+def set_clip_yaml_version(action: bpy.types.Action, version: int, slot=None) -> None:
+    """Store the published Unity YAML version for this Action slot."""
+    if version not in (6, 7, 8):
+        return
+    handle = object_slot_handle(action, slot)
+    if handle:
+        ensure_group(ensure_group(action, SLOT_METADATA), handle)["yaml_version"] = version
+    if legacy_clip_properties_allowed(action, handle):
+        ensure_group(action, METADATA)["yaml_version"] = version
 
 
 def _restore_clip_fields(clip, metadata):

@@ -83,9 +83,8 @@ def iter_action_slots(action: bpy.types.Action) -> Iterator[ActionSlot]:
         yield from action.slots
     else:
         yield _flat_slot(action)
-        for name, target in action.get(_LEGACY_KEY_ACTIONS, {}).items():
-            if target is not None:
-                yield _LegacyActionSlot(target, "KEY", name)
+        for name, target in _companion_items(action):
+            yield _LegacyActionSlot(target, "KEY", name)
 
 
 def iter_slot_channelbags(action: bpy.types.Action, slot: ActionSlot | None) -> Iterator[Channelbag]:
@@ -119,7 +118,7 @@ def _action_bindings(action: bpy.types.Action) -> Iterator[tuple[bpy.types.Actio
     targets = [action]
     if SUPPORTS_SLOTTED_ACTIONS:
         # Upgraded files can retain separate companion Actions with native slots.
-        targets.extend(target for target in action.get(_LEGACY_KEY_ACTIONS, {}).values() if target is not None)
+        targets.extend(companion_actions(action))
     for target in dict.fromkeys(targets):
         for slot in iter_action_slots(target):
             yield target, slot
@@ -135,14 +134,16 @@ def authored_key_count(action: bpy.types.Action) -> int:
 
 
 def action_frame_range(
-    action: bpy.types.Action, *, object_slot: ActionSlot | None = None
+    action: bpy.types.Action, *, object_slot: ActionSlot | None = None, key_slots: Collection[ActionSlot] | None = None
 ) -> tuple[float, float] | None:
-    """Return the frame bounds of populated curves across all the Action's bindings."""
+    """Return the frame bounds of populated curves, optionally scoped to selected bindings."""
     if not SUPPORTS_SLOTTED_ACTIONS:
         object_slot = None
     bounds = None
     for target, slot in _action_bindings(action):
         if object_slot is not None and slot.target_id_type == "OBJECT" and slot != object_slot:
+            continue
+        if key_slots is not None and slot.target_id_type == "KEY" and slot not in key_slots:
             continue
         for curve in iter_slot_fcurves(target, slot):
             if curve.keyframe_points or curve.sampled_points:
@@ -185,8 +186,14 @@ def object_slot_count(action) -> int:
     return sum(slot.target_id_type == "OBJECT" for slot in action.slots)
 
 
+def _companion_items(action):
+    companions = action.get(_LEGACY_KEY_ACTIONS)
+    if callable(items := getattr(companions, "items", None)):
+        yield from ((name, target) for name, target in items() if isinstance(target, bpy.types.Action))
+
+
 def companion_actions(action):
-    return tuple(target for target in action.get(_LEGACY_KEY_ACTIONS, {}).values() if target is not None)
+    return tuple(target for _, target in _companion_items(action))
 
 
 def slot_metadata_owner(action: bpy.types.Action, slot: ActionSlot) -> tuple[bpy.types.Action, str]:
@@ -232,11 +239,11 @@ def ensure_slot_channelbag(action: bpy.types.Action, id_type: str, slot_name: st
     if not SUPPORTS_SLOTTED_ACTIONS:
         target = action
         if id_type == "KEY" and _flat_slot(action).target_id_type != "KEY":
-            if _LEGACY_KEY_ACTIONS not in action:
+            if not callable(getattr(action.get(_LEGACY_KEY_ACTIONS), "items", None)):
                 action[_LEGACY_KEY_ACTIONS] = {}
             companions = action[_LEGACY_KEY_ACTIONS]
             target = companions.get(slot_name)
-            if target is None:
+            if not isinstance(target, bpy.types.Action):
                 target = bpy.data.actions.new(f"{action.name} · {slot_name}")
                 target[_LEGACY_COMPANION_FLAG] = True
                 companions[slot_name] = target
@@ -509,7 +516,7 @@ def staged_import_action(name: str, armature: bpy.types.Object, rollback: ExitSt
 def is_companion_action(action: bpy.types.Action) -> bool:
     """Recognize tagged companions and references saved by earlier releases."""
     return bool(action.get(_LEGACY_COMPANION_FLAG)) or any(
-        action in other.get(_LEGACY_KEY_ACTIONS, {}).values() for other in bpy.data.actions if other != action
+        action in companion_actions(other) for other in bpy.data.actions if other != action
     )
 
 
@@ -519,11 +526,7 @@ def legacy_companion_action_pointers(actions: Iterable[bpy.types.Action] | None 
     for action in bpy.data.actions if actions is None else actions:
         if action.get(_LEGACY_COMPANION_FLAG):
             pointers.add(action.as_pointer())
-        pointers.update(
-            target.as_pointer()
-            for target in action.get(_LEGACY_KEY_ACTIONS, {}).values()
-            if target is not None and target != action
-        )
+        pointers.update(target.as_pointer() for target in companion_actions(action) if target != action)
     return pointers
 
 
@@ -541,7 +544,7 @@ def _action_nla_strips(owner: bpy.types.ID):
 
 
 def _clip_actions(action: bpy.types.Action) -> set[bpy.types.Action]:
-    return {action, *(target for target in action.get(_LEGACY_KEY_ACTIONS, {}).values() if target is not None)}
+    return {action, *companion_actions(action)}
 
 
 def _action_in_id_properties(values: Iterable, action: bpy.types.Action) -> bool:
@@ -561,10 +564,12 @@ def _action_in_id_properties(values: Iterable, action: bpy.types.Action) -> bool
 
 def _has_non_binding_action_reference(owner: bpy.types.ID, action: bpy.types.Action) -> bool:
     animation = owner.animation_data
-    if animation is None or (
-        animation.action != action and not any(strip.action == action for _, strip in _action_nla_strips(owner))
-    ):
-        # The user map found a reference even though this owner has no local binding.
+    if animation is None:
+        return True
+    local_bindings = int(animation.action == action) + sum(
+        strip.action == action for _, strip in _action_nla_strips(owner)
+    )
+    if not local_bindings or (hasattr(owner, "user_of_id") and owner.user_of_id(action) > local_bindings):
         return True
     if animation.action_tweak_storage == action:
         return True
@@ -615,8 +620,6 @@ _NLA_STRIP_SETTINGS = (
     "extrapolation",
     "influence",
     "strip_time",
-    "blend_in",
-    "blend_out",
     "use_auto_blend",
     "use_reverse",
     "use_sync_length",
@@ -638,18 +641,19 @@ _NLA_KEY_SETTINGS = (
 _NLA_MODIFIER_TYPES = {"CYCLES", "FNGENERATOR", "GENERATOR", "LIMITS", "NOISE"}
 
 
-def _snapshot_nla_modifier(modifier):
+def _snapshot_nla_modifier(modifier, source="control curve"):
     kind = modifier.type
+    unsupported = f"Cannot delete a clip with an unsupported NLA {source} modifier ({kind})"
     if kind not in _NLA_MODIFIER_TYPES:
         # Envelope points need reconstruction. Stepped modifiers shadow the range settings in RNA.
-        raise ValueError(f"Cannot delete a clip with an unsupported NLA control curve modifier ({kind})")
+        raise ValueError(unsupported)
     properties = {}
     for prop in modifier.bl_rna.properties:
         name = prop.identifier
         if name in {"rna_type", "type", "is_valid", "active"}:
             continue
         if prop.is_readonly or prop.type not in {"BOOLEAN", "INT", "FLOAT", "STRING", "ENUM"} or name in properties:
-            raise ValueError(f"Cannot delete a clip with an unsupported NLA control curve modifier ({kind})")
+            raise ValueError(unsupported)
         value = getattr(modifier, name)
         properties[name] = tuple(value) if getattr(prop, "is_array", False) else value
     return kind, properties
@@ -721,7 +725,7 @@ def _set_nla_strip_action(strip, action, slot):
         strip.action_slot = slot
 
 
-def _restore_nla_strip(strips, name, action, slot, start, end, settings, animated, curves):
+def _restore_nla_strip(strips, name, action, slot, start, end, settings, animated, curves, blends):
     try:
         strip = strips.new(name, floor(start), action)
     except RuntimeError:
@@ -731,6 +735,8 @@ def _restore_nla_strip(strips, name, action, slot, start, end, settings, animate
     for key, value in zip(_NLA_STRIP_SETTINGS, settings, strict=True):
         setattr(strip, key, value)
     strip.frame_start_raw, strip.frame_end_raw = start, end
+    if not strip.use_auto_blend:
+        strip.blend_in, strip.blend_out = blends
     strip.name = name
     for curve in curves:
         _restore_nla_curve(strip, curve)
@@ -738,19 +744,22 @@ def _restore_nla_strip(strips, name, action, slot, start, end, settings, animate
         setattr(strip, flag, enabled)
 
 
-def remove_clip_nla_strips(action: bpy.types.Action, owners: Iterable[bpy.types.ID], *, rollback: ExitStack) -> None:
+def remove_clip_nla_strips(
+    action: bpy.types.Action, owners: Iterable[bpy.types.ID], *, rollback: ExitStack, commit: ExitStack
+) -> None:
     """Remove local NLA bindings to the clip and its companions."""
     targets = _clip_actions(action)
-    # Snapshot every target before removing any strip so unsupported control data blocks the entire operation.
+    # Validate every modifier before changing any strip.
     bindings = [
-        (strips, strip, _snapshot_nla_curves(strip))
+        (strips, strip, _snapshot_nla_curves(strip), [_snapshot_nla_modifier(m, "strip") for m in strip.modifiers])
         for owner in owners
         for strips, strip in _action_nla_strips(owner)
         if strip.action in targets
     ]
-    for strips, strip, curves in bindings:
+    for strips, strip, curves, modifiers in bindings:
         slot = nla_strip_slot(strip)
-        if hasattr(strips, "remove"):
+        can_remove = hasattr(strips, "remove")
+        if can_remove and not modifiers:
             spec = (
                 strips,
                 strip.name,
@@ -761,29 +770,29 @@ def remove_clip_nla_strips(action: bpy.types.Action, owners: Iterable[bpy.types.
                 tuple(getattr(strip, key) for key in _NLA_STRIP_SETTINGS),
                 tuple(getattr(strip, flag) for flag in _NLA_CURVE_FLAGS.values()),
                 curves,
+                (strip.blend_in, strip.blend_out),
             )
             strips.remove(strip)
             rollback.callback(_restore_nla_strip, *spec)
         else:
-            # Blender exposes the contents of a Meta strip as a read-only collection.
+            # RNA cannot recreate strip modifiers or remove children from a Meta strip.
+            # Retain the native strip through rollback and remove it on commit when possible.
             target = strip.action
             strip.action = None
             rollback.callback(_set_nla_strip_action, strip, target, slot)
+            if can_remove:
+                commit.callback(strips.remove, strip)
 
 
 def action_owns_key_binding(action: bpy.types.Action, keys: bpy.types.Key) -> bool:
     """Check whether a Key is actively bound to this clip or one of its companions."""
     animation = keys.animation_data
     live = animation.action if animation is not None else None
-    return live is not None and (live == action or live in action.get(_LEGACY_KEY_ACTIONS, {}).values())
+    return live is not None and (live == action or live in companion_actions(action))
 
 
 def remove_action_and_unused_companions(action: bpy.types.Action) -> None:
-    companions = {
-        companion
-        for companion in action.get(_LEGACY_KEY_ACTIONS, {}).values()
-        if companion is not None and companion != action
-    }
+    companions = set(companion_actions(action)) - {action}
     bpy.data.actions.remove(action)
     for companion in companions:
         if not companion.users:
@@ -855,14 +864,14 @@ def find_action_slot(
             return next(iter(bound))
         if bound:
             return None
+    if id_type in {"OBJECT", "KEY"}:
+        slots = [slot for slot in slots if _slot_available_to(action, slot, owner, bindings=bindings)]
     if id_type == "KEY":
         recorded = [(slot, _recorded_key_owner(action, slot)) for slot in slots]
         matches = [slot for slot, keys in recorded if keys == owner]
         if matches:
             return matches[0] if len(matches) == 1 else None
         slots = [slot for slot, keys in recorded if keys is None]
-    if id_type == "OBJECT":
-        slots = [slot for slot in slots if _slot_available_to(action, slot, owner, bindings=bindings)]
     named = next((slot for slot in slots if slot.name_display == owner.name), None)
     if named is not None or id_type != "OBJECT" or len(slots) != 1:
         return named
@@ -879,7 +888,7 @@ def find_legacy_companion_key_action(
     """Resolve a separate ShapeKey Action retained when Blender upgrades a flat Action."""
     if not SUPPORTS_SLOTTED_ACTIONS:
         return None
-    companions = action.get(_LEGACY_KEY_ACTIONS, {})
+    companions = dict(_companion_items(action))
     animation = keys.animation_data
     if (
         animation is not None
@@ -890,10 +899,8 @@ def find_legacy_companion_key_action(
         return animation.action, live_slot
     candidates = []
     for name, companion in companions.items():
-        if companion is None:
-            continue
         for slot in companion.slots:
-            if slot.target_id_type == "KEY":
+            if slot.target_id_type == "KEY" and _slot_available_to(companion, slot, keys, bindings=bindings):
                 candidates.append((name, companion, slot, _recorded_key_owner(companion, slot)))
     for _, companion, slot, owner in candidates:
         if owner == keys:
@@ -904,11 +911,7 @@ def find_legacy_companion_key_action(
             continue
         if name == keys.name or find_action_slot(companion, keys, "KEY", bindings=bindings) == slot:
             return companion, slot
-        if (
-            bpy.data.shape_keys.get(name) is None
-            and _slot_available_to(companion, slot, keys, bindings=bindings)
-            and _slot_paths_resolve(companion, slot, keys)
-        ):
+        if bpy.data.shape_keys.get(name) is None and _slot_paths_resolve(companion, slot, keys):
             matches.append((companion, slot))
     return matches[0] if len(matches) == 1 else None
 

@@ -9,6 +9,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import cache, lru_cache
 from itertools import pairwise
+from math import ceil, pi
 from typing import cast
 
 import bpy
@@ -76,6 +77,7 @@ from .clip_metadata import (
 from .clip_switcher import import_action_bindings
 from .curve_export import (
     ExportGrid,
+    check_sample_count,
     curve_frames,
     direct_frame_range,
     encode_scalar,
@@ -839,9 +841,15 @@ def _encode_motion_tracks(
     tracks = []
     encoded = set()
     for prefix, axes in MOTION_CHANNELS.items():
+        if prefix == "MotionQ":
+            # The importer aligns quaternion signs across all four curves.
+            record = source_groups.get("motion_q")
+            if record and record["fc_digest"] == motion_curve_digest("motion_q", fcurves):
+                tracks.extend(record["tracks"])
+                continue
         for index, axis in enumerate(axes):
             attribute = f"{prefix}.{axis}"
-            record = source_groups.get(attribute)
+            record = source_groups.get(attribute) if prefix == "MotionT" else None
             if record and record["fc_digest"] == motion_curve_digest(attribute, fcurves):
                 tracks.extend(record["tracks"])
                 continue
@@ -1278,13 +1286,37 @@ def _keyed_schedule(start, frame_range):
 
     @cache
     def curve_knots(curve):
+        knots = curve_frames(curve)
         jumps = set()
         cubic = False
+        path = curve.data_path
+        angular = path.endswith("].rotation_euler") or (
+            path.endswith("].rotation_axis_angle") and curve.array_index == 0
+        )
+        quaternion = path.endswith("].rotation_quaternion")
         for a, b in pairwise(curve.keyframe_points):
-            if a.interpolation == "CONSTANT" and a.co.y != b.co.y:
-                jumps.add(b.co.x)
-            cubic |= a.interpolation not in {"LINEAR", "CONSTANT"}
-        knots = curve_frames(curve)
+            if a.interpolation == "CONSTANT":
+                if a.co.y != b.co.y:
+                    jumps.add(b.co.x)
+                continue
+            cubic |= a.interpolation != "LINEAR"
+            if not (angular or quaternion):
+                continue
+            span = b.co.x - a.co.x
+            if span <= 0:
+                continue
+            delta = abs(b.co.y - a.co.y)
+            if angular and delta > pi / 3:
+                # Intermediate poses preserve winding when the endpoints have the same orientation.
+                segments = delta / (pi / 4)
+                check_sample_count(len(knots) + segments)
+                steps = ceil(segments)
+                knots.update(a.co.x + span * step / steps for step in range(1, steps))
+                cubic = True
+            elif quaternion and delta > 0.5:
+                check_sample_count(len(knots) + 1)
+                knots.add(a.co.x + span / 2)
+                cubic = True
         if any(not m.mute and m.type != "CYCLES" for m in curve.modifiers):
             knots.update(modifier_frames())
         return knots, jumps, cubic
@@ -1297,6 +1329,7 @@ def _keyed_schedule(start, frame_range):
             knots, steps, curved = curve_knots(curve)
             cubic |= curved
             times.update(knots)
+            check_sample_count(len(times))
             jumps.update(steps)
         return (frozenset(times or {start}), frozenset(jumps)), cubic
 

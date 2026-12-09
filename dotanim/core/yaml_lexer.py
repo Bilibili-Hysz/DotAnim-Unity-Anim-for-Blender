@@ -63,6 +63,9 @@ RAW_REFERENCE_FIELDS = {"additive_reference_pose_clip", "object_reference_parame
 
 _COMMENT = re.compile(r"(?<!\S)#")
 _FLOW_TOKEN = re.compile(r"""(?<=[\s{\[,:?])(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')|(?<!\S)#.*|[{}]""")
+_FLOW_QUOTED = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')"""
+_FLOW_TOKENS = re.compile(rf"{_FLOW_QUOTED}|[\[\]{{}},]")
+_FLOW_COMMENTS = re.compile(rf"({_FLOW_QUOTED})|(?<!\S)\#[^\n]*")
 _DOUBLE_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"\s*(?:#.*)?\Z')
 _SINGLE_QUOTED = re.compile(r"'((?:[^']|'')*)'\s*(?:#.*)?\Z")
 _ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)")
@@ -287,6 +290,45 @@ def parse_bool(text: str) -> bool:
     if scalar in ("0", "false", "no", "n", "off"):
         return False
     raise ValueError(f"Invalid boolean value: {text!r}")
+
+
+def flow_items(value: str, opening: str) -> Iterator[str]:
+    """Split a Unity flow collection at its outer commas, leaving nested values intact."""
+    value = _FLOW_COMMENTS.sub(lambda match: match[1] or "", value).strip() if "#" in value else value.strip()
+    if not value.startswith(opening):
+        raise ValueError("Expected a Unity YAML flow collection")
+    closers = {"[": "]", "{": "}"}
+    stack = [closers[opening]]
+    start = 1
+    for match in _FLOW_TOKENS.finditer(value, start):
+        token = match[0]
+        if token in closers:
+            stack.append(closers[token])
+        elif token in ("]", "}"):
+            if token != stack.pop():
+                break
+            if not stack:
+                if plain_scalar(value[match.end() :]):
+                    break
+                if item := value[start : match.start()].strip():
+                    yield item
+                return
+        elif token == "," and len(stack) == 1:
+            yield value[start : match.start()].strip()
+            start = match.end()
+    raise ValueError("Invalid Unity YAML flow collection")
+
+
+def flow_mapping(value: str) -> Iterator[tuple[str, str]]:
+    """Yield fields in a Unity flow mapping."""
+    for item in flow_items(value, "{"):
+        quoted = re.match(_FLOW_QUOTED, item)
+        offset = quoted.end() if quoted else 0
+        head, separator, scalar = item[offset:].partition(":")
+        key = item[:offset] + head
+        if not separator:
+            raise ValueError("Expected a Unity YAML mapping entry")
+        yield parse_string(key.strip()), scalar.strip()
 
 
 def parse_vector(text: str, axes: str) -> tuple[float, ...]:

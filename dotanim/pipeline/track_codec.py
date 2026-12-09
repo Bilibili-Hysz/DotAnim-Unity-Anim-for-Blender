@@ -729,18 +729,11 @@ def _merge_transform_tracks(base: TransformTrack, overlay: TransformTrack) -> Tr
     return merged
 
 
-def _preserve_excluded_scale(track, unmatched_transforms):
-    if track.scale is not None and any(track.scale) and unmatched_transforms is not None:
-        unmatched_transforms.append(
-            TransformTrack(
-                path=track.path,
-                scale=track.scale,
-                pre_infinity=track.pre_infinity,
-                post_infinity=track.post_infinity,
-                rotation_order=track.rotation_order,
-                section_meta=({"scale": track.section_meta["scale"]} if "scale" in track.section_meta else {}),
-            )
-        )
+def _preserve_excluded_transform(track, unmatched_transforms):
+    if unmatched_transforms is not None and any(
+        any(channel or ()) for channel in (track.position, track.rotation, track.euler, track.scale)
+    ):
+        unmatched_transforms.append(track)
 
 
 def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floats, unmatched_transforms):
@@ -767,7 +760,7 @@ def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floa
     for track in clip.transform_tracks:
         name = "" if not track.path and import_root_object else resolve_bone_name(rig, track.path)
         if name in exclude:
-            _preserve_excluded_scale(track, unmatched_transforms)
+            _preserve_excluded_transform(track, unmatched_transforms)
             continue
         if name is None:
             if unmatched_transforms is not None:

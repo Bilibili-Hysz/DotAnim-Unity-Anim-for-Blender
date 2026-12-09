@@ -35,7 +35,8 @@ from .curve_infinity import curve_infinity
 _MAX_EXPORT_SAMPLES = 100_000
 
 
-def _check_sample_count(count: float) -> None:
+def check_sample_count(count: float) -> None:
+    """Reject sample counts outside the export budget before allocating the grid."""
     if not isfinite(count) or count > _MAX_EXPORT_SAMPLES:
         raise ValueError(f"Animation export exceeds the sampling limit ({_MAX_EXPORT_SAMPLES} samples)")
 
@@ -48,7 +49,7 @@ def sample_frames(key_frames: set[float]) -> list[float]:
         raise ValueError("Animation timing must be finite (frame)")
     first, last = ceil(min(key_frames)), floor(max(key_frames))
     subframes = sum(frame % 1 != 0 for frame in key_frames)
-    _check_sample_count(max(0, last - first + 1) + subframes)
+    check_sample_count(max(0, last - first + 1) + subframes)
     grid = range(first, last + 1)
     return sorted(key_frames.union(grid))
 
@@ -226,7 +227,7 @@ def _refine_cubic_frames(
             visit(a, mid, depth + 1)
             visit(mid, b, depth + 1)
         else:
-            _check_sample_count(len(refined) + 1)
+            check_sample_count(len(refined) + 1)
             refined.append(b)
 
     for a, b in pairwise(frames):
@@ -325,14 +326,14 @@ class ExportGrid:
         cls, frames: list[float], jumps: Set[float], *, cubic: bool, rate: float, start: float
     ) -> ExportGrid:
         """Build interpolation probes between the supplied sorted output knots."""
-        _check_sample_count(len(frames))
+        check_sample_count(len(frames))
         if not all(isfinite(frame) for frame in frames):
             raise ValueError("Animation timing must be finite (frame)")
         probes: list[float] = []
         pre_jump_probe: dict[int, int] = {}
         guards = {}
         if len(frames) >= 2 and (cubic or jumps):
-            _check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
+            check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
             for a, b in pairwise(frames):
                 probes.extend((a, a + (b - a) / 3.0, b - (b - a) / 3.0))
             probes.extend(frames[-1:])
@@ -540,7 +541,7 @@ def visual_grid(
     else:
         first, last = scene.frame_start, scene.frame_end
     intervals = (last - first) * rate / fps
-    _check_sample_count(3 * intervals + 1)
+    check_sample_count(3 * intervals + 1)
     count = ceil(intervals)
     ticks = (first + i * fps / rate for i in range(count))
     jumps = set()
@@ -555,12 +556,12 @@ def visual_grid(
             if infinity is not None and any(mode in CYCLE_INFINITY for mode in infinity):
                 for projected in repeated_jump_times(time, *curve.range(), *infinity, first, last):
                     jumps.add(projected)
-                    _check_sample_count(len(jumps))
-        _check_sample_count(len(jumps))
+                    check_sample_count(len(jumps))
+        check_sample_count(len(jumps))
     frames.update(t for curve in curves for t in curve_frames(curve) if first <= t <= last)
     frames.update(t for t in cycle_bounds if first <= t <= last)
     frames.update((first, last, *jumps, *(t for t in ticks if t < last - 1e-8)))
-    _check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
+    check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
     knots = sorted(frames)
     if jumps:
         knots = _refine_cubic_frames(curves, knots, jumps, jump_intervals_only=True)

@@ -170,7 +170,7 @@ def _profile_bone_map(mapping: object) -> dict[str, str]:
 
 
 def _peek_pending_profile(armature: bpy.types.Object, settings: bpy.types.PropertyGroup | None) -> dict:
-    if _restoring_profile.active or not getattr(armature, "is_editable", armature.library is None):
+    if _restoring_profile.active:
         return {}
     raw = armature.get(PROFILE_KEY, armature.get(_LEGACY_PROFILE_KEY))
     if (
@@ -224,8 +224,10 @@ def profile_snapshot(profile):
 
 def hydrate_rig_profile(armature: bpy.types.Object) -> bool:
     """Initialize the settings from a shared or legacy profile and report whether it loaded."""
+    if _restoring_profile.active or not getattr(armature, "is_editable", armature.library is None):
+        return False
     settings = rig_options(armature)
-    if _restoring_profile.active or settings is None or not getattr(armature, "is_editable", armature.library is None):
+    if settings is None:
         return False
     raw = armature.get(PROFILE_KEY, armature.get(_LEGACY_PROFILE_KEY))
     if raw is None and not any(key in armature for key in _LEGACY_SETTINGS):
@@ -267,6 +269,8 @@ def hydrate_rig_profile(armature: bpy.types.Object) -> bool:
 
 def get_stored_bone_map(armature_obj: bpy.types.Object) -> dict[str, str]:
     """Return the populated mapping rows, hydrating on first use."""
+    if not getattr(armature_obj, "is_editable", armature_obj.library is None):
+        return peek_stored_bone_map(armature_obj)
     hydrate_rig_profile(armature_obj)
     settings = rig_options(armature_obj)
     return _bone_map(settings) if settings is not None else {}
@@ -290,7 +294,7 @@ def _replace_mapping(armature_obj: bpy.types.Object, bone_map: dict[str, str]) -
 
 
 def _is_utf8_string(value: object) -> bool:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or "\x00" in value:
         return False
     try:
         value.encode("utf-8")

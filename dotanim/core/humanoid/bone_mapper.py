@@ -306,9 +306,9 @@ _THUMB_KEYS = {
 }
 
 
-def _candidate_key(bone: str, leaf: str, rigify_spine: bool) -> tuple[str, bool, bool] | None:
+def _candidate_key(leaf: str, rigify_spine: bool) -> tuple[str, bool, bool] | None:
     # Return the alias key, whether it is a last resort, and whether it is an ORG bone.
-    key = _alias_key(bone)
+    key = _alias_key(leaf)
     folded = leaf.casefold()
     if rigify_spine and (human := _RIGIFY_SPINE.get(folded)):
         return _alias_key(human), False, False
@@ -446,7 +446,7 @@ def auto_map_humanoid_bones(
     rigify_spine = _RIGIFY_SPINE_CHAIN.issubset(leaf.casefold() for leaf in leaves.values())
     candidates: dict[str, list[tuple[bool, bool, bool, str]]] = defaultdict(list)
     for bone, leaf in leaves.items():
-        candidate = _candidate_key(bone, leaf, rigify_spine)
+        candidate = _candidate_key(leaf, rigify_spine)
         if candidate is None:
             continue
         key, fallback, org = candidate

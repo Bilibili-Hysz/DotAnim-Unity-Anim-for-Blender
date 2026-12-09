@@ -132,6 +132,7 @@ def switch_rig_action(
     slot = object_slot_for_export(target_action, armature, meshes=meshes)
     previous = armature.animation_data.action if armature.animation_data else None
     frame_range = None
+    key_slots = set()
     with ExitStack() as rollback:
         _reset_pose_channels(armature, action_slot_animated_bone_components(target_action, slot), rollback)
         stage_action_binding(armature, rollback, protect_previous=protect_previous)
@@ -151,6 +152,7 @@ def switch_rig_action(
             stage_action_binding(keys, rollback, protect_previous=protect_previous)
             if key_slot is not None:
                 assign_action_slot(keys, action, key_slot, rollback=rollback)
+                key_slots.add(key_slot)
             else:
                 clear_action_binding(keys)
             if owns_keys:
@@ -158,7 +160,7 @@ def switch_rig_action(
         if (
             sync_scene_range
             and scene is not None
-            and (bounds := action_frame_range(target_action, object_slot=slot)) is not None
+            and (bounds := action_frame_range(target_action, object_slot=slot, key_slots=key_slots)) is not None
         ):
             rollback.callback(_set_scene_range, scene, scene.frame_start, scene.frame_end)
             frame_range = _set_scene_range(scene, floor(bounds[0]), ceil(bounds[1]))
@@ -184,6 +186,7 @@ def delete_rig_action(
     _require_no_tweak_mode(owners)
     remove = force_remove_shared or not other_action_users(target_action, armature, local_keys=local_keys)
     keys_to_detach = [keys for keys in local_keys if action_owns_key_binding(target_action, keys)]
+    commit = ExitStack()
     with ExitStack() as rollback:
         if armature.animation_data and armature.animation_data.action == target_action:
             stage_action_binding(armature, rollback)
@@ -192,10 +195,11 @@ def delete_rig_action(
             stage_action_binding(keys, rollback)
             clear_action_binding(keys)
             reset_shapekey_values(keys, rollback=rollback)
-        remove_clip_nla_strips(target_action, owners, rollback=rollback)
+        remove_clip_nla_strips(target_action, owners, rollback=rollback, commit=commit)
         if remove:
             remove_action_and_unused_companions(target_action)
         rollback.pop_all()
+    commit.close()
     bump_cache_revision()
     clear_inspector_cache()
     refresh_clip_list_cache(armature, scene=scene)

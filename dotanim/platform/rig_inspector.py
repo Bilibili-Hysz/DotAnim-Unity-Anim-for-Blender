@@ -57,11 +57,12 @@ def _mesh_armatures(obj: bpy.types.Object):
 
 
 def shared_shape_keys(keys, armature, scene) -> set[bpy.types.Key]:
-    """Find ShapeKeys used outside this rig or scene."""
+    """Find read-only ShapeKeys and those used outside this rig or scene."""
     scene = scene if scene is not None else getattr(bpy.context, "scene", None)
     if not keys:
         return set()
-    return {
+    read_only = {key for key in keys if not getattr(key, "is_editable", key.library is None)}
+    return read_only | {
         key
         for obj in bpy.data.objects
         if obj.type == "MESH"

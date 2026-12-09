@@ -245,13 +245,22 @@ def _source_group(attribute, calibration):
         return "root_t"
     if attribute.startswith("RootQ."):
         return "root_q"
-    if attribute.startswith(("MotionT.", "MotionQ.")):
+    if attribute.startswith("MotionQ."):
+        return "motion_q"
+    if attribute.startswith("MotionT."):
         return attribute
     return None
 
 
-def motion_curve_digest(attribute, fcurves):
-    prefix, axis = attribute.split(".")
+def motion_curve_digest(group, fcurves):
+    if group == "motion_q":
+        components = [
+            fcurves.get(('["unity_anim_MotionQ"]', index)) for index in range(len(MOTION_CHANNELS["MotionQ"]))
+        ]
+        return sha256(
+            _bytes(tuple(_curve_digest(curve) if curve is not None else None for curve in components))
+        ).hexdigest()
+    prefix, axis = group.split(".")
     curve = fcurves.get((f'["unity_anim_{prefix}"]', MOTION_CHANNELS[prefix].index(axis)))
     return _curve_digest(curve) if curve is not None else None
 
@@ -365,7 +374,7 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
         if not track.keyframes or not is_humanoid_float_track(track):
             continue
         group = _source_group(track.attribute, calibration)
-        if group == track.attribute:
+        if (group == "motion_q" or group == track.attribute) and group not in groups:
             groups[group] = dict(
                 cal_digest=None, fc_digest=motion_curve_digest(group, fcurves), present=False, tracks=[]
             )

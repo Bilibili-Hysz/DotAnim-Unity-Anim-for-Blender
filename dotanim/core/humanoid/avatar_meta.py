@@ -19,6 +19,7 @@ from uuid import uuid4
 from ..math_utils import Quat, Vec3
 from ..yaml_lexer import (
     Lines,
+    flow_mapping,
     format_scalar,
     mapping,
     parse_bool,
@@ -122,8 +123,8 @@ def _vec3(text: str) -> Vec3:
     return cast(Vec3, parse_vector(text, "xyz"))
 
 
-def _read_limits(lines: Lines, fields: dict) -> None:
-    for name, scalar in mapping(lines, lines.current[0]):
+def _read_limits(entries: Iterable[tuple[str, str]], fields: dict) -> None:
+    for name, scalar in entries:
         if name in ("min", "max", "value"):
             fields[name] = _vec3(scalar)
         elif name == "length":
@@ -143,50 +144,62 @@ def _read_human(lines: Lines, indent: int, first: str, result: HumanDescription)
             compact = human.replace(" ", "")
             if compact in HUMAN_BONES:
                 human = compact
-        elif key == "limit" and lines.current and lines.current[0] > indent:
-            _read_limits(lines, fields)
+        elif key == "limit":
+            if plain_scalar(value):
+                _read_limits(flow_mapping(value), fields)
+            elif lines.current and lines.current[0] > indent:
+                if lines.current[1].startswith("{"):
+                    raise ValueError("Unsupported indented flow-style bone limit in FBX metadata")
+                _read_limits(mapping(lines, lines.current[0]), fields)
     if human and rig:
         result.bone_map[human] = rig
         result.limits[human] = HumanLimit(**fields)
 
 
-def _parse(source: Iterable[str]) -> HumanDescription:
-    lines = Lines(line for line in source if not _trivia(line))
+def _parse_description(block: list[str]) -> HumanDescription:
+    if plain_scalar(block[0]) != "humanDescription:":
+        raise ValueError("Unsupported flow-style humanDescription in FBX metadata")
+    lines = Lines(line for line in block[1:] if not _trivia(line))
     result = HumanDescription()
-    while lines.current:
-        indent, content = lines.current
-        lines.advance()
-        if plain_scalar(content) != "humanDescription:":
-            continue
-        if not lines.current or lines.current[0] <= indent:
-            return result
-        depth = lines.current[0]
-        for key, value in mapping(lines, depth):
-            if key in ("human", "skeleton") and not plain_scalar(value):
-                for item_depth, first in sequence(lines, depth):
-                    if key == "human":
-                        _read_human(lines, item_depth, first, result)
-                    else:
-                        fields = dict(mapping(lines, item_depth, first))
-                        name = parse_string(fields["name"])
-                        result.skeleton[name] = SkeletonBonePose(
-                            name,
-                            _vec3(fields["position"]),
-                            cast(Quat, parse_vector(fields["rotation"], "wxyz")),
-                            _vec3(fields["scale"]),
-                            parse_string(fields.get("parentName", "")) or None,
-                        )
-            elif key in _SETTINGS:
-                setattr(result, _SETTINGS[key], _finite_setting(parse_float(value), key))
-            elif key == "hasTranslationDoF":
-                result.has_translation_dof = parse_bool(value)
+    if lines.current is None:
         return result
-    raise ValueError("No humanDescription mapping found in Unity metadata")
+    if lines.current[1].startswith("{"):
+        raise ValueError("Unsupported flow-style humanDescription in FBX metadata")
+    depth = lines.current[0]
+    for key, value in mapping(lines, depth):
+        if key in ("human", "skeleton") and not plain_scalar(value):
+            for item_depth, first in sequence(lines, depth):
+                if key == "human":
+                    _read_human(lines, item_depth, first, result)
+                else:
+                    fields = dict(mapping(lines, item_depth, first))
+                    name = parse_string(fields["name"])
+                    result.skeleton[name] = SkeletonBonePose(
+                        name,
+                        _vec3(fields["position"]),
+                        cast(Quat, parse_vector(fields["rotation"], "wxyz")),
+                        _vec3(fields["scale"]),
+                        parse_string(fields.get("parentName", "")) or None,
+                    )
+        elif key in _SETTINGS:
+            setattr(result, _SETTINGS[key], _finite_setting(parse_float(value), key))
+        elif key == "hasTranslationDoF":
+            result.has_translation_dof = parse_bool(value)
+    return result
 
 
 def parse_human_description_text(text: str) -> HumanDescription:
     """Parse a humanDescription from UTF-8-decoded .fbx.meta text."""
-    return _parse(StringIO(text.removeprefix("\ufeff"), newline=None))
+    block = [line.removesuffix("\n") for line in StringIO(text.removeprefix("\ufeff"), newline=None)]
+    depth = 0
+    if (importer := _find_mapping_span(block, "ModelImporter", 0)) is not None:
+        block = block[importer]
+        if plain_scalar(block[0]) != "ModelImporter:":
+            raise ValueError("Select an FBX ModelImporter metadata file")
+        depth = _field_indent(block, 2)
+    if (span := _find_mapping_span(block, "humanDescription", depth)) is None:
+        raise ValueError("No humanDescription mapping found in Unity metadata")
+    return _parse_description(block[span])
 
 
 def parse_human_description_file(path: str | PathLike[str]) -> HumanDescription:
@@ -276,14 +289,21 @@ def _set_mapping(lines: list[str], key: str, indent: int, replacement: list[str]
     return slice(span.start, span.start + len(result))
 
 
-def _human_entries(bone_map: dict[str, str], source: HumanDescription, indent: int) -> list[str]:
+def _human_entries(bone_map: dict[str, str], sources: tuple[HumanDescription, ...], indent: int) -> list[str]:
     prefix = " " * indent
     entries = [prefix + "human:"]
     default_limit = HumanLimit()
     for human in HUMAN_BONES:
         if not (bone := bone_map.get(human)):
             continue
-        limit = source.limits.get(human, default_limit) if source.bone_map.get(human) == bone else default_limit
+        limit = next(
+            (
+                source.limits[human]
+                for source in sources
+                if source.bone_map.get(human) == bone and human in source.limits
+            ),
+            default_limit,
+        )
         entries.extend(
             (
                 f"{prefix}- boneName: {format_scalar(bone)}",
@@ -326,7 +346,7 @@ def _validate_meta_mapping(payload, field_depth, block, depth, candidate, bone_m
         if first is None or _find_mapping_span(block, key, depth, first.stop) is not None:
             raise ValueError(f"Expected exactly one {key} field in ModelImporter")
     check = parse_human_description_text(candidate)
-    expected = {human: bone for human, bone in bone_map.items() if human in HUMAN_BONES and bone}
+    expected = {human: bone for human, bone in bone_map.items() if human and bone}
     if check.bone_map != expected or check.has_translation_dof != bool(has_translation_dof):
         raise ValueError("Written humanDescription does not match the requested Avatar mapping")
 
@@ -378,6 +398,8 @@ def write_fbx_meta_file(
     has_translation_dof: bool = False,
 ) -> None:
     """Write Humanoid mapping metadata, preserving the target's GUID and other importer settings."""
+    if unknown := next((human for human in bone_map if human and human not in HUMAN_BONES), None):
+        raise ValueError(f"Unknown human bone: {unknown!r}")
     destination = Path(path).resolve()
     raw, stamp = _read_meta_source(destination)
     if stamp is None:
@@ -391,15 +413,16 @@ def write_fbx_meta_file(
     block = lines[importer]
     depth = _field_indent(block, 2)
     span = _find_mapping_span(block, "humanDescription", depth)
-    if span is None or plain_scalar(block[span.start]) != "humanDescription:":
+    if span is None:
         source = description or HumanDescription()
         span = _set_mapping(block, "humanDescription", depth, _new_human_description(source, depth))
     else:
-        source = description or parse_human_description_text("\n".join(block[span]))
+        source = _parse_description(block[span])
+    sources = (source,) if description is None or description is source else (description, source)
     payload = block[span]
     field_depth = _field_indent(payload, depth + 2)
     prefix = " " * field_depth
-    _set_mapping(payload, "human", field_depth, _human_entries(bone_map, source, field_depth))
+    _set_mapping(payload, "human", field_depth, _human_entries(bone_map, sources, field_depth))
     _set_mapping(
         payload, "hasTranslationDoF", field_depth, [f"{prefix}hasTranslationDoF: {int(bool(has_translation_dof))}"]
     )
