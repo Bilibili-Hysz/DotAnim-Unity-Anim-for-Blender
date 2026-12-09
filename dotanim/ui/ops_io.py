@@ -15,6 +15,7 @@ from ..pipeline.clip_inspector import (
     cached_rig_action_mask,
     inspect_rig_clip,
     refresh_clip_list_cache,
+    visible_rig_action_mask,
 )
 from ..pipeline.clip_metadata import (
     CLIP_METADATA_SCHEMA_VERSION,
@@ -36,8 +37,8 @@ from ..platform.backup_store import (
     has_backup,
     latest_backup,
 )
-from ..platform.i18n_catalog import CONTEXT, TRANSLATIONS_DICT
-from ..platform.namespace import CLASS_PREFIX, rig_options
+from ..platform.i18n_catalog import CONTEXT
+from ..platform.namespace import rig_options
 from ..platform.session_state import (
     is_export_path_approved,
     preferred_io_directory,
@@ -61,9 +62,7 @@ from ..state.rig_settings import (
 from ..state.session_notice import clear_notice, set_notice
 from .common import (
     accepts_rig_drop,
-    activate_object,
     active_armature,
-    draw_properties,
     label_path,
     rig_action,
     scene_fps,
@@ -121,19 +120,16 @@ def _report_messages(
     info: tuple[str, ...] = (),
 ) -> None:
     for warning in warnings:
-        if warning == service.INT_CURVE_DOWNGRADE_WARNING:
-            warning = bpy.app.translations.pgettext_rpt(warning, CONTEXT)
         operator.report({"WARNING"}, warning)
     for message in info:
         operator.report({"INFO"}, message)
 
 
 def _set_io_notice(level: str, text: str, *, summary: str) -> None:
-    # The catalog has the same keys in every locale. Keep runtime diagnostics as template data.
-    if (CONTEXT, text) in TRANSLATIONS_DICT["ja_JP"]:
-        set_notice(level, text)
-    else:
+    if summary:
         set_notice(level, summary, details=text)
+    else:
+        set_notice(level, text)
 
 
 def _import_paths(
@@ -263,11 +259,12 @@ class _ImportSettings:
                     setattr(self, name, value)
 
     def _draw_options(self, multiple=False):
-        draw_properties(self.layout, self, ("use_clip_fps", "frame_start", "set_frame_range"))
+        for name in ("use_clip_fps", "frame_start", "set_frame_range"):
+            self.layout.prop(self, name)
         row = self.layout.row()
         row.enabled = not multiple
-        draw_properties(row, self, ("keep_action",))
-        draw_properties(self.layout, self, ("auto_map_unmapped",))
+        row.prop(self, "keep_action")
+        self.layout.prop(self, "auto_map_unmapped")
         if multiple:
             self.layout.label(
                 text="Multiple files selected: Fake User is enabled automatically", icon="INFO", text_ctxt=CONTEXT
@@ -332,7 +329,7 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
             _draw_import_summary(self.layout, active_armature(context))
         self._draw_options(len(self.files) > 1)
         if self._in_file_browser:
-            draw_properties(self.layout, self, ("save_as_rig_default",))
+            self.layout.prop(self, "save_as_rig_default")
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         """Import the selected Unity clips as Actions."""
@@ -552,7 +549,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
             if name == "include_extra_transforms":
                 self.layout.prop(self, name, text=transform_export_label(clip_type), text_ctxt=CONTEXT)
             else:
-                draw_properties(self.layout, self, (name,))
+                self.layout.prop(self, name)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         """Write the active Action to a Unity YAML file."""
@@ -667,8 +664,6 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
             if reviewed is not None and reviewed != (picker_binding(context), target):
                 raise ValueError("The linked export destination changed; review the path again")
             if reviewed is None and not is_export_path_approved(action, slot, target):
-                if not bpy.app.background and getattr(context, "window", None) is not None:
-                    return self.invoke(context, None)
                 raise ValueError("Confirm the linked export destination for this Blender session")
             prepare_rig(armature)
             options = _make_export_options(armature)
@@ -787,12 +782,19 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
         source_path = get_source_path(action, active_action_slot(rig)) if action is not None else None
         if (folder := preferred_io_directory(source_path)) is not None:
             self.directory = join(folder, "")
-        self._picker_binding = picker_binding(context)
+        self._picker_binding = picker_binding(context, bind_action=False)
+        candidates = bpy.data.actions[:]
+        visible = cached_rig_action_mask(rig, candidates, scene=context.scene, area=context.area)
+        self._captured_action_uids = tuple(
+            action.session_uid for action, show in zip(candidates, visible, strict=True) if show
+        )
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
     def execute(self, context):
-        if not revalidate_picker(self, context):
+        captured_uids = getattr(self, "_captured_action_uids", None)
+        self._captured_action_uids = None
+        if not revalidate_picker(self, context, bind_action=False):
             return {"CANCELLED"}
         rig = prepare_rig(active_armature(context))
         target = Path(bpy.path.abspath(self.directory))
@@ -801,7 +803,14 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
             return {"CANCELLED"}
         options = _make_export_options(rig)
         candidates = bpy.data.actions[:]
-        visible = cached_rig_action_mask(rig, candidates, scene=context.scene)
+        if captured_uids is None:
+            visible = cached_rig_action_mask(rig, candidates, scene=context.scene, area=context.area)
+        else:
+            captured = set(captured_uids)
+            candidates = [action for action in candidates if action.session_uid in captured]
+            visible = visible_rig_action_mask(
+                rig, candidates, filter_mode=rig_options(rig).clip_list_filter, scene=context.scene
+            )
         actions = [action for action, show in zip(candidates, visible, strict=True) if show]
         result = service.batch_export_actions(actions, rig, target, options=options, scene=context.scene)
         _export_messages(self, result.warnings)
@@ -822,28 +831,6 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
         remember_io_directory(target)
         if (action := rig_action(rig)) is not None:
             inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene))
-        return {"FINISHED"}
-
-
-class DOTANIM_OT_select_scene_armature(bpy.types.Operator):
-    bl_idname = "dotanim.select_scene_armature"
-    bl_label = "DotAnim: Select Scene Armature"
-    bl_description = "Select and activate the chosen armature in the current view layer"
-    bl_translation_context = CONTEXT
-    bl_options = {"REGISTER", "UNDO"}
-    armature_name: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
-
-    def execute(self, context):
-        rig = context.view_layer.objects.get(self.armature_name)
-        if rig is None or rig.type != "ARMATURE":
-            self.report({"WARNING"}, "Select an armature")
-            return {"CANCELLED"}
-        try:
-            activate_object(context, rig)
-        except (ValueError, RuntimeError) as error:
-            self.report({"WARNING"}, str(error))
-            return {"CANCELLED"}
-        prepare_rig(rig)
         return {"FINISHED"}
 
 
@@ -928,7 +915,7 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, MappingOperator, bpy.type
 class DOTANIM_FH_anim_import(bpy.types.FileHandler):
     """Accept Unity clips and avatar bindings in the 3D View."""
 
-    bl_idname = f"{CLASS_PREFIX}_FH_anim_import"
+    bl_idname = "DOTANIM_FH_anim_import"
     bl_label = "Unity AnimationClip or Avatar Mapping"
     bl_import_operator = "dotanim.import_drop_dispatch"
     bl_file_extensions = ".anim;.ht;.meta"
@@ -963,7 +950,6 @@ CLASSES = (
     DOTANIM_OT_quick_reexport,
     DOTANIM_OT_restore_previous_export,
     DOTANIM_OT_batch_export_clips,
-    DOTANIM_OT_select_scene_armature,
     DOTANIM_OT_dismiss_notice,
     DOTANIM_OT_import_drop_dispatch,
     DOTANIM_FH_anim_import,

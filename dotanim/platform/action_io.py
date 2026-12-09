@@ -151,8 +151,10 @@ def action_frame_range(
     return bounds
 
 
-def active_action_slot(datablock: bpy.types.ID) -> ActionSlot | None:
+def active_action_slot(datablock: bpy.types.ID | None) -> ActionSlot | None:
     """Return the binding for a datablock's active Action."""
+    if datablock is None:
+        return None
     animation = datablock.animation_data
     if animation is None or animation.action is None:
         return None
@@ -622,6 +624,95 @@ _NLA_STRIP_SETTINGS = (
     "select",
 )
 _NLA_CURVE_FLAGS = {"influence": "use_animated_influence", "strip_time": "use_animated_time"}
+_NLA_CURVE_SETTINGS = ("extrapolation", "mute", "lock", "auto_smoothing", "color_mode", "select", "hide", "is_valid")
+_NLA_KEY_SETTINGS = (
+    ("easing", "i"),
+    ("back", "f"),
+    ("amplitude", "f"),
+    ("period", "f"),
+    ("type", "i"),
+    ("select_control_point", "b"),
+    ("select_left_handle", "b"),
+    ("select_right_handle", "b"),
+)
+_NLA_MODIFIER_TYPES = {"CYCLES", "FNGENERATOR", "GENERATOR", "LIMITS", "NOISE"}
+
+
+def _snapshot_nla_modifier(modifier):
+    kind = modifier.type
+    if kind not in _NLA_MODIFIER_TYPES:
+        # Envelope points need reconstruction. Stepped modifiers shadow the range settings in RNA.
+        raise ValueError(f"Cannot delete a clip with an unsupported NLA control curve modifier ({kind})")
+    properties = {}
+    for prop in modifier.bl_rna.properties:
+        name = prop.identifier
+        if name in {"rna_type", "type", "is_valid", "active"}:
+            continue
+        if prop.is_readonly or prop.type not in {"BOOLEAN", "INT", "FLOAT", "STRING", "ENUM"} or name in properties:
+            raise ValueError(f"Cannot delete a clip with an unsupported NLA control curve modifier ({kind})")
+        value = getattr(modifier, name)
+        properties[name] = tuple(value) if getattr(prop, "is_array", False) else value
+    return kind, properties
+
+
+@dataclass
+class _NlaCurveSnapshot:
+    path: str
+    index: int
+    settings: dict
+    points: list[BezierPoint]
+    key_settings: dict[str, array]
+    modifiers: list[tuple[str, dict]]
+    active_modifier: int | None
+
+
+def _snapshot_nla_curves(strip):
+    snapshots = []
+    paths = set()
+    for curve in strip.fcurves:
+        path = curve.data_path
+        if path not in _NLA_CURVE_FLAGS or path in paths or curve.driver or curve.group:
+            raise ValueError("Cannot delete a clip with an unsupported NLA control curve")
+        paths.add(path)
+        if curve.sampled_points:
+            raise ValueError("Cannot delete a clip with a sampled NLA control curve")
+        keys = curve.keyframe_points
+        key_settings = {name: array(kind, [0]) * len(keys) for name, kind in _NLA_KEY_SETTINGS} if keys else {}
+        for name, values in key_settings.items():
+            keys.foreach_get(name, values)
+        settings = {name: getattr(curve, name) for name in _NLA_CURVE_SETTINGS if hasattr(curve, name)}
+        settings["color"] = tuple(curve.color)
+        modifiers = [_snapshot_nla_modifier(modifier) for modifier in curve.modifiers]
+        active = next((index for index, modifier in enumerate(curve.modifiers) if modifier.active), None)
+        snapshots.append(
+            _NlaCurveSnapshot(
+                path, curve.array_index, settings, read_fcurve_bezier(curve), key_settings, modifiers, active
+            )
+        )
+    return snapshots
+
+
+def _restore_nla_curve(strip, snapshot):
+    # Enabling the control creates its F-Curve, even if the original flag was later switched off.
+    setattr(strip, _NLA_CURVE_FLAGS[snapshot.path], True)
+    curve = next(curve for curve in strip.fcurves if curve.data_path == snapshot.path)
+    curve.array_index = snapshot.index
+    for name, value in snapshot.settings.items():
+        setattr(curve, name, value)
+    for kind, properties in snapshot.modifiers:
+        modifier = curve.modifiers.new(kind)
+        for name, value in properties.items():
+            setattr(modifier, name, value)
+    if snapshot.modifiers:
+        active = snapshot.active_modifier
+        curve.modifiers.active = None if active is None else curve.modifiers[active]
+    keys = curve.keyframe_points
+    keys.clear()
+    if snapshot.points:
+        keys.add(len(snapshot.points))
+        _set_bezier_points(keys, snapshot.points)
+        for name, values in snapshot.key_settings.items():
+            keys.foreach_set(name, values)
 
 
 def _set_nla_strip_action(strip, action, slot):
@@ -641,16 +732,8 @@ def _restore_nla_strip(strips, name, action, slot, start, end, settings, animate
         setattr(strip, key, value)
     strip.frame_start_raw, strip.frame_end_raw = start, end
     strip.name = name
-    for path, index, points in curves:
-        # Enabling the control creates its F-Curve, even if the original flag was later switched off.
-        setattr(strip, _NLA_CURVE_FLAGS[path], True)
-        curve = next(curve for curve in strip.fcurves if curve.data_path == path)
-        curve.array_index = index
-        keys = curve.keyframe_points
-        keys.clear()
-        if points:
-            keys.add(len(points))
-            _set_bezier_points(keys, points)
+    for curve in curves:
+        _restore_nla_curve(strip, curve)
     for flag, enabled in zip(_NLA_CURVE_FLAGS.values(), animated, strict=True):
         setattr(strip, flag, enabled)
 
@@ -658,31 +741,34 @@ def _restore_nla_strip(strips, name, action, slot, start, end, settings, animate
 def remove_clip_nla_strips(action: bpy.types.Action, owners: Iterable[bpy.types.ID], *, rollback: ExitStack) -> None:
     """Remove local NLA bindings to the clip and its companions."""
     targets = _clip_actions(action)
-    for owner in owners:
-        for strips, strip in list(_action_nla_strips(owner)):
-            if strip.action in targets:
-                slot = nla_strip_slot(strip)
-                if hasattr(strips, "remove"):
-                    spec = (
-                        strips,
-                        strip.name,
-                        strip.action,
-                        slot,
-                        strip.frame_start,
-                        strip.frame_end,
-                        tuple(getattr(strip, key) for key in _NLA_STRIP_SETTINGS),
-                        tuple(getattr(strip, flag) for flag in _NLA_CURVE_FLAGS.values()),
-                        tuple(
-                            (curve.data_path, curve.array_index, read_fcurve_bezier(curve)) for curve in strip.fcurves
-                        ),
-                    )
-                    strips.remove(strip)
-                    rollback.callback(_restore_nla_strip, *spec)
-                else:
-                    # Blender exposes the contents of a Meta strip as a read-only collection.
-                    target = strip.action
-                    strip.action = None
-                    rollback.callback(_set_nla_strip_action, strip, target, slot)
+    # Snapshot every target before removing any strip so unsupported control data blocks the entire operation.
+    bindings = [
+        (strips, strip, _snapshot_nla_curves(strip))
+        for owner in owners
+        for strips, strip in _action_nla_strips(owner)
+        if strip.action in targets
+    ]
+    for strips, strip, curves in bindings:
+        slot = nla_strip_slot(strip)
+        if hasattr(strips, "remove"):
+            spec = (
+                strips,
+                strip.name,
+                strip.action,
+                slot,
+                strip.frame_start,
+                strip.frame_end,
+                tuple(getattr(strip, key) for key in _NLA_STRIP_SETTINGS),
+                tuple(getattr(strip, flag) for flag in _NLA_CURVE_FLAGS.values()),
+                curves,
+            )
+            strips.remove(strip)
+            rollback.callback(_restore_nla_strip, *spec)
+        else:
+            # Blender exposes the contents of a Meta strip as a read-only collection.
+            target = strip.action
+            strip.action = None
+            rollback.callback(_set_nla_strip_action, strip, target, slot)
 
 
 def action_owns_key_binding(action: bpy.types.Action, keys: bpy.types.Key) -> bool:

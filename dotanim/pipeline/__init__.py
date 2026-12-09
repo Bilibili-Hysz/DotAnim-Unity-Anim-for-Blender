@@ -1,26 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# The reload branch uses module bindings from the previous import.
+# ruff: noqa: F401, F821
 """Import and export Unity clips as Blender animation."""
 
-_needs_reload = "options" in locals()
-from . import (  # noqa: E402
-    options,
-    curve_infinity,
-    visual_binding,
-    clip_metadata,
-    curve_import,
-    curve_export,
-    track_codec,
-    source_fidelity,
-    clip_inspector,
-    clip_switcher,
-    humanoid_calibration,
-    humanoid_samples,
-    generic_pipeline,
-    humanoid_pipeline,
-    service,
-)
-
-if _needs_reload:
+if "options" in locals():
     import importlib
 
     options = importlib.reload(options)
@@ -38,3 +21,21 @@ if _needs_reload:
     generic_pipeline = importlib.reload(generic_pipeline)
     humanoid_pipeline = importlib.reload(humanoid_pipeline)
     service = importlib.reload(service)
+else:
+    from . import (
+        options,
+        curve_infinity,
+        visual_binding,
+        clip_metadata,
+        curve_import,
+        curve_export,
+        track_codec,
+        source_fidelity,
+        clip_inspector,
+        clip_switcher,
+        humanoid_calibration,
+        humanoid_samples,
+        generic_pipeline,
+        humanoid_pipeline,
+        service,
+    )

@@ -1,21 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# The reload branch uses module bindings from the previous import.
+# ruff: noqa: F401, F821
 """DotAnim extension entry points."""
 
-from contextlib import ExitStack
-
-_needs_reload = "bpy" in locals()
-
-import bpy  # noqa: E402
-
-from . import (  # noqa: E402
-    core,
-    platform,
-    state,
-    pipeline,
-    ui,
-)
-
-if _needs_reload:
+if "bpy" in locals():
     import importlib
 
     core = importlib.reload(core)
@@ -23,8 +11,18 @@ if _needs_reload:
     state = importlib.reload(state)
     pipeline = importlib.reload(pipeline)
     ui = importlib.reload(ui)
+else:
+    from . import (
+        core,
+        platform,
+        state,
+        pipeline,
+        ui,
+    )
 
-_active_stack: ExitStack | None = None
+from contextlib import suppress
+
+import bpy
 
 
 def _classes() -> tuple[type, ...]:
@@ -64,36 +62,61 @@ def _on_load_post(_filepath: str) -> None:
 
 
 def register() -> None:
-    global _active_stack
-    if _active_stack is not None:
+    handlers = bpy.app.handlers.load_post
+    if _on_load_post in handlers:
         return
 
-    with ExitStack() as rollback:
+    rollback = []
+    try:
         bpy.app.translations.register(__package__, platform.i18n_catalog.TRANSLATIONS_DICT)
-        rollback.callback(bpy.app.translations.unregister, __package__)
+        rollback.append((bpy.app.translations.unregister, (__package__,)))
         for cls in _classes():
-            bpy.utils.register_class(cls)
-            rollback.callback(bpy.utils.unregister_class, cls)
+            if not cls.is_registered:
+                bpy.utils.register_class(cls)
+                rollback.append((bpy.utils.unregister_class, (cls,)))
+        if hasattr(bpy.types.Object, "dotanim_settings"):
+            raise RuntimeError("bpy.types.Object.dotanim_settings is already registered")
         bpy.types.Object.dotanim_settings = bpy.props.PointerProperty(
             type=state.rig_settings.DOTANIM_PG_rig_settings,
         )
-        rollback.callback(delattr, bpy.types.Object, "dotanim_settings")
-        bpy.types.TOPBAR_MT_file_import.append(ui.ops_io.draw_import_menu)
-        rollback.callback(bpy.types.TOPBAR_MT_file_import.remove, ui.ops_io.draw_import_menu)
-        bpy.types.TOPBAR_MT_file_export.append(ui.ops_io.draw_export_menu)
-        rollback.callback(bpy.types.TOPBAR_MT_file_export.remove, ui.ops_io.draw_export_menu)
-        bpy.app.handlers.load_post.append(_on_load_post)
-        rollback.callback(bpy.app.handlers.load_post.remove, _on_load_post)
-        _active_stack = rollback.pop_all()
+        rollback.append((delattr, (bpy.types.Object, "dotanim_settings")))
+        for menu, draw in _menu_callbacks():
+            menu.append(draw)
+            rollback.append((menu.remove, (draw,)))
+        handlers.append(_on_load_post)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        for remove, args in reversed(rollback):
+            remove(*args)
+        raise
+
+
+def _menu_callbacks():
+    return (
+        (bpy.types.TOPBAR_MT_file_import, ui.ops_io.draw_import_menu),
+        (bpy.types.TOPBAR_MT_file_export, ui.ops_io.draw_export_menu),
+    )
 
 
 def unregister() -> None:
-    global _active_stack
-    if _active_stack is None:
-        return
-
+    handlers = bpy.app.handlers.load_post
     try:
-        _clear_session_caches()
+        if _on_load_post in handlers:
+            _clear_session_caches()
     finally:
-        stack, _active_stack = _active_stack, None
-        stack.close()
+        if _on_load_post in handlers:
+            handlers.remove(_on_load_post)
+        for menu, draw in reversed(_menu_callbacks()):
+            with suppress(ValueError):
+                menu.remove(draw)
+        settings_type = state.rig_settings.DOTANIM_PG_rig_settings
+        prop = bpy.types.Object.bl_rna.properties.get("dotanim_settings")
+        if (
+            settings_type.is_registered
+            and prop is not None
+            and getattr(prop, "fixed_type", None) == settings_type.bl_rna
+        ):
+            del bpy.types.Object.dotanim_settings
+        for cls in reversed(_classes()):
+            if cls.is_registered:
+                bpy.utils.unregister_class(cls)
+        bpy.app.translations.unregister(__package__)

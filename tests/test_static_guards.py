@@ -75,6 +75,13 @@ class StaticGuards(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertNotRegex(source, forbidden)
 
+    def test_translation_catalog_is_only_accessed_during_registration(self):
+        allowed = {Path('__init__.py'), Path('platform/i18n_catalog.py')}
+        for path, source in self.sources.items():
+            if path not in allowed:
+                with self.subTest(path=path):
+                    self.assertNotRegex(source, rb'\bTRANSLATIONS_DICT\b')
+
     def test_humanoid_reexports_without_a_duplicate_export_list(self):
         tree = self.trees[Path('core/humanoid/__init__.py')]
         self.assertFalse(any(isinstance(node, ast.Name) and node.id == '__all__' for node in ast.walk(tree)))
@@ -121,6 +128,24 @@ class StaticGuards(unittest.TestCase):
         }
         TopologicalSorter(graph).prepare()
 
+    def test_extension_entry_point_has_no_import_time_registration_or_private_menu_access(self):
+        path = Path('__init__.py')
+        self.assertNotRegex(self.sources[path], rb'\b_draw_funcs\b')
+
+        pending = list(self.trees[path].body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, ast.Call):
+                function = ast.unparse(node.func).rsplit('.', 1)[-1]
+                self.assertNotIn(function, {'register', 'unregister'}, f'{path}:{node.lineno}')
+            for field, value in ast.iter_fields(node):
+                if field == 'body' and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    continue
+                if isinstance(value, ast.AST):
+                    pending.append(value)
+                elif isinstance(value, list):
+                    pending.extend(item for item in value if isinstance(item, ast.AST))
+
     def test_reload_order_contains_every_submodule(self):
         packages = {name for name, path in self.modules.items() if path.name == '__init__.py'}
         self.assertEqual(len(packages), 8)
@@ -129,22 +154,26 @@ class StaticGuards(unittest.TestCase):
         def visit(name):
             if name in packages:
                 tree = self.trees[self.modules[name]]
-                check = next(node for node in tree.body if isinstance(node, ast.Assign)
-                             and ast.unparse(node.targets[0]) == '_needs_reload')
-                imports = next(node for node in tree.body if isinstance(node, ast.ImportFrom)
-                               and node.level == 1 and node.module is None)
                 reload_block = next(node for node in tree.body if isinstance(node, ast.If)
-                                    and ast.unparse(node.test) == '_needs_reload')
+                                    and isinstance(node.test, ast.Compare))
+                imports, = reload_block.orelse
+                self.assertIsInstance(imports, ast.ImportFrom)
+                self.assertEqual(imports.level, 1)
+                self.assertIsNone(imports.module)
                 children = [alias.name for alias in imports.names]
                 with self.subTest(package=name):
                     self.assertCountEqual(
                         [f'{name}.{child}' for child in children],
                         [module for module in self.modules if module.rpartition('.')[0] == name],
                     )
-                    sentinel = {'dotanim': 'bpy', 'dotanim.core.humanoid': 'body_frame'}.get(name, children[0])
-                    self.assertEqual(ast.unparse(check.value), f'{sentinel!r} in locals()')
-                    self.assertLess(check.lineno, imports.lineno)
-                    self.assertLess(imports.lineno, reload_block.lineno)
+                    sentinel = 'bpy' if name == 'dotanim' else children[0]
+                    self.assertEqual(ast.unparse(reload_block.test), f'{sentinel!r} in locals()')
+                    if name == 'dotanim':
+                        start = tree.body.index(reload_block) + 1
+                        self.assertEqual(
+                            [ast.unparse(node) for node in tree.body[start:start + 2]],
+                            ['from contextlib import suppress', 'import bpy'],
+                        )
                     self.assertEqual(
                         [ast.unparse(node) for node in reload_block.body],
                         ['import importlib', *(f'{child} = importlib.reload({child})' for child in children)],
@@ -287,12 +316,29 @@ class StaticGuards(unittest.TestCase):
                 self.assertNotIn(b'\r', source)
 
     def test_final_polish_messages_are_translated(self):
+        messages = {
+            ('*', 'Invalid Unity YAML flow collection'),
+            ('*', 'Expected a Unity YAML mapping entry'),
+            ('*', 'Exit NLA Tweak Mode before changing clips'),
+            (CONTEXT, 'Source Snapshot: Unchecked'),
+            (CONTEXT, 'Rig bone {name} does not exist'),
+            (CONTEXT, 'Rig bone {name} is bound to multiple slots'),
+        }
         for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
-            for message in ('Invalid Unity YAML flow collection', 'Expected a Unity YAML mapping entry',
-                            'Source Snapshot: Unchecked', 'Exit NLA Tweak Mode before changing clips'):
-                with self.subTest(locale=locale, message=message):
-                    key = (CONTEXT if message == 'Source Snapshot: Unchecked' else '*', message)
-                    self.assertNotEqual(TRANSLATIONS_DICT[locale][key], message)
+            for key in sorted(messages):
+                with self.subTest(locale=locale, key=key):
+                    self.assertNotEqual(TRANSLATIONS_DICT[locale][key], key[1])
+
+    def test_catalog_messages_have_source_references(self):
+        from dotanim.core.humanoid import HUMAN_BONES
+
+        catalog_path = Path('platform/i18n_catalog.py')
+        messages = set(HUMAN_BONES)
+        for path, tree in self.trees.items():
+            if path != catalog_path:
+                messages.update(node.value for node in ast.walk(tree)
+                                if isinstance(node, ast.Constant) and isinstance(node.value, str))
+        self.assertLessEqual({message for _, message in TRANSLATIONS_DICT['ja_JP']}, messages)
 
     def test_native_translation_catalog(self):
         catalog = TRANSLATIONS_DICT

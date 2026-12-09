@@ -40,9 +40,9 @@ def _probe_auto_map_count(rig, signature) -> int:
     return len(mapping) if "Hips" in mapping else 0
 
 
-def picker_binding(context):
+def picker_binding(context, *, bind_action=True):
     rig = active_armature(context)
-    action = rig_action(rig)
+    action = rig_action(rig) if bind_action else None
     scene = getattr(context, "scene", None)
     return (
         scene.session_uid if scene is not None else 0,
@@ -52,9 +52,9 @@ def picker_binding(context):
     )
 
 
-def revalidate_picker(operator, context):
+def revalidate_picker(operator, context, *, bind_action=True):
     binding = getattr(operator, "_picker_binding", None)
-    if binding is not None and binding != picker_binding(context):
+    if binding is not None and binding != picker_binding(context, bind_action=bind_action):
         operator.report({"WARNING"}, "The armature or Action changed; reopen the file picker")
         return False
     return True

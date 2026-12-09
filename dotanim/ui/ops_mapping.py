@@ -5,6 +5,7 @@ import re
 from dataclasses import asdict
 from itertools import islice
 from os import scandir
+from os.path import join
 from pathlib import Path
 
 import bpy
@@ -74,6 +75,17 @@ class MappingOperator:
         return True
 
 
+class EditableMappingOperator(MappingOperator):
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        if not super().poll(context):
+            return False
+        if not active_armature(context).is_editable:
+            cls.poll_message_set("The armature is not editable")
+            return False
+        return True
+
+
 class _MappingCommand(MappingOperator):
     bl_options = {"REGISTER", "UNDO"}
 
@@ -87,6 +99,10 @@ class _MappingCommand(MappingOperator):
         return {"FINISHED"}
 
 
+class _EditableMappingCommand(EditableMappingOperator, _MappingCommand):
+    pass
+
+
 def _rig_bones(armature: bpy.types.Object) -> bpy.types.bpy_prop_collection:
     return armature.data.edit_bones if armature.mode == "EDIT" else armature.data.bones
 
@@ -95,7 +111,7 @@ def _parent_map(armature: bpy.types.Object) -> dict[str, str | None]:
     return {bone.name: bone.parent.name if bone.parent else None for bone in _rig_bones(armature)}
 
 
-class DOTANIM_OT_initialize_rig(_MappingCommand, bpy.types.Operator):
+class DOTANIM_OT_initialize_rig(_EditableMappingCommand, bpy.types.Operator):
     """Load the rig's saved settings or initialize its controls."""
 
     bl_idname = "dotanim.initialize_rig"
@@ -114,7 +130,7 @@ class DOTANIM_OT_initialize_rig(_MappingCommand, bpy.types.Operator):
         refresh_clip_list_cache(armature)
 
 
-class DOTANIM_OT_auto_map_bones(MappingOperator, bpy.types.Operator):
+class DOTANIM_OT_auto_map_bones(EditableMappingOperator, bpy.types.Operator):
     """Map Humanoid bones by name and hierarchy."""
 
     bl_idname = "dotanim.auto_map_bones"
@@ -125,7 +141,11 @@ class DOTANIM_OT_auto_map_bones(MappingOperator, bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         """Replace the rig's mapping with inferred bindings."""
-        armature = prepare_rig(active_armature(context))
+        armature = active_armature(context)
+        if not armature.is_editable:
+            self.report({"WARNING"}, "The armature is not editable")
+            return {"CANCELLED"}
+        prepare_rig(armature)
         parents = _parent_map(armature)
         deform_bones = {bone.name for bone in _rig_bones(armature) if bone.use_deform} or None
         mapping = auto_map_humanoid_bones(parents, parent_map=parents, deform_bones=deform_bones)
@@ -219,7 +239,7 @@ class _PresetFileOperator(_MappingFileOperator):
                 record_error("Mapping", error)
                 self.report({"ERROR"}, "Could not access the user presets folder.")
                 return {"CANCELLED"}
-            self.filepath = str(directory) + "/"
+            self.filepath = join(str(directory), "")
             self._picker_binding = picker_binding(context)
             context.window_manager.fileselect_add(self)
             return {"RUNNING_MODAL"}
@@ -248,7 +268,7 @@ class DOTANIM_OT_save_mapping_preset(SaveFilePicker, _PresetFileOperator, bpy.ty
         )
 
 
-class DOTANIM_OT_load_mapping_preset(_PresetFileOperator, bpy.types.Operator):
+class DOTANIM_OT_load_mapping_preset(EditableMappingOperator, _PresetFileOperator, bpy.types.Operator):
     """Load a JSON Humanoid mapping preset into the active rig."""
 
     bl_idname = "dotanim.load_mapping_preset"
@@ -268,7 +288,7 @@ class DOTANIM_OT_load_mapping_preset(_PresetFileOperator, bpy.types.Operator):
             set_stored_bone_map(armature, mapping)
 
 
-class DOTANIM_OT_clear_mapping(MappingOperator, bpy.types.Operator):
+class DOTANIM_OT_clear_mapping(EditableMappingOperator, bpy.types.Operator):
     """Clear the active armature's bindings, leaving editable rows."""
 
     bl_idname = "dotanim.clear_mapping"
@@ -319,7 +339,7 @@ def bind_active_bone_to_slot(armature: bpy.types.Object, human_bone: str, *, mir
     return bone.name
 
 
-class DOTANIM_OT_pick_active_bone_for_slot(_MappingCommand, bpy.types.Operator):
+class DOTANIM_OT_pick_active_bone_for_slot(_EditableMappingCommand, bpy.types.Operator):
     """Bind the active bone, or its opposite-side counterpart with Shift."""
 
     bl_idname = "dotanim.pick_active_bone_for_slot"
@@ -372,7 +392,7 @@ class DOTANIM_OT_focus_mapped_bone(_MappingCommand, bpy.types.Operator):
         focus_rig_bone(context, armature, name)
 
 
-class DOTANIM_OT_mirror_mapping(_MappingCommand, bpy.types.Operator):
+class DOTANIM_OT_mirror_mapping(_EditableMappingCommand, bpy.types.Operator):
     bl_idname = "dotanim.mirror_mapping"
     bl_label = "DotAnim: Mirror Mapping"
     bl_description = "Copy Humanoid bone assignments from one side of the rig to the other"
@@ -401,7 +421,7 @@ class DOTANIM_OT_mirror_mapping(_MappingCommand, bpy.types.Operator):
         )
 
 
-class DOTANIM_OT_clear_slot(_MappingCommand, bpy.types.Operator):
+class DOTANIM_OT_clear_slot(_EditableMappingCommand, bpy.types.Operator):
     bl_idname = "dotanim.clear_slot"
     bl_label = "DotAnim: Clear Slot"
     bl_description = "Remove the bone binding from the selected Humanoid slot"
@@ -414,7 +434,7 @@ class DOTANIM_OT_clear_slot(_MappingCommand, bpy.types.Operator):
         set_bone_binding(armature, self.human_bone, "")
 
 
-class DOTANIM_OT_clear_invalid_mappings(_MappingCommand, bpy.types.Operator):
+class DOTANIM_OT_clear_invalid_mappings(_EditableMappingCommand, bpy.types.Operator):
     bl_idname = "dotanim.clear_invalid_mappings"
     bl_label = "DotAnim: Clear Invalid Bindings"
     bl_description = "Remove invalid bone assignments from the active rig’s Humanoid map"
@@ -636,7 +656,7 @@ def _apply_avatar_description(
             )
 
 
-class DOTANIM_OT_load_meta_mapping(_MappingFileOperator, bpy.types.Operator):
+class DOTANIM_OT_load_meta_mapping(EditableMappingOperator, _MappingFileOperator, bpy.types.Operator):
     """Load a Humanoid mapping from a Unity template or FBX metadata."""
 
     bl_idname = "dotanim.load_meta_mapping"
@@ -731,7 +751,7 @@ class DOTANIM_OT_delete_mapping_preset(_PresetFileOperator, bpy.types.Operator):
         target.unlink()
 
 
-class DOTANIM_OT_freeze_tpose_snapshot(_MappingCommand, bpy.types.Operator):
+class DOTANIM_OT_freeze_tpose_snapshot(_EditableMappingCommand, bpy.types.Operator):
     """Use the currently evaluated pose as the virtual T-pose."""
 
     bl_idname = "dotanim.freeze_tpose_snapshot"
@@ -758,7 +778,7 @@ class DOTANIM_OT_freeze_tpose_snapshot(_MappingCommand, bpy.types.Operator):
         )
 
 
-class DOTANIM_OT_clear_tpose_snapshot(_MappingCommand, bpy.types.Operator):
+class DOTANIM_OT_clear_tpose_snapshot(_EditableMappingCommand, bpy.types.Operator):
     """Discard the saved T-pose and resume normal calibration."""
 
     bl_idname = "dotanim.clear_tpose_snapshot"

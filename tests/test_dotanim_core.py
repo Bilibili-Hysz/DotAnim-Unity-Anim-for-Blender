@@ -9,7 +9,7 @@ from stat import S_IFIFO
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from _core_import import expose_dotanim
 
@@ -1033,6 +1033,38 @@ class CoreRoundTrips(unittest.TestCase):
 
 
 class AvatarMetadata(unittest.TestCase):
+    def test_fbx_meta_exclusive_creation_cleans_up_after_write_or_close_failure(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / 'Model.fbx.meta'
+        original_open = Path.open
+
+        for failure in ('write', 'close'):
+            def open_with_failure(destination, mode='r', **kwargs):
+                output = original_open(destination, mode, **kwargs)
+                if mode != 'x':
+                    return output
+
+                def write(contents):
+                    output.write(contents[:16])
+                    if failure == 'write':
+                        raise OSError('metadata write failed')
+
+                def close(*exc_info):
+                    output.__exit__(*exc_info)
+                    if failure == 'close':
+                        raise OSError('metadata close failed')
+
+                stream = MagicMock()
+                stream.__enter__.return_value = stream
+                stream.__exit__.side_effect = close
+                stream.write.side_effect = write
+                return stream
+
+            with self.subTest(failure=failure):
+                with patch.object(Path, 'open', open_with_failure):
+                    with self.assertRaisesRegex(OSError, f'metadata {failure} failed'):
+                        write_fbx_meta_file({'Hips': 'Pelvis'}, path)
+                self.assertFalse(path.exists())
+
     def test_fbx_meta_exclusive_creation_preserves_concurrent_unity_guid(self):
         from dotanim.core.humanoid import avatar_meta
 

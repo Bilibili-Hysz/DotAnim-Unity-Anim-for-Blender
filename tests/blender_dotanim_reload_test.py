@@ -41,10 +41,14 @@ def main():
     assert len(expected_modules) == 65
     load_scripts = bpy.utils.load_scripts
 
+    def finish_reload():
+        cleanup()
+        print(f'DotAnim Reload Scripts passed for all {len(expected_modules)} modules', flush=True)
+        bpy.ops.wm.quit_blender()
+
     def observe_reload(*args, **kwargs):
         # The native operator queues the reload for the event loop, after this script returns.
         bpy.utils.load_scripts = load_scripts
-        passed = False
         try:
             assert kwargs.get('reload_scripts') is True
             with patch.object(importlib, 'reload', wraps=importlib.reload) as reload_module:
@@ -52,8 +56,8 @@ def main():
             reloaded = [call.args[0].__name__ for call in reload_module.call_args_list]
             assert sorted(key for key in reloaded if key == name or key.startswith(name + '.')) == expected_modules
             assert addon_utils.check(name) == (True, True)
-            assert module._active_stack is not None
             assert all(cls.is_registered for cls in module._classes())
+            assert hasattr(bpy.types.Object, 'dotanim_settings')
             assert not any(cls.is_registered for cls in old_classes)
             assert old_handler not in bpy.app.handlers.load_post
             assert bpy.app.handlers.load_post.count(module._on_load_post) == 1
@@ -61,17 +65,13 @@ def main():
             assert module.core.codec.parse_anim_file is module.core.codec.yaml_parser.parse_anim_file
             assert module.core.humanoid.HumanoidCalibration is module.core.humanoid.calibration.HumanoidCalibration
             assert bpy.ops.dotanim.export_clip.get_rna_type()
-            passed = True
-        finally:
-            if not passed:
-                traceback.print_exc()
-            cleanup()
-            if not passed:
-                sys.stdout.flush()
-                sys.stderr.flush()
-                os._exit(1)
-        print(f'DotAnim Reload Scripts passed for all {len(expected_modules)} modules', flush=True)
-        bpy.ops.wm.quit_blender()
+        except Exception:
+            traceback.print_exc()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(1)
+        # Let Blender rebuild its UI after the native operator before disabling classes again.
+        bpy.app.timers.register(finish_reload, first_interval=0.25)
         return result
 
     with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):

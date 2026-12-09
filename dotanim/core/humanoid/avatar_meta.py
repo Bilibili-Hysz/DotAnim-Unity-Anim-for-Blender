@@ -333,11 +333,19 @@ def _validate_meta_mapping(payload, field_depth, block, depth, candidate, bone_m
 
 def _commit_meta(destination, candidate, stamp):
     if stamp is None:
+        created = False
         try:
-            with destination.open("x", encoding="utf-8", newline="\n") as output:
+            stream = destination.open("x", encoding="utf-8", newline="\n")
+            created = True
+            with stream as output:
                 output.write(candidate)
-        except FileExistsError as error:
-            raise ValueError("The FBX metadata changed on disk; reopen it before exporting") from error
+        except OSError as error:
+            if created:
+                with suppress(OSError):
+                    destination.unlink()
+            elif isinstance(error, FileExistsError):
+                raise ValueError("The FBX metadata changed on disk; reopen it before exporting") from error
+            raise
         return
 
     temporary = None

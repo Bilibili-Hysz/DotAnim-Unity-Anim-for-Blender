@@ -84,7 +84,7 @@ _CACHE_LIMIT = 128
 _cache: OrderedDict[tuple[int, int, int, float, str], ClipContentSummary] = OrderedDict()
 _inspected_slots: OrderedDict[tuple[int, int, int, float], str] = OrderedDict()
 _clip_visibility: OrderedDict[tuple[int, int, int, int], tuple[dict[int, bool], set[int]]] = OrderedDict()
-_clip_queries: dict[tuple[int, int], str] = {}
+_clip_queries: dict[tuple[int, int, int], str] = {}
 
 
 def clear_inspector_cache() -> None:
@@ -248,8 +248,16 @@ def clear_clip_list_cache() -> None:
     _clip_queries.clear()
 
 
-def clip_list_query(rig, scene) -> str:
-    return _clip_queries.get((rig.session_uid, scene.session_uid if scene is not None else 0), "")
+def _query_key(rig, scene, area) -> tuple[int, int, int]:
+    return (
+        rig.session_uid,
+        scene.session_uid if scene is not None else 0,
+        area.as_pointer() if area is not None else 0,
+    )
+
+
+def clip_list_query(rig, scene, *, area=None) -> str:
+    return _clip_queries.get(_query_key(rig, scene, area), "")
 
 
 def _visibility_key(rig, actions, scene):
@@ -277,11 +285,14 @@ def refresh_clip_list_cache(rig, *, scene=None) -> None:
     _visibility_entry(rig, actions, scene)
 
 
-def cached_rig_action_mask(rig, actions, *, query=None, scene=None) -> list[bool]:
+def cached_rig_action_mask(rig, actions, *, query=None, scene=None, area=None) -> list[bool]:
     """Filter the live Action names using cached rig compatibility."""
     scene = scene if scene is not None else getattr(bpy.context, "scene", None)
     if query is not None:
-        _clip_queries[rig.session_uid, scene.session_uid if scene is not None else 0] = query.casefold()
+        _clip_queries[_query_key(rig, scene, area)] = query.casefold()
     return _filter_visibility(
-        actions, _visibility_entry(rig, actions, scene), rig_options(rig).clip_list_filter, clip_list_query(rig, scene)
+        actions,
+        _visibility_entry(rig, actions, scene),
+        rig_options(rig).clip_list_filter,
+        clip_list_query(rig, scene, area=area),
     )

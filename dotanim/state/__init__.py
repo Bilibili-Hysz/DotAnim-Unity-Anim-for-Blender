@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# The reload branch uses module bindings from the previous import.
+# ruff: noqa: F401, F821
 """Persistent Blender rig state for DotAnim."""
 
-_needs_reload = "session_notice" in locals()
-from . import (  # noqa: E402
-    session_notice,
-    rig_profile,
-    rig_settings,
-)
-
-if _needs_reload:
+if "session_notice" in locals():
     import importlib
 
     session_notice = importlib.reload(session_notice)
     rig_profile = importlib.reload(rig_profile)
     rig_settings = importlib.reload(rig_settings)
+else:
+    from . import (
+        session_notice,
+        rig_profile,
+        rig_settings,
+    )

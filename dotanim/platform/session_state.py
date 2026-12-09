@@ -5,7 +5,6 @@ from pathlib import Path
 
 from .action_io import (
     action_channel_signature,
-    companion_actions,
     object_slot_count,
     slot_binding_key,
 )
@@ -15,8 +14,6 @@ _cache_revision = 0
 _sync_states: dict[int, dict[str, str]] = {}
 _synced_signatures: dict[int, dict[str, tuple]] = {}
 _slot_counts: dict[int, tuple[int, int]] = {}
-_companion_owners: dict[int, set[int]] = {}
-_owner_companions: dict[int, set[int]] = {}
 _io_directory: Path | None = None
 _approved_exports: dict[tuple[int, str], str] = {}
 
@@ -79,7 +76,7 @@ def mark_action_synced(action, slot=None) -> None:
     key = slot_binding_key(action, slot)
     states[key] = "SYNCED"
     _synced_signatures.setdefault(action.session_uid, {})[key] = _export_signature(action, slot)
-    index_action_bindings((action,))
+    index_legacy_snapshot_slots(action)
 
 
 def mark_action_dirty(action, slot=None, *, clear_baseline: bool = False) -> None:
@@ -92,9 +89,6 @@ def mark_action_dirty(action, slot=None, *, clear_baseline: bool = False) -> Non
     if clear_baseline and (baselines := _synced_signatures.get(action.session_uid)):
         for handle in handles:
             baselines.pop(handle, None)
-    for uid in _companion_owners.get(action.session_uid, ()):
-        owners = _sync_states.setdefault(uid, {})
-        owners.update(dict.fromkeys(owners or [""], "DIRTY"))
 
 
 def action_sync_status(action, slot=None, *, cached_only=False) -> str:
@@ -135,8 +129,6 @@ def clear_dirty_actions() -> None:
     _sync_states.clear()
     _synced_signatures.clear()
     _slot_counts.clear()
-    _companion_owners.clear()
-    _owner_companions.clear()
 
 
 def has_multiple_object_slots(action, *, cached_only=False) -> bool:
@@ -153,25 +145,6 @@ def has_multiple_object_slots(action, *, cached_only=False) -> bool:
 
 def index_legacy_snapshot_slots(action) -> None:
     _slot_counts[action.session_uid] = len(getattr(action, "slots", ())), object_slot_count(action)
-
-
-def index_action_bindings(actions) -> None:
-    for action in actions:
-        index_legacy_snapshot_slots(action)
-        uid = action.session_uid
-        companions = {target.session_uid for target in companion_actions(action)}
-        for target in _owner_companions.pop(uid, set()) - companions:
-            _companion_owners[target].discard(uid)
-            if not _companion_owners[target]:
-                del _companion_owners[target]
-        if companions:
-            _owner_companions[uid] = companions
-            for target in companions:
-                _companion_owners.setdefault(target, set()).add(uid)
-            states = _sync_states.setdefault(uid, {})
-            for slot in getattr(action, "slots", ()):
-                if slot.target_id_type == "OBJECT":
-                    states.setdefault(str(slot.handle), "UNKNOWN")
 
 
 def cache_revision() -> int:

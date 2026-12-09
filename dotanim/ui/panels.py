@@ -24,7 +24,6 @@ from ..state.session_notice import get_notice
 from .common import (
     active_armature,
     bone_in_region,
-    draw_properties,
     label_joined,
     label_multiline,
     mapping_status,
@@ -120,7 +119,9 @@ def _draw_hud_controls(layout, context, rig, settings):
         row = layout.row(align=True)
         row.prop(settings, "hud_dock_corner", text="")
         row.prop(settings, "hud_labels", text="", icon="FONT_DATA", toggle=True)
-        draw_properties(layout.row(align=True), settings, ("hud_scale", "hud_opacity"))
+        row = layout.row(align=True)
+        for name in ("hud_scale", "hud_opacity"):
+            row.prop(settings, name)
 
 
 def _draw_mapping(layout, context, rig, settings):
@@ -222,11 +223,13 @@ def _draw_advanced(layout, settings, clip_type):
             label_joined(advanced, tags)
         return
     box = layout.box()
-    draw_properties(box, settings, ("export_yaml_version",))
+    box.prop(settings, "export_yaml_version")
     box.prop(settings, "export_include_extra_transforms", text=transform_export_label(clip_type), text_ctxt=CONTEXT)
-    draw_properties(box, settings, ("export_include_blendshapes", "export_include_armature_prefix"))
+    for name in ("export_include_blendshapes", "export_include_armature_prefix"):
+        box.prop(settings, name)
     if humanoid:
-        draw_properties(box, settings, ("include_ik_goals", "has_translation_dof"))
+        for name in ("include_ik_goals", "has_translation_dof"):
+            box.prop(settings, name)
 
 
 def _draw_notice(layout, context):
@@ -240,12 +243,14 @@ def _draw_notice(layout, context):
     row.operator("dotanim.dismiss_notice", text="", icon="X")
     message = bpy.app.translations.pgettext_iface(notice.text, CONTEXT)
     if notice.details:
-        message = message.format(details=notice.details)
+        details = bpy.app.translations.pgettext_iface(notice.details, CONTEXT)
+        message = message.format(details=details)
     _draw_wrapped(box, context, message, translate=False)
-    if notice.text == "Humanoid sync requires Hips mapped to an existing rig bone":
+    diagnostics = (notice.text, notice.details)
+    if "Humanoid sync requires Hips mapped to an existing rig bone" in diagnostics:
         box.operator_context = "INVOKE_DEFAULT"
         box.operator("dotanim.auto_map_bones", text="Auto-Map", text_ctxt=CONTEXT)
-    elif notice.text == "This armature has bone constraints. F-Curve export reads direct bone keyframes only.":
+    elif "This armature has bone constraints. F-Curve export reads direct bone keyframes only." in diagnostics:
         box.operator_context = "INVOKE_DEFAULT"
         fix = box.operator("dotanim.export_clip", text="Export Visually", text_ctxt=CONTEXT)
         fix.evaluation_mode = "DEPSGRAPH"
@@ -328,13 +333,16 @@ class DOTANIM_PT_main(bpy.types.Panel):
             return
         imports = layout.box()
         imports.label(text="Import", text_ctxt=CONTEXT)
-        draw_properties(imports.row(align=True), settings, ("use_clip_fps", "set_frame_range_on_import"))
+        row = imports.row(align=True)
+        for name in ("use_clip_fps", "set_frame_range_on_import"):
+            row.prop(settings, name)
         exports = layout.box()
         exports.label(text="Export", text_ctxt=CONTEXT)
-        draw_properties(exports, settings, ("export_clip_type", "export_evaluation_mode", "export_loop_mode"))
-        draw_properties(exports, settings, ("export_frame_range_mode",))
+        for name in ("export_clip_type", "export_evaluation_mode", "export_loop_mode"):
+            exports.prop(settings, name)
+        exports.prop(settings, "export_frame_range_mode")
         if settings.export_frame_range_mode != "ACTION":
-            draw_properties(exports, settings, ("export_zero_origin",))
+            exports.prop(settings, "export_zero_origin")
         _draw_advanced(exports, settings, clip_type)
         _draw_notice(layout, context)
 
@@ -350,7 +358,7 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
         actions = getattr(data, propname)
         if rig is None:
             return [0] * len(actions), []
-        mask = cached_rig_action_mask(rig, actions, query=self.filter_name, scene=context.scene)
+        mask = cached_rig_action_mask(rig, actions, query=self.filter_name, scene=context.scene, area=context.area)
         return [self.bitflag_filter_item if show else 0 for show in mask], []
 
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index, flt_flag):
@@ -384,7 +392,7 @@ def _draw_armature(layout, settings, rig_summary):
     if not settings.show_armature_detail:
         return
     box = layout.box()
-    draw_properties(box, settings, ("bone_detail_filter",))
+    box.prop(settings, "bone_detail_filter")
     query = settings.bone_detail_filter.casefold()
     for bone in rig_summary.bones:
         if query in bone.name.casefold():
@@ -418,7 +426,7 @@ def _draw_blendshapes(layout, settings, summary):
     if not settings.show_blendshape_detail:
         return
     box = layout.box()
-    draw_properties(box, settings, ("blendshape_filter",))
+    box.prop(settings, "blendshape_filter")
     query = settings.blendshape_filter.casefold()
     for mesh, entries in groupby(summary.blendshapes, key=lambda track: track.mesh_name):
         tracks = tuple(entries)
@@ -589,7 +597,7 @@ class DOTANIM_PT_rig_setup(bpy.types.Panel):
         row.operator("dotanim.load_mapping_preset", text_ctxt=CONTEXT, text="Load JSON")
         row.operator("dotanim.delete_mapping_preset", text="", icon="TRASH")
         row.menu("DOTANIM_MT_mapping_presets", text="Presets", text_ctxt=CONTEXT)
-        draw_properties(layout, settings, ("calibration_source",))
+        layout.prop(settings, "calibration_source")
         if settings.calibration_source == "MANUAL_SNAPSHOT":
             count = len(settings.tpose_snapshot)
             row = layout.row(align=True)

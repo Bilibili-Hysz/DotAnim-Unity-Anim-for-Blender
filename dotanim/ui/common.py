@@ -110,12 +110,6 @@ def accepts_rig_drop(context: bpy.types.Context) -> bool:
     return in_view and active_armature(context) is not None
 
 
-def draw_properties(layout: bpy.types.UILayout, owner: bpy.types.bpy_struct, names: Iterable[str]) -> None:
-    """Draw RNA properties with DotAnim's translations."""
-    for name in names:
-        layout.prop(owner, name)
-
-
 def label_multiline(
     layout: bpy.types.UILayout,
     text: str,
@@ -183,7 +177,7 @@ def mapping_status(
 
     hierarchy = tuple((bone.name, bone.parent.name if bone.parent else None) for bone in bones)
     key = (cache_revision(), rig.session_uid, hierarchy)
-    status_key = (key, bindings)
+    status_key = (key, bindings, bpy.app.translations.locale, bpy.context.preferences.view.use_translate_interface)
     if status_key not in _mapping_status:
         if key not in _parent_maps:
             _parent_maps.clear()
@@ -213,9 +207,15 @@ def _validate_bindings(bindings, parents):
         else:
             messages = invalid.get(human, []).copy()
             if name not in parents:
-                messages.append(f"Rig bone {name} does not exist")
+                messages.append(
+                    bpy.app.translations.pgettext_iface("Rig bone {name} does not exist", CONTEXT).format(name=name)
+                )
             if counts[name] > 1:
-                messages.append(f"Rig bone {name} is bound to multiple slots")
+                messages.append(
+                    bpy.app.translations.pgettext_iface("Rig bone {name} is bound to multiple slots", CONTEXT).format(
+                        name=name
+                    )
+                )
             state = "INVALID" if messages else "MAPPED"
             if messages:
                 reasons[human] = tuple(messages)

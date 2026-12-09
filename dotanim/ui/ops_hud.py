@@ -30,8 +30,7 @@ _HINT = "Click: Select{sep}Shift/Ctrl: Multi{sep}Alt: Mirror{sep}Right-Click: Bi
 _HUD_MODES = {"OBJECT", "POSE", "EDIT_ARMATURE"}
 
 
-def build_hud_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
-    """Read the visible rig's current style, mappings and bone selection."""
+def _hud_rig(context):
     rig = active_armature(context)
     if (
         rig is None
@@ -39,6 +38,19 @@ def build_hud_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
         or not gpu_hud.is_overlay_active(rig.session_uid, context=context)
         or context.mode not in _HUD_MODES
     ):
+        return None
+    return rig
+
+
+def _update_status_hint(context) -> None:
+    hint = bpy.app.translations.pgettext_iface(_HINT, CONTEXT).format(sep=" | ") if _hud_rig(context) else ""
+    gpu_hud.set_status_hint(context.workspace, hint)
+
+
+def build_hud_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
+    """Read the visible rig's current style, mappings and bone selection."""
+    rig = _hud_rig(context)
+    if rig is None:
         return None
     settings = rig_options(rig)
     rows = settings.bone_mappings
@@ -80,7 +92,6 @@ def build_hud_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
         required_total=len(REQUIRED_HUMAN_BONES),
         total_mapped=len(mapped),
         total_bones=len(HUMAN_BONES),
-        status_hint=bpy.app.translations.pgettext_iface(_HINT, CONTEXT).format(sep=" | "),
     )
 
 
@@ -129,6 +140,8 @@ class DOTANIM_OT_toggle_hud(MappingOperator, bpy.types.Operator):
     _overlay = None
 
     def execute(self, context):
+        if gpu_hud.overlay_handle() is not None and gpu_hud.overlay_area(context) is None:
+            gpu_hud.disable_overlay()
         if gpu_hud.interactive_region(context) is None:
             return {"CANCELLED"}
         rig = active_armature(context)
@@ -137,35 +150,35 @@ class DOTANIM_OT_toggle_hud(MappingOperator, bpy.types.Operator):
             return {"FINISHED"}
         prepare_rig(rig)
         tab = rig_options(rig).hud_tab
-        return (
-            {"RUNNING_MODAL"}
-            if gpu_hud.enable_overlay(context, self, rig.session_uid, build_hud_snapshot, tab=tab)
-            else {"CANCELLED"}
-        )
-
-    def invoke(self, context, event):
-        return self.execute(context)
+        self._overlay = gpu_hud.enable_overlay(context, self, rig.session_uid, build_hud_snapshot, tab=tab)
+        if self._overlay is None:
+            return {"CANCELLED"}
+        _update_status_hint(context)
+        return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
-        if self._overlay != gpu_hud.overlay_handle():
+        if self._overlay is None or self._overlay != gpu_hud.overlay_handle():
             return {"FINISHED"}
         area = gpu_hud.overlay_area(context)
         if area is None:
+            gpu_hud.disable_overlay()
             return {"FINISHED"}
-        if event.type not in {"LEFTMOUSE", "RIGHTMOUSE"} or event.value != "PRESS":
-            return {"PASS_THROUGH"}
-        if context.window is None or area not in context.window.screen.areas[:]:
+        screen = context.window.screen if context.window is not None else None
+        if screen is None or area not in screen.areas[:]:
             return {"PASS_THROUGH"}
         region = next((item for item in area.regions if item.type == "WINDOW"), None)
         if region is None:
             return {"PASS_THROUGH"}
         with context.temp_override(area=area, region=region):
+            _update_status_hint(context)
+            if event.type not in {"LEFTMOUSE", "RIGHTMOUSE"} or event.value != "PRESS":
+                return {"PASS_THROUGH"}
             hit = _hud_hit(context, event, event.mouse_x - region.x, event.mouse_y - region.y)
             if hit is None:
                 return {"PASS_THROUGH"}
             control, human = hit
             if control:
-                _handle_header(control)
+                _handle_header(control, active_armature(context))
             else:
                 bpy.ops.dotanim.silhouette_picker(
                     "EXEC_DEFAULT",
@@ -198,22 +211,19 @@ class DOTANIM_OT_silhouette_tab(bpy.types.Operator):
     )
 
     def execute(self, context):
-        rig = active_armature(context)
-        active = rig is not None and gpu_hud.is_overlay_active(rig.session_uid, context=context)
         if self.tab == "OFF":
-            if active:
+            if gpu_hud.is_overlay_active():
                 gpu_hud.disable_overlay()
             return {"FINISHED"}
+        rig = active_armature(context)
         if rig is None or gpu_hud.interactive_region(context) is None:
             return {"CANCELLED"}
+        active = gpu_hud.is_overlay_active(rig.session_uid, context=context)
         if not active and bpy.ops.dotanim.toggle_hud("EXEC_DEFAULT") != {"RUNNING_MODAL"}:
             return {"CANCELLED"}
         gpu_hud.set_overlay_tab(self.tab)
         rig_options(rig).hud_tab = self.tab
         return {"FINISHED"}
-
-    def invoke(self, context, event):
-        return self.execute(context)
 
 
 class DOTANIM_OT_silhouette_picker(bpy.types.Operator):
@@ -243,7 +253,7 @@ def handle_hud_pointer(operator, context, event, x, y):
         return {"PASS_THROUGH"}
     control, human = hit
     if control:
-        _handle_header(control)
+        _handle_header(control, active_armature(context))
         return {"FINISHED"}
     return _pick_joint(operator, context, human, event.type == "RIGHTMOUSE", event)
 
@@ -288,10 +298,11 @@ def _hud_hit(context, event, x, y):
     return "", node.human_bone
 
 
-def _handle_header(control):
+def _handle_header(control, rig):
     if control == "CLOSE":
         gpu_hud.disable_overlay()
     else:
+        rig_options(rig).hud_tab = control
         gpu_hud.set_overlay_tab(control)
 
 

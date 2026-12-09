@@ -1,17 +1,9 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
+# The reload branch uses module bindings from the previous import.
+# ruff: noqa: F401, F821
 """Pure-Python building blocks for Unity AnimationClips."""
 
-_needs_reload = "ir" in locals()
-from . import (  # noqa: E402
-    ir,
-    math_utils,
-    evaluator,
-    yaml_lexer,
-    humanoid,
-    codec,
-)
-
-if _needs_reload:
+if "ir" in locals():
     import importlib
 
     ir = importlib.reload(ir)
@@ -20,8 +12,17 @@ if _needs_reload:
     yaml_lexer = importlib.reload(yaml_lexer)
     humanoid = importlib.reload(humanoid)
     codec = importlib.reload(codec)
+else:
+    from . import (
+        ir,
+        math_utils,
+        evaluator,
+        yaml_lexer,
+        humanoid,
+        codec,
+    )
 
-from .ir import (  # noqa: E402
+from .ir import (
     AnimClipIR,
     AnimEvent,
     ClipBounds,

@@ -12,7 +12,7 @@ from ..state.rig_settings import (
     FRAME_RANGE_TOOLTIP,
     PREFIX_TOOLTIP,
 )
-from .common import draw_properties, draw_support_links
+from .common import draw_support_links
 
 _FRAME_DEFAULTS = (
     ("use_clip_fps", "use_clip_fps", "default_use_clip_fps"),
@@ -91,16 +91,13 @@ class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
     def draw(self, context) -> None:
         defaults = self.layout.box()
         defaults.label(text="New Rig Defaults", text_ctxt=CONTEXT)
-        draw_properties(
-            defaults,
-            self,
-            (
-                "default_yaml_version",
-                "default_use_clip_fps",
-                "default_set_frame_range",
-                "default_include_armature_prefix",
-            ),
-        )
+        for name in (
+            "default_yaml_version",
+            "default_use_clip_fps",
+            "default_set_frame_range",
+            "default_include_armature_prefix",
+        ):
+            defaults.prop(self, name)
         self.layout.operator(
             "dotanim.copy_diagnostic_info",
             text="Copy Diagnostic Info",

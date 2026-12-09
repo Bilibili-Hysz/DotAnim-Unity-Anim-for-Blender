@@ -43,7 +43,6 @@ class HudRenderSnapshot:
     required_total: int
     total_mapped: int
     total_bones: int
-    status_hint: str
 
 
 _Rect = tuple[float, float, float, float]
@@ -104,16 +103,13 @@ def _owner_key(window, area):
 
 
 def overlay_area(context):
-    """Resolve the owner and release the overlay if its window or area has gone away."""
+    """Find the overlay's original viewport if it is still available."""
     if _owner is None:
         return None
     manager = context.window_manager
     window = next((item for item in manager.windows if item.as_pointer() == _owner[0]), None) if manager else None
     screen = window.screen if window is not None else None
-    area = next((item for item in screen.areas if _owner_key(window, item) == _owner), None) if screen else None
-    if area is None:
-        disable_overlay()
-    return area
+    return next((item for item in screen.areas if _owner_key(window, item) == _owner), None) if screen else None
 
 
 def is_overlay_active(rig_uid: int | None = None, *, context=None) -> bool:
@@ -146,7 +142,7 @@ def _current_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
     return snapshot if snapshot is not None and snapshot.rig_uid == _rig_uid else None
 
 
-def _set_status_hint(workspace, hint):
+def set_status_hint(workspace, hint):
     global _hint_workspace, _hint
     if _hint_workspace == workspace and _hint == hint:
         return
@@ -177,22 +173,22 @@ def _start_modal(context, operator):
     return context.window_manager.modal_handler_add(operator)
 
 
-def enable_overlay(context, modal_owner, rig_uid: int, snapshot_provider: _Provider, *, tab: str) -> bool:
+def enable_overlay(context, modal_owner, rig_uid: int, snapshot_provider: _Provider, *, tab: str):
     """Start the modal owner and install the draw handler in the same operation."""
     global _draw_handle, _rig_uid, _snapshot_provider, _owner, _tab
     region = interactive_region(context)
     if region is None:
-        return False
+        return None
     disable_overlay()
     with context.temp_override(region=region):
         if not _start_modal(context, modal_owner):
-            return False
+            return None
         handle = bpy.types.SpaceView3D.draw_handler_add(_draw_callback, (), "WINDOW", "POST_PIXEL")
-    _draw_handle = modal_owner._overlay = handle
+    _draw_handle = handle
     _owner = _owner_key(context.window, context.area)
     _rig_uid, _snapshot_provider, _tab = rig_uid, snapshot_provider, tab
     redraw_viewports()
-    return True
+    return handle
 
 
 def disable_overlay() -> None:
@@ -205,7 +201,7 @@ def disable_overlay() -> None:
             bpy.types.SpaceView3D.draw_handler_remove(handle, "WINDOW")
     finally:
         _cache.clear()
-        _set_status_hint(None, "")
+        set_status_hint(None, "")
         if handle is not None:
             redraw_viewports()
 
@@ -463,7 +459,6 @@ def _draw_callback() -> None:
     if not is_overlay_active(context=context) or context.region is None:
         return
     snapshot = _current_snapshot(context)
-    _set_status_hint(context.workspace, snapshot.status_hint if snapshot else "")
     if snapshot is None:
         return
     system = context.preferences.system

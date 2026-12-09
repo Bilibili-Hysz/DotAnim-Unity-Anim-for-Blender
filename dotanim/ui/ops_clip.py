@@ -2,7 +2,6 @@
 """Operators for switching clips and interacting with inspected content."""
 
 from math import ceil, floor, isfinite
-from pathlib import Path
 
 import bpy
 
@@ -99,7 +98,7 @@ class DOTANIM_OT_switch_clip(_ClipRowCommand, bpy.types.Operator):
     )
 
     def run(self, context, rig):
-        action = _ClipRowCommand.row_action(self, rig)
+        action = self.row_action(rig)
         clip_switcher.switch_rig_action(rig, action, scene=context.scene, sync_scene_range=self.sync_scene_range)
         inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene))
 
@@ -108,18 +107,19 @@ class DOTANIM_OT_refresh_clip_summary(_ClipCommand, bpy.types.Operator):
     bl_idname = "dotanim.refresh_clip_summary"
     bl_label = "Refresh Clip Summary"
     bl_description = "Rescan the active clip after editing curves in Blender"
-    bl_options = {"UNDO"}
+    bl_options = set()
 
-    def run(self, context, rig):
+    def execute(self, context):
+        rig = active_armature(context)
         action = rig_action(rig)
-        slot = active_action_slot(rig)
         bump_cache_revision()
         clear_inspector_cache()
         if action is not None:
             inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene), force=True)
-            if (source_path := get_source_path(action, slot)) is not None:
+            if (source_path := get_source_path(action, active_action_slot(rig))) is not None:
                 has_backup(source_path)
         refresh_clip_list_cache(rig)
+        return {"FINISHED"}
 
 
 class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
@@ -169,7 +169,7 @@ class DOTANIM_OT_delete_clip(_ClipRowCommand, bpy.types.Operator):
     def invoke(self, context, event):
         try:
             rig = prepare_rig(active_armature(context))
-            action = _ClipRowCommand.row_action(self, rig)
+            action = self.row_action(rig)
             scene = getattr(context, "scene", None)
             meshes = inspect_armature(rig, scene=scene).meshes.values()
             self._other_users = clip_switcher.other_clip_users(action, rig, meshes, scene=scene)
@@ -213,7 +213,7 @@ class DOTANIM_OT_delete_clip(_ClipRowCommand, bpy.types.Operator):
     def run(self, context, rig):
         clip_switcher.delete_rig_action(
             rig,
-            _ClipRowCommand.row_action(self, rig),
+            self.row_action(rig),
             force_remove_shared=self.delete_for_all_users,
             scene=context.scene,
         )
@@ -237,7 +237,7 @@ class DOTANIM_OT_toggle_clip_fake_user(_ClipRowCommand, bpy.types.Operator):
     bl_description = "Keep the Action in the blend file even if no object uses it"
 
     def run(self, context, rig):
-        action = _ClipRowCommand.row_action(self, rig)
+        action = self.row_action(rig)
         action.use_fake_user = not action.use_fake_user
 
 
@@ -311,27 +311,41 @@ class DOTANIM_OT_reset_neutral_pose(_ClipCommand, bpy.types.Operator):
         clip_switcher.reset_rig_neutral(rig, scene=context.scene)
 
 
-class DOTANIM_OT_reveal_clip_folder(_ClipCommand, bpy.types.Operator):
+class DOTANIM_OT_reveal_clip_folder(bpy.types.Operator):
     bl_idname = "dotanim.reveal_clip_folder"
     bl_label = "DotAnim: Open Clip Folder"
     bl_description = "Open the linked Unity clip’s folder in the system file browser"
-    bl_options = set()
-    directory: bpy.props.StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
+    bl_translation_context = CONTEXT
+
+    @staticmethod
+    def _folder(context, *, cached_only: bool = False):
+        rig = active_armature(context)
+        action = rig_action(rig)
+        target = (
+            get_source_path(action, active_action_slot(rig), cached_only=cached_only) if action is not None else None
+        )
+        return target.parent if target is not None else None
 
     @classmethod
     def poll(cls, context):
+        if cls._folder(context, cached_only=True) is None:
+            cls.poll_message_set("The clip folder is unavailable")
+            return False
         return True
 
-    def run(self, context, rig):
-        if self.directory:
-            folder = Path(bpy.path.abspath(self.directory))
-        else:
-            target = get_source_path(_named_action("", rig), active_action_slot(rig))
-            folder = target.parent if target is not None else None
+    def execute(self, context):
+        folder = self._folder(context)
         if folder is None or not folder.is_dir():
-            raise ValueError("The clip folder is unavailable")
-        if bpy.ops.wm.path_open(filepath=str(folder)) != {"FINISHED"}:
-            raise ValueError("Could not open the clip folder")
+            self.report({"WARNING"}, "The clip folder is unavailable")
+            return {"CANCELLED"}
+        try:
+            if bpy.ops.wm.path_open(filepath=str(folder)) == {"FINISHED"}:
+                return {"FINISHED"}
+        except (OSError, RuntimeError) as error:
+            self.report({"WARNING"}, str(error))
+            return {"CANCELLED"}
+        self.report({"WARNING"}, "Could not open the clip folder")
+        return {"CANCELLED"}
 
 
 CLASSES = (

@@ -1,22 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# The reload branch uses module bindings from the previous import.
+# ruff: noqa: F401, F821
 """Blender platform services for DotAnim."""
 
-_needs_reload = "namespace" in locals()
-from . import (  # noqa: E402
-    namespace,
-    i18n_catalog,
-    diagnostics_env,
-    action_io,
-    clip_properties,
-    managed_storage,
-    backup_store,
-    presets,
-    rig_inspector,
-    session_state,
-    gpu_hud,
-)
-
-if _needs_reload:
+if "namespace" in locals():
     import importlib
 
     namespace = importlib.reload(namespace)
@@ -30,3 +17,17 @@ if _needs_reload:
     rig_inspector = importlib.reload(rig_inspector)
     session_state = importlib.reload(session_state)
     gpu_hud = importlib.reload(gpu_hud)
+else:
+    from . import (
+        namespace,
+        i18n_catalog,
+        diagnostics_env,
+        action_io,
+        clip_properties,
+        managed_storage,
+        backup_store,
+        presets,
+        rig_inspector,
+        session_state,
+        gpu_hud,
+    )

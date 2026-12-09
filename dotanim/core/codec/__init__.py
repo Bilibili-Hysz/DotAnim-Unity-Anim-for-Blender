@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
+# The reload branch uses module bindings from the previous import.
+# ruff: noqa: F401, F821
 """Read and write Unity AnimationClips."""
 
 from os import PathLike
 from pathlib import Path
 
-from ..ir import AnimClipIR
-
-_needs_reload = "yaml_bindings" in locals()
-from . import (  # noqa: E402
-    yaml_bindings,
-    yaml_parser,
-    yaml_writer,
-)
-
-if _needs_reload:
+if "yaml_bindings" in locals():
     import importlib
 
     yaml_bindings = importlib.reload(yaml_bindings)
     yaml_parser = importlib.reload(yaml_parser)
     yaml_writer = importlib.reload(yaml_writer)
+else:
+    from . import (
+        yaml_bindings,
+        yaml_parser,
+        yaml_writer,
+    )
 
-from .yaml_parser import (  # noqa: E402
+from ..ir import AnimClipIR
+from .yaml_parser import (
     DEFAULT_MAX_ANIM_BYTES,
     AnimHeaderPreview,
     inspect_anim_header,
@@ -30,7 +30,7 @@ from .yaml_parser import (  # noqa: E402
     parse_anim_text,
     read_anim_bytes,
 )
-from .yaml_writer import write_anim_file, write_anim_text  # noqa: E402
+from .yaml_writer import write_anim_file, write_anim_text
 
 __all__ = [
     "DEFAULT_MAX_ANIM_BYTES",

@@ -45,7 +45,7 @@ def sample_frames(key_frames: set[float]) -> list[float]:
     if not key_frames:
         return []
     if not all(isfinite(frame) for frame in key_frames):
-        raise ValueError(f"Animation timing must be finite ({'frame'})")
+        raise ValueError("Animation timing must be finite (frame)")
     first, last = ceil(min(key_frames)), floor(max(key_frames))
     subframes = sum(frame % 1 != 0 for frame in key_frames)
     _check_sample_count(max(0, last - first + 1) + subframes)
@@ -327,7 +327,7 @@ class ExportGrid:
         """Build interpolation probes between the supplied sorted output knots."""
         _check_sample_count(len(frames))
         if not all(isfinite(frame) for frame in frames):
-            raise ValueError(f"Animation timing must be finite ({'frame'})")
+            raise ValueError("Animation timing must be finite (frame)")
         probes: list[float] = []
         pre_jump_probe: dict[int, int] = {}
         guards = {}
