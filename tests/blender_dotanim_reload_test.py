@@ -38,6 +38,7 @@ def main():
     expected_modules = sorted(
         key for key in sys.modules if key == name or key.startswith(name + '.')
     )
+    assert len(expected_modules) == 65
     load_scripts = bpy.utils.load_scripts
 
     def observe_reload(*args, **kwargs):

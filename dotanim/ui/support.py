@@ -4,21 +4,26 @@
 import bpy
 
 from ..core.humanoid import auto_map_humanoid_bones
-from ..platform.diagnostics_env import detect_gpu_backend, detect_os_name, get_last_error, record_error
+from ..platform.diagnostics_env import (
+    detect_gpu_backend,
+    detect_os_name,
+    get_last_error,
+    record_error,
+)
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import DISPLAY_NAME, EXTENSION_ID, VERSION
 from ..state.rig_profile import peek_stored_bone_map
 from .common import active_armature
 
-__all__ = ['diagnostic_markdown', 'record_error']
+__all__ = ["diagnostic_markdown", "record_error"]
 
 
 def _diagnostic_fields(context: bpy.types.Context) -> dict[str, str | int]:
     os_name = detect_os_name()
-    backend = detect_gpu_backend(context) or bpy.app.translations.pgettext_iface('Unknown', CONTEXT)
+    backend = detect_gpu_backend(context) or bpy.app.translations.pgettext_iface("Unknown", CONTEXT)
     rig = active_armature(context)
     bones = rig.data.bones if rig is not None else ()
-    rig_type = bpy.app.translations.pgettext_iface('No Armature', CONTEXT)
+    rig_type = bpy.app.translations.pgettext_iface("No Armature", CONTEXT)
     if rig is not None:
         parents = {bone.name: bone.parent.name if bone.parent else None for bone in bones}
         mapping = peek_stored_bone_map(rig) or auto_map_humanoid_bones(parents, parent_map=parents)
@@ -35,9 +40,15 @@ def _diagnostic_fields(context: bpy.types.Context) -> dict[str, str | int]:
         else bpy.app.translations.pgettext_iface("None", CONTEXT)
     )
     return {
-        'OS': os_name, 'Blender Version': '.'.join(map(str, bpy.app.version)), 'GPU Backend': backend,
-        'Extension ID': EXTENSION_ID, 'Extension Name': DISPLAY_NAME, 'Extension Version': VERSION,
-        'Armature Bone Count': len(bones), 'Inferred Rig Type': rig_type, 'Last Error': last_error,
+        "OS": os_name,
+        "Blender Version": ".".join(map(str, bpy.app.version)),
+        "GPU Backend": backend,
+        "Extension ID": EXTENSION_ID,
+        "Extension Name": DISPLAY_NAME,
+        "Extension Version": VERSION,
+        "Armature Bone Count": len(bones),
+        "Inferred Rig Type": rig_type,
+        "Last Error": last_error,
     }
 
 

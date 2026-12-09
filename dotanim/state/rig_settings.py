@@ -8,62 +8,64 @@ from . import rig_profile
 
 EXPORT_EVALUATION_MODES = (
     (
-        'AUTO',
-        'Auto',
-        'Use F-Curves on clean rigs and evaluate visual motion for constraints and drivers',
+        "AUTO",
+        "Auto",
+        "Use F-Curves on clean rigs and evaluate visual motion for constraints and drivers",
     ),
-    ('FCURVE', 'F-Curve Fast Path', 'Evaluate Action F-Curves directly'),
+    ("FCURVE", "F-Curve Fast Path", "Evaluate Action F-Curves directly"),
     (
-        'DEPSGRAPH',
-        'Sample Final Pose (Rig / Constraints)',
-        'Capture final evaluated pose including ARP, Rigify, IK constraints and drivers without modifying the rig',
+        "DEPSGRAPH",
+        "Sample Final Pose (Rig / Constraints)",
+        "Capture final evaluated pose including ARP, Rigify, IK constraints and drivers without modifying the rig",
     ),
 )
 EXPORT_YAML_VERSIONS = (
     (
-        'V7',
-        'Unity 2022.3+ (v7)',
-        'Write Unity serializedVersion 7 assets without reserialization diff',
+        "V7",
+        "Unity 2022.3+ (v7)",
+        "Write Unity serializedVersion 7 assets without reserialization diff",
     ),
-    ('V8', 'Unity 6 (v8)', 'Write Unity 6 serializedVersion 8 assets with metaData fields'),
+    ("V8", "Unity 6 (v8)", "Write Unity 6 serializedVersion 8 assets with metaData fields"),
     (
-        'V6',
-        'Legacy 2019-2021 (v6)',
-        'Write legacy serializedVersion 6 assets for older Unity editors',
+        "V6",
+        "Legacy 2019-2021 (v6)",
+        "Write legacy serializedVersion 6 assets for older Unity editors",
     ),
 )
 EXPORT_CLIP_TYPES = (
-    ('AUTO', 'Auto', 'Reuse the imported clip type, or use Generic for a Blender-authored Action'),
-    ('HUMANOID', 'Humanoid', 'Export mapped bone rotations as Unity muscle curves'),
-    ('GENERIC', 'Generic', 'Export as Unity Generic transform curves'),
-    ('LEGACY', 'Legacy', 'Export as Unity Legacy transform curves'),
+    ("AUTO", "Auto", "Reuse the imported clip type, or use Generic for a Blender-authored Action"),
+    ("HUMANOID", "Humanoid", "Export mapped bone rotations as Unity muscle curves"),
+    ("GENERIC", "Generic", "Export as Unity Generic transform curves"),
+    ("LEGACY", "Legacy", "Export as Unity Legacy transform curves"),
 )
 EXPORT_LOOP_MODES = (
-    ('AUTO', 'Follow Clip Metadata', 'Reuse the imported Loop Time value'),
-    ('ON', 'Loop On', 'Enable Loop Time, for example for a walk cycle'),
-    ('OFF', 'Loop Off', 'Disable Loop Time, for example for a jump'),
+    ("AUTO", "Follow Clip Metadata", "Reuse the imported Loop Time value"),
+    ("ON", "Loop On", "Enable Loop Time, for example for a walk cycle"),
+    ("OFF", "Loop Off", "Disable Loop Time, for example for a jump"),
 )
 EXPORT_FRAME_RANGE_MODES = (
-    ('ACTION', 'Action Range', 'Export the full Action range'),
-    ('SCENE', 'Scene Range', 'Export the scene start and end frames'),
-    ('PREVIEW', 'Preview Range', 'Export the preview range or fall back to the scene range'),
+    ("ACTION", "Action Range", "Export the full Action range"),
+    ("SCENE", "Scene Range", "Export the scene start and end frames"),
+    ("PREVIEW", "Preview Range", "Export the preview range or fall back to the scene range"),
 )
-HUD_TAB_ITEMS = (('BODY', 'Body', ''), ('HANDS', 'Hands', ''), ('FACE', 'Face', ''))
+HUD_TAB_ITEMS = (("BODY", "Body", ""), ("HANDS", "Hands", ""), ("FACE", "Face", ""))
 HUD_DOCK_ITEMS = (
-    ('BOTTOM_LEFT', 'Bottom Left', ''), ('BOTTOM_RIGHT', 'Bottom Right', ''),
-    ('TOP_LEFT', 'Top Left', ''), ('TOP_RIGHT', 'Top Right', ''),
+    ("BOTTOM_LEFT", "Bottom Left", ""),
+    ("BOTTOM_RIGHT", "Bottom Right", ""),
+    ("TOP_LEFT", "Top Left", ""),
+    ("TOP_RIGHT", "Top Right", ""),
 )
-CLIP_FPS_TOOLTIP = 'ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene FPS'
-FRAME_RANGE_TOOLTIP = 'Fit the scene range to the imported clip, for example frames 1–61'
+CLIP_FPS_TOOLTIP = "ON: 1 second at 60 FPS spans 60 frames · OFF: use the scene FPS"
+FRAME_RANGE_TOOLTIP = "Fit the scene range to the imported clip, for example frames 1–61"
 PREFIX_TOOLTIP = 'ON: "Armature/Hips/Spine" · OFF: "Hips/Spine"'
-IK_TOOLTIP = 'Include Humanoid hand and foot IK tracks, for example LeftFootT'
+IK_TOOLTIP = "Include Humanoid hand and foot IK tracks, for example LeftFootT"
 TDOF_TOOLTIP = (
-    'Export bone shifts for Chest, UpperChest, Neck, Shoulders and UpperLegs '
-    '(requires Translate DoF enabled on Unity Avatar)'
+    "Export bone shifts for Chest, UpperChest, Neck, Shoulders and UpperLegs "
+    "(requires Translate DoF enabled on Unity Avatar)"
 )
-ZERO_ORIGIN_TOOLTIP = 'Shift cropped clip timing to start at 0.0s without moving the character in 3D space'
-TRANSFORM_TOOLTIP = 'Include transform curves, for example a keyed accessory bone'
-BLENDSHAPE_TOOLTIP = 'Include facial curves, for example blendShape.Blink'
+ZERO_ORIGIN_TOOLTIP = "Shift cropped clip timing to start at 0.0s without moving the character in 3D space"
+TRANSFORM_TOOLTIP = "Include transform curves, for example a keyed accessory bone"
+BLENDSHAPE_TOOLTIP = "Include facial curves, for example blendShape.Blink"
 
 
 def _mapping_changed(item: bpy.types.PropertyGroup, _context: bpy.types.Context) -> None:
@@ -86,12 +88,8 @@ class DOTANIM_PG_bone_mapping_item(bpy.types.PropertyGroup):
     """One editable human-to-rig bone binding."""
 
     name: bpy.props.StringProperty(default="")
-    human_bone: bpy.props.StringProperty(
-        translation_context=CONTEXT, name="Human Bone", update=_human_bone_changed
-    )
-    rig_bone: bpy.props.StringProperty(
-        translation_context=CONTEXT, name="Rig Bone", update=_mapping_changed
-    )
+    human_bone: bpy.props.StringProperty(translation_context=CONTEXT, name="Human Bone", update=_human_bone_changed)
+    rig_bone: bpy.props.StringProperty(translation_context=CONTEXT, name="Rig Bone", update=_mapping_changed)
 
 
 class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
@@ -101,41 +99,61 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     bone_mapping_index: bpy.props.IntProperty(min=0)
     bone_mapping_filter: bpy.props.EnumProperty(
         translation_context=CONTEXT,
-        name='Mapping State',
-        items=(('ALL', 'All', ''), ('MAPPED', 'Mapped', ''), ('MISSING', 'Missing', ''), ('INVALID', 'Invalid', '')),
+        name="Mapping State",
+        items=(("ALL", "All", ""), ("MAPPED", "Mapped", ""), ("MISSING", "Missing", ""), ("INVALID", "Invalid", "")),
     )
     bone_region_filter: bpy.props.EnumProperty(
-        translation_context=CONTEXT, name='Bone Region', default=0,
-        items=(('ALL', 'All', ''), ('REQUIRED', 'Required', ''), ('BODY', 'Body', ''), ('HANDS', 'Hands', '')),
+        translation_context=CONTEXT,
+        name="Bone Region",
+        default=0,
+        items=(("ALL", "All", ""), ("REQUIRED", "Required", ""), ("BODY", "Body", ""), ("HANDS", "Hands", "")),
     )
     hud_tab: bpy.props.EnumProperty(
-        translation_context=CONTEXT, name='2D Map Tab', default=0, items=HUD_TAB_ITEMS,
+        translation_context=CONTEXT,
+        name="2D Map Tab",
+        default=0,
+        items=HUD_TAB_ITEMS,
     )
     hud_dock_corner: bpy.props.EnumProperty(
-        translation_context=CONTEXT, name='Dock Corner', default=0, items=HUD_DOCK_ITEMS,
+        translation_context=CONTEXT,
+        name="Dock Corner",
+        default=0,
+        items=HUD_DOCK_ITEMS,
     )
     hud_scale: bpy.props.FloatProperty(
-        translation_context=CONTEXT, name='Map Scale', default=1.0, min=0.6, max=2.0, subtype='FACTOR',
+        translation_context=CONTEXT,
+        name="Map Scale",
+        default=1.0,
+        min=0.6,
+        max=2.0,
+        subtype="FACTOR",
     )
     hud_opacity: bpy.props.FloatProperty(
-        translation_context=CONTEXT, name='Map Opacity', default=0.86, min=0.25, max=1.0, subtype='FACTOR',
+        translation_context=CONTEXT,
+        name="Map Opacity",
+        default=0.86,
+        min=0.25,
+        max=1.0,
+        subtype="FACTOR",
     )
-    hud_labels: bpy.props.BoolProperty(translation_context=CONTEXT, name='Show Binding Label', default=True)
+    hud_labels: bpy.props.BoolProperty(translation_context=CONTEXT, name="Show Binding Label", default=True)
     clip_list_filter: bpy.props.EnumProperty(
-        translation_context=CONTEXT, name='Clip Filter', default=0,
-        items=(('ALL', 'All', ''), ('IMPORTED', 'Imported (.anim)', '')),
+        translation_context=CONTEXT,
+        name="Clip Filter",
+        default=0,
+        items=(("ALL", "All", ""), ("IMPORTED", "Imported (.anim)", "")),
     )
     clip_list_index: bpy.props.IntProperty(min=0)
-    show_export_advanced: bpy.props.BoolProperty(translation_context=CONTEXT, name='Advanced', default=False)
-    show_armature_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name='Armature', default=False)
-    show_blendshape_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name='BlendShapes', default=True)
-    show_events_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name='Events', default=False)
-    blendshape_filter: bpy.props.StringProperty(translation_context=CONTEXT, name='Search BlendShapes', default='')
-    bone_detail_filter: bpy.props.StringProperty(translation_context=CONTEXT, name='Search Bones', default='')
+    show_export_advanced: bpy.props.BoolProperty(translation_context=CONTEXT, name="Advanced", default=False)
+    show_armature_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name="Armature", default=False)
+    show_blendshape_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name="BlendShapes", default=True)
+    show_events_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name="Events", default=False)
+    blendshape_filter: bpy.props.StringProperty(translation_context=CONTEXT, name="Search BlendShapes", default="")
+    bone_detail_filter: bpy.props.StringProperty(translation_context=CONTEXT, name="Search Bones", default="")
     tpose_snapshot: bpy.props.CollectionProperty(type=DOTANIM_PG_pose_matrix)
     calibration_source: bpy.props.EnumProperty(
         translation_context=CONTEXT,
-        name='Calibration',
+        name="Calibration",
         items=rig_profile.CALIBRATION_SOURCES,
         get=rig_profile.calibration_source,
         set=rig_profile.set_calibration_source,
@@ -143,58 +161,82 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     )
     use_tpose_snapshot: bpy.props.BoolProperty(
         translation_context=CONTEXT,
-        name='Use Snapshot',
+        name="Use Snapshot",
         set=rig_profile.set_use_snapshot,
-        get=lambda settings: settings.calibration_source == 'MANUAL_SNAPSHOT',
+        get=lambda settings: settings.calibration_source == "MANUAL_SNAPSHOT",
         update=rig_profile.calibration_changed,
     )
     use_clip_fps: bpy.props.BoolProperty(
-        translation_context=CONTEXT, name='Use Clip FPS', default=False, description=CLIP_FPS_TOOLTIP,
+        translation_context=CONTEXT,
+        name="Use Clip FPS",
+        default=False,
+        description=CLIP_FPS_TOOLTIP,
     )
     set_frame_range_on_import: bpy.props.BoolProperty(
-        translation_context=CONTEXT, name='Set Scene Frame Range', default=False, description=FRAME_RANGE_TOOLTIP,
+        translation_context=CONTEXT,
+        name="Set Scene Frame Range",
+        default=False,
+        description=FRAME_RANGE_TOOLTIP,
     )
     include_ik_goals: bpy.props.BoolProperty(
-        translation_context=CONTEXT, name="Include Humanoid IK Goals", default=True, description=IK_TOOLTIP,
+        translation_context=CONTEXT,
+        name="Include Humanoid IK Goals",
+        default=True,
+        description=IK_TOOLTIP,
     )
     has_translation_dof: bpy.props.BoolProperty(
         translation_context=CONTEXT,
-        name='Export Bone Translation',
+        name="Export Bone Translation",
         default=False,
         description=TDOF_TOOLTIP,
         update=rig_profile.calibration_changed,
     )
     export_evaluation_mode: bpy.props.EnumProperty(
         translation_context=CONTEXT,
-        name='Evaluation',
+        name="Evaluation",
         items=EXPORT_EVALUATION_MODES,
         default=0,
     )
     export_yaml_version: bpy.props.EnumProperty(
         translation_context=CONTEXT,
-        name='Unity YAML Version',
+        name="Unity YAML Version",
         items=EXPORT_YAML_VERSIONS,
         default=0,
     )
     export_loop_mode: bpy.props.EnumProperty(
-        translation_context=CONTEXT, name='Loop Time', items=EXPORT_LOOP_MODES, default=0,
+        translation_context=CONTEXT,
+        name="Loop Time",
+        items=EXPORT_LOOP_MODES,
+        default=0,
     )
     export_frame_range_mode: bpy.props.EnumProperty(
-        translation_context=CONTEXT, name='Export Frame Range', description='Choose which Blender frames to export',
-        items=EXPORT_FRAME_RANGE_MODES, default=0,
+        translation_context=CONTEXT,
+        name="Export Frame Range",
+        description="Choose which Blender frames to export",
+        items=EXPORT_FRAME_RANGE_MODES,
+        default=0,
     )
     export_zero_origin: bpy.props.BoolProperty(
-        translation_context=CONTEXT, name='Start Clip at 0.0s', default=True, description=ZERO_ORIGIN_TOOLTIP,
+        translation_context=CONTEXT,
+        name="Start Clip at 0.0s",
+        default=True,
+        description=ZERO_ORIGIN_TOOLTIP,
     )
     export_include_extra_transforms: bpy.props.BoolProperty(
-        translation_context=CONTEXT, name='Include Transform Animation', default=True, description=TRANSFORM_TOOLTIP,
+        translation_context=CONTEXT,
+        name="Include Transform Animation",
+        default=True,
+        description=TRANSFORM_TOOLTIP,
     )
     export_include_blendshapes: bpy.props.BoolProperty(
-        translation_context=CONTEXT, name='Include BlendShapes', default=True, description=BLENDSHAPE_TOOLTIP,
+        translation_context=CONTEXT,
+        name="Include BlendShapes",
+        default=True,
+        description=BLENDSHAPE_TOOLTIP,
     )
     export_include_armature_prefix: bpy.props.BoolProperty(
         translation_context=CONTEXT,
-        name='Include Armature Prefix',
+        name="Include Armature Prefix",
         default=True,
         description=PREFIX_TOOLTIP,
     )
@@ -212,5 +254,6 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         default=0,
         items=EXPORT_CLIP_TYPES,
     )
+
 
 CLASSES = (DOTANIM_PG_bone_mapping_item, DOTANIM_PG_pose_matrix, DOTANIM_PG_rig_settings)

@@ -18,7 +18,7 @@ WEBSITE = "https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender"
 # Blender identifies installed extensions by their repository-qualified module name.
 EXTENSION_MODULE = _ROOT_PACKAGE or EXTENSION_ID
 CLASS_PREFIX = EXTENSION_ID.upper()
-RIG_PROPERTY = 'dotanim_settings'
+RIG_PROPERTY = "dotanim_settings"
 
 
 def rig_options(armature: bpy.types.Object) -> bpy.types.PropertyGroup | None:

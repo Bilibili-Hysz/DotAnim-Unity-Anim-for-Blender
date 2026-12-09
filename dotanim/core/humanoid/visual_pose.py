@@ -17,12 +17,12 @@ from ..math_utils import (
 )
 
 _Mat3 = tuple[Vec3, Vec3, Vec3]
-_IDENTITY: _Mat3 = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
+_IDENTITY: _Mat3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
 
 
 def _complete_frame(rows: _Mat3) -> _Mat3:
     """Recover a right-handed frame from the best-conditioned surviving columns."""
-    columns = list(zip(*rows))
+    columns = list(zip(*rows, strict=True))
     i = max(range(3), key=lambda k: hypot(*columns[k]))
     first = divide(columns[i], hypot(*columns[i]))
     j = max(((i + 1) % 3, (i + 2) % 3), key=lambda k: hypot(*cross(first, columns[k])))
@@ -32,7 +32,7 @@ def _complete_frame(rows: _Mat3) -> _Mat3:
     normal = divide(normal, hypot(*normal))
     columns[i], columns[j] = first, cross(normal, first)
     columns[3 - i - j] = normal if j == (i + 1) % 3 else tuple(-v for v in normal)
-    return tuple(zip(*columns))
+    return tuple(zip(*columns, strict=True))
 
 
 def mat3_polar_rotation(matrix: Sequence[Sequence[float]]) -> _Mat3:
@@ -42,7 +42,7 @@ def mat3_polar_rotation(matrix: Sequence[Sequence[float]]) -> _Mat3:
     if not magnitude or not all(isfinite(v) for row in rows for v in row):
         return _IDENTITY
     rows = tuple(divide(row, magnitude) for row in rows)
-    if dot(rows[0], cross(rows[1], rows[2])) < 0.:
+    if dot(rows[0], cross(rows[1], rows[2])) < 0.0:
         rows = tuple((-x, y, z) for x, y, z in rows)
 
     for _ in range(32):
@@ -52,8 +52,11 @@ def mat3_polar_rotation(matrix: Sequence[Sequence[float]]) -> _Mat3:
             return _complete_frame(rows)
         inverse_t = tuple(divide(row, determinant) for row in cofactors)
         gamma = sqrt(hypot(*(v for row in inverse_t for v in row)) / hypot(*(v for row in rows for v in row)))
-        update = tuple(tuple(.5 * (gamma * v + w / gamma) for v, w in zip(a, b)) for a, b in zip(rows, inverse_t))
-        error = max(abs(v - w) for a, b in zip(rows, update) for v, w in zip(a, b))
+        update = tuple(
+            tuple(0.5 * (gamma * v + w / gamma) for v, w in zip(a, b, strict=True))
+            for a, b in zip(rows, inverse_t, strict=True)
+        )
+        error = max(abs(v - w) for a, b in zip(rows, update, strict=True) for v, w in zip(a, b, strict=True))
         rows = update
         if error <= 1e-12:
             break
@@ -67,7 +70,7 @@ def visual_rotation_quat(matrix: Sequence[Sequence[float]]) -> Quat:
 
 def compose_visual_chain_quats(local_rotations: Iterable[Quat]) -> Quat:
     """Compose parent-to-child local orientations, including intermediate roll bones."""
-    result = (1., 0., 0., 0.)
+    result = (1.0, 0.0, 0.0, 0.0)
     for rotation in local_rotations:
         result = quat_mul(result, rotation)
     return quat_normalize(result)

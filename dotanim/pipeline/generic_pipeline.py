@@ -13,7 +13,6 @@ import bpy
 from mathutils import Matrix
 
 from ..core.humanoid.visual_pose import mat3_polar_rotation
-from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, TransformTrack
 from ..core.math_utils import (
     Quat,
@@ -26,6 +25,14 @@ from ..core.math_utils import (
     quat_dot,
     quat_normalize,
 )
+from ..platform.action_io import (
+    action_has_multiple_layers,
+    ensure_armature_pose,
+    ensure_slot_channelbag,
+    is_modifier_only,
+    object_slot_for_export,
+)
+from ..platform.rig_inspector import RigInfo, inspect_armature
 from .clip_metadata import (
     BLENDSHAPE_TO_UNITY,
     export_origin,
@@ -33,9 +40,16 @@ from .clip_metadata import (
     restore_clip_metadata,
     store_clip_metadata,
 )
-from .curve_export import ExportGrid, direct_frame_range, encode_curve, encode_scalar, visual_grid, warn_fcurve
-from .curve_import import validate_import_timing
 from .clip_switcher import import_action_bindings
+from .curve_export import (
+    ExportGrid,
+    direct_frame_range,
+    encode_curve,
+    encode_scalar,
+    visual_grid,
+    warn_fcurve,
+)
+from .curve_import import validate_import_timing
 from .curve_infinity import CLAMPED, Infinity, shared_curve_infinity
 from .track_codec import (
     BONE_CHANNELS,
@@ -54,15 +68,13 @@ from .track_codec import (
     rotation_channel,
     shape_key_binding,
 )
-from .visual_binding import FCurves, active_driver_channels, slot_fcurves, visual_channels, visual_evaluation
-from ..platform.action_io import (
-    action_has_multiple_layers,
-    ensure_armature_pose,
-    ensure_slot_channelbag,
-    is_modifier_only,
-    object_slot_for_export,
+from .visual_binding import (
+    FCurves,
+    active_driver_channels,
+    slot_fcurves,
+    visual_channels,
+    visual_evaluation,
 )
-from ..platform.rig_inspector import RigInfo, inspect_armature
 
 if TYPE_CHECKING:
     from ..platform.action_io import ActionSlot
@@ -80,7 +92,11 @@ def validate_rate(rate: float) -> None:
 
 
 def action_rate(
-    action: bpy.types.Action, sample_rate: float | None, *, slot=None, scene: bpy.types.Scene | None = None,
+    action: bpy.types.Action,
+    sample_rate: float | None,
+    *,
+    slot=None,
+    scene: bpy.types.Scene | None = None,
 ) -> float:
     if sample_rate is not None:
         return sample_rate
@@ -96,7 +112,7 @@ def import_generic_clip(
     frame_start: float = 1.0,
     action_name: str | None = None,
     assign: bool = True,
-    rotation_mode: str | None = 'KEEP',
+    rotation_mode: str | None = "KEEP",
     dense_rate: float | None = None,
     exact_source: bool = True,
     linear_samples: bool = False,
@@ -109,10 +125,12 @@ def import_generic_clip(
     validate_import_timing(clip, rate, frame_start)
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj, scene=scene)
-    with import_action_bindings(action_name or clip.name, armature_obj, transaction, scene=scene) as (
-        action, bindings, rollback,
+    with import_action_bindings(action_name or clip.name, armature_obj, transaction) as (
+        action,
+        bindings,
+        rollback,
     ):
-        slot, bag = ensure_slot_channelbag(action, 'OBJECT', armature_obj.name)
+        slot, bag = ensure_slot_channelbag(action, "OBJECT", armature_obj.name)
         if assign:
             bindings[armature_obj] = slot
         consumed_floats: set[int] = set()
@@ -125,15 +143,29 @@ def import_generic_clip(
             rate,
             frame_start,
             import_root_object=True,
-            assign=assign, rotation_mode=rotation_mode, dense_rate=dense_rate,
-            exact_source=exact_source, linear_samples=linear_samples,
+            assign=assign,
+            rotation_mode=rotation_mode,
+            dense_rate=dense_rate,
+            exact_source=exact_source,
+            linear_samples=linear_samples,
             consumed_floats=consumed_floats,
-            unmatched_transforms=unmatched_transforms, action=action, slot=slot,
+            unmatched_transforms=unmatched_transforms,
+            action=action,
+            slot=slot,
         )
         import_blendshapes(
-            clip, rig, action, rate, frame_start, bindings if assign else None, rollback,
+            clip,
+            rig,
+            action,
+            rate,
+            frame_start,
+            bindings if assign else None,
+            rollback,
+            armature=armature_obj,
+            scene=scene,
             outgoing_action=armature_obj.animation_data.action if armature_obj.animation_data else None,
-            consumed_floats=consumed_floats, dense_rate=dense_rate,
+            consumed_floats=consumed_floats,
+            dense_rate=dense_rate,
         )
         store_clip_metadata(
             action,
@@ -152,13 +184,17 @@ def use_visual_export(
     armature: bpy.types.Object,
     rig: RigInfo,
     action: bpy.types.Action,
-    *, relevant_bones: set[str] | None = None, include_blendshapes: bool = True,
+    *,
+    relevant_bones: set[str] | None = None,
+    include_blendshapes: bool = True,
 ) -> bool:
-    if mode not in {'AUTO', 'FCURVE', 'DEPSGRAPH'}:
-        raise ValueError(Message('Unknown export evaluation mode {mode!r}', mode=mode))
-    return mode == 'DEPSGRAPH' or (
-        mode == 'AUTO' and has_visual_animation(armature, rig, action, relevant_bones=relevant_bones,
-                                                include_blendshapes=include_blendshapes)
+    if mode not in {"AUTO", "FCURVE", "DEPSGRAPH"}:
+        raise ValueError(f"Unknown export evaluation mode {mode!r}")
+    return mode == "DEPSGRAPH" or (
+        mode == "AUTO"
+        and has_visual_animation(
+            armature, rig, action, relevant_bones=relevant_bones, include_blendshapes=include_blendshapes
+        )
     )
 
 
@@ -221,11 +257,16 @@ def _visual_trs(matrix: Matrix) -> tuple[Vec3, Quat, Vec3]:
 
 _TRS = tuple[Vec3, Quat, Vec3]
 _ShapeSamples = dict[bpy.types.Object, dict[str, list[float]]]
-_Bindings = dict[bpy.types.ID, tuple[bpy.types.Action | None, 'ActionSlot | None']]
+_Bindings = dict[bpy.types.ID, tuple[bpy.types.Action | None, "ActionSlot | None"]]
 
 
 def _visual_shape_bindings(
-    action: bpy.types.Action, rig: RigInfo, include_shapes: bool, *, is_active: bool, include_live_shapekeys: bool,
+    action: bpy.types.Action,
+    rig: RigInfo,
+    include_shapes: bool,
+    *,
+    is_active: bool,
+    include_live_shapekeys: bool,
 ) -> tuple[_Bindings, list[bpy.types.FCurve], _ShapeSamples, dict[bpy.types.Object, dict[str, str]]]:
     bindings: _Bindings = {}
     curves: list[bpy.types.FCurve] = []
@@ -244,21 +285,23 @@ def _visual_shape_bindings(
         channels = active_driver_channels(keys.animation_data) if include_live_shapekeys else ()
         paths = {path for path, _ in channels}
         paths.update(curve.data_path for curve in authored.values() if has_curve_modifiers(curve))
-        names = {block.name: [] for block in keys.key_blocks if block.path_from_id('value') in paths}
+        names = {block.name: [] for block in keys.key_blocks if block.path_from_id("value") in paths}
         if names:
             samples[mesh] = names
             source_paths[mesh] = blendshape_paths(*binding)
     return bindings, curves, samples, source_paths
 
 
-_TRS_FIELDS = ('position', 'rotation', 'scale')
-_TRANSFORM_FIELD = {'location': 'position', **dict.fromkeys(ROTATION_CHANNELS, 'rotation'), 'scale': 'scale'}
+_TRS_FIELDS = ("position", "rotation", "scale")
+_TRANSFORM_FIELD = {"location": "position", **dict.fromkeys(ROTATION_CHANNELS, "rotation"), "scale": "scale"}
 
 
 def _transform_fields(
-    owner: bpy.types.Object | bpy.types.PoseBone, paths: set[str], properties: Iterable[str],
+    owner: bpy.types.Object | bpy.types.PoseBone,
+    paths: set[str],
+    properties: Iterable[str],
 ) -> set[str]:
-    return {_TRANSFORM_FIELD[prop.removeprefix('delta_')] for prop in properties if owner.path_from_id(prop) in paths}
+    return {_TRANSFORM_FIELD[prop.removeprefix("delta_")] for prop in properties if owner.path_from_id(prop) in paths}
 
 
 def _constraint_fields(owner: bpy.types.Object | bpy.types.PoseBone) -> set[str]:
@@ -267,16 +310,16 @@ def _constraint_fields(owner: bpy.types.Object | bpy.types.PoseBone) -> set[str]
         if constraint.mute or not constraint.is_valid or not constraint.influence:
             continue
         kind = constraint.type
-        if kind in {'COPY_LOCATION', 'LIMIT_LOCATION', 'LIMIT_DISTANCE', 'FLOOR', 'CLAMP_TO'}:
-            fields.add('position')
-        elif kind in {'COPY_ROTATION', 'LIMIT_ROTATION', 'TRACK_TO', 'DAMPED_TRACK', 'LOCKED_TRACK'}:
-            fields.add('rotation')
-        elif kind in {'COPY_SCALE', 'LIMIT_SCALE', 'MAINTAIN_VOLUME'}:
-            fields.add('scale')
-        elif kind == 'COPY_TRANSFORMS':
+        if kind in {"COPY_LOCATION", "LIMIT_LOCATION", "LIMIT_DISTANCE", "FLOOR", "CLAMP_TO"}:
+            fields.add("position")
+        elif kind in {"COPY_ROTATION", "LIMIT_ROTATION", "TRACK_TO", "DAMPED_TRACK", "LOCKED_TRACK"}:
+            fields.add("rotation")
+        elif kind in {"COPY_SCALE", "LIMIT_SCALE", "MAINTAIN_VOLUME"}:
+            fields.add("scale")
+        elif kind == "COPY_TRANSFORMS":
             fields.update(_TRS_FIELDS)
-        elif kind == 'TRANSFORM':
-            fields.add({'LOCATION': 'position', 'ROTATION': 'rotation', 'SCALE': 'scale'}[constraint.map_to])
+        elif kind == "TRANSFORM":
+            fields.add({"LOCATION": "position", "ROTATION": "rotation", "SCALE": "scale"}[constraint.map_to])
         # For solvers such as IK, detect the actual affected channels across the chain.
     return fields
 
@@ -292,7 +335,7 @@ class _VisualTrack:
             self.rest = sample
         for field, value, rest in zip(_TRS_FIELDS, sample, self.rest, strict=True):
             if field not in self.channels:
-                if field == 'rotation':
+                if field == "rotation":
                     changed = 1.0 - abs(quat_dot(value, rest)) > 1e-11
                 else:
                     changed = any(abs(a - b) > 1e-5 for a, b in zip(value, rest, strict=True))
@@ -324,8 +367,14 @@ class _VisualTransforms:
 
 
 def _visual_transforms(
-    armature: bpy.types.Object, rig: RigInfo, curves: FCurves,
-    *, include_transforms: bool, exclude: set[str], hybrid: bool, preserve_cycles: bool,
+    armature: bpy.types.Object,
+    rig: RigInfo,
+    curves: FCurves,
+    *,
+    include_transforms: bool,
+    exclude: set[str],
+    hybrid: bool,
+    preserve_cycles: bool,
 ) -> _VisualTransforms:
     def cycles(owner: bpy.types.Object | bpy.types.PoseBone, fields: set[str], properties: Iterable[str]):
         grouped: dict[str, list[bpy.types.FCurve]] = {}
@@ -337,7 +386,8 @@ def _visual_transforms(
                     curves[path, index] for index in range(BONE_CHANNELS[prop]) if (path, index) in curves
                 )
         return {
-            field: (infinity, tuple(group[0].range())) for field, group in grouped.items()
+            field: (infinity, tuple(group[0].range()))
+            for field, group in grouped.items()
             if (infinity := shared_curve_infinity(group)) != CLAMPED
         }
 
@@ -348,28 +398,32 @@ def _visual_transforms(
         if not include_transforms or bone.name in exclude:
             continue
         pb = armature.pose.bones[bone.name]
-        properties = ('location', rotation_channel(pb), 'scale')
+        properties = ("location", rotation_channel(pb), "scale")
         if hybrid and not _transform_fields(pb, keyed_paths, properties):
             continue  # Hybrid clips own only extra transforms authored alongside the muscles.
         fields = _transform_fields(pb, paths, properties) | _constraint_fields(pb)
         rest = Matrix(pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest(rig, bone)))
         cyclic = cycles(pb, fields, properties) if preserve_cycles else {}
         bones[bone.name] = _VisualTrack(_visual_trs(rest), {field: [] for field in fields}, cyclic)
-    base_properties = ('location', rotation_channel(armature), 'scale')
-    properties = ('location', 'scale', 'delta_location', 'delta_scale', *object_rotation_channels(armature))
+    base_properties = ("location", rotation_channel(armature), "scale")
+    properties = ("location", "scale", "delta_location", "delta_scale", *object_rotation_channels(armature))
     fields = _transform_fields(armature, paths, properties) | _constraint_fields(armature)
     cyclic = {}
     if include_transforms and preserve_cycles and not hybrid:
         if armature.parent is None:
             cyclic = cycles(armature, fields, base_properties)
-        elif armature.parent_type == 'OBJECT':
-            cyclic = cycles(armature, fields & {'position'}, ('location',))
+        elif armature.parent_type == "OBJECT":
+            cyclic = cycles(armature, fields & {"position"}, ("location",))
     return _VisualTransforms(bones, _VisualTrack(None, {field: [] for field in fields}, cyclic))
 
 
 def _encode_visual_transforms(
-    transforms: _VisualTransforms, rig: RigInfo, include_prefix: bool,
-    grid: ExportGrid, fps: float, start: float,
+    transforms: _VisualTransforms,
+    rig: RigInfo,
+    include_prefix: bool,
+    grid: ExportGrid,
+    fps: float,
+    start: float,
 ) -> list[TransformTrack]:
     def track(path: str, samples: _VisualTrack) -> TransformTrack:
         output = TransformTrack(path)
@@ -380,32 +434,35 @@ def _encode_visual_transforms(
                 field_grid, indices = grid.visual_subrange(*bounds)
                 values = [values[index] for index in indices]
                 output.section_meta[field] = (*infinity, output.rotation_order)
-            setattr(output, field, encode_curve(field_grid, values, fps, start, quaternion=field == 'rotation'))
+            setattr(output, field, encode_curve(field_grid, values, fps, start, quaternion=field == "rotation"))
         return output
 
     result = []
     root = transforms.root
     if root.rest is not None and root.channels:
-        result.append(track('', root))
+        result.append(track("", root))
     for name, samples in transforms.bones.items():
         if samples.channels:
             bone = rig.bones[name]
-            path = f'{rig.armature_name}/{bone.path}' if include_prefix else bone.path
+            path = f"{rig.armature_name}/{bone.path}" if include_prefix else bone.path
             result.append(track(path, samples))
     return result
 
 
 def _encode_visual_shapes(
-    shape_samples: _ShapeSamples, source_paths: dict[bpy.types.Object, dict[str, str]],
-    grid: ExportGrid, fps: float, start: float,
+    shape_samples: _ShapeSamples,
+    source_paths: dict[bpy.types.Object, dict[str, str]],
+    grid: ExportGrid,
+    fps: float,
+    start: float,
 ) -> list[FloatTrack]:
     result = []
     for mesh, names in shape_samples.items():
         blocks = mesh.data.shape_keys.key_blocks
         for name, values in names.items():
-            path = source_paths[mesh].get(blocks[name].path_from_id('value'), mesh.name)
+            path = source_paths[mesh].get(blocks[name].path_from_id("value"), mesh.name)
             keys = encode_scalar(grid, values, fps, start)
-            result.append(FloatTrack(path, f'blendShape.{name}', 137, keys))
+            result.append(FloatTrack(path, f"blendShape.{name}", 137, keys))
     return result
 
 
@@ -414,10 +471,14 @@ def _visual_object_curves(action: bpy.types.Action, armature: bpy.types.Object, 
     object_rotations = object_rotation_channels(armature)
     bone_rotations = {bone.path_from_id(rotation_channel(bone)) for bone in armature.pose.bones}
     return {
-        (path, index): curve for (path, index), curve in curves.items()
-        if not (path.removeprefix('delta_') in ROTATION_CHANNELS and path not in object_rotations)
-        and not (path.startswith('pose.bones[') and path.rpartition('.')[2] in ROTATION_CHANNELS
-                 and path not in bone_rotations)
+        (path, index): curve
+        for (path, index), curve in curves.items()
+        if not (path.removeprefix("delta_") in ROTATION_CHANNELS and path not in object_rotations)
+        and not (
+            path.startswith("pose.bones[")
+            and path.rpartition(".")[2] in ROTATION_CHANNELS
+            and path not in bone_rotations
+        )
     }
 
 
@@ -446,7 +507,11 @@ def sample_visual_export(
     curves = _visual_object_curves(action, armature, slot)
     is_active = bool(armature.animation_data and armature.animation_data.action == action)
     bindings, shape_curves, shape_samples, shape_paths = _visual_shape_bindings(
-        action, rig, include_shapes, is_active=is_active, include_live_shapekeys=include_live_shapekeys,
+        action,
+        rig,
+        include_shapes,
+        is_active=is_active,
+        include_live_shapekeys=include_live_shapekeys,
     )
     bindings = {armature: (action, slot), **bindings}
     if slot is None or ((shape_curves or shape_samples) and not curves and sample_human is None):
@@ -464,23 +529,34 @@ def sample_visual_export(
             armature, rig, action, relevant_bones=relevant_bones, include_blendshapes=include_shapes
         ),
     )
-    cycle_bounds = {
-        frame for track in (transforms.root, *transforms.bones.values())
-        for _, bounds in track.cycles.values() for frame in bounds
-    }
+    cycle_bounds = set()
+    for track in (transforms.root, *transforms.bones.values()):
+        for _, bounds in track.cycles.values():
+            cycle_bounds.update(bounds)
     sampled_curves = [*curves.values(), *shape_curves]
     modifier_bounds = visual_frame_range
-    if modifier_bounds is None and any(is_modifier_only(curve) for curve in sampled_curves):
-        if action.use_frame_range or not any(curve.keyframe_points or curve.sampled_points for curve in sampled_curves):
-            modifier_bounds = direct_frame_range(action, slot, scene)
+    if (
+        modifier_bounds is None
+        and any(is_modifier_only(curve) for curve in sampled_curves)
+        and (
+            action.use_frame_range or not any(curve.keyframe_points or curve.sampled_points for curve in sampled_curves)
+        )
+    ):
+        modifier_bounds = direct_frame_range(action, slot, scene)
     grid = visual_grid(
-        sampled_curves, scene, fps, clip.sample_rate, cycle_bounds=cycle_bounds,
-        frame_range=modifier_bounds, start=frame_start,
+        sampled_curves,
+        scene,
+        fps,
+        clip.sample_rate,
+        cycle_bounds=cycle_bounds,
+        frame_range=modifier_bounds,
+        start=frame_start,
     )
     with visual_evaluation(scene, armature, bindings) as depsgraph:
         if visual_frame_range and set_human_reference:
-            reference = min((curve.range()[0] for curve in (*curves.values(), *shape_curves)),
-                            default=scene.frame_start)
+            reference = min(
+                (curve.range()[0] for curve in (*curves.values(), *shape_curves)), default=scene.frame_start
+            )
             scene.frame_set(floor(reference), subframe=reference - floor(reference))
             set_human_reference(armature.evaluated_get(depsgraph))
         for index, frame in enumerate(grid.probes):
@@ -495,17 +571,38 @@ def sample_visual_export(
                 for name, values in names.items():
                     values.append(BLENDSHAPE_TO_UNITY * blocks[name].value)
 
-    clip.transform_tracks.extend(_encode_visual_transforms(
-        transforms, rig, include_armature_prefix, grid, fps, frame_start,
-    ))
+    clip.transform_tracks.extend(
+        _encode_visual_transforms(
+            transforms,
+            rig,
+            include_armature_prefix,
+            grid,
+            fps,
+            frame_start,
+        )
+    )
     if include_shapes:
-        clip.float_tracks.extend(export_blendshapes(
-            rig, action, fps, frame_start, sampled_shapes=shape_samples, is_active=is_active,
-            include_live_shapekeys=include_live_shapekeys, frame_range=visual_frame_range,
-        ))
-        clip.float_tracks.extend(_encode_visual_shapes(
-            shape_samples, shape_paths, grid, fps, frame_start,
-        ))
+        clip.float_tracks.extend(
+            export_blendshapes(
+                rig,
+                action,
+                fps,
+                frame_start,
+                sampled_shapes=shape_samples,
+                is_active=is_active,
+                include_live_shapekeys=include_live_shapekeys,
+                frame_range=visual_frame_range,
+            )
+        )
+        clip.float_tracks.extend(
+            _encode_visual_shapes(
+                shape_samples,
+                shape_paths,
+                grid,
+                fps,
+                frame_start,
+            )
+        )
     return grid
 
 
@@ -517,13 +614,14 @@ def export_generic_clip(
     sample_rate: float | None = None,
     frame_start: float = 1.0,
     include_armature_prefix: bool = True,
+    preserve_imported_paths: bool = False,
     include_extra_transforms: bool = True,
     include_blendshapes: bool = True,
     include_live_shapekeys: bool = True,
-    evaluation_mode: str = 'AUTO',
+    evaluation_mode: str = "AUTO",
     visual_frame_range: tuple[float, float] | None = None,
     scene: bpy.types.Scene | None = None,
-    warn: Callable[[Message], None] | None = None,
+    warn: Callable[[str], None] | None = None,
 ) -> AnimClipIR:
     """Export a single Action's bone transforms and linked ShapeKeys to a Unity clip."""
     scene = scene or bpy.context.scene
@@ -559,13 +657,24 @@ def export_generic_clip(
             fcurves = slot_fcurves(action, slot)
             root_track = export_object_transform(armature_obj, fcurves, rate, frame_start, frame_range=bounds)
             bone_tracks = export_extra_transforms(
-                rig, armature_obj, fcurves, rate, frame_start, include_armature_prefix, frame_range=bounds,
+                rig,
+                armature_obj,
+                fcurves,
+                rate,
+                frame_start,
+                include_armature_prefix,
+                frame_range=bounds,
             )
             clip.transform_tracks = [root_track, *bone_tracks] if root_track is not None else bone_tracks
         if include_blendshapes:
             is_active = bool(armature_obj.animation_data and armature_obj.animation_data.action == action)
             clip.float_tracks = export_blendshapes(
-                rig, action, rate, frame_start, is_active=is_active, include_live_shapekeys=include_live_shapekeys,
+                rig,
+                action,
+                rate,
+                frame_start,
+                is_active=is_active,
+                include_live_shapekeys=include_live_shapekeys,
                 modifier_frame_range=bounds,
             )
     restore_clip_metadata(
@@ -573,6 +682,7 @@ def export_generic_clip(
         clip,
         slot=slot,
         rig=rig,
+        preserve_imported_paths=preserve_imported_paths,
         include_transforms=include_extra_transforms,
         include_blendshapes=include_blendshapes,
     )

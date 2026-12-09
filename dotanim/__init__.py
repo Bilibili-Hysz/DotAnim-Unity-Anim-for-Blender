@@ -49,7 +49,6 @@ def _clear_session_caches() -> None:
     pipeline.service.clear_parsed_clip_cache()
     ui.ops_io.clear_last_import_summary()
     pipeline.clip_inspector.clear_inspector_cache()
-    ui.ops_hud.clear_hud_mapping_cache()
     ui.common.clear_mapping_cache()
     platform.diagnostics_env.clear_last_error()
     pipeline.clip_inspector.clear_clip_list_cache()
@@ -78,7 +77,7 @@ def register() -> None:
         bpy.types.Object.dotanim_settings = bpy.props.PointerProperty(
             type=state.rig_settings.DOTANIM_PG_rig_settings,
         )
-        rollback.callback(delattr, bpy.types.Object, 'dotanim_settings')
+        rollback.callback(delattr, bpy.types.Object, "dotanim_settings")
         bpy.types.TOPBAR_MT_file_import.append(ui.ops_io.draw_import_menu)
         rollback.callback(bpy.types.TOPBAR_MT_file_import.remove, ui.ops_io.draw_import_menu)
         bpy.types.TOPBAR_MT_file_export.append(ui.ops_io.draw_export_menu)

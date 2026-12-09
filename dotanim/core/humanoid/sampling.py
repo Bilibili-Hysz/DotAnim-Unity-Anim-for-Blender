@@ -8,15 +8,16 @@ from operator import attrgetter
 from ..evaluator import evaluate_curve, stepped_interval
 from ..ir import FloatTrack
 
-_key_time = attrgetter('time')
+_key_time = attrgetter("time")
 
 
 def sample_human_track(track: FloatTrack, time: float, dense_rate: float | None = None) -> float:
     """Evaluate a source curve or interpolate its low-quality, fixed-rate dense samples."""
+
     def at(seconds: float) -> float:
         return evaluate_curve(track.keyframes, seconds, track.pre_infinity, track.post_infinity)
 
-    if not dense_rate or dense_rate <= 0.:
+    if not dense_rate or dense_rate <= 0.0:
         return at(time)
     frame = time * dense_rate
     start = floor(frame)

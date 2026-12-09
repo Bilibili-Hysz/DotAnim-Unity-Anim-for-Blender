@@ -8,25 +8,24 @@ from math import isfinite
 
 import bpy
 
-from ..core.diagnostics import Message
 from ..core.humanoid import HUMAN_BONES
 from ..platform.namespace import RIG_PROPERTY, rig_options
 
 MANUAL_SNAPSHOT_MODE = 2
-PROFILE_KEY = 'dotanim_rig_profile_v1'
-_LEGACY_SETTINGS = ('dotanim_rig', 'unity_anim_rig')
-_LEGACY_PROFILE_KEY = 'dotanim_rig_profile'
+PROFILE_KEY = "dotanim_rig_profile_v1"
+_LEGACY_SETTINGS = ("dotanim_rig", "unity_anim_rig")
+_LEGACY_PROFILE_KEY = "dotanim_rig_profile"
 _MAX_PROFILE_CHARS = 4 * 1024 * 1024
-_LOADED_PROFILE = '_dotanim_loaded_profile'
+_LOADED_PROFILE = "_dotanim_loaded_profile"
 
 CALIBRATION_SOURCES = (
-    ('AUTO_REST', 'Rest Pose', 'Use the rig rest pose as Unity T-pose'),
-    ('AUTO_VIRTUAL', 'Virtual T-Pose', 'Estimate Unity T-pose from the rig rest pose'),
-    ('MANUAL_SNAPSHOT', 'Manual Snapshot', 'Use a captured armature-space T-pose'),
+    ("AUTO_REST", "Rest Pose", "Use the rig rest pose as Unity T-pose"),
+    ("AUTO_VIRTUAL", "Virtual T-Pose", "Estimate Unity T-pose from the rig rest pose"),
+    ("MANUAL_SNAPSHOT", "Manual Snapshot", "Use a captured armature-space T-pose"),
     (
-        'EXTERNAL_AVATAR',
-        'External Avatar',
-        'Use the imported Unity avatar mapping and calibration data',
+        "EXTERNAL_AVATAR",
+        "External Avatar",
+        "Use the imported Unity avatar mapping and calibration data",
     ),
 )
 
@@ -55,38 +54,38 @@ def calibration_changed(settings: bpy.types.PropertyGroup, _context: bpy.types.C
 
 
 def calibration_source(settings: bpy.types.PropertyGroup) -> int:
-    stored = settings.get('calibration_source')
+    stored = settings.get("calibration_source")
     if stored is not None:
         return stored
-    if settings.get('use_tpose_snapshot', False):
+    if settings.get("use_tpose_snapshot", False):
         return MANUAL_SNAPSHOT_MODE
-    return int(bool(settings.get('auto_tpose', True)))
+    return int(bool(settings.get("auto_tpose", True)))
 
 
 def auto_tpose(settings: bpy.types.PropertyGroup) -> bool:
-    if settings.calibration_source == 'MANUAL_SNAPSHOT':
-        return bool(settings.get('snapshot_auto_tpose', settings.get('auto_tpose', True)))
-    return settings.calibration_source != 'AUTO_REST'
+    if settings.calibration_source == "MANUAL_SNAPSHOT":
+        return bool(settings.get("snapshot_auto_tpose", settings.get("auto_tpose", True)))
+    return settings.calibration_source != "AUTO_REST"
 
 
 def set_calibration_source(settings: bpy.types.PropertyGroup, index: int) -> None:
-    if index == MANUAL_SNAPSHOT_MODE and settings.calibration_source != 'MANUAL_SNAPSHOT':
-        settings['snapshot_auto_tpose'] = auto_tpose(settings)
-    settings['calibration_source'] = index
+    if index == MANUAL_SNAPSHOT_MODE and settings.calibration_source != "MANUAL_SNAPSHOT":
+        settings["snapshot_auto_tpose"] = auto_tpose(settings)
+    settings["calibration_source"] = index
 
 
 def set_auto_tpose(settings: bpy.types.PropertyGroup, enabled: bool) -> None:
-    if settings.calibration_source == 'MANUAL_SNAPSHOT':
-        settings['snapshot_auto_tpose'] = enabled
-    elif settings.calibration_source != 'EXTERNAL_AVATAR' or not enabled:
-        settings.calibration_source = 'AUTO_VIRTUAL' if enabled else 'AUTO_REST'
+    if settings.calibration_source == "MANUAL_SNAPSHOT":
+        settings["snapshot_auto_tpose"] = enabled
+    elif settings.calibration_source != "EXTERNAL_AVATAR" or not enabled:
+        settings.calibration_source = "AUTO_VIRTUAL" if enabled else "AUTO_REST"
 
 
 def set_use_snapshot(settings: bpy.types.PropertyGroup, enabled: bool) -> None:
     if enabled:
-        settings.calibration_source = 'MANUAL_SNAPSHOT'
-    elif settings.calibration_source == 'MANUAL_SNAPSHOT':
-        settings.calibration_source = 'AUTO_VIRTUAL' if auto_tpose(settings) else 'AUTO_REST'
+        settings.calibration_source = "MANUAL_SNAPSHOT"
+    elif settings.calibration_source == "MANUAL_SNAPSHOT":
+        settings.calibration_source = "AUTO_VIRTUAL" if auto_tpose(settings) else "AUTO_REST"
 
 
 def mapping_changed(armature: bpy.types.Object) -> None:
@@ -100,16 +99,16 @@ def _bone_map(settings: bpy.types.PropertyGroup) -> dict[str, str]:
 
 def persist_rig_profile(armature: bpy.types.Object) -> None:
     """Store portable bone bindings and calibration on the armature object."""
-    if _restoring_profile.active or not getattr(armature, 'is_editable', armature.library is None):
+    if _restoring_profile.active or not getattr(armature, "is_editable", armature.library is None):
         return
     settings = rig_options(armature)
     profile = dumps(
         {
-            'bone_map': _bone_map(settings),
-            'calibration_source': settings.calibration_source,
-            'auto_tpose': settings.auto_tpose,
-            'has_translation_dof': settings.has_translation_dof,
-            'tpose_snapshot': {row.name: list(row.matrix) for row in settings.tpose_snapshot},
+            "bone_map": _bone_map(settings),
+            "calibration_source": settings.calibration_source,
+            "auto_tpose": settings.auto_tpose,
+            "has_translation_dof": settings.has_translation_dof,
+            "tpose_snapshot": {row.name: list(row.matrix) for row in settings.tpose_snapshot},
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -121,26 +120,26 @@ def persist_rig_profile(armature: bpy.types.Object) -> None:
 
 
 def _legacy_profile(armature: bpy.types.Object) -> dict:
-    legacy = next((value for key in _LEGACY_SETTINGS if hasattr(value := armature.get(key), 'get')), None)
+    legacy = next((value for key in _LEGACY_SETTINGS if hasattr(value := armature.get(key), "get")), None)
     if legacy is None:
         return {}
-    mode = legacy.get('calibration_source')
-    auto = bool(legacy.get('auto_tpose', True))
+    mode = legacy.get("calibration_source")
+    auto = bool(legacy.get("auto_tpose", True))
     if not isinstance(mode, int) or not 0 <= mode < len(CALIBRATION_SOURCES):
-        mode = MANUAL_SNAPSHOT_MODE if legacy.get('use_tpose_snapshot', False) else int(auto)
+        mode = MANUAL_SNAPSHOT_MODE if legacy.get("use_tpose_snapshot", False) else int(auto)
     return {
-        'bone_map': {
-            row.get('human_bone', row.get('name', '')): row.get('rig_bone', '')
-            for row in legacy.get('bone_mappings', ())
-            if hasattr(row, 'get')
+        "bone_map": {
+            row.get("human_bone", row.get("name", "")): row.get("rig_bone", "")
+            for row in legacy.get("bone_mappings", ())
+            if hasattr(row, "get")
         },
-        'calibration_source': CALIBRATION_SOURCES[mode][0],
-        'auto_tpose': bool(legacy.get('snapshot_auto_tpose', auto)),
-        'has_translation_dof': bool(legacy.get('has_translation_dof', False)),
-        'tpose_snapshot': {
-            row.get('name', ''): list(row.get('matrix', ()))
-            for row in legacy.get('tpose_snapshot', ())
-            if hasattr(row, 'get')
+        "calibration_source": CALIBRATION_SOURCES[mode][0],
+        "auto_tpose": bool(legacy.get("snapshot_auto_tpose", auto)),
+        "has_translation_dof": bool(legacy.get("has_translation_dof", False)),
+        "tpose_snapshot": {
+            row.get("name", ""): list(row.get("matrix", ()))
+            for row in legacy.get("tpose_snapshot", ())
+            if hasattr(row, "get")
         },
     }
 
@@ -167,16 +166,20 @@ def _read_profile(armature: bpy.types.Object, raw: object) -> tuple[dict, bool]:
 def _profile_bone_map(mapping: object) -> dict[str, str]:
     if not isinstance(mapping, dict):
         return {}
-    return {human: bone for human, bone in mapping.items()
-            if human in HUMAN_BONES and _is_utf8_string(bone) and bone}
+    return {human: bone for human, bone in mapping.items() if human in HUMAN_BONES and _is_utf8_string(bone) and bone}
 
 
 def _peek_pending_profile(armature: bpy.types.Object, settings: bpy.types.PropertyGroup | None) -> dict:
-    if _restoring_profile.active or not getattr(armature, 'is_editable', armature.library is None):
+    if _restoring_profile.active or not getattr(armature, "is_editable", armature.library is None):
         return {}
     raw = armature.get(PROFILE_KEY, armature.get(_LEGACY_PROFILE_KEY))
-    if (raw is None and not any(key in armature for key in _LEGACY_SETTINGS)
-            or settings is not None and raw is not None and raw == settings.get(_LOADED_PROFILE)):
+    if (
+        raw is None
+        and not any(key in armature for key in _LEGACY_SETTINGS)
+        or settings is not None
+        and raw is not None
+        and raw == settings.get(_LOADED_PROFILE)
+    ):
         return {}
     return _read_profile(armature, raw)[0]
 
@@ -187,13 +190,13 @@ def peek_stored_bone_map(armature: bpy.types.Object) -> dict[str, str]:
     settings = rig_options(armature) if armature.is_property_set(RIG_PROPERTY) else None
     if settings is not None and (mapping := _bone_map(settings)):
         return mapping
-    return _profile_bone_map(_peek_pending_profile(armature, settings).get('bone_map'))
+    return _profile_bone_map(_peek_pending_profile(armature, settings).get("bone_map"))
 
 
 def peek_calibration_source(armature: bpy.types.Object) -> str | None:
     """Read the calibration mode that would be used after profile hydration."""
     settings = rig_options(armature) if armature.is_property_set(RIG_PROPERTY) else None
-    mode = pending_calibration_profile(armature, settings).get('calibration_source')
+    mode = pending_calibration_profile(armature, settings).get("calibration_source")
     if any(mode == identifier for identifier, _, _ in CALIBRATION_SOURCES):
         return mode
     return settings.calibration_source if settings is not None else None
@@ -205,21 +208,24 @@ def pending_calibration_profile(armature, settings):
 
 
 def profile_snapshot(profile):
-    snapshots = profile.get('tpose_snapshot')
+    snapshots = profile.get("tpose_snapshot")
     if isinstance(snapshots, dict):
-        return {name: matrix for name, matrix in snapshots.items() if _is_utf8_string(name) and name
-                and isinstance(matrix, list) and len(matrix) == 16 and all(_is_finite_number(v) for v in matrix)}
+        return {
+            name: matrix
+            for name, matrix in snapshots.items()
+            if _is_utf8_string(name)
+            and name
+            and isinstance(matrix, list)
+            and len(matrix) == 16
+            and all(_is_finite_number(v) for v in matrix)
+        }
     return None
 
 
 def hydrate_rig_profile(armature: bpy.types.Object) -> bool:
     """Initialize the settings from a shared or legacy profile and report whether it loaded."""
     settings = rig_options(armature)
-    if (
-        _restoring_profile.active
-        or settings is None
-        or not getattr(armature, 'is_editable', armature.library is None)
-    ):
+    if _restoring_profile.active or settings is None or not getattr(armature, "is_editable", armature.library is None):
         return False
     raw = armature.get(PROFILE_KEY, armature.get(_LEGACY_PROFILE_KEY))
     if raw is None and not any(key in armature for key in _LEGACY_SETTINGS):
@@ -235,22 +241,18 @@ def hydrate_rig_profile(armature: bpy.types.Object) -> bool:
     valid_snapshots = profile_snapshot(profile)
 
     with _restoring_profile.hold():
-        mapping = profile.get('bone_map')
+        mapping = profile.get("bone_map")
         if isinstance(mapping, dict):
             _replace_mapping(
                 armature,
-                {
-                    human: bone
-                    for human, bone in mapping.items()
-                    if human in HUMAN_BONES and _is_utf8_string(bone)
-                },
+                {human: bone for human, bone in mapping.items() if human in HUMAN_BONES and _is_utf8_string(bone)},
             )
-        mode = profile.get('calibration_source')
+        mode = profile.get("calibration_source")
         if any(mode == identifier for identifier, _, _ in CALIBRATION_SOURCES):
             settings.calibration_source = mode
-            if mode == 'MANUAL_SNAPSHOT':
-                settings.auto_tpose = bool(profile.get('auto_tpose', True))
-        settings.has_translation_dof = bool(profile.get('has_translation_dof', False))
+            if mode == "MANUAL_SNAPSHOT":
+                settings.auto_tpose = bool(profile.get("auto_tpose", True))
+        settings.has_translation_dof = bool(profile.get("has_translation_dof", False))
         if valid_snapshots is not None:
             settings.tpose_snapshot.clear()
             for name, matrix in valid_snapshots.items():
@@ -283,7 +285,7 @@ def _write_mapping_rows(settings: bpy.types.PropertyGroup, bindings: Iterable[tu
 
 def _replace_mapping(armature_obj: bpy.types.Object, bone_map: dict[str, str]) -> None:
     settings = rig_options(armature_obj)
-    _write_mapping_rows(settings, ((human, human, bone_map.get(human, '')) for human in HUMAN_BONES))
+    _write_mapping_rows(settings, ((human, human, bone_map.get(human, "")) for human in HUMAN_BONES))
     settings.bone_mapping_index = 0
 
 
@@ -291,7 +293,7 @@ def _is_utf8_string(value: object) -> bool:
     if not isinstance(value, str):
         return False
     try:
-        value.encode('utf-8')
+        value.encode("utf-8")
     except UnicodeEncodeError:
         return False
     return True
@@ -299,7 +301,7 @@ def _is_utf8_string(value: object) -> bool:
 
 def _validate_utf8_string(value: str) -> None:
     if not _is_utf8_string(value):
-        raise ValueError(Message('Bone mapping names must be valid UTF-8 strings'))
+        raise ValueError("Bone mapping names must be valid UTF-8 strings")
 
 
 def validate_utf8_strings(mapping: Mapping[str, str]) -> None:
@@ -322,9 +324,9 @@ def _detached_properties(owner: bpy.types.bpy_struct, keys: Iterable[str]) -> di
     for key in keys:
         if key in owner:
             value = owner[key]
-            if hasattr(value, 'to_dict'):
+            if hasattr(value, "to_dict"):
                 value = value.to_dict()
-            elif hasattr(value, 'to_list'):
+            elif hasattr(value, "to_list"):
                 value = value.to_list()
             values[key] = value
     return values
@@ -334,13 +336,13 @@ def _detached_properties(owner: bpy.types.bpy_struct, keys: Iterable[str]) -> di
 def mapping_transaction(armature: bpy.types.Object, *property_keys: str) -> Iterator[None]:
     """Restore the rig profile and Avatar metadata if a mapping import fails."""
     settings = rig_options(armature)
-    state_keys = (_LOADED_PROFILE, 'calibration_source', 'snapshot_auto_tpose')
+    state_keys = (_LOADED_PROFILE, "calibration_source", "snapshot_auto_tpose")
     object_keys = (PROFILE_KEY, *property_keys)
     state = _detached_properties(settings, state_keys)
     properties = _detached_properties(armature, object_keys)
     rows, index = _mapping_rows(settings), settings.bone_mapping_index
     pose = _snapshot_rows(settings)
-    tdof = settings.has_translation_dof, settings.is_property_set('has_translation_dof')
+    tdof = settings.has_translation_dof, settings.is_property_set("has_translation_dof")
     try:
         yield
     except (OSError, TypeError, ValueError, KeyError, OverflowError, RuntimeError) as error:
@@ -354,11 +356,11 @@ def mapping_transaction(armature: bpy.types.Object, *property_keys: str) -> Iter
                 for name, matrix in pose:
                     row = settings.tpose_snapshot.add()
                     row.name, row.matrix = name, matrix
-            if (settings.has_translation_dof, settings.is_property_set('has_translation_dof')) != tdof:
+            if (settings.has_translation_dof, settings.is_property_set("has_translation_dof")) != tdof:
                 if tdof[1]:
                     settings.has_translation_dof = tdof[0]
                 else:
-                    settings.property_unset('has_translation_dof')
+                    settings.property_unset("has_translation_dof")
             for owner, keys, previous in ((settings, state_keys, state), (armature, object_keys, properties)):
                 current = _detached_properties(owner, keys)
                 for key in current.keys() - previous.keys():

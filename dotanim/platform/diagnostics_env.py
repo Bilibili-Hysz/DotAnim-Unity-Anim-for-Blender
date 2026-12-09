@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Collect allowlisted Blender environment facts and error categories."""
 
+import contextlib
 import sys
 
 import bpy
 
-ERROR_OPERATIONS = frozenset({'Import', 'Export', 'Mapping'})
+ERROR_OPERATIONS = frozenset({"Import", "Export", "Mapping"})
 _last_error: tuple[str, str] | None = None
 
 
@@ -15,11 +16,11 @@ def record_error(operation: str, error: Exception) -> None:
         raise ValueError(operation)
     global _last_error
     if isinstance(error, OSError):
-        category = 'File access error'
+        category = "File access error"
     elif isinstance(error, (ValueError, KeyError)):
-        category = 'Invalid input'
+        category = "Invalid input"
     else:
-        category = 'Operation failed'
+        category = "Operation failed"
     _last_error = operation, category
 
 
@@ -35,19 +36,18 @@ def clear_last_error() -> None:
 
 def detect_os_name() -> str:
     """Return the operating system name reported by Python."""
-    return {'win32': 'Windows', 'cygwin': 'Windows', 'darwin': 'macOS', 'linux': 'Linux'}.get(
-        sys.platform, sys.platform,
+    return {"win32": "Windows", "cygwin": "Windows", "darwin": "macOS", "linux": "Linux"}.get(
+        sys.platform,
+        sys.platform,
     )
 
 
 def detect_gpu_backend(context: bpy.types.Context) -> str | None:
     """Return the display name of Blender's GPU backend, if known."""
-    backend = getattr(context.preferences.system, 'gpu_backend', '')
+    backend = getattr(context.preferences.system, "gpu_backend", "")
     if not bpy.app.background:
         import gpu
 
-        try:
+        with contextlib.suppress(RuntimeError, SystemError):
             backend = gpu.platform.backend_type_get()
-        except (RuntimeError, SystemError):
-            pass
-    return {'VULKAN': 'Vulkan', 'OPENGL': 'OpenGL', 'METAL': 'Metal'}.get(backend)
+    return {"VULKAN": "Vulkan", "OPENGL": "OpenGL", "METAL": "Metal"}.get(backend)

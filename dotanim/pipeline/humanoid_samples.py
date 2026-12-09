@@ -32,6 +32,7 @@ from ..core.math_utils import (
     quat_normalize,
 )
 from .curve_export import ExportGrid, encode_scalar, encode_vector
+from .humanoid_calibration import transform_position
 from .track_codec import (
     ROTATION_CHANNELS,
     basis_rotation,
@@ -39,9 +40,7 @@ from .track_codec import (
     evaluate_channels,
     rotation_channel,
 )
-from .humanoid_calibration import transform_position
 from .visual_binding import FCurves
-
 
 ROOT_T = tuple(f"RootT.{axis}" for axis in "xyz")
 ROOT_Q = tuple(f"RootQ.{axis}" for axis in "xyzw")
@@ -64,7 +63,8 @@ def human_motion(
     fcurves: FCurves,
     extra: set[str],
     translated: set[str],
-    *, keyed_export: bool = False,
+    *,
+    keyed_export: bool = False,
 ) -> dict[str, BoneMotion]:
     motion = {}
     for name, human in calibration.rig_to_human.items():
@@ -95,7 +95,9 @@ def sample_local_pose(
     calibration: HumanoidCalibration,
     local_rest: dict[str, Mat4],
     frame: float,
-    *, rotation_bones: set[str] | None = None, location_bones: set[str] | None = None,
+    *,
+    rotation_bones: set[str] | None = None,
+    location_bones: set[str] | None = None,
 ) -> dict[str, tuple[Vec3 | None, Quat]]:
     local = {}
     for name, moved in motion.items():
@@ -105,7 +107,7 @@ def sample_local_pose(
             quat = basis_rotation(armature_obj.pose.bones[name], moved.rotation_mode, values)
             rotation = quat_normalize(quat_mul(rotation, blender_quat_to_unity(quat)))
         local_position = None
-        if (any(moved.location) if location_bones is None else name in location_bones):
+        if any(moved.location) if location_bones is None else name in location_bones:
             position = cast(Vec3, evaluate_channels(moved.location, moved.location_default, frame))
             local_position = transform_position(local_rest[name], blender_pos_to_unity(position))
         local[name] = local_position, rotation
@@ -141,29 +143,25 @@ class HumanoidSamples:
     ) -> None:
         self.groups = groups
         self.calibration = calibration
-        self.muscles = {
-            spec.name: array('d') for spec in MUSCLES if calibration.bone_map.get(spec.bone) in names
-        }
+        self.muscles = {spec.name: array("d") for spec in MUSCLES if calibration.bone_map.get(spec.bone) in names}
         self.muscles.update(
-            (name, array('d'))
+            (name, array("d"))
             for name, human in TDOF_CHANNELS.items()
             if use_tdof and calibration.bone_map.get(human) in locations
         )
         moving = calibration.bones.keys() if visual else _moving_human_bones(calibration, names)
         self.goals = {
-            human: tuple(array('d') for _ in range(7))
+            human: tuple(array("d") for _ in range(7))
             for human in IK_GOALS
-            if include_ik_goals and (human in moving if groups is None else f'ik_goal:{human}' in groups)
+            if include_ik_goals and (human in moving if groups is None else f"ik_goal:{human}" in groups)
         }
-        self.translation = tuple(array('d') for _ in ROOT_T)
-        self.rotation = tuple(array('d') for _ in ROOT_Q)
-        self.root_moved = groups is not None and 'root_t' in groups
-        self.root_turned = groups is not None and 'root_q' in groups
+        self.translation = tuple(array("d") for _ in ROOT_T)
+        self.rotation = tuple(array("d") for _ in ROOT_Q)
+        self.root_moved = groups is not None and "root_t" in groups
+        self.root_turned = groups is not None and "root_q" in groups
         self.rest = solve_humanoid_frame_inverse({}, calibration)[1:] if visual else None
 
-    def append(
-        self, local: LocalPose, visual_goals: dict[str, tuple[Vec3, Quat]] | None = None
-    ) -> None:
+    def append(self, local: LocalPose, visual_goals: dict[str, tuple[Vec3, Quat]] | None = None) -> None:
         calibration = self.calibration
         values, root_t, root_q = solve_humanoid_frame_inverse(local, calibration)
         for name, samples in self.muscles.items():
@@ -172,12 +170,10 @@ class HumanoidSamples:
         _append_components(self.rotation, root_q)
         if self.rest is not None:
             rest_t, rest_q = self.rest
-            self.root_moved |= any(abs(a - b) > 1e-5 for a, b in zip(root_t, rest_t))
+            self.root_moved |= any(abs(a - b) > 1e-5 for a, b in zip(root_t, rest_t, strict=True))
             self.root_turned |= 1.0 - abs(quat_dot(root_q, rest_q)) > 1e-11
         if self.goals:
-            world = (
-                visual_goals if visual_goals is not None else posed_humanoid_world(local, calibration)
-            )
+            world = visual_goals if visual_goals is not None else posed_humanoid_world(local, calibration)
             center = cast(Vec3, tuple(component * calibration.human_scale for component in root_t))
             for human, samples in self.goals.items():
                 if human in world:
@@ -204,7 +200,7 @@ def encode_humanoid_curves(
         return []
 
     def track(name: str, keys: list[Keyframe]) -> FloatTrack:
-        return FloatTrack('', name, 95, keys)
+        return FloatTrack("", name, 95, keys)
 
     def encode(name: str, values: array) -> FloatTrack:
         keys = encode_scalar(grid, values, rate, start)
@@ -230,7 +226,7 @@ def encode_humanoid_curves(
             active_bones = names
         if rig_bone in active_bones:
             tracks.append(encode(name, values))
-    hips = calibration.bone_map['Hips']
+    hips = calibration.bone_map["Hips"]
     # An IK or torso constraint can move the HumanPose body center while the Hips stay fixed.
     if hips in locations or samples.root_moved:
         tracks.extend(vector(ROOT_T, samples.translation))
@@ -240,8 +236,6 @@ def encode_humanoid_curves(
         moving = _moving_human_bones(calibration, names)
         for human, channels in samples.goals.items():
             if (samples.groups is not None or human in moving) and channels[0]:
-                tracks.extend(vector([f'{human}T.{axis}' for axis in 'xyz'], channels[:3]))
-                tracks.extend(
-                    vector([f'{human}Q.{axis}' for axis in 'xyzw'], channels[3:], rotation=True)
-                )
+                tracks.extend(vector([f"{human}T.{axis}" for axis in "xyz"], channels[:3]))
+                tracks.extend(vector([f"{human}Q.{axis}" for axis in "xyzw"], channels[3:], rotation=True))
     return tracks

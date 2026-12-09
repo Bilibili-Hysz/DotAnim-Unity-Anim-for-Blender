@@ -68,12 +68,16 @@ class StaticGuards(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertFalse(blender_modules.intersection(_imported_modules(tree)))
 
-    def test_diagnostics_imports_only_stdlib(self):
-        tree = self.trees[Path('core/diagnostics.py')]
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                self.assertEqual(node.level, 0)
-        self.assertLessEqual(set(_imported_modules(tree)), {'__future__', 'typing'})
+    def test_no_custom_translation_dispatch(self):
+        self.assertFalse((PACKAGE / 'core/diagnostics.py').exists())
+        forbidden = rb'\b(?:Message|translate_message|message_from_error|format_report)\b'
+        for path, source in self.sources.items():
+            with self.subTest(path=path):
+                self.assertNotRegex(source, forbidden)
+
+    def test_humanoid_reexports_without_a_duplicate_export_list(self):
+        tree = self.trees[Path('core/humanoid/__init__.py')]
+        self.assertFalse(any(isinstance(node, ast.Name) and node.id == '__all__' for node in ast.walk(tree)))
 
     def test_core_has_no_catalog_or_private_yaml_modules(self):
         for path in self.sources:
@@ -137,7 +141,7 @@ class StaticGuards(unittest.TestCase):
                         [f'{name}.{child}' for child in children],
                         [module for module in self.modules if module.rpartition('.')[0] == name],
                     )
-                    sentinel = 'bpy' if name == 'dotanim' else children[0]
+                    sentinel = {'dotanim': 'bpy', 'dotanim.core.humanoid': 'body_frame'}.get(name, children[0])
                     self.assertEqual(ast.unparse(check.value), f'{sentinel!r} in locals()')
                     self.assertLess(check.lineno, imports.lineno)
                     self.assertLess(imports.lineno, reload_block.lineno)
@@ -287,7 +291,8 @@ class StaticGuards(unittest.TestCase):
             for message in ('Invalid Unity YAML flow collection', 'Expected a Unity YAML mapping entry',
                             'Source Snapshot: Unchecked', 'Exit NLA Tweak Mode before changing clips'):
                 with self.subTest(locale=locale, message=message):
-                    self.assertNotEqual(TRANSLATIONS_DICT[locale][CONTEXT, message], message)
+                    key = (CONTEXT if message == 'Source Snapshot: Unchecked' else '*', message)
+                    self.assertNotEqual(TRANSLATIONS_DICT[locale][key], message)
 
     def test_native_translation_catalog(self):
         catalog = TRANSLATIONS_DICT
@@ -307,7 +312,8 @@ class StaticGuards(unittest.TestCase):
         formatter = Formatter()
 
         def fields(text):
-            return sorted(field for _, field, _, _ in formatter.parse(text) if field is not None)
+            return sorted((field, spec, conversion or '') for _, field, spec, conversion in formatter.parse(text)
+                          if field is not None)
 
         for locale, entries in catalog.items():
             with self.subTest(locale=locale):
@@ -323,7 +329,8 @@ class StaticGuards(unittest.TestCase):
                     'This Action appears to be a copy or was renamed',
                     'This Action appears to be a copy or was renamed; confirm before overwriting',
                 ):
-                    text = entries[CONTEXT, message]
+                    text = entries.get((CONTEXT, message), entries.get(('*', message)))
+                    self.assertIsNotNone(text, message)
                     self.assertRegex(text, r'[\u3040-\u30ff\u3400-\u9fff]')
                     self.assertNotRegex(text, r'[?\ufffd\ue000-\uf8ff]')
 
@@ -333,7 +340,6 @@ class StaticGuards(unittest.TestCase):
             with self.subTest(function=name):
                 function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
                 calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)]
-                self.assertTrue(any(ast.unparse(call.func) == 'translate_message' for call in calls))
                 self.assertTrue(any(isinstance(node, ast.Attribute) and node.attr == 'pgettext_iface'
                                     for node in ast.walk(function)))
                 for call in calls:
@@ -407,17 +413,20 @@ class StaticGuards(unittest.TestCase):
                 self.assertLessEqual({('*', message) for message in tooltips}, TRANSLATIONS_DICT[locale].keys())
 
     def test_audit_messages_and_manifest(self):
-        messages = ('Linked', 'Linked \u00b7 {name}', 'Unsynced edits \u00b7 {name}', 'Overwrite', 'Overwrite {name}?',
+        messages = ('Linked \u00b7 {name}', 'Unsynced edits \u00b7 {name}', 'Overwrite',
                     'Restore {name} from {time}?', 'Select an Action slot', 'This Action uses a newer clip metadata version',
                     'The linked file has changed or has no verified baseline', 'Keep Action in File', 'Export Bone Translation',
                     'Current disk contents are saved as a recoverable backup', 'The Blender Action keeps its current curves')
         for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
-            self.assertTrue(all((CONTEXT, message) in TRANSLATIONS_DICT[locale] for message in messages))
+            entries = TRANSLATIONS_DICT[locale]
+            self.assertTrue(all((CONTEXT, message) in entries or ('*', message) in entries for message in messages))
         manifest = PACKAGE / 'blender_manifest.toml'
         self.assertIn(b'SPDX-License-Identifier:', manifest.read_bytes().splitlines()[0])
         self.assertIn(b'SPDX-License-Identifier:', (PACKAGE / 'NOTICE.md').read_bytes().splitlines()[0])
-        self.assertEqual(tomllib.loads(manifest.read_text('utf-8'))['permissions']['clipboard'],
-                         'Copy names and diagnostics on user request')
+        data = tomllib.loads(manifest.read_text('utf-8'))
+        self.assertEqual(data['permissions']['clipboard'], 'Copy names and diagnostics on user request')
+        self.assertIn('.ruff_cache/', data['build']['paths_exclude_pattern'])
+        self.assertFalse(any(path.name in {'.ruff_cache', 'CACHEDIR.TAG'} for path in PACKAGE.rglob('*')))
 
     def test_minimalist_import_boundary(self):
         forbidden = re.compile(rb'core[./\\](?:curves|authoring|ecosystems)\b|\baction_nla\b|fit_tolerance|'

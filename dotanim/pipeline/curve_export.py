@@ -13,7 +13,6 @@ from struct import pack, unpack
 
 import bpy
 
-from ..core.diagnostics import Message
 from ..core.evaluator import CYCLE_INFINITY
 from ..core.ir import Keyframe
 from ..core.math_utils import (
@@ -23,18 +22,22 @@ from ..core.math_utils import (
     ensure_quat_continuity,
     quat_dot,
 )
+from ..platform.action_io import (
+    action_frame_range,
+    action_has_multiple_layers,
+    is_modifier_only,
+    read_fcurve_bezier,
+)
 from .clip_metadata import clip_timing_range
 from .curve_import import KeyframeChannels
 from .curve_infinity import curve_infinity
-from ..platform.action_io import action_frame_range, action_has_multiple_layers, is_modifier_only, read_fcurve_bezier
 
 _MAX_EXPORT_SAMPLES = 100_000
 
 
 def _check_sample_count(count: float) -> None:
     if not isfinite(count) or count > _MAX_EXPORT_SAMPLES:
-        raise ValueError(Message('Animation export exceeds the sampling limit ({count} samples)',
-                                 count=_MAX_EXPORT_SAMPLES))
+        raise ValueError(f"Animation export exceeds the sampling limit ({_MAX_EXPORT_SAMPLES} samples)")
 
 
 def sample_frames(key_frames: set[float]) -> list[float]:
@@ -42,7 +45,7 @@ def sample_frames(key_frames: set[float]) -> list[float]:
     if not key_frames:
         return []
     if not all(isfinite(frame) for frame in key_frames):
-        raise ValueError(Message('Animation timing must be finite ({field})', field='frame'))
+        raise ValueError(f"Animation timing must be finite ({'frame'})")
     first, last = ceil(min(key_frames)), floor(max(key_frames))
     subframes = sum(frame % 1 != 0 for frame in key_frames)
     _check_sample_count(max(0, last - first + 1) + subframes)
@@ -76,9 +79,7 @@ def repeated_jump_times(time, cycle_start, cycle_end, pre, post, first, last):
                 yield projected
 
 
-def _linear_keys(
-    frames: list[float], values: tuple[float, ...], rate: float, start: float
-) -> list[Keyframe]:
+def _linear_keys(frames: list[float], values: tuple[float, ...], rate: float, start: float) -> list[Keyframe]:
     slopes = [
         (end_value - value) * rate / (end_frame - frame)
         for ((frame, value), (end_frame, end_value)) in pairwise(zip(frames, values, strict=True))
@@ -127,13 +128,13 @@ def _before_jump_frame(a: float, b: float) -> float:
 
 
 def _float32(value: float) -> float:
-    return unpack('<f', pack('<f', value))[0]
+    return unpack("<f", pack("<f", value))[0]
 
 
 def _previous_float32(value: float) -> float:
-    bits, = unpack('<I', pack('<f', value))
+    (bits,) = unpack("<I", pack("<f", value))
     previous = 0x80000001 if _float32(value) == 0 else bits + (1 if value < 0 else -1)
-    return unpack('<f', pack('<I', previous))[0]
+    return unpack("<f", pack("<I", previous))[0]
 
 
 def jump_guard_time(start: float, end: float, rate: float) -> float | None:
@@ -149,8 +150,7 @@ def _probe_controls(v, one, two, w, x1, x2):
     """Fit at the binary32 frame positions Blender actually evaluated (normalized to [0, 1])."""
     span = w - v
     # Subtract the endpoint chord. The remaining cubic is x*(1-x) times a line.
-    residuals = [(x, (y - v - x * span) / (x * (1 - x)))
-                 for x, y in ((x1, one), (x2, two)) if 0 < x < 1]
+    residuals = [(x, (y - v - x * span) / (x * (1 - x))) for x, y in ((x1, one), (x2, two)) if 0 < x < 1]
     tilt = 0.0
     if len(residuals) == 2 and x1 != x2:
         tilt = (residuals[1][1] - residuals[0][1]) / (x2 - x1)
@@ -195,7 +195,7 @@ def _needs_cubic_split(
     eff_dt = right_end - a
     if eff_dt <= _MIN_BEZIER_SUBDIV_SPAN:
         return False
-    first, second, q1, q3 = (_float32(a + u * eff_dt) for u in (1/3, 2/3, 0.25, 0.75))
+    first, second, q1, q3 = (_float32(a + u * eff_dt) for u in (1 / 3, 2 / 3, 0.25, 0.75))
     x1, x2, x25, x75 = ((f - a) / eff_dt for f in (first, second, q1, q3))
     for curve in curves:
         v, one, two, w = (curve.evaluate(f) for f in (a, first, second, right_end))
@@ -213,7 +213,8 @@ def _refine_cubic_frames(
     frames: list[float],
     jumps: set[float],
     eval_quat: Callable[[float], Quat] | None = None,
-    *, jump_intervals_only: bool = False,
+    *,
+    jump_intervals_only: bool = False,
 ) -> list[float]:
     if len(frames) < 2:
         return frames
@@ -245,7 +246,7 @@ class ExportGrid:
     guard_probe: dict[int, int] = field(default_factory=dict)
     held_values: dict[int, dict[bpy.types.FCurve, float]] = field(default_factory=dict)
 
-    def visual_subrange(self, first: float, last: float) -> tuple['ExportGrid', list[int]]:
+    def visual_subrange(self, first: float, last: float) -> tuple[ExportGrid, list[int]]:
         """Select the sampled probes for a visual track's own cycle interval."""
         left = bisect_left(self.frames, first)
         right = bisect_left(self.frames, last)
@@ -260,7 +261,7 @@ class ExportGrid:
                 if index in self.guard_probe:
                     guards[index - left] = len(indices)
                     indices.append(self.guard_probe[index])
-        frames = self.frames[left:right + 1]
+        frames = self.frames[left : right + 1]
         return ExportGrid(frames, [self.probes[index] for index in indices], jumps, main_len, guards), indices
 
     @classmethod
@@ -273,7 +274,7 @@ class ExportGrid:
         eval_quat: Callable[[float], Quat] | None = None,
         force_cubic: bool = False,
         frame_range: tuple[float, float] | None = None,
-    ) -> 'ExportGrid':
+    ) -> ExportGrid:
         curves = list(curves)
         knots = {f for c in curves for f in curve_frames(c)}
         modifier_only = any(is_modifier_only(curve) for curve in curves)
@@ -282,28 +283,30 @@ class ExportGrid:
         frames = sample_frames(knots)
         # Check segment-start keys rather than trailing endpoints so a single final
         # BEZIER key doesn't push an otherwise linear action onto the probe path.
-        cubic = force_cubic or modifier_only or any(
-            a.interpolation not in {'LINEAR', 'CONSTANT'}
-            for c in curves
-            for a, _ in pairwise(c.keyframe_points)
+        cubic = (
+            force_cubic
+            or modifier_only
+            or any(
+                a.interpolation not in {"LINEAR", "CONSTANT"} for c in curves for a, _ in pairwise(c.keyframe_points)
+            )
         )
         steps = {}
         for curve in curves:
             for a, b in pairwise(curve.keyframe_points):
-                if a.interpolation == 'CONSTANT' and a.co.y != b.co.y:
+                if a.interpolation == "CONSTANT" and a.co.y != b.co.y:
                     steps.setdefault(b.co.x, {})[curve] = a.co.y
         jumps = set(steps)
         if cubic:
             frames = _refine_cubic_frames(curves, frames, jumps, eval_quat)
         grid = cls.from_knots(frames, jumps, cubic=cubic, rate=rate, start=start)
         for i, index in grid.pre_jump_probe.items():
-            begin, end = frames[i:i + 2]
+            begin, end = frames[i : i + 2]
             held = steps[end]
             # Only override plain keyed data. Active modifiers may animate even a held segment.
             exact = {curve: value for curve, value in held.items() if curve_infinity(curve) is not None}
             left_limit = exact.copy()
             for curve in held.keys() - exact.keys():
-                first, second = grid.probes[3 * i + 1:3 * i + 3]
+                first, second = grid.probes[3 * i + 1 : 3 * i + 3]
                 before = grid.probes[index]
                 values = (curve.evaluate(f) for f in (begin, first, second, end))
                 fractions = ((_float32(f) - begin) / (end - begin) for f in (first, second, before))
@@ -320,11 +323,11 @@ class ExportGrid:
     @classmethod
     def from_knots(
         cls, frames: list[float], jumps: Set[float], *, cubic: bool, rate: float, start: float
-    ) -> "ExportGrid":
+    ) -> ExportGrid:
         """Build interpolation probes between the supplied sorted output knots."""
         _check_sample_count(len(frames))
         if not all(isfinite(frame) for frame in frames):
-            raise ValueError(Message('Animation timing must be finite ({field})', field='frame'))
+            raise ValueError(f"Animation timing must be finite ({'frame'})")
         probes: list[float] = []
         pre_jump_probe: dict[int, int] = {}
         guards = {}
@@ -365,9 +368,9 @@ class ExportGrid:
             guard = self.guard_probe.get(i)
             tg = jump_guard_time(ta, tb, rate) if guard is not None else None
             first = 3 * i
-            x1, x2 = ((_float32(f) - a) / (b - a) for f in self.probes[first + 1:first + 3])
+            x1, x2 = ((_float32(f) - a) / (b - a) for f in self.probes[first + 1 : first + 3])
             for keys, values in zip(channels, series_list, strict=True):
-                v, one, two, w = values[first:first + 4]
+                v, one, two, w = values[first : first + 4]
                 endpoint = w
                 if probe is not None:
                     if probe in self.held_values:
@@ -394,7 +397,7 @@ class ExportGrid:
                     keys.append(Keyframe(tg, actual, slope_g + left, slope_g + right))
                     slope_b += right
                 if jumps_here:
-                    keys[-1].out_slope = slope_b = float('inf')
+                    keys[-1].out_slope = slope_b = float("inf")
                 keys.append(Keyframe(tb, w, slope_b))
         return channels
 
@@ -457,18 +460,35 @@ def direct_frame_range(action, slot, scene, explicit=None) -> tuple[float, float
         return explicit
     if action.use_frame_range:
         return tuple(action.frame_range)
-    return (action_frame_range(action, object_slot=slot) or clip_timing_range(action, slot)
-            or (scene.frame_start, scene.frame_end))
+    return (
+        action_frame_range(action, object_slot=slot)
+        or clip_timing_range(action, slot)
+        or (scene.frame_start, scene.frame_end)
+    )
 
 
-def encode_scalar_fcurve(curve: bpy.types.FCurve, rate: float, start: float, scale: float = 1.0,
-                         frame_range: tuple[float, float] | None = None, *, bake_modifiers: bool = False,
-                         modifier_frame_range: tuple[float, float] | None = None) -> list[Keyframe]:
+def encode_scalar_fcurve(
+    curve: bpy.types.FCurve,
+    rate: float,
+    start: float,
+    scale: float = 1.0,
+    frame_range: tuple[float, float] | None = None,
+    *,
+    bake_modifiers: bool = False,
+    modifier_frame_range: tuple[float, float] | None = None,
+) -> list[Keyframe]:
     """Transfer scalar handles, or bake evaluated samples for other Blender representations."""
-    transfer = (not any(m.is_valid and not m.mute for m in curve.modifiers) if bake_modifiers
-                else curve_infinity(curve) is not None)
-    if (curve.keyframe_points and not curve.sampled_points and transfer
-            and all(key.interpolation in {'BEZIER', 'LINEAR', 'CONSTANT'} for key in curve.keyframe_points)):
+    transfer = (
+        not any(m.is_valid and not m.mute for m in curve.modifiers)
+        if bake_modifiers
+        else curve_infinity(curve) is not None
+    )
+    if (
+        curve.keyframe_points
+        and not curve.sampled_points
+        and transfer
+        and all(key.interpolation in {"BEZIER", "LINEAR", "CONSTANT"} for key in curve.keyframe_points)
+    ):
         return blender_bezier_to_unity_keyframes(read_fcurve_bezier(curve), rate, start, scale)
     knots = curve_frames(curve)
     if frame_range is None and is_modifier_only(curve):
@@ -484,22 +504,20 @@ def encode_scalar_fcurve(curve: bpy.types.FCurve, rate: float, start: float, sca
 def warn_fcurve(
     armature: bpy.types.Object,
     action: bpy.types.Action,
-    warn: Callable[[Message], None] | None,
-    *, relevant_bones: set[str] | None = None,
+    warn: Callable[[str], None] | None,
+    *,
+    relevant_bones: set[str] | None = None,
 ) -> None:
     """Report limitations of the direct F-Curve export path."""
     emit_warning = warn or logging.getLogger(__name__).warning
-    if any(bone.constraints or bone.is_in_ik_chain for bone in armature.pose.bones
-           if relevant_bones is None or bone.name in relevant_bones):
-        emit_warning(
-            Message(
-                'This armature has bone constraints. F-Curve export reads direct bone keyframes only.'
-            )
-        )
+    if any(
+        bone.constraints or bone.is_in_ik_chain
+        for bone in armature.pose.bones
+        if relevant_bones is None or bone.name in relevant_bones
+    ):
+        emit_warning("This armature has bone constraints. F-Curve export reads direct bone keyframes only.")
     if action_has_multiple_layers(action):
-        emit_warning(Message(
-            'Action has multiple layers. F-Curve export reads layers in order. Later curves take precedence.'
-        ))
+        emit_warning("Action has multiple layers. F-Curve export reads layers in order. Later curves take precedence.")
 
 
 def visual_grid(
@@ -529,7 +547,7 @@ def visual_grid(
     for curve in curves:
         infinity = curve_infinity(curve)
         for left, right in pairwise(curve.keyframe_points):
-            if left.interpolation != 'CONSTANT' or left.co.y == right.co.y:
+            if left.interpolation != "CONSTANT" or left.co.y == right.co.y:
                 continue
             time = right.co.x
             if first < time <= last:

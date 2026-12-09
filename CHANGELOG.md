@@ -2,12 +2,12 @@
 
 ## 1.7.1
 
-- Register translations exclusively through Blender's native `bpy.app.translations` API with a static translation dictionary literal, default-context RNA tooltips, complete descriptions across all 42 operators, and zero translation of user datablock names or pre-formatted labels.
-- Adopt Blender's official handbook `'bpy' in locals()` reloading pattern across root `__init__.py` and all 7 subpackages, with transactional `register()` rollback and idempotent `register()`/`unregister()`.
+- Register translations exclusively through Blender's native `bpy.app.translations` API with a pure static `TRANSLATIONS_DICT` literal, single-context UI & notice lookups, default-context RNA tooltips, complete descriptions across all 42 operators, and zero custom translation wrappers or `Message(str)` formatters.
+- Adopt Blender's official handbook `'...' in locals()` reloading pattern across root `__init__.py` and all 7 subpackages, with transactional `register()` rollback and idempotent `register()`/`unregister()`.
 - Remove all background depsgraph/undo/redo handlers, timers, msgbus subscriptions, global keymaps, and hardcoded repository identifiers (`bl_ext`); retain only a single documented `load_post` cache reset handler registered inside `register()`.
-- Keep `Panel.draw()` and `poll()` strictly O(1) without synchronous disk I/O, F-Curve scans, or `dotanim_source_fidelity` decompression; scope rig/mesh discovery to the active `scene.objects` to protect meshes and facial Actions in other scenes.
-- Harden managed storage (`extension_path_user`) against symlink/junction redirection and lock stalls, add first-use full-path confirmation for linked `.anim` re-export, make `Copy Diagnostic Info` strictly read-only with zero subprocess calls, and keep the 2D Humanoid HUD clear of overlapping sidebars with dedicated Undo steps.
-- Harden Blender 4.2–5.3 data integrity: per-OBJECT-slot metadata isolation, live 5.3 KEY slot priority, facial-only visual export isolation, generator-only F-Curve sampling, cyclic stepped quaternion continuity, fallback Unity bone path survival across rig renames, strict Unity YAML v7/v8 object-reference and flow/block-scalar protection, transactional NLA strip rollback on clip deletion, and removal of all unused dead code.
+- Keep `Panel.draw()` and `poll()` strictly O(1) without synchronous disk I/O, F-Curve scans, or `dotanim_source_fidelity` decompression; scope rig/mesh discovery to the active scene and protect shared meshes/ShapeKeys across scenes and multi-rig setups.
+- Harden managed storage (`extension_path_user`) against symlink/junction redirection and lock stalls, add first-use full-path confirmation for linked `.anim` re-export, make `Copy Diagnostic Info` strictly read-only with zero subprocess calls, and keep the 2D Humanoid HUD clear of overlapping sidebars with live bone-rename sync and dedicated Undo steps.
+- Harden Blender 4.2–5.3 & Unity YAML v6/v7/v8 data integrity: preserve `m_ObjectHideFlags`, non-default `customType` bindings, original imported `yaml_version` on Quick Re-Export, explicit `Include Armature Prefix` on Regular Export with synced link paths, per-OBJECT-slot metadata isolation, live 5.3 KEY slot priority, facial-only visual export isolation, generator-only F-Curve sampling, cyclic stepped curve/quaternion continuity, transactional NLA strip F-Curve rollback on clip deletion, and uniform 120-column formatting with low function complexity (`C901 <= 15`) across all 65 Python modules.
 
 ## 1.7.0
 

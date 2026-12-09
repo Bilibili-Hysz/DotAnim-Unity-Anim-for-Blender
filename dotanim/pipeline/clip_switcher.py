@@ -10,7 +10,6 @@ from math import ceil, floor
 import bpy
 from mathutils import Matrix
 
-from ..core.diagnostics import Message
 from ..platform.action_io import (
     action_frame_range,
     action_owns_key_binding,
@@ -31,19 +30,19 @@ from ..platform.action_io import (
     stage_action_binding,
     staged_import_action,
 )
-from ..platform.session_state import bump_cache_revision
 from ..platform.backup_store import has_backup
 from ..platform.namespace import rig_options
-from ..platform.rig_inspector import inspect_armature
+from ..platform.rig_inspector import inspect_armature, shared_shape_keys
+from ..platform.session_state import bump_cache_revision
 from .clip_inspector import clear_inspector_cache, refresh_clip_list_cache
 from .clip_metadata import get_source_path
 
 _NEUTRAL_POSE_CHANNELS = (
-    ('location', (0.0, 0.0, 0.0)),
-    ('rotation_quaternion', (1.0, 0.0, 0.0, 0.0)),
-    ('rotation_euler', (0.0, 0.0, 0.0)),
-    ('rotation_axis_angle', (0.0, 0.0, 1.0, 0.0)),
-    ('scale', (1.0, 1.0, 1.0)),
+    ("location", (0.0, 0.0, 0.0)),
+    ("rotation_quaternion", (1.0, 0.0, 0.0, 0.0)),
+    ("rotation_euler", (0.0, 0.0, 0.0)),
+    ("rotation_axis_angle", (0.0, 0.0, 1.0, 0.0)),
+    ("scale", (1.0, 1.0, 1.0)),
 )
 
 
@@ -64,42 +63,31 @@ def _rig_keys(meshes: Iterable[bpy.types.Object]) -> dict[bpy.types.Key, None]:
     return dict.fromkeys(keys for mesh in meshes if (keys := mesh.data.shape_keys) is not None)
 
 
-def _shared_scene_keys(keys, scene) -> set[bpy.types.Key]:
-    scene = scene if scene is not None else bpy.context.scene
-    if not keys or scene is None:
-        return set()
-    return {key for obj in bpy.data.objects if obj.type == 'MESH' and (key := obj.data.shape_keys) in keys
-            and (scene.objects.get(obj.name) != obj or any(other != scene for other in obj.users_scene))}
-
-
-def _deletion_keys(meshes, scene, *, force_remove_shared=False) -> tuple[bpy.types.Key, ...]:
+def _deletion_keys(meshes, armature, scene, *, force_remove_shared=False) -> tuple[bpy.types.Key, ...]:
     keys = _rig_keys(meshes)
-    shared = _shared_scene_keys(keys, scene) if not force_remove_shared else set()
+    shared = shared_shape_keys(keys, armature, scene) if not force_remove_shared else set()
     return tuple(key for key in keys if key not in shared)
 
 
 def other_clip_users(action, armature, meshes, *, scene=None) -> tuple[str, ...]:
     """List clip users outside the rig bindings that deletion can detach locally."""
-    return other_action_users(action, armature, local_keys=_deletion_keys(meshes, scene))
+    return other_action_users(action, armature, local_keys=_deletion_keys(meshes, armature, scene))
 
 
 def _require_no_tweak_mode(owners) -> None:
     if any(owner.animation_data and owner.animation_data.use_tweak_mode for owner in owners):
-        raise ValueError(Message('Exit NLA Tweak Mode before changing clips'))
+        raise ValueError("Exit NLA Tweak Mode before changing clips")
 
 
 @contextmanager
-def import_action_bindings(name: str, armature: bpy.types.Object, transaction: ExitStack | None, *, scene=None):
+def import_action_bindings(name: str, armature: bpy.types.Object, transaction: ExitStack | None):
     """Keep Action creation, pose edits and binding changes reversible until the file commits."""
     previous = armature.animation_data.action if armature.animation_data else None
     with ExitStack() if transaction is None else nullcontext(transaction) as rollback:
         bindings = {}
         action = staged_import_action(name, armature, rollback)
         yield action, bindings, rollback
-        shared = _shared_scene_keys({owner for owner in bindings if isinstance(owner, bpy.types.Key)}, scene)
         for owner, slot in bindings.items():
-            if owner in shared:
-                continue
             if owner == armature:
                 _reset_pose_channels(armature, action_slot_animated_bone_components(action, slot), rollback)
             reset_keys = (
@@ -125,15 +113,20 @@ def _set_scene_range(scene: bpy.types.Scene, start: int, end: int) -> tuple[int,
 
 
 def switch_rig_action(
-    armature: bpy.types.Object, target_action: bpy.types.Action, *, scene: bpy.types.Scene | None = None,
-    sync_scene_range: bool = False, protect_previous: bool = True,
-    sync_shapekeys: bool = True, meshes: Iterable[bpy.types.Object] | None = None,
+    armature: bpy.types.Object,
+    target_action: bpy.types.Action,
+    *,
+    scene: bpy.types.Scene | None = None,
+    sync_scene_range: bool = False,
+    protect_previous: bool = True,
+    sync_shapekeys: bool = True,
+    meshes: Iterable[bpy.types.Object] | None = None,
 ) -> tuple[int, int] | None:
     """Switch object and ShapeKey bindings as one operation."""
     ensure_armature_pose(armature)
     meshes = tuple(meshes) if meshes is not None else inspect_armature(armature, scene=scene).meshes.values()
     rig_keys = _rig_keys(meshes) if sync_shapekeys else {}
-    shared = _shared_scene_keys(rig_keys, scene)
+    shared = shared_shape_keys(rig_keys, armature, scene)
     local_keys = tuple(keys for keys in rig_keys if keys not in shared)
     _require_no_tweak_mode((armature, *local_keys))
     slot = object_slot_for_export(target_action, armature, meshes=meshes)
@@ -162,8 +155,11 @@ def switch_rig_action(
                 clear_action_binding(keys)
             if owns_keys:
                 reset_shapekey_values(keys, keep=action_slot_keys_animated(action, keys, key_slot), rollback=rollback)
-        if (sync_scene_range and scene is not None
-                and (bounds := action_frame_range(target_action, object_slot=slot)) is not None):
+        if (
+            sync_scene_range
+            and scene is not None
+            and (bounds := action_frame_range(target_action, object_slot=slot)) is not None
+        ):
             rollback.callback(_set_scene_range, scene, scene.frame_start, scene.frame_end)
             frame_range = _set_scene_range(scene, floor(bounds[0]), ceil(bounds[1]))
         rollback.pop_all()
@@ -175,12 +171,15 @@ def switch_rig_action(
 
 
 def delete_rig_action(
-    armature: bpy.types.Object, target_action: bpy.types.Action, *, force_remove_shared: bool = False,
+    armature: bpy.types.Object,
+    target_action: bpy.types.Action,
+    *,
+    force_remove_shared: bool = False,
     scene: bpy.types.Scene | None = None,
 ) -> bool:
     """Detach the clip from this rig and return whether its Action was removed."""
     meshes = inspect_armature(armature, scene=scene).meshes.values()
-    local_keys = _deletion_keys(meshes, scene, force_remove_shared=force_remove_shared)
+    local_keys = _deletion_keys(meshes, armature, scene, force_remove_shared=force_remove_shared)
     owners = (armature, *local_keys)
     _require_no_tweak_mode(owners)
     remove = force_remove_shared or not other_action_users(target_action, armature, local_keys=local_keys)
@@ -210,11 +209,14 @@ def reset_rig_neutral(armature: bpy.types.Object, *, scene: bpy.types.Scene | No
     previous = armature.animation_data.action if armature.animation_data else None
     _reset_pose_channels(armature, {})
     rig_keys = _rig_keys(meshes)
-    shared = _shared_scene_keys(rig_keys, scene)
+    shared = shared_shape_keys(rig_keys, armature, scene)
     for keys in rig_keys:
         animation = keys.animation_data
-        if keys in shared or (animation is not None and animation.action is not None
-                              and (previous is None or not action_owns_key_binding(previous, keys))):
+        if keys in shared or (
+            animation is not None
+            and animation.action is not None
+            and (previous is None or not action_owns_key_binding(previous, keys))
+        ):
             continue
         reset_shapekey_values(keys, respect_locks=True)
 
@@ -253,19 +255,25 @@ def preview_tpose_snapshot(armature: bpy.types.Object, *, view_layer=None, depsg
     """Apply captured armature-space matrices from parents to children."""
     settings = rig_options(armature)
     if settings is None or not settings.tpose_snapshot:
-        raise ValueError(Message('No T-pose snapshot is captured on this armature'))
+        raise ValueError("No T-pose snapshot is captured on this armature")
     ensure_armature_pose(armature)
     if view_layer is None:
         view_layer = bpy.context.view_layer
-    snapshot = {row.name: Matrix(tuple(row.matrix[i:i + 4] for i in range(0, 16, 4)))
-                for row in settings.tpose_snapshot}
+    snapshot = {
+        row.name: Matrix(tuple(row.matrix[i : i + 4] for i in range(0, 16, 4))) for row in settings.tpose_snapshot
+    }
     matrices = {}
     count = 0
     for pose in sorted(armature.pose.bones, key=lambda bone: len(bone.parent_recursive)):
         parent = pose.parent
-        parent_args = {} if parent is None else {
-            'parent_matrix': matrices[parent.name], 'parent_matrix_local': parent.bone.matrix_local,
-        }
+        parent_args = (
+            {}
+            if parent is None
+            else {
+                "parent_matrix": matrices[parent.name],
+                "parent_matrix_local": parent.bone.matrix_local,
+            }
+        )
         constrained = any(not constraint.mute and constraint.influence > 0.0 for constraint in pose.constraints)
         if constrained and depsgraph is None:
             depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -273,8 +281,9 @@ def preview_tpose_snapshot(armature: bpy.types.Object, *, view_layer=None, depsg
             if constrained:
                 matrix = _constrained_snapshot_matrix(armature, pose, matrix, parent_args, view_layer, depsgraph)
             else:
-                pose.matrix_basis = pose.bone.convert_local_to_pose(matrix, pose.bone.matrix_local,
-                                                                    invert=True, **parent_args)
+                pose.matrix_basis = pose.bone.convert_local_to_pose(
+                    matrix, pose.bone.matrix_local, invert=True, **parent_args
+                )
             count += 1
         elif constrained:
             view_layer.update()

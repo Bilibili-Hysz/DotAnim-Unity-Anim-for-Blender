@@ -13,7 +13,9 @@ from ..core.math_utils import Mat4
 
 
 def save_pose_matrices(
-    rows: bpy.types.bpy_prop_collection, bones: Iterable[bpy.types.Bone | bpy.types.PoseBone], attribute: str,
+    rows: bpy.types.bpy_prop_collection,
+    bones: Iterable[bpy.types.Bone | bpy.types.PoseBone],
+    attribute: str,
 ) -> None:
     """Copy pose matrices into an RNA snapshot collection."""
     rows.clear()
@@ -44,31 +46,48 @@ class RigInfo:
     meshes: dict[str, bpy.types.Object]
 
 
+def _mesh_armatures(obj: bpy.types.Object):
+    rigs = {mod.object for mod in obj.modifiers if mod.type == "ARMATURE" and mod.object is not None}
+    parent = obj.parent
+    while parent is not None:
+        if parent.type == "ARMATURE":
+            rigs.add(parent)
+        parent = parent.parent
+    return rigs
+
+
+def shared_shape_keys(keys, armature, scene) -> set[bpy.types.Key]:
+    """Find ShapeKeys used outside this rig or scene."""
+    scene = scene if scene is not None else getattr(bpy.context, "scene", None)
+    if not keys:
+        return set()
+    return {
+        key
+        for obj in bpy.data.objects
+        if obj.type == "MESH"
+        and (key := obj.data.shape_keys) in keys
+        and (obj.users_scene != (scene,) or _mesh_armatures(obj) != {armature})
+    }
+
+
 def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene | None = None) -> RigInfo:
     """Collect bone rest matrices, hierarchy paths, and linked meshes."""
-    if armature_obj.type != 'ARMATURE':
+    if armature_obj.type != "ARMATURE":
         raise ValueError("Expected an armature object")
 
     bones = {}
     for bone in armature_obj.data.bones:
-        if bone.length <= 0.:
+        if bone.length <= 0.0:
             continue
-        parent = next((parent for parent in bone.parent_recursive if parent.length > 0.), None)
+        parent = next((parent for parent in bone.parent_recursive if parent.length > 0.0), None)
         path = "/".join([*(parent.name for parent in reversed(bone.parent_recursive)), bone.name])
         rest = cast(Mat4, tuple(tuple(row) for row in bone.matrix_local))
         bones[bone.name] = BoneInfo(bone.name, parent.name if parent else None, path, rest, use_deform=bone.use_deform)
 
-    scene = scene if scene is not None else getattr(bpy.context, 'scene', None)
+    scene = scene if scene is not None else getattr(bpy.context, "scene", None)
     meshes = {}
     for obj in scene.objects if scene is not None else ():
-        if obj.type != 'MESH':
-            continue
-        parent = obj.parent
-        while parent is not None and parent != armature_obj:
-            parent = parent.parent
-        if parent == armature_obj or any(
-            mod.type == "ARMATURE" and mod.object == armature_obj for mod in obj.modifiers
-        ):
+        if obj.type == "MESH" and armature_obj in _mesh_armatures(obj):
             meshes[obj.name] = obj
     return RigInfo(armature_obj.name, bones, {bone.path: bone.name for bone in bones.values()}, meshes)
 
@@ -90,27 +109,28 @@ def resolve_bone_name(rig_info: RigInfo, unity_path: str) -> str | None:
     if exact := rig_info.path_to_bone.get(unity_path):
         return exact
     prefix, separator, relative = unity_path.partition("/")
-    if separator and prefix in {rig_info.armature_name, "Armature"}:
-        if exact := rig_info.path_to_bone.get(relative):
-            return exact
+    if separator and prefix in {rig_info.armature_name, "Armature"} and (exact := rig_info.path_to_bone.get(relative)):
+        return exact
     leaf = unity_path.rsplit("/", 1)[-1]
     matches = [bone.name for bone in rig_info.bones.values() if bone.path.rsplit("/", 1)[-1] == leaf]
     return matches[0] if len(matches) == 1 else None
 
 
-def resolve_mesh_object(
-    rig_info: RigInfo, unity_path: str, *, shape_key: str | None = None
-) -> bpy.types.Object | None:
+def resolve_mesh_object(rig_info: RigInfo, unity_path: str, *, shape_key: str | None = None) -> bpy.types.Object | None:
     """Prefer the bound mesh, then an unambiguous ShapeKey owner or matching leaf."""
-    leaf = unity_path.rsplit('/', 1)[-1]
+    leaf = unity_path.rsplit("/", 1)[-1]
     if unity_path:
         exact = rig_info.meshes.get(unity_path) or rig_info.meshes.get(leaf)
         if exact is not None or shape_key is None:
             return exact
-    matches = [obj for obj in rig_info.meshes.values() if obj.data.shape_keys is not None
-               and (shape_key is None or shape_key in obj.data.shape_keys.key_blocks)]
+    matches = [
+        obj
+        for obj in rig_info.meshes.values()
+        if obj.data.shape_keys is not None and (shape_key is None or shape_key in obj.data.shape_keys.key_blocks)
+    ]
     if len(matches) > 1 and leaf:
         folded = leaf.casefold()
-        matches = ([obj for obj in matches if obj.name.casefold() == folded] or
-                   [obj for obj in matches if folded in obj.name.casefold()])
+        matches = [obj for obj in matches if obj.name.casefold() == folded] or [
+            obj for obj in matches if folded in obj.name.casefold()
+        ]
     return matches[0] if len(matches) == 1 else None

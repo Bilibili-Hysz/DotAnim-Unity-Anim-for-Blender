@@ -13,26 +13,30 @@ from struct import pack, unpack
 
 from mathutils import Euler, Quaternion
 
-from ..core.evaluator import CYCLE_INFINITY, PING_PONG_INFINITY, evaluate_curve, stepped_interval
-from ..core.diagnostics import Message
+from ..core.evaluator import (
+    CYCLE_INFINITY,
+    PING_PONG_INFINITY,
+    align_keys,
+    evaluate_curve,
+    stepped_interval,
+)
 from ..core.ir import AnimClipIR, FloatTrack, Keyframe, iter_keyframe_channels
 from ..core.math_utils import (
     BezierPoint,
     Quat,
-    split_bezier,
     cubic_bezier_controls,
     quat_dot,
+    split_bezier,
     unity_keyframes_to_blender_bezier,
 )
-from ..core.evaluator import align_keys
+from ..platform.action_io import Channelbag, write_fcurve_bezier_bulk
 from .clip_metadata import BLENDSHAPE_FROM_UNITY
 from .curve_infinity import CLAMPED, Infinity, apply_curve_infinity
-from ..platform.action_io import Channelbag, write_fcurve_bezier_bulk
 
 KeyframeChannels = tuple[list[Keyframe], ...]
 _MAX_IMPORT_SAMPLES = 100_000
-_MAX_FLOAT_FRAME = float.fromhex('0x1.fffffep127')
-_KEY_TIME = attrgetter('time')
+_MAX_FLOAT_FRAME = float.fromhex("0x1.fffffep127")
+_KEY_TIME = attrgetter("time")
 
 
 def editable_value(keys: list[Keyframe], time: float, pre: int, post: int, rate: float) -> float:
@@ -51,37 +55,38 @@ def editable_value(keys: list[Keyframe], time: float, pre: int, post: int, rate:
 
 def _validate_frame(frame: float) -> None:
     if not isfinite(frame) or abs(frame) > _MAX_FLOAT_FRAME:
-        raise ValueError(Message('Animation timing is outside the supported Blender frame range'))
+        raise ValueError("Animation timing is outside the supported Blender frame range")
 
 
 def validate_import_timing(clip: AnimClipIR, rate: float, start: float) -> None:
     for field, value in (
-        ('sample_rate', clip.sample_rate), ('start_time', clip.settings.start_time),
-        ('stop_time', clip.settings.stop_time), ('frame_start', start),
+        ("sample_rate", clip.sample_rate),
+        ("start_time", clip.settings.start_time),
+        ("stop_time", clip.settings.stop_time),
+        ("frame_start", start),
     ):
         if not isfinite(value):
-            raise ValueError(Message('Animation timing must be finite ({field})', field=field))
+            raise ValueError(f"Animation timing must be finite ({field})")
     _validate_frame(start + clip.settings.start_time * rate)
     _validate_frame(start + clip.settings.stop_time * rate)
     for keys in iter_keyframe_channels(clip):
         for key in keys:
             if not isfinite(key.time):
-                raise ValueError(Message('Animation timing must be finite ({field})', field='time'))
+                raise ValueError(f"Animation timing must be finite ({'time'})")
             if not isfinite(key.value):
-                raise ValueError(Message('Animation keyframe values must be finite'))
+                raise ValueError("Animation keyframe values must be finite")
             _validate_frame(start + key.time * rate)
 
 
 def _check_sample_count(count: int) -> None:
     if count > _MAX_IMPORT_SAMPLES:
-        raise ValueError(Message('Animation import exceeds the sampling limit ({count} samples)',
-                                 count=_MAX_IMPORT_SAMPLES))
+        raise ValueError(f"Animation import exceeds the sampling limit ({_MAX_IMPORT_SAMPLES} samples)")
 
 
 def _bounded_ticks(first: float, last: float, *, reserved: int = 0) -> range:
     """Build an integer sampling range only after checking its size."""
     if not (isfinite(first) and isfinite(last)):
-        raise ValueError(Message('Animation timing is outside the supported Blender frame range'))
+        raise ValueError("Animation timing is outside the supported Blender frame range")
     start, stop = ceil(first), floor(last) + 1
     _check_sample_count(reserved + max(0, stop - start))
     return range(start, stop)
@@ -108,7 +113,7 @@ def _append_import_segment(
     h1, h2 = handles
     right = BezierPoint(b, value, (b, value), (b, value))
     if held and max(abs(x - left.value) for x in (h1, h2, before)) < 1e-12:
-        left.interpolation = 'CONSTANT'
+        left.interpolation = "CONSTANT"
     elif abs(before - value) > 1e-10:
         # One component contains smooth motion AND a jump. Keep the cubic up
         # to a guard key, then hold for the last fraction of a Blender frame.
@@ -117,9 +122,9 @@ def _append_import_segment(
             controls = ((a, left.value), (a + width, h1), (b - width, h2), (b, before))
             segment, _ = split_bezier(controls, (guard - a) / (b - a))
             left.handle_right = segment[1]
-            points.append(BezierPoint(guard, segment[3][1], segment[2], segment[3], 'CONSTANT'))
+            points.append(BezierPoint(guard, segment[3][1], segment[2], segment[3], "CONSTANT"))
         else:
-            left.interpolation = 'CONSTANT'
+            left.interpolation = "CONSTANT"
     else:
         left.handle_right = (a + width, h1)
         right.handle_left = (b - width, h2)
@@ -130,55 +135,42 @@ def _align_pose(
     pose: PoseChannels, reference: PoseChannels, euler_order: str, euler_orders: dict[str, str] | None
 ) -> PoseChannels:
     for path, values in pose.items():
-        if path.endswith('rotation_quaternion') and quat_dot(reference[path], values) < 0.0:
+        if path.endswith("rotation_quaternion") and quat_dot(reference[path], values) < 0.0:
             pose[path] = tuple(-v for v in values)
-        elif path.endswith('rotation_euler'):
+        elif path.endswith("rotation_euler"):
             ref = reference[path]
             if max(abs(a - b) for a, b in zip(values, ref, strict=True)) > 1.5:
                 order = euler_orders.get(path, euler_order) if euler_orders else euler_order
-                pose[path] = tuple(
-                    Euler(values, order).to_quaternion().to_euler(order, Euler(ref, order))
-                )
+                pose[path] = tuple(Euler(values, order).to_quaternion().to_euler(order, Euler(ref, order)))
     return pose
 
 
 def _append_linear_pose(
-    curves: dict[str, list[list[BezierPoint]]], a: float, b: float,
-    end: PoseChannels, before: PoseChannels, *, held: bool,
+    curves: dict[str, list[list[BezierPoint]]],
+    a: float,
+    b: float,
+    end: PoseChannels,
+    before: PoseChannels,
+    *,
+    held: bool,
 ) -> None:
     guard = _float_frame(b - min(0.0005, (b - a) / 4.0)) if before is not end else b
     for path, components in curves.items():
         for points, left_limit, value in zip(components, before[path], end[path], strict=True):
-            points[-1].interpolation = 'LINEAR'
+            points[-1].interpolation = "LINEAR"
             if held and abs(left_limit - points[-1].value) < 1e-12:
-                points[-1].interpolation = 'CONSTANT'
+                points[-1].interpolation = "CONSTANT"
             elif abs(left_limit - value) > 1e-10:
                 if a < guard < b:
                     point = (guard, left_limit)
-                    points.append(BezierPoint(*point, point, point, 'CONSTANT'))
+                    points.append(BezierPoint(*point, point, point, "CONSTANT"))
                 else:
-                    points[-1].interpolation = 'CONSTANT'
+                    points[-1].interpolation = "CONSTANT"
             point = (b, value)
-            points.append(BezierPoint(*point, point, point, 'LINEAR'))
+            points.append(BezierPoint(*point, point, point, "LINEAR"))
 
 
-def _write_import_curves(
-    bag: Channelbag,
-    channels: Iterable[list[Keyframe]],
-    rate: float,
-    start: float,
-    sample: Callable[[float], PoseChannels],
-    *,
-    dense_rate: float | None = None,
-    include_integer_ticks: bool = True,
-    linear_samples: bool = False,
-    euler_order: str = 'XYZ',
-    euler_orders: dict[str, str] | None = None,
-    infinity: Infinity = CLAMPED,
-    extra_times: Iterable[float] = (),
-    extra_jumps: Iterable[float] = (),
-) -> None:
-    """Sample transformed components together, sharing each FK evaluation across the Action."""
+def _import_source_intervals(channels, extra_times, extra_jumps, *, linear_samples):
     source = set(extra_times)
     holds = []
     arches = set()
@@ -194,8 +186,10 @@ def _write_import_curves(
                 middle = (left.time + right.time) / 2
                 if abs(evaluate_curve([left, right], middle) - (left.value + right.value) / 2) > 1e-5:
                     arches.add((left.time, right.time))
-    if not source:
-        return
+    return source, holds, arches, jumps
+
+
+def _import_frame_knots(source, jumps, rate, start, dense_rate, include_integer_ticks):
     _check_sample_count(len(source))
     first, last = min(source), max(source)
     if dense_rate is not None and dense_rate > 0:
@@ -207,8 +201,9 @@ def _write_import_curves(
     if include_integer_ticks:
         grid.extend(
             (frame, (frame - start) / rate)
-            for frame in _bounded_ticks(_float_frame(start + first * rate), _float_frame(start + last * rate),
-                                         reserved=len(grid))
+            for frame in _bounded_ticks(
+                _float_frame(start + first * rate), _float_frame(start + last * rate), reserved=len(grid)
+            )
         )
     # A serialized n/fps and an integer frame can coincide at Blender's
     # precision. Keep both sides of merged source knots for exact jump limits.
@@ -221,19 +216,33 @@ def _write_import_curves(
             knots.append((frame if frame.is_integer() else prev, low, t, jump or t in jumps))
         else:
             knots.append((frame, t, t, t in jumps))
-    holds.sort()
-    hold_index, hold_end = 0, float('-inf')
-    pending_arches = iter(sorted(arches))
-    arch = next(pending_arches, None)
-    arch_end = float('-inf')
-    first_frame, _, first_time, _ = knots[0]
-    previous = sample(first_time)
+    return knots
+
+
+def _needs_pose_subdivision(
+    initial, before, mid, controls, frame_span, ta, tb, dt, one, two, sample, euler_order, euler_orders
+):
+    split = any(
+        abs((v + 3.0 * (h1 + h2) + w) / 8.0 - m) > 1e-5
+        for path, values in initial.items()
+        for v, (h1, h2), w, m in zip(values, controls[path], before[path], mid[path], strict=True)
+    )
+    if not split and frame_span > 1.5:
+        quarter = _align_pose(sample(ta + dt / 4.0), one, euler_order, euler_orders)
+        three_quarters = _align_pose(sample(tb - dt / 4.0), two, euler_order, euler_orders)
+        split = any(
+            abs((27.0 * v + 27.0 * h1 + 9.0 * h2 + w) / 64.0 - q) > 1e-5
+            or abs((v + 9.0 * h1 + 27.0 * h2 + 27.0 * w) / 64.0 - r) > 1e-5
+            for path, values in initial.items()
+            for v, (h1, h2), w, q, r in zip(
+                values, controls[path], before[path], quarter[path], three_quarters[path], strict=True
+            )
+        )
+    return split
+
+
+def _pose_segment_fitter(sample, curves, euler_order, euler_orders):
     evaluations = 0
-    interpolation = 'LINEAR' if linear_samples else 'BEZIER'
-    curves = {
-        path: [[BezierPoint(first_frame, v, (first_frame, v), (first_frame, v), interpolation)] for v in values]
-        for path, values in previous.items()
-    }
 
     def fit(
         a: float,
@@ -257,42 +266,53 @@ def _write_import_curves(
         _align_pose(end, before, euler_order, euler_orders)
         middle = (a + b) / 2.0
         can_split = depth < 8 and _float_frame(a) < _float_frame(middle) < _float_frame(b)
-        # Quaternion normalization, IK and weighted Unity handles can turn a
-        # scalar cubic into a non-cubic pose channel. Refine such intervals.
+        # Quaternion normalization, IK and weighted handles can make pose channels non-cubic.
         controls = {
-            path: [
-                cubic_bezier_controls(*v)
-                for v in zip(values, one[path], two[path], before[path], strict=True)
-            ]
+            path: [cubic_bezier_controls(*v) for v in zip(values, one[path], two[path], before[path], strict=True)]
             for path, values in initial.items()
         }
-        if can_split:
-            split = any(
-                abs((v + 3.0 * (h1 + h2) + w) / 8.0 - m) > 1e-5
-                for path, values in initial.items()
-                for v, (h1, h2), w, m in zip(values, controls[path], before[path], mid[path], strict=True)
-            )
-            if not split and b - a > 1.5:
-                quarter = _align_pose(sample(ta + dt / 4.0), one, euler_order, euler_orders)
-                three_quarters = _align_pose(sample(tb - dt / 4.0), two, euler_order, euler_orders)
-                split = any(
-                    abs((27.0 * v + 27.0 * h1 + 9.0 * h2 + w) / 64.0 - q) > 1e-5
-                    or abs((v + 9.0 * h1 + 27.0 * h2 + 27.0 * w) / 64.0 - r) > 1e-5
-                    for path, values in initial.items()
-                    for v, (h1, h2), w, q, r in zip(
-                        values, controls[path], before[path], quarter[path], three_quarters[path], strict=True
-                    )
-                )
-            if split:
-                tm = ta + dt / 2.0
-                fit(a, middle, ta, tm, initial, mid, mid, held, depth + 1)
-                fit(middle, b, tm, tb, mid, end, before, held, depth + 1)
-                return
+        if can_split and _needs_pose_subdivision(
+            initial,
+            before,
+            mid,
+            controls,
+            b - a,
+            ta,
+            tb,
+            dt,
+            one,
+            two,
+            sample,
+            euler_order,
+            euler_orders,
+        ):
+            tm = ta + dt / 2.0
+            fit(a, middle, ta, tm, initial, mid, mid, held, depth + 1)
+            fit(middle, b, tm, tb, mid, end, before, held, depth + 1)
+            return
         for path, components in curves.items():
             for i, points in enumerate(components):
-                points[-1].interpolation = 'BEZIER'
+                points[-1].interpolation = "BEZIER"
                 _append_import_segment(points, b, controls[path][i], before[path][i], end[path][i], held)
 
+    return fit
+
+
+def _sample_import_knots(knots, holds, arches, sample, euler_order, euler_orders, *, linear_samples):
+    holds.sort()
+    hold_index, hold_end = 0, float("-inf")
+    pending_arches = iter(sorted(arches))
+    arch = next(pending_arches, None)
+    arch_end = float("-inf")
+    first_frame, _, first_time, _ = knots[0]
+    previous = sample(first_time)
+    interpolation = "LINEAR" if linear_samples else "BEZIER"
+    curves = {
+        path: [[BezierPoint(first_frame, v, (first_frame, v), (first_frame, v), interpolation)] for v in values]
+        for path, values in previous.items()
+    }
+
+    fit = _pose_segment_fitter(sample, curves, euler_order, euler_orders)
     for (a, _, ta, _), (b, low, tb, jump) in pairwise(knots):
         while hold_index < len(holds) and holds[hold_index][0] <= ta:
             hold_end = max(hold_end, holds[hold_index][1])
@@ -311,6 +331,38 @@ def _write_import_curves(
         else:
             fit(a, b, ta, low, previous, end, before, held)
         previous = end
+    return curves
+
+
+def _write_import_curves(
+    bag: Channelbag,
+    channels: Iterable[list[Keyframe]],
+    rate: float,
+    start: float,
+    sample: Callable[[float], PoseChannels],
+    *,
+    dense_rate: float | None = None,
+    include_integer_ticks: bool = True,
+    linear_samples: bool = False,
+    euler_order: str = "XYZ",
+    euler_orders: dict[str, str] | None = None,
+    infinity: Infinity = CLAMPED,
+    extra_times: Iterable[float] = (),
+    extra_jumps: Iterable[float] = (),
+) -> None:
+    """Sample transformed components together, sharing each FK evaluation across the Action."""
+    source, holds, arches, jumps = _import_source_intervals(
+        channels,
+        extra_times,
+        extra_jumps,
+        linear_samples=linear_samples,
+    )
+    if not source:
+        return
+    knots = _import_frame_knots(source, jumps, rate, start, dense_rate, include_integer_ticks)
+    curves = _sample_import_knots(
+        knots, holds, arches, sample, euler_order, euler_orders, linear_samples=linear_samples
+    )
     for path, components in curves.items():
         for index, points in enumerate(components):
             curve = write_fcurve_bezier_bulk(bag, path, index, points)
@@ -378,9 +430,17 @@ def write_transform(
         and all(infinity == CLAMPED for _, infinity in sections.values())
     ):
         channels = [keys for group, _ in sections.values() for keys in group]
-        write_pose(bag, channels, rate, start, lambda t: {p: v for p, v in sample(t).items() if p in sections},
-                   euler_orders=orders, dense_rate=dense_rate,
-                   include_integer_ticks=include_integer_ticks, linear_samples=linear_samples)
+        write_pose(
+            bag,
+            channels,
+            rate,
+            start,
+            lambda t: {p: v for p, v in sample(t).items() if p in sections},
+            euler_orders=orders,
+            dense_rate=dense_rate,
+            include_integer_ticks=include_integer_ticks,
+            linear_samples=linear_samples,
+        )
         return
     for path, (channels, infinity) in sections.items():
         # Coordinate conversion can mix scalar axes with different Unity wrap modes or periods.
@@ -398,14 +458,27 @@ def write_transform(
                 _check_sample_count(len(times))
             infinity = CLAMPED
         _write_import_curves(
-            bag, channels, rate, start, lambda time: {path: sample(time)[path]},
-            euler_orders=orders, infinity=infinity, extra_times=times, extra_jumps=jumps, dense_rate=dense_rate,
-            include_integer_ticks=include_integer_ticks, linear_samples=linear_samples,
+            bag,
+            channels,
+            rate,
+            start,
+            lambda time, path=path: {path: sample(time)[path]},
+            euler_orders=orders,
+            infinity=infinity,
+            extra_times=times,
+            extra_jumps=jumps,
+            dense_rate=dense_rate,
+            include_integer_ticks=include_integer_ticks,
+            linear_samples=linear_samples,
         )
 
 
 def wrapped_knots(
-    channels: KeyframeChannels, infinity: Infinity, first: float, last: float, rate: float,
+    channels: KeyframeChannels,
+    infinity: Infinity,
+    first: float,
+    last: float,
+    rate: float,
 ) -> tuple[set[float], set[float]]:
     """Return the knots and discontinuities for source periods repeated within the clip."""
     times, jumps = {first, last}, set()
@@ -443,8 +516,17 @@ def wrapped_knots(
 
 
 def write_scalar(
-    bag: Channelbag, path: str, index: int, keys: list[Keyframe], rate: float, start: float,
-    infinity: Infinity, *, scale: float = 1.0, offset: float = 0.0, dense_rate: float | None = None,
+    bag: Channelbag,
+    path: str,
+    index: int,
+    keys: list[Keyframe],
+    rate: float,
+    start: float,
+    infinity: Infinity,
+    *,
+    scale: float = 1.0,
+    offset: float = 0.0,
+    dense_rate: float | None = None,
 ) -> None:
     if dense_rate and dense_rate > 0:
         times = {k.time for k in keys}
@@ -466,25 +548,35 @@ def write_scalar(
     apply_curve_infinity(curve, infinity)
 
 
-def write_shape(bag: Channelbag, path: str, track: FloatTrack, rate: float, start: float,
-                *, dense_rate: float | None = None) -> None:
-    write_scalar(bag, path, 0, track.keyframes, rate, start, (track.pre_infinity, track.post_infinity),
-                 scale=BLENDSHAPE_FROM_UNITY, dense_rate=dense_rate)
+def write_shape(
+    bag: Channelbag, path: str, track: FloatTrack, rate: float, start: float, *, dense_rate: float | None = None
+) -> None:
+    write_scalar(
+        bag,
+        path,
+        0,
+        track.keyframes,
+        rate,
+        start,
+        (track.pre_infinity, track.post_infinity),
+        scale=BLENDSHAPE_FROM_UNITY,
+        dense_rate=dense_rate,
+    )
 
 
 def target_rotation_channel(mode: str) -> tuple[str, str]:
-    if mode == 'QUATERNION':
-        return 'rotation_quaternion', 'XYZ'
-    if mode == 'AXIS_ANGLE':
-        return 'rotation_axis_angle', 'XYZ'
-    return 'rotation_euler', mode
+    if mode == "QUATERNION":
+        return "rotation_quaternion", "XYZ"
+    if mode == "AXIS_ANGLE":
+        return "rotation_axis_angle", "XYZ"
+    return "rotation_euler", mode
 
 
 def rotation_from_quat(orientation: Quat, channel: str, euler_mode: str) -> tuple[float, ...]:
-    if channel == 'rotation_quaternion':
+    if channel == "rotation_quaternion":
         return orientation
     q = Quaternion(orientation)
-    if channel == 'rotation_axis_angle':
+    if channel == "rotation_axis_angle":
         axis, angle = q.to_axis_angle()
         return angle, axis.x, axis.y, axis.z
     return tuple(q.to_euler(euler_mode))

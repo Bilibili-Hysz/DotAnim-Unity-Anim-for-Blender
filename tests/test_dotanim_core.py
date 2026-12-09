@@ -20,7 +20,6 @@ from dotanim.core.codec import (
     write_anim_file, write_anim_text,
 )
 from dotanim.core.yaml_lexer import parse_bool, parse_float, parse_vector, read_bounded_text
-from dotanim.core.diagnostics import Message
 from dotanim.core.evaluator import align_keys, bezier_parameter, evaluate_curve
 from dotanim.core.humanoid import (
     HUD_FOOTER_TOP, HUD_HEADER_BOTTOM, HUMAN_BONES, HUMAN_BONE_PARENTS, REQUIRED_HUMAN_BONES,
@@ -32,7 +31,6 @@ from dotanim.core.humanoid import (
 )
 from dotanim.core.ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
 from dotanim.core.math_utils import compose_trs, quat_dot, unity_keyframes_to_blender_bezier
-from dotanim.platform.i18n_catalog import CONTEXT, TRANSLATIONS_DICT
 
 
 class QuaternionSamplingTests(unittest.TestCase):
@@ -162,6 +160,13 @@ class CoreRoundTrips(unittest.TestCase):
                         self.assertEqual(clip.unsupported_sections, sections)
                         self.assertIn(f'\n--- !u!74 &{file_id}\n', write_anim_text(clip))
 
+    def test_clip_object_hide_flags_round_trip_and_default(self):
+        clip = parse_anim_text('AnimationClip:\n  serializedVersion: 7\n  m_ObjectHideFlags: 3\n')
+        self.assertEqual(clip.object_hide_flags, 3)
+        self.assertIn('  m_ObjectHideFlags: 3\n', write_anim_text(clip))
+        self.assertEqual(parse_anim_text(write_anim_text(clip)).object_hide_flags, 3)
+        self.assertEqual(parse_anim_text('AnimationClip:\n  m_Name: Default\n').object_hide_flags, 0)
+
     def test_writer_defaults_invalid_document_anchors(self):
         for invalid in ('', 'bad anchor', 'bad\n---', None, 7412345):
             with self.subTest(invalid=invalid):
@@ -194,6 +199,7 @@ class CoreRoundTrips(unittest.TestCase):
             clip = parse_anim_text('AnimationClip:\n  serializedVersion: 9\n  m_Name: Future\n')
         self.assertEqual(clip.yaml_version, 7)
         self.assertEqual(clip.name, 'Future')
+        self.assertEqual(clip.unsupported_sections, ('serializedVersion',))
 
     def test_invalid_yaml_version_raises_value_error(self):
         with self.assertRaisesRegex(ValueError, r'serializedVersion must be an integer.*oops'):
@@ -208,9 +214,8 @@ class CoreRoundTrips(unittest.TestCase):
             with self.assertRaises(ValueError) as raised:
                 parse_anim_file(path, max_bytes=16)
             message = raised.exception.args[0]
-            self.assertIsInstance(message, Message)
-            self.assertEqual(message.template, 'AnimationClip file exceeds the size limit ({size} > {limit} bytes)')
-            self.assertEqual(message.values, {'size': len(text), 'limit': 16})
+            self.assertIs(type(message), str)
+            self.assertEqual(message, f'AnimationClip file exceeds the size limit ({len(text)} > 16 bytes)')
             self.assertEqual(parse_anim_file(path, max_bytes=None).name, 'Sized Clip')
             self.assertEqual(parse_anim_file(path, max_bytes=len(text)).name, 'Sized Clip')
 
@@ -222,8 +227,8 @@ class CoreRoundTrips(unittest.TestCase):
                     with self.assertRaises(ValueError) as raised:
                         parse_anim_file(path, max_bytes=limit)
                     message = raised.exception.args[0]
-                    self.assertIsInstance(message, Message)
-                    self.assertEqual(message.template, 'max_bytes must be a positive integer')
+                    self.assertIs(type(message), str)
+                    self.assertEqual(message, 'max_bytes must be a positive integer')
 
     def test_parse_anim_file_checks_bytes_added_after_stat(self):
         text = b'AnimationClip:\n  m_Name: Growing Clip\n--- !u!1 &1\nGameObject:\n'
@@ -242,9 +247,8 @@ class CoreRoundTrips(unittest.TestCase):
                 with self.assertRaises(ValueError) as raised:
                     parse_anim_file(path, max_bytes=limit)
             message = raised.exception.args[0]
-            self.assertIsInstance(message, Message)
-            self.assertEqual(message.template, 'AnimationClip file exceeds the size limit ({size} > {limit} bytes)')
-            self.assertEqual(message.values, {'size': limit + 1, 'limit': limit})
+            self.assertIs(type(message), str)
+            self.assertEqual(message, f'AnimationClip file exceeds the size limit ({limit + 1} > {limit} bytes)')
 
     def test_parse_and_preview_reject_nonregular_files_before_opening(self):
         with TemporaryDirectory(suffix='.anim') as tmp, patch.object(Path, 'open') as open_file:
@@ -253,8 +257,8 @@ class CoreRoundTrips(unittest.TestCase):
                     with self.assertRaises(ValueError) as raised:
                         read(tmp)
                     message = raised.exception.args[0]
-                    self.assertIsInstance(message, Message)
-                    self.assertEqual(message.template, 'AnimationClip path must be a regular file')
+                    self.assertIs(type(message), str)
+                    self.assertEqual(message, 'AnimationClip path must be a regular file')
             open_file.assert_not_called()
 
     def test_preview_rejects_fifo_before_opening(self):
@@ -967,31 +971,6 @@ class CoreRoundTrips(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Invalid Unity object reference'):
             write_anim_text(clip)
 
-    def test_new_diagnostics_are_available_in_four_languages(self):
-        messages = (
-            Message('max_bytes must be a positive integer'),
-            Message('AnimationClip path must be a regular file'),
-            Message('Path must be a regular file'),
-            Message('File exceeds the size limit ({size} > {limit} bytes)', size=17, limit=16),
-            Message('Animation sample rate must be a positive finite number'),
-            Message('Avatar setting {field} must be finite', field='armStretch'),
-            Message('Invalid boolean value: {text!r}', text='typo'),
-            Message('Bone mapping names must be valid UTF-8 strings'),
-            Message('Expected exactly one {key} field in ModelImporter', key='animationType'),
-            Message(
-                'Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).',
-                path='Hips', rotation_order=99,
-            ),
-        )
-        for message in messages:
-            self.assertEqual(message.template.format(**message.values), message)
-            for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
-                with self.subTest(locale=locale, template=message.template):
-                    localized = TRANSLATIONS_DICT[locale].get((CONTEXT, message.template), message.template).format(**message.values)
-                    self.assertNotEqual(localized, message)
-                    for value in message.values.values():
-                        self.assertIn(str(value), localized)
-
     def test_align_keys_preserves_weighted_cubic_and_knot_derivatives(self):
         keys = [Keyframe(0., -1., out_slope=4., weighted_mode=2, out_weight=.65),
                 Keyframe(2., 2., in_slope=-3., weighted_mode=1, in_weight=.18)]
@@ -1162,9 +1141,8 @@ class AvatarMetadata(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, f'exactly one {name}') as raised:
                         write_fbx_meta_file({'Hips': 'pelvis'}, path)
                     message = raised.exception.args[0]
-                    self.assertIsInstance(message, Message)
-                    self.assertEqual(message.template, 'Expected exactly one {key} field in ModelImporter')
-                    self.assertEqual(message.values, {'key': name})
+                    self.assertIs(type(message), str)
+                    self.assertEqual(message, f'Expected exactly one {name} field in ModelImporter')
                     self.assertEqual(path.read_bytes(), original)
                     self.assertEqual(list(path.parent.iterdir()), [path])
 
@@ -1361,6 +1339,20 @@ class Wave3CodecTests(unittest.TestCase):
         self.assertEqual(clip.events[0].data, '')
         empty = text.replace('[{time: 0, value: 3}]', '[]').split('  m_Events:')[0]
         self.assertEqual(parse_anim_text(empty).unsupported_sections, ())
+
+    def test_non_default_custom_types_round_trip_including_zero_override(self):
+        from dotanim.core.codec.yaml_bindings import binding_hash
+
+        track = FloatTrack('Renderer', 'blendShape.Blink', 137, [Keyframe(0, 50)])
+        text = write_anim_text(AnimClipIR('BlendShape', float_tracks=[track]))
+        self.assertEqual(parse_anim_text(text).bindings, ())
+        for custom_type in (0, 22):
+            with self.subTest(custom_type=custom_type):
+                parsed = parse_anim_text(text.replace('customType: 20', f'customType: {custom_type}'))
+                self.assertEqual(parsed.unsupported_sections, ())
+                binding, = parsed.bindings
+                self.assertEqual((binding.attribute, binding.custom_type), (binding_hash('Blink'), custom_type))
+                self.assertEqual(parse_anim_text(write_anim_text(parsed)).bindings, parsed.bindings)
 
     def test_v8_binding_metadata_round_trips(self):
         clip = AnimClipIR('V8', float_tracks=[FloatTrack('', 'value', 114, [Keyframe(0, 1)])], yaml_version=8)

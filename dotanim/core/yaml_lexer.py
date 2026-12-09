@@ -8,8 +8,6 @@ from os import PathLike
 from pathlib import Path
 from stat import S_ISREG
 
-from .diagnostics import Message
-
 TRANSFORM_SECTIONS = {
     "m_RotationCurves": ("rotation", "xyzw"),
     "m_EulerCurves": ("euler", "xyz"),
@@ -17,6 +15,7 @@ TRANSFORM_SECTIONS = {
     "m_ScaleCurves": ("scale", "xyz"),
 }
 CLIP_FIELDS = {
+    "m_ObjectHideFlags": "object_hide_flags",
     "m_Name": "name",
     "m_Compressed": "compressed",
     "m_UseHighQualityCurve": "use_high_quality_curve",
@@ -63,23 +62,69 @@ EVENT_FIELDS = {
 RAW_REFERENCE_FIELDS = {"additive_reference_pose_clip", "object_reference_parameter", "script"}
 
 _COMMENT = re.compile(r"(?<!\S)#")
-_FLOW_TOKEN = re.compile(r'''(?<=[\s{\[,:?])(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')|(?<!\S)#.*|[{}]''')
+_FLOW_TOKEN = re.compile(r"""(?<=[\s{\[,:?])(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')|(?<!\S)#.*|[{}]""")
 _DOUBLE_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"\s*(?:#.*)?\Z')
 _SINGLE_QUOTED = re.compile(r"'((?:[^']|'')*)'\s*(?:#.*)?\Z")
 _ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)")
 _ESCAPES = {
-    "0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v",
-    "f": "\f", "r": "\r", "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\",
-    "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029",
+    "0": "\0",
+    "a": "\a",
+    "b": "\b",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\v",
+    "f": "\f",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\x85",
+    "_": "\xa0",
+    "L": "\u2028",
+    "P": "\u2029",
 }
 _SPECIAL_FLOATS = {
-    ".inf": inf, "+.inf": inf, "-.inf": -inf, ".nan": nan,
-    "∞": inf, "+∞": inf, "-∞": -inf, "\u2212∞": -inf,
-    "1.#inf": inf, "+1.#inf": inf, "-1.#inf": -inf,
-    "1.#qnan": nan, "-1.#qnan": nan, "1.#ind": nan, "-1.#ind": nan, "1.#snan": nan, "-1.#snan": nan,
+    ".inf": inf,
+    "+.inf": inf,
+    "-.inf": -inf,
+    ".nan": nan,
+    "∞": inf,
+    "+∞": inf,
+    "-∞": -inf,
+    "\u2212∞": -inf,
+    "1.#inf": inf,
+    "+1.#inf": inf,
+    "-1.#inf": -inf,
+    "1.#qnan": nan,
+    "-1.#qnan": nan,
+    "1.#ind": nan,
+    "-1.#ind": nan,
+    "1.#snan": nan,
+    "-1.#snan": nan,
 }
-_KEYWORDS = frozenset(("y", "n", "yes", "no", "true", "false", "on", "off", "null", "~",
-                       "inf", "infinity", "nan", ".inf", ".nan", "+.inf"))
+_KEYWORDS = frozenset(
+    (
+        "y",
+        "n",
+        "yes",
+        "no",
+        "true",
+        "false",
+        "on",
+        "off",
+        "null",
+        "~",
+        "inf",
+        "infinity",
+        "nan",
+        ".inf",
+        ".nan",
+        "+.inf",
+    )
+)
 _NUMBER_OR_DATE = re.compile(
     r"[+]?(?:0(?:x[\da-fA-F_]+|b[01_]+|o[0-7_]+)|"
     r"(?:[0-9][0-9_]*(?::[0-5]?[0-9])*(?:\.[0-9_]*)?|\.[0-9_]+)(?:[eE][+-]?[0-9]+)?)\Z"
@@ -93,7 +138,7 @@ def _decode_escape(match: re.Match[str]) -> str:
     if len(escape) > 1:
         return chr(int(escape[1:], 16))
     if escape not in _ESCAPES:
-        raise ValueError(Message("Invalid YAML escape: {escape!r}", escape=match[0]))
+        raise ValueError(f"Invalid YAML escape: {match[0]!r}")
     return _ESCAPES[escape]
 
 
@@ -107,47 +152,44 @@ def plain_scalar(text: str) -> str:
 def _flow_line(text: str, depth: int) -> tuple[str, int]:
     for match in _FLOW_TOKEN.finditer(text):
         token = match[0]
-        if token.startswith('#'):
-            return text[:match.start()].rstrip(), depth
-        if token == '{':
+        if token.startswith("#"):
+            return text[: match.start()].rstrip(), depth
+        if token == "{":
             depth += 1
-        elif token == '}':
+        elif token == "}":
             depth -= 1
     return text, depth
 
 
 def validate_byte_limit(max_bytes: int | None) -> None:
-    if max_bytes is not None and (
-        not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0
-    ):
-        raise ValueError(Message('max_bytes must be a positive integer'))
+    if max_bytes is not None and (not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0):
+        raise ValueError("max_bytes must be a positive integer")
 
 
-def regular_file_size(path: Path, *, error: str = 'Path must be a regular file') -> int:
+def regular_file_size(path: Path, *, error: str = "Path must be a regular file") -> int:
     info = path.stat()
     if not S_ISREG(info.st_mode):
-        raise ValueError(Message(error))
+        raise ValueError(error)
     return info.st_size
 
 
-def read_bounded_text(path: str | PathLike[str], *, max_bytes: int | None, encoding: str = 'utf-8-sig') -> str:
+def read_bounded_text(path: str | PathLike[str], *, max_bytes: int | None, encoding: str = "utf-8-sig") -> str:
     """Read a regular text file, enforcing the byte limit before and during the read."""
     validate_byte_limit(max_bytes)
     path = Path(path)
     size = regular_file_size(path)
     if max_bytes is not None and size > max_bytes:
-        raise ValueError(Message('File exceeds the size limit ({size} > {limit} bytes)', size=size, limit=max_bytes))
-    with path.open('rb') as source:
+        raise ValueError(f"File exceeds the size limit ({size} > {max_bytes} bytes)")
+    with path.open("rb") as source:
         data = source.read() if max_bytes is None else source.read(max_bytes + 1)
     if max_bytes is not None and len(data) > max_bytes:
-        raise ValueError(Message('File exceeds the size limit ({size} > {limit} bytes)',
-                                 size=len(data), limit=max_bytes))
-    return data.decode(encoding).replace('\r\n', '\n').replace('\r', '\n')
+        raise ValueError(f"File exceeds the size limit ({len(data)} > {max_bytes} bytes)")
+    return data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def is_block_scalar(text: str) -> bool:
     """Recognize a YAML block scalar indicator, including indentation and chomping."""
-    return re.fullmatch(r'[|>](?:[1-9][-+]?|[-+][1-9]?)?', plain_scalar(text)) is not None
+    return re.fullmatch(r"[|>](?:[1-9][-+]?|[-+][1-9]?)?", plain_scalar(text)) is not None
 
 
 def parse_string(text: str) -> str:
@@ -162,7 +204,7 @@ def parse_string(text: str) -> str:
             return match[1].replace("''", "'")
     else:
         return plain_scalar(text)
-    raise ValueError(Message("Invalid quoted YAML string: {text!r}", text=text))
+    raise ValueError(f"Invalid quoted YAML string: {text!r}")
 
 
 def parse_float(text: str) -> float:
@@ -211,10 +253,10 @@ def mapping(lines: Lines, indent: int, first: str = "") -> Iterator[tuple[str, s
             value, depth = _flow_line(value, 0)
             parts = [value]
             while depth > 0 and lines.current and lines.current[0] > indent:
-                content, depth = _flow_line(' ' + lines.current[1], depth)
+                content, depth = _flow_line(" " + lines.current[1], depth)
                 parts.append(content)
                 lines.advance()
-            value = ''.join(parts)
+            value = "".join(parts)
         yield key, value
 
 
@@ -244,14 +286,14 @@ def parse_bool(text: str) -> bool:
         return True
     if scalar in ("0", "false", "no", "n", "off"):
         return False
-    raise ValueError(Message('Invalid boolean value: {text!r}', text=text))
+    raise ValueError(f"Invalid boolean value: {text!r}")
 
 
 def parse_vector(text: str, axes: str) -> tuple[float, ...]:
     """Read a Unity inline vector in requested component order."""
     scalar = plain_scalar(text)
     if not (scalar.startswith("{") and scalar.endswith("}")):
-        raise ValueError(Message("Expected a Unity vector mapping, got {text!r}", text=text))
+        raise ValueError(f"Expected a Unity vector mapping, got {text!r}")
     components = {}
     for entry in scalar[1:-1].split(","):
         axis, _, value = entry.partition(":")
@@ -259,18 +301,23 @@ def parse_vector(text: str, axes: str) -> tuple[float, ...]:
     try:
         return tuple(components[axis] for axis in axes)
     except KeyError as error:
-        raise ValueError(
-            Message("Missing {axis!r} in Unity vector: {text!r}", axis=error.args[0], text=text)
-        ) from error
+        raise ValueError(f"Missing {error.args[0]!r} in Unity vector: {text!r}") from error
 
 
 def format_scalar(value: str | float | int | bool) -> str:
     """Write an unambiguous YAML scalar with lossless float precision."""
     if isinstance(value, str):
-        if (value and value == value.strip() and value.isascii() and value.isprintable()
-            and value[0] not in "-?:,[]{}#&*!|>'\"%@`" and value[-1] != ":"
+        if (
+            value
+            and value == value.strip()
+            and value.isascii()
+            and value.isprintable()
+            and value[0] not in "-?:,[]{}#&*!|>'\"%@`"
+            and value[-1] != ":"
             and not any(token in value for token in ("#", "'", '"', "\\", ": "))
-            and value.lower() not in _KEYWORDS and not _NUMBER_OR_DATE.match(value)):
+            and value.lower() not in _KEYWORDS
+            and not _NUMBER_OR_DATE.match(value)
+        ):
             return value
         escaped = []
         for char in value:

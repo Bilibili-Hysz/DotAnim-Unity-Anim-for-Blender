@@ -9,7 +9,6 @@ from pathlib import Path
 import bpy
 
 from ..core.codec import DEFAULT_MAX_ANIM_BYTES
-from ..core.diagnostics import Message
 from ..core.ir import AnimClipIR
 
 
@@ -29,15 +28,16 @@ class ExportOptions:
     include_blendshapes: bool = True
     include_armature_prefix: bool = True
     include_ik_goals: bool = True
-    evaluation_mode: str = 'AUTO'
+    evaluation_mode: str = "AUTO"
     yaml_version: int | None = None
-    loop_mode: str = 'AUTO'
+    loop_mode: str = "AUTO"
     clip_type: str | None = None
     has_translation_dof: bool | None = None
     include_live_shapekeys: bool = True
-    frame_range_mode: str = 'ACTION'
+    frame_range_mode: str = "ACTION"
     zero_origin: bool = True
     frame_range: tuple[float, float] | None = None
+    preserve_imported_paths: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,8 +45,8 @@ class ImportResult:
     action: bpy.types.Action
     clip: AnimClipIR
     frame_range: tuple[int, int] | None
-    warnings: tuple[Message, ...] = ()
-    info: tuple[Message, ...] = ()
+    warnings: tuple[str, ...] = ()
+    info: tuple[str, ...] = ()
     bone_count: int = 0
     blendshape_count: int = 0
     event_count: int = 0
@@ -57,7 +57,7 @@ class ImportResult:
 class ExportResult:
     clip: AnimClipIR
     path: Path
-    warnings: tuple[Message, ...] = ()
+    warnings: tuple[str, ...] = ()
     key_count: int = 0
     backup_saved: bool = False
 
@@ -65,5 +65,5 @@ class ExportResult:
 @dataclass(frozen=True, slots=True)
 class BatchExportResult:
     exported: tuple[Path, ...]
-    failed: tuple[tuple[str, str | Message], ...]
-    warnings: tuple[Message, ...]
+    failed: tuple[tuple[str, str], ...]
+    warnings: tuple[str, ...]

@@ -15,9 +15,14 @@ import bpy
 from mathutils import Euler, Matrix, Quaternion
 
 from ..core.codec.yaml_bindings import is_blendshape_float_track
-from ..core.diagnostics import Message
 from ..core.evaluator import align_quaternion_keys, curve_value_range, evaluate_curve
-from ..core.ir import AnimClipIR, FloatTrack, Keyframe, TransformTrack, iter_keyframe_channels
+from ..core.ir import (
+    AnimClipIR,
+    FloatTrack,
+    Keyframe,
+    TransformTrack,
+    iter_keyframe_channels,
+)
 from ..core.math_utils import (
     Mat4,
     Quat,
@@ -39,9 +44,34 @@ from ..core.math_utils import (
     unity_quat_to_blender,
     unity_scale_to_blender,
 )
+from ..platform.action_io import (
+    LEGACY_SLOT_NAME,
+    Channelbag,
+    action_owns_key_binding,
+    ensure_slot_channelbag,
+    find_action_slot,
+    find_key_action_slot,
+    is_curve_muted,
+    is_modifier_only,
+    iter_slot_fcurves,
+    pose_bone_from_path,
+    record_key_slot_owner,
+    slot_metadata_owner,
+)
+from ..platform.clip_properties import (
+    BLENDSHAPE_PATHS,
+    CONFLICTING_BONE_PATHS,
+    set_clip_property,
+)
+from ..platform.rig_inspector import (
+    BoneInfo,
+    RigInfo,
+    resolve_bone_name,
+    resolve_mesh_object,
+    shared_shape_keys,
+)
 from .clip_metadata import BLENDSHAPE_FROM_UNITY, TRANSFORM_FLOAT_ATTRS
 from .curve_export import ExportGrid, encode_curve, encode_scalar_fcurve, quat_to_xyzw
-from .curve_infinity import CLAMPED, Infinity, curve_infinity, shared_curve_infinity
 from .curve_import import (
     KeyframeChannels,
     PoseChannels,
@@ -53,69 +83,101 @@ from .curve_import import (
     write_shape,
     write_transform,
 )
+from .curve_infinity import CLAMPED, Infinity, curve_infinity, shared_curve_infinity
 from .visual_binding import FCurves, active_driver_channels, slot_fcurves
-from ..platform.action_io import (
-    Channelbag,
-    LEGACY_SLOT_NAME, action_owns_key_binding, ensure_slot_channelbag, find_action_slot, find_key_action_slot,
-    is_curve_muted, is_modifier_only, iter_slot_fcurves, pose_bone_from_path,
-    record_key_slot_owner, slot_metadata_owner,
-)
-from ..platform.clip_properties import BLENDSHAPE_PATHS, CONFLICTING_BONE_PATHS, set_clip_property
-from ..platform.rig_inspector import BoneInfo, RigInfo, resolve_bone_name, resolve_mesh_object
 
 _UNIT_SCALE: Vec3 = (1.0, 1.0, 1.0)
 IDENTITY_MAT4: Mat4 = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
 ROTATION_CHANNELS = {"rotation_quaternion": 4, "rotation_euler": 3, "rotation_axis_angle": 4}
 BONE_CHANNELS = {"location": 3, **ROTATION_CHANNELS, "scale": 3}
-OBJECT_DELTA_CHANNELS = frozenset({
-    "delta_location",
-    "delta_rotation_euler",
-    "delta_rotation_quaternion",
-    "delta_scale",
-})
+OBJECT_DELTA_CHANNELS = frozenset(
+    {
+        "delta_location",
+        "delta_rotation_euler",
+        "delta_rotation_quaternion",
+        "delta_scale",
+    }
+)
 
 
-def has_visual_animation(
-    armature: bpy.types.Object, rig: RigInfo, action: bpy.types.Action | None = None,
-    *, relevant_bones: set[str] | None = None, include_blendshapes: bool = True,
-) -> bool:
+def _has_object_delta(armature):
     if any(abs(value) > 1e-6 for value in armature.delta_location) or any(
         abs(value - 1.0) > 1e-6 for value in armature.delta_scale
     ):
         return True
-    if armature.rotation_mode == 'QUATERNION':
+    if armature.rotation_mode == "QUATERNION":
         w, *xyz = armature.delta_rotation_quaternion
         if abs(abs(w) - 1.0) > 1e-6 or any(abs(value) > 1e-6 for value in xyz):
             return True
     # Blender applies neither delta rotation channel in Axis Angle mode.
-    elif armature.rotation_mode != 'AXIS_ANGLE' and any(abs(value) > 1e-6 for value in armature.delta_rotation_euler):
+    elif armature.rotation_mode != "AXIS_ANGLE" and any(abs(value) > 1e-6 for value in armature.delta_rotation_euler):
         return True
+    return False
+
+
+def _has_visual_parent(armature):
     child = armature
     while (parent := child.parent) is not None:
-        if parent.animation_data or parent.constraints or child.parent_type == 'BONE':
+        if parent.animation_data or parent.constraints or child.parent_type == "BONE":
             return True
         child = parent
-    driver_channels = active_driver_channels(armature.animation_data)
-    if any(not path.startswith('pose.bones[') or relevant_bones is None or pose_bone_from_path(path) in relevant_bones
-           for path, _ in driver_channels):
-        return True
+    return False
+
+
+def _visual_action_channels(armature, action):
     if action is None and armature.animation_data is not None:
         action = armature.animation_data.action
     influence_paths = set()
     if action is not None:
-        slot = find_action_slot(action, armature, 'OBJECT')
+        slot = find_action_slot(action, armature, "OBJECT")
         for curve in iter_slot_fcurves(action, slot):
             if (curve.is_empty and not is_modifier_only(curve)) or is_curve_muted(curve):
                 continue
             if curve.data_path in OBJECT_DELTA_CHANNELS:
-                return True
-            if curve.data_path.endswith('.influence'):
+                return True, influence_paths
+            if curve.data_path.endswith(".influence"):
                 influence_paths.add(curve.data_path)
+    return False, influence_paths
+
+
+def _has_visual_blendshapes(rig):
+    for mesh in rig.meshes.values():
+        keys = mesh.data.shape_keys
+        if keys and any(
+            path.startswith("key_blocks[") and path.endswith("].value")
+            for path, _ in active_driver_channels(keys.animation_data)
+        ):
+            return True
+    return False
+
+
+def has_visual_animation(
+    armature: bpy.types.Object,
+    rig: RigInfo,
+    action: bpy.types.Action | None = None,
+    *,
+    relevant_bones: set[str] | None = None,
+    include_blendshapes: bool = True,
+) -> bool:
+    if _has_object_delta(armature) or _has_visual_parent(armature):
+        return True
+    driver_channels = active_driver_channels(armature.animation_data)
+    if any(
+        not path.startswith("pose.bones[") or relevant_bones is None or pose_bone_from_path(path) in relevant_bones
+        for path, _ in driver_channels
+    ):
+        return True
+    has_delta, influence_paths = _visual_action_channels(armature, action)
+    if has_delta:
+        return True
 
     def constrained(owner):
-        return any(not c.mute and c.is_valid and (
-            c.influence > 0.0 or (influence_paths and c.path_from_id('influence') in influence_paths)
-        ) for c in owner.constraints)
+        return any(
+            not c.mute
+            and c.is_valid
+            and (c.influence > 0.0 or (influence_paths and c.path_from_id("influence") in influence_paths))
+            for c in owner.constraints
+        )
 
     if constrained(armature):
         return True
@@ -124,20 +186,16 @@ def has_visual_animation(
     for pose_bone in scoped_bones:
         bone = pose_bone.bone
         # An IK constraint on an unmapped tip can solve a mapped ancestor.
-        if pose_bone.is_in_ik_chain or constrained(pose_bone) or (bone.parent and (
-            not bone.use_inherit_rotation or bone.inherit_scale != 'FULL' or not bone.use_local_location
-        )):
-            return True
-    if not include_blendshapes:
-        return False
-    for mesh in rig.meshes.values():
-        keys = mesh.data.shape_keys
-        if keys and any(
-            path.startswith('key_blocks[') and path.endswith('].value')
-            for path, _ in active_driver_channels(keys.animation_data)
+        if (
+            pose_bone.is_in_ik_chain
+            or constrained(pose_bone)
+            or (
+                bone.parent
+                and (not bone.use_inherit_rotation or bone.inherit_scale != "FULL" or not bone.use_local_location)
+            )
         ):
             return True
-    return False
+    return bool(include_blendshapes) and _has_visual_blendshapes(rig)
 
 
 def parent_rest(rig: RigInfo, bone: BoneInfo) -> Mat4 | None:
@@ -171,11 +229,7 @@ def _sample_channels(
 ) -> tuple[float, ...]:
     if channels is None:
         return defaults
-    pre, post, _ = (
-        track.curve_meta(field)
-        if field
-        else (track.pre_infinity, track.post_infinity, track.rotation_order)
-    )
+    pre, post, _ = track.curve_meta(field) if field else (track.pre_infinity, track.post_infinity, track.rotation_order)
     modes = axis_modes.get(field, (None,) * len(channels))
     values = []
     for keys, default, mode in zip(channels, defaults, modes, strict=True):
@@ -190,9 +244,15 @@ def _sample_channels(
 
 
 def _section_axis_modes(axis_modes, location_path, rotation_path, scale_path, *, euler):
-    return {path: axis_modes[field] for path, field in (
-        (location_path, 'position'), (rotation_path, 'euler' if euler else 'rotation'), (scale_path, 'scale'),
-    ) if field in axis_modes}
+    return {
+        path: axis_modes[field]
+        for path, field in (
+            (location_path, "position"),
+            (rotation_path, "euler" if euler else "rotation"),
+            (scale_path, "scale"),
+        )
+        if field in axis_modes
+    }
 
 
 def _is_non_identity(mat: Mat4) -> bool:
@@ -208,15 +268,19 @@ def mat4_from_bpy(mat: Matrix) -> Mat4:
 
 
 def _transform_sections(
-    track: TransformTrack, location_path: str, rotation_path: str, scale_path: str,
-    rotation: KeyframeChannels | None, euler: KeyframeChannels | None,
+    track: TransformTrack,
+    location_path: str,
+    rotation_path: str,
+    scale_path: str,
+    rotation: KeyframeChannels | None,
+    euler: KeyframeChannels | None,
 ) -> dict[str, tuple[KeyframeChannels, Infinity]]:
     return {
         path: (channels, (pre, post))
         for path, field, channels in (
-            (location_path, 'position', track.position),
-            (rotation_path, 'euler' if euler is not None else 'rotation', rotation or euler),
-            (scale_path, 'scale', track.scale),
+            (location_path, "position", track.position),
+            (rotation_path, "euler" if euler is not None else "rotation", rotation or euler),
+            (scale_path, "scale", track.scale),
         )
         if channels and any(channels)
         for pre, post, _ in (track.curve_meta(field),)
@@ -242,10 +306,11 @@ def _transfer_affine_axes(bag, sections, path, rows, defaults, rate, start):
             if len(varying) > 1:
                 return  # Independent weighted time handles cannot generally be summed.
             driven = varying
-        offset += sum(factor * default for factor, default, keys in zip(coefficients, defaults, channels, strict=True)
-                      if not keys)
+        offset += sum(
+            factor * default for factor, default, keys in zip(coefficients, defaults, channels, strict=True) if not keys
+        )
         if driven:
-            axis, = driven
+            (axis,) = driven
             plans.append((channels[axis], coefficients[axis], offset))
         else:
             first = min(keys[0].time for keys in channels if keys)
@@ -256,17 +321,17 @@ def _transfer_affine_axes(bag, sections, path, rows, defaults, rate, start):
     del sections[path]
 
 
-def _position_rows(matrix, delta=(0., 0., 0.)):
+def _position_rows(matrix, delta=(0.0, 0.0, 0.0)):
     return [(blender_pos_to_unity(row[:3]), row[3] - offset) for row, offset in zip(matrix[:3], delta, strict=True)]
 
 
 def _scale_rows(delta=_UNIT_SCALE, original=_UNIT_SCALE, factors=_UNIT_SCALE):
     rows = []
     for i, divisor in enumerate(delta):
-        axis = [0., 0., 0.]
+        axis = [0.0, 0.0, 0.0]
         if divisor:
             axis[i] = factors[i] / divisor
-        rows.append((blender_scale_to_unity(axis), 0. if divisor else original[i]))
+        rows.append((blender_scale_to_unity(axis), 0.0 if divisor else original[i]))
     return rows
 
 
@@ -276,14 +341,17 @@ def _parent_scale_factors(matrix, rotation, animated_rotation, channels, default
     if animated_rotation:
         linear = Matrix(matrix).to_3x3()
         gram = linear.transposed() @ linear
-        if any(abs(gram[i][j] - (gram[0][0] if i == j else 0.)) > 1e-7 * gram[0][0]
-               for i in range(3) for j in range(3)):
+        if any(
+            abs(gram[i][j] - (gram[0][0] if i == j else 0.0)) > 1e-7 * gram[0][0] for i in range(3) for j in range(3)
+        ):
             return None
-    ranges = [curve_value_range(keys) if keys else (default, default)
-              for keys, default in zip(channels, defaults, strict=True)]
+    ranges = [
+        curve_value_range(keys) if keys else (default, default)
+        for keys, default in zip(channels, defaults, strict=True)
+    ]
     if any(low < 0 for low, _ in ranges):
         return None  # Decomposition assigns reflections to X and can flip signs at zero crossings.
-    _, _, factors = decompose_trs(mat4_mul(matrix, compose_trs((0., 0., 0.), rotation, _UNIT_SCALE)))
+    _, _, factors = decompose_trs(mat4_mul(matrix, compose_trs((0.0, 0.0, 0.0), rotation, _UNIT_SCALE)))
     if factors[0] < 0 and any(low == 0 for low, _ in ranges):
         return None
     return factors
@@ -313,34 +381,27 @@ def _import_transform(
     has_position = bool(track.position and any(track.position))
     has_scale = bool(track.scale and any(track.scale))
     euler_order = _resolve_euler_order(track) if euler is not None else 4
-    mode = pose_bone.rotation_mode if not assign or rotation_mode == 'KEEP' else rotation_mode or 'QUATERNION'
+    mode = pose_bone.rotation_mode if not assign or rotation_mode == "KEEP" else rotation_mode or "QUATERNION"
     rot_channel, blender_euler = target_rotation_channel(mode)
     relative_rest = pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest)
     inverse_rest = local_transform_to_pose_basis(IDENTITY_MAT4, bone.rest_local, parent_rest)
     rest_pos, rest_rot, rest_scale = decompose_trs(relative_rest)
     default_pos, default_rot = blender_pos_to_unity(rest_pos), blender_quat_to_unity(rest_rot)
-    default_euler = (
-        quat_to_unity_euler(default_rot, euler_order) if euler is not None else (0.0, 0.0, 0.0)
-    )
+    default_euler = quat_to_unity_euler(default_rot, euler_order) if euler is not None else (0.0, 0.0, 0.0)
     default_scale = blender_scale_to_unity(rest_scale)
     location_path, rotation_path, scale_path = (
-        pose_bone.path_from_id(prop) for prop in ('location', rot_channel, 'scale')
+        pose_bone.path_from_id(prop) for prop in ("location", rot_channel, "scale")
     )
 
-    read = partial(_sample_channels, track=track, axis_modes=axis_modes,
-                   editable_rate=rate if linear_samples else None)
+    read = partial(_sample_channels, track=track, axis_modes=axis_modes, editable_rate=rate if linear_samples else None)
 
     def sample(time: float) -> PoseChannels:
         pos = cast(Vec3, read(track.position, time, default_pos, "position"))
         scale = cast(Vec3, read(track.scale, time, default_scale, "scale"))
         if rotation is not None:
-            quat = _wxyz(
-                cast(Quat, read(rotation, time, quat_to_xyzw(default_rot), "rotation"))
-            )
+            quat = _wxyz(cast(Quat, read(rotation, time, quat_to_xyzw(default_rot), "rotation")))
         elif euler is not None:
-            quat = unity_euler_to_quat(
-                *read(euler, time, default_euler, "euler"), rotation_order=euler_order
-            )
+            quat = unity_euler_to_quat(*read(euler, time, default_euler, "euler"), rotation_order=euler_order)
         else:
             quat = default_rot
         local = compose_trs(unity_pos_to_blender(pos), unity_quat_to_blender(quat), _UNIT_SCALE)
@@ -365,10 +426,15 @@ def _import_transform(
         if has_scale and "scale" not in axis_modes:
             _transfer_affine_axes(bag, sections, scale_path, _scale_rows(), default_scale, rate, frame_start)
     write_transform(
-        bag, sections, rate, frame_start, sample,
-        TransformRotation(rotation_path,
-                           blender_euler if rot_channel == 'rotation_euler' else None),
-        clip_bounds, dense_rate=dense_rate, include_integer_ticks=include_integer_ticks,
+        bag,
+        sections,
+        rate,
+        frame_start,
+        sample,
+        TransformRotation(rotation_path, blender_euler if rot_channel == "rotation_euler" else None),
+        clip_bounds,
+        dense_rate=dense_rate,
+        include_integer_ticks=include_integer_ticks,
         linear_samples=linear_samples,
         axis_modes=_section_axis_modes(axis_modes, location_path, rotation_path, scale_path, euler=euler is not None),
     )
@@ -378,19 +444,17 @@ def _resolve_euler_order(track: TransformTrack) -> int:
     if 0 <= track.rotation_order < 6:
         return track.rotation_order
     warnings.warn(
-        Message(
-            'Transform track {path!r} uses unvalidated m_RotationOrder={rotation_order}; falling back to ZXY (4).',
-            path=track.path, rotation_order=track.rotation_order,
-        ),
+        f"Transform track {track.path!r} uses unvalidated m_RotationOrder={track.rotation_order}; "
+        "falling back to ZXY (4).",
         stacklevel=2,
     )
     return 4
 
 
 def _object_quat_blender(obj: bpy.types.Object) -> Quat:
-    if obj.rotation_mode == 'QUATERNION':
+    if obj.rotation_mode == "QUATERNION":
         quat = tuple(obj.rotation_quaternion)
-    elif obj.rotation_mode == 'AXIS_ANGLE':
+    elif obj.rotation_mode == "AXIS_ANGLE":
         angle, *axis = obj.rotation_axis_angle
         quat = tuple(Quaternion(axis, angle))
     else:
@@ -399,11 +463,126 @@ def _object_quat_blender(obj: bpy.types.Object) -> Quat:
 
 
 def _object_delta_rotation(obj: bpy.types.Object, mode: str) -> Quat:
-    if mode == 'QUATERNION':
+    if mode == "QUATERNION":
         return quat_normalize(cast(Quat, tuple(obj.delta_rotation_quaternion)))
-    if mode == 'AXIS_ANGLE':
+    if mode == "AXIS_ANGLE":
         return 1.0, 0.0, 0.0, 0.0
     return cast(Quat, tuple(obj.delta_rotation_euler.to_quaternion()))
+
+
+def _object_import_rotation(obj, assign, has_rot, rotation_mode):
+    mode = obj.rotation_mode
+    delta_rotation = _object_delta_rotation(obj, mode)
+    # Keep the current mode when switching would change which static delta Blender applies.
+    if assign and has_rot and rotation_mode in {"QUATERNION", "XYZ"}:
+        mode = rotation_mode
+        delta_rotation = _object_delta_rotation(obj, mode)
+    elif (
+        assign
+        and rotation_mode is None
+        and not any(delta_rotation[1:])
+        and not any(_object_delta_rotation(obj, "QUATERNION")[1:])
+    ):
+        mode = "QUATERNION"
+    return mode, delta_rotation
+
+
+def _object_import_defaults(obj, delta_rotation, parent_inv, has_parent_inv, euler, euler_order):
+    # Blender builds the basis as T(location + delta) @ R(delta * rotation) @ S(scale * delta).
+    delta_location, delta_scale = tuple(obj.delta_location), tuple(obj.delta_scale)
+    base_scale = tuple(obj.scale)
+    loc_def_b = cast(Vec3, tuple(obj.location + obj.delta_location))
+    rot_def_b = quat_mul(delta_rotation, _object_quat_blender(obj))
+    scl_def_b = cast(Vec3, tuple(scale * delta for scale, delta in zip(base_scale, delta_scale, strict=True)))
+    if has_parent_inv:
+        loc_def_b, rot_def_b, scl_def_b = decompose_trs(
+            mat4_mul(parent_inv, compose_trs(loc_def_b, rot_def_b, scl_def_b))
+        )
+    default_pos = blender_pos_to_unity(loc_def_b)
+    default_rot = blender_quat_to_unity(rot_def_b)
+    default_euler = quat_to_unity_euler(default_rot, euler_order) if euler is not None else (0.0, 0.0, 0.0)
+    default_scale = blender_scale_to_unity(scl_def_b)
+
+    return (default_pos, default_rot, default_euler, default_scale), (delta_location, delta_scale, base_scale)
+
+
+def _object_transform_sampler(
+    track,
+    rotation,
+    euler,
+    euler_order,
+    rot_channel,
+    blender_euler,
+    *,
+    defaults,
+    offsets,
+    delta_rotation,
+    parent_inverse,
+    enabled,
+    axis_modes,
+    editable_rate,
+):
+    default_pos, default_rot, default_euler, default_scale = defaults
+    delta_location, delta_scale, base_scale = offsets
+    inv_parent_inv, has_parent_inv, has_linear_inverse = parent_inverse
+    has_pos, has_rot, has_scale = enabled
+    inverse_delta_rotation = quat_conjugate(delta_rotation)
+    read = partial(_sample_channels, track=track, axis_modes=axis_modes, editable_rate=editable_rate)
+
+    def sample(time: float) -> PoseChannels:
+        pos = cast(Vec3, read(track.position, time, default_pos, "position"))
+        scale = cast(Vec3, read(track.scale, time, default_scale, "scale"))
+        if rotation is not None:
+            quat = _wxyz(cast(Quat, read(rotation, time, quat_to_xyzw(default_rot), "rotation")))
+        elif euler is not None:
+            quat = unity_euler_to_quat(*read(euler, time, default_euler, "euler"), rotation_order=euler_order)
+        else:
+            quat = default_rot
+        b_pos = unity_pos_to_blender(pos)
+        b_rot = unity_quat_to_blender(quat)
+        b_scl = unity_scale_to_blender(scale)
+        if has_parent_inv:
+            b_pos, b_rot, b_scl = decompose_trs(mat4_mul(inv_parent_inv, compose_trs(b_pos, b_rot, b_scl)))
+        channels: PoseChannels = {}
+        if has_linear_inverse or has_pos:
+            channels["location"] = tuple(value - delta for value, delta in zip(b_pos, delta_location, strict=True))
+        if has_rot:
+            channels[rot_channel] = rotation_from_quat(
+                quat_mul(inverse_delta_rotation, b_rot), rot_channel, blender_euler
+            )
+        if has_linear_inverse or has_scale:
+            channels["scale"] = tuple(
+                value / delta if delta else original
+                for value, delta, original in zip(b_scl, delta_scale, base_scale, strict=True)
+            )
+        return channels
+
+    return sample
+
+
+def _transfer_object_affine_axes(
+    bag, sections, track, axis_modes, defaults, offsets, parent_inverse, enabled, rate, frame_start
+):
+    default_pos, default_rot, _, default_scale = defaults
+    delta_location, delta_scale, base_scale = offsets
+    inv_parent_inv, has_parent_inv, _ = parent_inverse
+    has_pos, has_rot, has_scale = enabled
+    if has_pos and "position" not in axis_modes:
+        _transfer_affine_axes(
+            bag, sections, "location", _position_rows(inv_parent_inv, delta_location), default_pos, rate, frame_start
+        )
+    if has_scale and "scale" not in axis_modes:
+        factors = (
+            _parent_scale_factors(
+                inv_parent_inv, unity_quat_to_blender(default_rot), has_rot, track.scale, default_scale
+            )
+            if has_parent_inv
+            else _UNIT_SCALE
+        )
+        if factors is not None:
+            _transfer_affine_axes(
+                bag, sections, "scale", _scale_rows(delta_scale, base_scale, factors), default_scale, rate, frame_start
+            )
 
 
 def _import_object_transform(
@@ -429,108 +608,66 @@ def _import_object_transform(
         return
     euler = track.euler if has_rot and rotation is None else None
     euler_order = _resolve_euler_order(track) if euler is not None else 4
-    mode = obj.rotation_mode
-    delta_rotation = _object_delta_rotation(obj, mode)
-    # Keep the current mode when switching would change which static delta Blender applies.
-    if assign and has_rot and rotation_mode in {'QUATERNION', 'XYZ'}:
-        mode = rotation_mode
-        delta_rotation = _object_delta_rotation(obj, mode)
-    elif (assign and rotation_mode is None and not any(delta_rotation[1:])
-          and not any(_object_delta_rotation(obj, 'QUATERNION')[1:])):
-        mode = 'QUATERNION'
+    mode, delta_rotation = _object_import_rotation(obj, assign, has_rot, rotation_mode)
     rot_channel, blender_euler = target_rotation_channel(mode)
-    has_parent_inv = obj.parent is not None and _is_non_identity(
-        mat4_from_bpy(obj.matrix_parent_inverse)
-    )
+    has_parent_inv = obj.parent is not None and _is_non_identity(mat4_from_bpy(obj.matrix_parent_inverse))
     parent_inv = mat4_from_bpy(obj.matrix_parent_inverse) if has_parent_inv else IDENTITY_MAT4
     has_linear_inverse = _has_linear_transform(parent_inv)
-    inv_parent_inv = (
-        mat4_from_bpy(obj.matrix_parent_inverse.inverted()) if has_parent_inv else IDENTITY_MAT4
+    inv_parent_inv = mat4_from_bpy(obj.matrix_parent_inverse.inverted()) if has_parent_inv else IDENTITY_MAT4
+
+    parent_inverse = inv_parent_inv, has_parent_inv, has_linear_inverse
+    defaults, offsets = _object_import_defaults(obj, delta_rotation, parent_inv, has_parent_inv, euler, euler_order)
+    enabled = has_pos, has_rot, has_scale
+    sample = _object_transform_sampler(
+        track,
+        rotation,
+        euler,
+        euler_order,
+        rot_channel,
+        blender_euler,
+        defaults=defaults,
+        offsets=offsets,
+        delta_rotation=delta_rotation,
+        parent_inverse=parent_inverse,
+        enabled=enabled,
+        axis_modes=axis_modes,
+        editable_rate=rate if linear_samples else None,
     )
-
-    # Blender builds the basis as T(location + delta) @ R(delta * rotation) @ S(scale * delta).
-    delta_location, delta_scale = tuple(obj.delta_location), tuple(obj.delta_scale)
-    base_scale = tuple(obj.scale)
-    inverse_delta_rotation = quat_conjugate(delta_rotation)
-    loc_def_b = cast(Vec3, tuple(obj.location + obj.delta_location))
-    rot_def_b = quat_mul(delta_rotation, _object_quat_blender(obj))
-    scl_def_b = cast(Vec3, tuple(scale * delta for scale, delta in zip(base_scale, delta_scale, strict=True)))
-    if has_parent_inv:
-        loc_def_b, rot_def_b, scl_def_b = decompose_trs(
-            mat4_mul(parent_inv, compose_trs(loc_def_b, rot_def_b, scl_def_b))
-        )
-    default_pos = blender_pos_to_unity(loc_def_b)
-    default_rot = blender_quat_to_unity(rot_def_b)
-    default_euler = (
-        quat_to_unity_euler(default_rot, euler_order) if euler is not None else (0.0, 0.0, 0.0)
-    )
-    default_scale = blender_scale_to_unity(scl_def_b)
-
-    read = partial(_sample_channels, track=track, axis_modes=axis_modes,
-                   editable_rate=rate if linear_samples else None)
-
-    def sample(time: float) -> PoseChannels:
-        pos = cast(Vec3, read(track.position, time, default_pos, "position"))
-        scale = cast(Vec3, read(track.scale, time, default_scale, "scale"))
-        if rotation is not None:
-            quat = _wxyz(
-                cast(Quat, read(rotation, time, quat_to_xyzw(default_rot), "rotation"))
-            )
-        elif euler is not None:
-            quat = unity_euler_to_quat(
-                *read(euler, time, default_euler, "euler"), rotation_order=euler_order
-            )
-        else:
-            quat = default_rot
-        b_pos = unity_pos_to_blender(pos)
-        b_rot = unity_quat_to_blender(quat)
-        b_scl = unity_scale_to_blender(scale)
-        if has_parent_inv:
-            b_pos, b_rot, b_scl = decompose_trs(
-                mat4_mul(inv_parent_inv, compose_trs(b_pos, b_rot, b_scl))
-            )
-        channels: PoseChannels = {}
-        if has_linear_inverse or has_pos:
-            channels["location"] = tuple(value - delta for value, delta in zip(b_pos, delta_location, strict=True))
-        if has_rot:
-            channels[rot_channel] = rotation_from_quat(
-                quat_mul(inverse_delta_rotation, b_rot), rot_channel, blender_euler
-            )
-        if has_linear_inverse or has_scale:
-            channels["scale"] = tuple(
-                value / delta if delta else original
-                for value, delta, original in zip(b_scl, delta_scale, base_scale, strict=True)
-            )
-        return channels
 
     if assign and has_rot:
         obj.rotation_mode = mode
-    sections = _transform_sections(track, 'location', rot_channel, 'scale', rotation, euler)
+    sections = _transform_sections(track, "location", rot_channel, "scale", rotation, euler)
     if has_linear_inverse:
         channels = tuple(keys for group, _ in sections.values() for keys in group)
-        sections.setdefault('location', (channels, CLAMPED))
-        sections.setdefault('scale', (channels, CLAMPED))
+        sections.setdefault("location", (channels, CLAMPED))
+        sections.setdefault("scale", (channels, CLAMPED))
     if not include_integer_ticks and dense_rate is None:
-        if has_pos and 'position' not in axis_modes:
-            _transfer_affine_axes(bag, sections, 'location', _position_rows(inv_parent_inv, delta_location),
-                                  default_pos, rate, frame_start)
-        if has_scale and 'scale' not in axis_modes:
-            factors = (_parent_scale_factors(inv_parent_inv, unity_quat_to_blender(default_rot), has_rot,
-                                             track.scale, default_scale) if has_parent_inv else _UNIT_SCALE)
-            if factors is not None:
-                _transfer_affine_axes(bag, sections, 'scale', _scale_rows(delta_scale, base_scale, factors),
-                                      default_scale, rate, frame_start)
-    blender_euler_order = (
-        blender_euler
-        if rot_channel == 'rotation_euler' and has_rot
-        else None
-    )
+        _transfer_object_affine_axes(
+            bag,
+            sections,
+            track,
+            axis_modes,
+            defaults,
+            offsets,
+            parent_inverse,
+            enabled,
+            rate,
+            frame_start,
+        )
+    blender_euler_order = blender_euler if rot_channel == "rotation_euler" and has_rot else None
     write_transform(
-        bag, sections, rate, frame_start, sample,
+        bag,
+        sections,
+        rate,
+        frame_start,
+        sample,
         TransformRotation(rot_channel, blender_euler_order),
-        clip_bounds, dense_rate=dense_rate, include_integer_ticks=include_integer_ticks,
-        linear_samples=linear_samples, coupled=has_linear_inverse,
-        axis_modes=_section_axis_modes(axis_modes, 'location', rot_channel, 'scale', euler=euler is not None),
+        clip_bounds,
+        dense_rate=dense_rate,
+        include_integer_ticks=include_integer_ticks,
+        linear_samples=linear_samples,
+        coupled=has_linear_inverse,
+        axis_modes=_section_axis_modes(axis_modes, "location", rot_channel, "scale", euler=euler is not None),
     )
 
 
@@ -546,7 +683,7 @@ def _scalar_float_transform_tracks(
     for track in clip.float_tracks:
         if track.class_id != 4 or not track.keyframes or track.attribute not in TRANSFORM_FLOAT_ATTRS:
             continue
-        name = '' if not track.path and import_root_object else resolve_bone_name(rig, track.path)
+        name = "" if not track.path and import_root_object else resolve_bone_name(rig, track.path)
         if name is None or name in exclude or not claim(name, track):
             continue
         field, index = TRANSFORM_FLOAT_ATTRS[track.attribute]
@@ -559,12 +696,11 @@ def _scalar_float_transform_tracks(
         modes = {}
         for field, count in (("position", 3), ("rotation", 4), ("euler", 3), ("scale", 3)):
             if comps := fields.get(field):
-                setattr(
-                    merged, field, tuple(comps[i].keyframes if i in comps else [] for i in range(count))
-                )
+                setattr(merged, field, tuple(comps[i].keyframes if i in comps else [] for i in range(count)))
                 first = next(iter(comps.values()))
-                modes[field] = tuple((comps[i].pre_infinity, comps[i].post_infinity) if i in comps else None
-                                     for i in range(count))
+                modes[field] = tuple(
+                    (comps[i].pre_infinity, comps[i].post_infinity) if i in comps else None for i in range(count)
+                )
                 merged.section_meta[field] = (
                     first.pre_infinity,
                     first.post_infinity,
@@ -578,7 +714,7 @@ def _scalar_float_transform_tracks(
 
 def _merge_transform_tracks(base: TransformTrack, overlay: TransformTrack) -> TransformTrack:
     merged = replace(base, section_meta=base.section_meta.copy())
-    for field in ('position', 'rotation', 'euler', 'scale'):
+    for field in ("position", "rotation", "euler", "scale"):
         incoming = getattr(overlay, field)
         if not incoming or not any(incoming):
             continue
@@ -587,57 +723,37 @@ def _merge_transform_tracks(base: TransformTrack, overlay: TransformTrack) -> Tr
             incoming = tuple(new or old for old, new in zip(previous, incoming, strict=True))
         else:
             merged.section_meta[field] = overlay.curve_meta(field)
-            if field == 'euler':
+            if field == "euler":
                 merged.rotation_order = overlay.curve_meta(field)[2]
         setattr(merged, field, incoming)
     return merged
 
 
-def import_extra_transforms(
-    clip: AnimClipIR,
-    armature_obj: bpy.types.Object,
-    rig: RigInfo,
-    bag: Channelbag,
-    rate: float,
-    frame_start: float,
-    *,
-    exclude: set[str] | None = None,
-    import_root_object: bool = False,
-    assign: bool = True,
-    rotation_mode: str | None = 'KEEP',
-    dense_rate: float | None = None,
-    exact_source: bool = True,
-    include_integer_ticks: bool | None = None,
-    linear_samples: bool = False,
-    consumed_floats: set[int] | None = None,
-    unmatched_transforms: list[TransformTrack | FloatTrack] | None = None,
-    action: bpy.types.Action | None = None,
-    slot=None,
-) -> set[str]:
-    if include_integer_ticks is None:
-        include_integer_ticks = not exact_source
-    exclude = exclude or set()
+def _preserve_excluded_scale(track, unmatched_transforms):
+    if track.scale is not None and any(track.scale) and unmatched_transforms is not None:
+        unmatched_transforms.append(
+            TransformTrack(
+                path=track.path,
+                scale=track.scale,
+                pre_infinity=track.pre_infinity,
+                post_infinity=track.post_infinity,
+                rotation_order=track.rotation_order,
+                section_meta=({"scale": track.section_meta["scale"]} if "scale" in track.section_meta else {}),
+            )
+        )
+
+
+def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floats, unmatched_transforms):
     by_bone: dict[str, TransformTrack] = {}
     claimed_paths: dict[str, str] = {}
-    export_paths = {}
 
     def claim(name, track):
         existing = claimed_paths.setdefault(name, track.path)
-        if name:
-            path = rig.bones[name].path
-            prefixed = f'{rig.armature_name}/{path}'
-            if existing != track.path or existing not in (path, prefixed):
-                export_paths[name] = existing
         if existing != track.path:
             if unmatched_transforms is not None:
                 unmatched_transforms.append(track)
             warnings.warn(
-                Message(
-                    "Skipped conflicting transform path '{incoming}' for bone '{bone}' (already bound to '{existing}')",
-                    incoming=track.path,
-                    bone=name,
-                    existing=existing,
-                ),
+                f"Skipped conflicting transform path '{track.path}' for bone '{name}' (already bound to '{existing}')",
                 UserWarning,
                 stacklevel=2,
             )
@@ -649,23 +765,9 @@ def import_extra_transforms(
         by_bone[name] = _merge_transform_tracks(base, track) if base else track
 
     for track in clip.transform_tracks:
-        name = '' if not track.path and import_root_object else resolve_bone_name(rig, track.path)
+        name = "" if not track.path and import_root_object else resolve_bone_name(rig, track.path)
         if name in exclude:
-            if track.scale is not None and any(track.scale) and unmatched_transforms is not None:
-                unmatched_transforms.append(
-                    TransformTrack(
-                        path=track.path,
-                        scale=track.scale,
-                        pre_infinity=track.pre_infinity,
-                        post_infinity=track.post_infinity,
-                        rotation_order=track.rotation_order,
-                        section_meta=(
-                            {'scale': track.section_meta['scale']}
-                            if 'scale' in track.section_meta
-                            else {}
-                        ),
-                    )
-                )
+            _preserve_excluded_scale(track, unmatched_transforms)
             continue
         if name is None:
             if unmatched_transforms is not None:
@@ -683,16 +785,24 @@ def import_extra_transforms(
             pre, post, _ = bound.curve_meta(field)
             if any(mode is not None and mode != (pre, post) for mode in axes):
                 differing_modes.setdefault(name, {})[field] = axes
-    if export_paths and action is not None:
-        set_clip_property(action, slot, CONFLICTING_BONE_PATHS, json.dumps(export_paths))
+    claimed_paths.pop("", None)
+    return by_bone, claimed_paths, differing_modes
 
+
+def _extra_transform_bounds(clip, differing_modes):
     first, last = clip.settings.start_time, clip.settings.stop_time
     if differing_modes:
         for keys in iter_keyframe_channels(clip):
             if keys:
                 first, last = min(first, keys[0].time), max(last, keys[-1].time)
-    clip_bounds = first, last
+    return first, last
+
+
+def _write_extra_transforms(
+    by_bone, armature_obj, rig, bag, rate, frame_start, clip_bounds, differing_modes, **options
+):
     for name, track in by_bone.items():
+        axis_modes = differing_modes.get(name, {})
         if not name:
             _import_object_transform(
                 track,
@@ -701,12 +811,8 @@ def import_extra_transforms(
                 rate,
                 frame_start,
                 clip_bounds,
-                axis_modes=differing_modes.get(name, {}),
-                assign=assign,
-                rotation_mode=rotation_mode,
-                dense_rate=dense_rate,
-                include_integer_ticks=include_integer_ticks,
-                linear_samples=linear_samples,
+                axis_modes=axis_modes,
+                **options,
             )
         else:
             bone = rig.bones[name]
@@ -719,14 +825,63 @@ def import_extra_transforms(
                 rate,
                 frame_start,
                 clip_bounds,
-                axis_modes=differing_modes.get(name, {}),
-                assign=assign,
-                rotation_mode=rotation_mode,
-                dense_rate=dense_rate,
-                include_integer_ticks=include_integer_ticks,
-                linear_samples=linear_samples,
+                axis_modes=axis_modes,
+                **options,
             )
-    return by_bone.keys() - {''}
+
+
+def import_extra_transforms(
+    clip: AnimClipIR,
+    armature_obj: bpy.types.Object,
+    rig: RigInfo,
+    bag: Channelbag,
+    rate: float,
+    frame_start: float,
+    *,
+    exclude: set[str] | None = None,
+    import_root_object: bool = False,
+    assign: bool = True,
+    rotation_mode: str | None = "KEEP",
+    dense_rate: float | None = None,
+    exact_source: bool = True,
+    include_integer_ticks: bool | None = None,
+    linear_samples: bool = False,
+    consumed_floats: set[int] | None = None,
+    unmatched_transforms: list[TransformTrack | FloatTrack] | None = None,
+    action: bpy.types.Action | None = None,
+    slot=None,
+) -> set[str]:
+    if include_integer_ticks is None:
+        include_integer_ticks = not exact_source
+    exclude = exclude or set()
+    by_bone, export_paths, differing_modes = _bind_extra_transforms(
+        clip,
+        rig,
+        import_root_object,
+        exclude,
+        consumed_floats,
+        unmatched_transforms,
+    )
+    if export_paths and action is not None:
+        set_clip_property(action, slot, CONFLICTING_BONE_PATHS, json.dumps(export_paths))
+
+    clip_bounds = _extra_transform_bounds(clip, differing_modes)
+    _write_extra_transforms(
+        by_bone,
+        armature_obj,
+        rig,
+        bag,
+        rate,
+        frame_start,
+        clip_bounds,
+        differing_modes,
+        assign=assign,
+        rotation_mode=rotation_mode,
+        dense_rate=dense_rate,
+        include_integer_ticks=include_integer_ticks,
+        linear_samples=linear_samples,
+    )
+    return by_bone.keys() - {""}
 
 
 def import_blendshapes(
@@ -738,10 +893,14 @@ def import_blendshapes(
     bindings: dict[bpy.types.ID, bpy.types.ActionSlot | None] | None,
     rollback: ExitStack,
     *,
+    armature: bpy.types.Object,
+    scene: bpy.types.Scene | None = None,
     outgoing_action: bpy.types.Action | None = None,
     consumed_floats: set[int] | None = None,
     dense_rate: float | None = None,
 ) -> None:
+    rig_keys = {keys for mesh in rig.meshes.values() if (keys := mesh.data.shape_keys) is not None}
+    shared = shared_shape_keys(rig_keys, armature, scene)
     saved_paths: dict[bpy.types.Action, dict[str, dict[str, str]]] = {}
     represented = {}
     for track in clip.float_tracks:
@@ -752,41 +911,53 @@ def import_blendshapes(
         keys = mesh.data.shape_keys if mesh is not None else None
         block = keys.key_blocks.get(name) if keys is not None else None
         if block is not None:
-            path = block.path_from_id('value')
+            path = block.path_from_id("value")
             binding = keys, path
             if binding in represented:
-                warnings.warn(Message('Shared ShapeKey {name}: kept {first} and preserved {other} as passthrough',
-                                      name=name, first=represented[binding], other=track.path), stacklevel=2)
+                warnings.warn(
+                    f"Shared ShapeKey {name}: kept {represented[binding]} and preserved {track.path} as passthrough",
+                    stacklevel=2,
+                )
                 continue
             represented[binding] = track.path
-            minimum, maximum = curve_value_range(track.keyframes)
-            lo = max(-10.0, minimum * BLENDSHAPE_FROM_UNITY)
-            hi = min(10.0, maximum * BLENDSHAPE_FROM_UNITY)
-            if lo < block.slider_min:
-                rollback.callback(setattr, block, 'slider_min', block.slider_min)
-                block.slider_min = lo
-            if hi > block.slider_max:
-                rollback.callback(setattr, block, 'slider_max', block.slider_max)
-                block.slider_max = hi
-            shape_slot, shape_bag = ensure_slot_channelbag(action, 'KEY', keys.name)
+            if keys not in shared:
+                _expand_shape_slider(block, track, rollback)
+            shape_slot, shape_bag = ensure_slot_channelbag(action, "KEY", keys.name)
             write_shape(shape_bag, path, track, rate, frame_start, dense_rate=dense_rate)
             owner, slot_key = slot_metadata_owner(action, shape_slot)
             saved_paths.setdefault(owner, {}).setdefault(slot_key, {})[path] = track.path
             if consumed_floats is not None:
                 consumed_floats.add(id(track))
             record_key_slot_owner(keys, owner, shape_slot, rollback=rollback)
-            if bindings is not None and (
-                keys.animation_data is None or keys.animation_data.action is None
-                or outgoing_action is not None and action_owns_key_binding(outgoing_action, keys)
+            if (
+                bindings is not None
+                and keys not in shared
+                and (
+                    keys.animation_data is None
+                    or keys.animation_data.action is None
+                    or outgoing_action is not None
+                    and action_owns_key_binding(outgoing_action, keys)
+                )
             ):
                 bindings[keys] = shape_slot
     for owner, paths in saved_paths.items():
         owner[BLENDSHAPE_PATHS] = json.dumps(paths)
     if bindings is not None and outgoing_action is not None:
-        for mesh in rig.meshes.values():
-            keys = mesh.data.shape_keys
-            if keys is not None and keys not in bindings and action_owns_key_binding(outgoing_action, keys):
+        for keys in rig_keys - shared:
+            if keys not in bindings and action_owns_key_binding(outgoing_action, keys):
                 bindings[keys] = None
+
+
+def _expand_shape_slider(block, track, rollback):
+    minimum, maximum = curve_value_range(track.keyframes)
+    lo = max(-10.0, minimum * BLENDSHAPE_FROM_UNITY)
+    hi = min(10.0, maximum * BLENDSHAPE_FROM_UNITY)
+    if lo < block.slider_min:
+        rollback.callback(setattr, block, "slider_min", block.slider_min)
+        block.slider_min = lo
+    if hi > block.slider_max:
+        rollback.callback(setattr, block, "slider_max", block.slider_max)
+        block.slider_max = hi
 
 
 def bone_channels(
@@ -815,22 +986,19 @@ def evaluate_channels(
 
 def rotation_channel(target: bpy.types.Object | bpy.types.PoseBone) -> str:
     return {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(
-        target.rotation_mode, "rotation_euler",
+        target.rotation_mode,
+        "rotation_euler",
     )
 
 
 def object_rotation_channels(obj: bpy.types.Object) -> tuple[str, ...]:
     channel = rotation_channel(obj)
-    return (channel,) if channel == 'rotation_axis_angle' else (channel, f'delta_{channel}')
+    return (channel,) if channel == "rotation_axis_angle" else (channel, f"delta_{channel}")
 
 
 def basis_rotation(pose_bone: bpy.types.PoseBone, channel: str, values: tuple[float, ...]) -> Quat:
     if channel == "rotation_euler":
-        order = (
-            pose_bone.rotation_mode
-            if pose_bone.rotation_mode not in ('QUATERNION', 'AXIS_ANGLE')
-            else 'XYZ'
-        )
+        order = pose_bone.rotation_mode if pose_bone.rotation_mode not in ("QUATERNION", "AXIS_ANGLE") else "XYZ"
         return cast(Quat, tuple(Euler(values, order).to_quaternion()))
     if channel == "rotation_axis_angle":
         angle, *axis = values
@@ -855,17 +1023,26 @@ def _encode_transform_fields(
             if shared_grid is None:
                 shared_grid = ExportGrid.from_curves(
                     dict.fromkeys(curve for curves, _ in fields.values() for curve in curves),
-                    eval_quat=fields['rotation'][1] if convert_rotation else None,
-                    force_cubic=convert_rotation, rate=rate, start=start, frame_range=frame_range,
+                    eval_quat=fields["rotation"][1] if convert_rotation else None,
+                    force_cubic=convert_rotation,
+                    rate=rate,
+                    start=start,
+                    frame_range=frame_range,
                 )
             grid = shared_grid
         else:
-            cubic = convert_rotation and field == 'rotation'
-            grid = ExportGrid.from_curves(curves, eval_quat=evaluate if cubic else None, force_cubic=cubic,
-                                         rate=rate, start=start, frame_range=frame_range)
+            cubic = convert_rotation and field == "rotation"
+            grid = ExportGrid.from_curves(
+                curves,
+                eval_quat=evaluate if cubic else None,
+                force_cubic=cubic,
+                rate=rate,
+                start=start,
+                frame_range=frame_range,
+            )
             track.section_meta[field] = (*infinity, track.rotation_order)
         samples = [evaluate(frame, grid.held_values.get(i)) for i, frame in enumerate(grid.probes)]
-        keys = encode_curve(grid, samples, rate, start, quaternion=field == 'rotation')
+        keys = encode_curve(grid, samples, rate, start, quaternion=field == "rotation")
         setattr(track, field, keys)
     return track
 
@@ -881,11 +1058,12 @@ def _export_transform(
     frame_range: tuple[float, float] | None,
 ) -> TransformTrack | None:
     rotation = rotation_channel(pose_bone)
-    groups = {name: bone_channels(pose_bone, name, BONE_CHANNELS[name], fcurves)
-              for name in ('location', rotation, 'scale')}
-    has_pos = any(groups['location'])
+    groups = {
+        name: bone_channels(pose_bone, name, BONE_CHANNELS[name], fcurves) for name in ("location", rotation, "scale")
+    }
+    has_pos = any(groups["location"])
     has_rot = any(groups[rotation])
-    has_scale = any(groups['scale'])
+    has_scale = any(groups["scale"])
     non_quat_rot = rotation != "rotation_quaternion" and has_rot
     relative_rest = pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest)
 
@@ -893,31 +1071,32 @@ def _export_transform(
         return evaluate_channels(groups[name], tuple(getattr(pose_bone, name)), frame, overrides)
 
     def eval_position(frame: float, overrides=None) -> Vec3:
-        pos = cast(Vec3, evaluate('location', frame, overrides))
-        local = mat4_mul(relative_rest, compose_trs(pos, (1., 0., 0., 0.), _UNIT_SCALE))
+        pos = cast(Vec3, evaluate("location", frame, overrides))
+        local = mat4_mul(relative_rest, compose_trs(pos, (1.0, 0.0, 0.0, 0.0), _UNIT_SCALE))
         return blender_pos_to_unity((local[0][3], local[1][3], local[2][3]))
 
     def eval_rotation(frame: float, overrides=None) -> Quat:
         quat = basis_rotation(pose_bone, rotation, evaluate(rotation, frame, overrides))
-        _, local_rot, _ = decompose_trs(
-            mat4_mul(relative_rest, compose_trs((0.0, 0.0, 0.0), quat, _UNIT_SCALE))
-        )
+        _, local_rot, _ = decompose_trs(mat4_mul(relative_rest, compose_trs((0.0, 0.0, 0.0), quat, _UNIT_SCALE)))
         return blender_quat_to_unity(local_rot)
 
     def eval_scale(frame: float, overrides=None) -> Vec3:
-        return blender_scale_to_unity(cast(Vec3, evaluate('scale', frame, overrides)))
+        return blender_scale_to_unity(cast(Vec3, evaluate("scale", frame, overrides)))
 
     fields = {
         field: (tuple(curve for curve in groups[channel] if curve is not None), evaluator)
         for field, channel, evaluator, enabled in (
-            ('position', 'location', eval_position, has_pos),
-            ('rotation', rotation, eval_rotation, has_rot),
-            ('scale', 'scale', eval_scale, has_scale),
+            ("position", "location", eval_position, has_pos),
+            ("rotation", rotation, eval_rotation, has_rot),
+            ("scale", "scale", eval_scale, has_scale),
         )
         if enabled
     }
-    return (_encode_transform_fields(path, fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range)
-            if fields else None)
+    return (
+        _encode_transform_fields(path, fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range)
+        if fields
+        else None
+    )
 
 
 def export_object_transform(
@@ -930,19 +1109,14 @@ def export_object_transform(
 ) -> TransformTrack | None:
     rot_channel = rotation_channel(obj)
     active_names = ("location", rot_channel, "scale")
-    groups = {
-        name: tuple(fcurves.get((name, index)) for index in range(BONE_CHANNELS[name]))
-        for name in active_names
-    }
+    groups = {name: tuple(fcurves.get((name, index)) for index in range(BONE_CHANNELS[name])) for name in active_names}
     has_pos = any(groups["location"])
     has_rot = any(groups[rot_channel])
     has_scale = any(groups["scale"])
     if not (has_pos or has_rot or has_scale):
         return None
 
-    has_parent_inv = obj.parent is not None and _is_non_identity(
-        mat4_from_bpy(obj.matrix_parent_inverse)
-    )
+    has_parent_inv = obj.parent is not None and _is_non_identity(mat4_from_bpy(obj.matrix_parent_inverse))
     parent_inv = mat4_from_bpy(obj.matrix_parent_inverse) if has_parent_inv else IDENTITY_MAT4
     write_all = _has_linear_transform(parent_inv)
     non_quat_rot = has_rot and rot_channel != "rotation_quaternion"
@@ -951,16 +1125,18 @@ def export_object_transform(
         return evaluate_channels(groups[name], tuple(getattr(obj, name)), frame, overrides)
 
     def eval_position(frame: float, overrides=None) -> Vec3:
-        pos = evaluate('location', frame, overrides)
-        return blender_pos_to_unity(cast(Vec3, tuple(
-            sum(parent_inv[row][i] * pos[i] for i in range(3)) + parent_inv[row][3] for row in range(3)
-        )))
+        pos = evaluate("location", frame, overrides)
+        return blender_pos_to_unity(
+            cast(
+                Vec3, tuple(sum(parent_inv[row][i] * pos[i] for i in range(3)) + parent_inv[row][3] for row in range(3))
+            )
+        )
 
     def eval_rotation_scale(frame: float, overrides) -> tuple[Quat, Vec3]:
         quat = basis_rotation(obj, rot_channel, evaluate(rot_channel, frame, overrides))
-        scale = cast(Vec3, evaluate('scale', frame, overrides))
+        scale = cast(Vec3, evaluate("scale", frame, overrides))
         if write_all:
-            _, quat, scale = decompose_trs(mat4_mul(parent_inv, compose_trs((0., 0., 0.), quat, scale)))
+            _, quat, scale = decompose_trs(mat4_mul(parent_inv, compose_trs((0.0, 0.0, 0.0), quat, scale)))
         return blender_quat_to_unity(quat), blender_scale_to_unity(scale)
 
     def eval_rotation(frame: float, overrides=None) -> Quat:
@@ -975,13 +1151,13 @@ def export_object_transform(
             evaluator,
         )
         for field, channels, evaluator, enabled in (
-            ('position', ('location',), eval_position, has_pos or write_all),
-            ('rotation', (rot_channel, 'scale') if write_all else (rot_channel,), eval_rotation, has_rot or write_all),
-            ('scale', (rot_channel, 'scale') if write_all else ('scale',), eval_scale, has_scale or write_all),
+            ("position", ("location",), eval_position, has_pos or write_all),
+            ("rotation", (rot_channel, "scale") if write_all else (rot_channel,), eval_rotation, has_rot or write_all),
+            ("scale", (rot_channel, "scale") if write_all else ("scale",), eval_scale, has_scale or write_all),
         )
         if enabled
     }
-    return _encode_transform_fields('', fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range)
+    return _encode_transform_fields("", fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range)
 
 
 def export_extra_transforms(
@@ -1041,16 +1217,20 @@ def export_blendshapes(
         for block in keys.key_blocks:
             if block.name in sampled:
                 continue
-            path = block.path_from_id('value')
+            path = block.path_from_id("value")
             if (curve := fcurves.get((path, 0))) is not None:
                 keyframes = encode_scalar_fcurve(
-                    curve, rate, frame_start, BLENDSHAPE_FROM_UNITY, frame_range,
+                    curve,
+                    rate,
+                    frame_start,
+                    BLENDSHAPE_FROM_UNITY,
+                    frame_range,
                     modifier_frame_range=modifier_frame_range,
                 )
                 if keyframes:
                     unity_path = unity_paths.get(path, mesh.name)
                     infinity = curve_infinity(curve) or CLAMPED
-                    tracks.append(FloatTrack(unity_path, f'blendShape.{block.name}', 137, keyframes, *infinity))
+                    tracks.append(FloatTrack(unity_path, f"blendShape.{block.name}", 137, keyframes, *infinity))
     return tracks
 
 
@@ -1063,28 +1243,34 @@ def blendshape_paths(action: bpy.types.Action | None, slot: bpy.types.ActionSlot
         return {}
     owner, slot_key = slot_metadata_owner(action, slot)
     try:
-        paths = json.loads(owner.get(BLENDSHAPE_PATHS, '{}'))
+        paths = json.loads(owner.get(BLENDSHAPE_PATHS, "{}"))
     except (TypeError, ValueError, RecursionError):
         return {}
     if not isinstance(paths, dict):
         return {}
     raw = paths.get(slot_key)
     if raw is None and LEGACY_SLOT_NAME in owner:
-        raw = paths.get('', paths.get(owner[LEGACY_SLOT_NAME]))
+        raw = paths.get("", paths.get(owner[LEGACY_SLOT_NAME]))
     return {key: value for key, value in raw.items() if isinstance(value, str)} if isinstance(raw, dict) else {}
 
 
 def shape_key_binding(
-    action: bpy.types.Action, keys: bpy.types.Key, *, is_active: bool = True,
+    action: bpy.types.Action,
+    keys: bpy.types.Key,
+    *,
+    is_active: bool = True,
 ) -> tuple[bpy.types.Action | None, bpy.types.ActionSlot | None]:
     animation = keys.animation_data
     live_action = animation.action if animation is not None else None
-    if is_active and live_action is not None and live_action != action and BLENDSHAPE_PATHS not in live_action:
-        # Honor a user-assigned independent ShapeKey Action on the active clip
-        # over an imported clip's bundled KEY slot, while isolating ShapeKeys
-        # owned by a different imported clip.
-        if (slot := find_action_slot(live_action, keys, 'KEY')) is not None:
-            return live_action, slot
+    # Honor a user-assigned independent ShapeKey Action on the active clip.
+    if (
+        is_active
+        and live_action is not None
+        and live_action != action
+        and BLENDSHAPE_PATHS not in live_action
+        and (slot := find_action_slot(live_action, keys, "KEY")) is not None
+    ):
+        return live_action, slot
     bound_action, clip_slot = find_key_action_slot(action, keys)
     if clip_slot is not None:
         return bound_action, clip_slot

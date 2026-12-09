@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Pure-Python building blocks for Unity AnimationClips."""
 
-_needs_reload = "diagnostics" in locals()
+_needs_reload = "ir" in locals()
 from . import (  # noqa: E402
-    diagnostics,
     ir,
     math_utils,
     evaluator,
@@ -15,7 +14,6 @@ from . import (  # noqa: E402
 if _needs_reload:
     import importlib
 
-    diagnostics = importlib.reload(diagnostics)
     ir = importlib.reload(ir)
     math_utils = importlib.reload(math_utils)
     evaluator = importlib.reload(evaluator)

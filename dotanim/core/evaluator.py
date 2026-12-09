@@ -9,7 +9,13 @@ from math import copysign, isfinite, isinf, sqrt
 from operator import attrgetter
 
 from .ir import Keyframe
-from .math_utils import ensure_quat_continuity, key_weight, quat_dot, quat_normalize, split_bezier
+from .math_utils import (
+    ensure_quat_continuity,
+    key_weight,
+    quat_dot,
+    quat_normalize,
+    split_bezier,
+)
 
 _key_time = attrgetter("time")
 CONSTANT_INFINITY = 2
@@ -24,8 +30,9 @@ def stepped_interval(left: Keyframe, right: Keyframe) -> bool:
 
 def _bezier(first: float, second: float, third: float, fourth: float, parameter: float) -> float:
     other = 1 - parameter
-    return (other**3 * first + 3 * other**2 * parameter * second
-            + 3 * other * parameter**2 * third + parameter**3 * fourth)
+    return (
+        other**3 * first + 3 * other**2 * parameter * second + 3 * other * parameter**2 * third + parameter**3 * fourth
+    )
 
 
 def _bezier_extrema(controls: tuple[float, float, float, float]) -> Iterator[float]:
@@ -60,8 +67,10 @@ def curve_value_range(keyframes: list[Keyframe]) -> tuple[float, float]:
             continue
         # Unweighted Hermite is the Bezier segment with one-third handle widths.
         controls = (
-            left.value, left.value + span * key_weight(left, 2) * left.out_slope,
-            right.value - span * key_weight(right, 1) * right.in_slope, right.value,
+            left.value,
+            left.value + span * key_weight(left, 2) * left.out_slope,
+            right.value - span * key_weight(right, 1) * right.in_slope,
+            right.value,
         )
         for value in _bezier_extrema(controls):
             low, high = min(low, value), max(high, value)
@@ -76,15 +85,16 @@ def bezier_parameter(time: float, outgoing: float, incoming: float) -> float:
     low, high, parameter = 0.0, 1.0, time
     for _ in range(48):
         error = _bezier(0, outgoing, incoming, 1, parameter) - time
-        if error == 0.:
+        if error == 0.0:
             break
         if error < 0:
             low = parameter
         else:
             high = parameter
         other = 1 - parameter
-        derivative = 3 * (other**2 * outgoing + 2 * other * parameter * (incoming - outgoing)
-                          + parameter**2 * (1 - incoming))
+        derivative = 3 * (
+            other**2 * outgoing + 2 * other * parameter * (incoming - outgoing) + parameter**2 * (1 - incoming)
+        )
         candidate = parameter - error / derivative if derivative > 1e-12 else low
         if derivative > 1e-12 and candidate == parameter:
             break
@@ -102,20 +112,28 @@ def _wrap_time(time: float, start: float, stop: float, mode: int) -> float:
     return min(max(time, start), stop)
 
 
+def curve_sample_time(time: float, first: float, last: float, pre_infinity: int, post_infinity: int) -> float:
+    """Map a time to the source curve interval using Unity infinity modes."""
+    if first == last:
+        return last
+    if time < first:
+        return _wrap_time(time, first, last, pre_infinity)
+    if time > last:
+        return _wrap_time(time, first, last, post_infinity)
+    return time
+
+
 def evaluate_curve(
-    keyframes: list[Keyframe], time: float,
-    pre_infinity: int = CONSTANT_INFINITY, post_infinity: int = CONSTANT_INFINITY,
+    keyframes: list[Keyframe],
+    time: float,
+    pre_infinity: int = CONSTANT_INFINITY,
+    post_infinity: int = CONSTANT_INFINITY,
 ) -> float:
     """Evaluate sorted Unity keys with clamp, loop, or ping-pong extrapolation."""
     if not keyframes:
         return 0.0
     first, last = keyframes[0], keyframes[-1]
-    if first.time == last.time:
-        return last.value
-    if time < first.time:
-        time = _wrap_time(time, first.time, last.time, pre_infinity)
-    elif time > last.time:
-        time = _wrap_time(time, first.time, last.time, post_infinity)
+    time = curve_sample_time(time, first.time, last.time, pre_infinity, post_infinity)
     if time == last.time:
         return last.value
 
@@ -128,14 +146,23 @@ def evaluate_curve(
     if not (left.weighted_mode & 2 or right.weighted_mode & 1):
         squared = fraction * fraction
         cubed = squared * fraction
-        return ((2 * cubed - 3 * squared + 1) * left.value + (cubed - 2 * squared + fraction) * span * left.out_slope
-                + (3 * squared - 2 * cubed) * right.value + (cubed - squared) * span * right.in_slope)
+        return (
+            (2 * cubed - 3 * squared + 1) * left.value
+            + (cubed - 2 * squared + fraction) * span * left.out_slope
+            + (3 * squared - 2 * cubed) * right.value
+            + (cubed - squared) * span * right.in_slope
+        )
 
     outgoing = key_weight(left, 2)
     incoming = key_weight(right, 1)
     parameter = bezier_parameter(fraction, outgoing, 1 - incoming)
-    return _bezier(left.value, left.value + span * outgoing * left.out_slope,
-                   right.value - span * incoming * right.in_slope, right.value, parameter)
+    return _bezier(
+        left.value,
+        left.value + span * outgoing * left.out_slope,
+        right.value - span * incoming * right.in_slope,
+        right.value,
+        parameter,
+    )
 
 
 def align_keys(keys: list[Keyframe], times: list[float], pre: int, post: int) -> list[Keyframe]:
@@ -157,21 +184,25 @@ def align_keys(keys: list[Keyframe], times: list[float], pre: int, post: int) ->
             start.weighted_mode &= ~2
             stop.weighted_mode &= ~1
             continue
-        left, right = keys[segment - 1:segment + 1]
+        left, right = keys[segment - 1 : segment + 1]
         if start.time == left.time and stop.time == right.time:
             continue
         if stepped_interval(left, right):
-            start.out_slope = stop.in_slope = float('inf')
+            start.out_slope = stop.in_slope = float("inf")
             continue
         span = right.time - left.time
         outgoing, incoming = key_weight(left, 2), 1 - key_weight(right, 1)
         first = bezier_parameter((start.time - left.time) / span, outgoing, incoming)
         last = bezier_parameter((stop.time - left.time) / span, outgoing, incoming)
         dx_left, dx_right = span * outgoing, span * key_weight(right, 1)
-        handles = ((left.time, left.value), (left.time + dx_left, left.value + dx_left * left.out_slope),
-                   (right.time - dx_right, right.value - dx_right * right.in_slope), (right.time, right.value))
+        handles = (
+            (left.time, left.value),
+            (left.time + dx_left, left.value + dx_left * left.out_slope),
+            (right.time - dx_right, right.value - dx_right * right.in_slope),
+            (right.time, right.value),
+        )
         controls, _ = split_bezier(handles, last)
-        _, controls = split_bezier(controls, first / last if last else 0.)
+        _, controls = split_bezier(controls, first / last if last else 0.0)
         width = stop.time - start.time
         before, after = controls[1], controls[2]
         outgoing, incoming = before[0] - start.time, stop.time - after[0]
@@ -190,8 +221,10 @@ def align_quaternion_keys(channels, infinity=None):
     flips = set()
     previous = None
     for time in times:
-        values = tuple(evaluate_curve(keys, time, pre, post) if keys else float(i == 3)
-                       for i, (keys, (pre, post)) in enumerate(zip(channels, modes, strict=True)))
+        values = tuple(
+            evaluate_curve(keys, time, pre, post) if keys else float(i == 3)
+            for i, (keys, (pre, post)) in enumerate(zip(channels, modes, strict=True))
+        )
         # Staggered components can give a zero vector between antipodal source
         # keys. Only an actual orientation can establish a hemisphere.
         if not any(values):
@@ -202,8 +235,15 @@ def align_quaternion_keys(channels, infinity=None):
         previous = values
     if not flips:
         return channels
-    return tuple([replace(key, value=-key.value, in_slope=-key.in_slope, out_slope=-key.out_slope)
-                  if key.time in flips else key for key in keys] for keys in channels)
+    return tuple(
+        [
+            replace(key, value=-key.value, in_slope=-key.in_slope, out_slope=-key.out_slope)
+            if key.time in flips
+            else key
+            for key in keys
+        ]
+        for keys in channels
+    )
 
 
 def evaluate_quaternion_channels(channels, times):
@@ -212,7 +252,9 @@ def evaluate_quaternion_channels(channels, times):
     curves = align_quaternion_keys([keys for keys, _, _ in channels], modes)
     samples = []
     for time in times:
-        x, y, z, w = (evaluate_curve(keys, time, pre, post) if keys else float(i == 3)
-                      for i, (keys, (pre, post)) in enumerate(zip(curves, modes, strict=True)))
+        x, y, z, w = (
+            evaluate_curve(keys, time, pre, post) if keys else float(i == 3)
+            for i, (keys, (pre, post)) in enumerate(zip(curves, modes, strict=True))
+        )
         samples.append(quat_normalize((w, x, y, z)))
     return [(x, y, z, w) for w, x, y, z in ensure_quat_continuity(samples)]

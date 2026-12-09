@@ -16,17 +16,22 @@ from ..core.humanoid import (
     auto_map_humanoid_bones,
     calibrate_humanoid_rig,
 )
-from ..core.diagnostics import Message
-from ..core.math_utils import Mat4, Vec3, blender_mat4_to_unity, mat4_inv_trs, mat4_mul, quat_dot
-from ..state import rig_profile
+from ..core.math_utils import (
+    Mat4,
+    Vec3,
+    blender_mat4_to_unity,
+    mat4_inv_trs,
+    mat4_mul,
+    quat_dot,
+)
 from ..platform.namespace import RIG_PROPERTY, rig_options
 from ..platform.rig_inspector import RigInfo, estimate_rig_ground_y_unity
+from ..state import rig_profile
 
-
-FOOT_LENGTHS_KEY = 'unity_anim_clip_foot_lengths'
-LEG_STRETCH_KEY = 'unity_anim_leg_stretch'
-ARM_STRETCH_KEY = 'unity_anim_arm_stretch'
-AVATAR_DESCRIPTION_KEY = 'unity_anim_clip_avatar_description'
+FOOT_LENGTHS_KEY = "unity_anim_clip_foot_lengths"
+LEG_STRETCH_KEY = "unity_anim_leg_stretch"
+ARM_STRETCH_KEY = "unity_anim_arm_stretch"
+AVATAR_DESCRIPTION_KEY = "unity_anim_clip_avatar_description"
 
 
 class MissingHumanoidHipsError(ValueError):
@@ -39,26 +44,26 @@ def stored_avatar_description(
     payload = armature_obj.get(AVATAR_DESCRIPTION_KEY)
     if payload is None:
         return None
-    mode = (rig_profile.peek_calibration_source(armature_obj) if include_pending
-            else getattr(rig_options(armature_obj), 'calibration_source', None))
-    if mode != 'EXTERNAL_AVATAR':
+    mode = (
+        rig_profile.peek_calibration_source(armature_obj)
+        if include_pending
+        else getattr(rig_options(armature_obj), "calibration_source", None)
+    )
+    if mode != "EXTERNAL_AVATAR":
         return None
     data = payload.to_dict()
     # The value constructors validate and freeze IDProperty arrays returned as lists.
-    for field, constructor in (('limits', HumanLimit), ('skeleton', SkeletonBonePose)):
+    for field, constructor in (("limits", HumanLimit), ("skeleton", SkeletonBonePose)):
         try:
             data[field] = {name: constructor(**values) for name, values in data[field].items()}
         except (KeyError, TypeError, ValueError, OverflowError) as error:
-            raise ValueError(Message('Invalid stored Avatar {field}: {error}', field=field, error=error)) from error
+            raise ValueError(f"Invalid stored Avatar {field}: {error}") from error
     return HumanDescription(**data)
 
 
 def _avatar_description(armature: bpy.types.Object) -> HumanDescription:
     return HumanDescription(
-        limits={
-            human: HumanLimit(length=length)
-            for human, length in armature.get(FOOT_LENGTHS_KEY, {}).items()
-        },
+        limits={human: HumanLimit(length=length) for human, length in armature.get(FOOT_LENGTHS_KEY, {}).items()},
         leg_stretch=armature.get(LEG_STRETCH_KEY, 0.05),
         arm_stretch=armature.get(ARM_STRETCH_KEY, 0.05),
     )
@@ -88,16 +93,14 @@ def calibrate_rig(
         mapping = auto_map_humanoid_bones(
             rig.bones, parent_map=parents, human_description=description, deform_bones=deform_bones
         )
-    mapping = {
-        human: name for human, name in mapping.items() if human in HUMAN_BONES and name in rig.bones
-    }
+    mapping = {human: name for human, name in mapping.items() if human in HUMAN_BONES and name in rig.bones}
     if "Hips" not in mapping:
         raise MissingHumanoidHipsError("Humanoid sync requires Hips mapped to an existing rig bone")
 
     rest = {name: blender_mat4_to_unity(bone.rest_local) for name, bone in rig.bones.items()}
     settings = rig_options(armature_obj) if hydrate_profile or armature_obj.is_property_set(RIG_PROPERTY) else None
     pending = {} if hydrate_profile else rig_profile.pending_calibration_profile(armature_obj, settings)
-    mode = pending.get('calibration_source', getattr(settings, 'calibration_source', None))
+    mode = pending.get("calibration_source", getattr(settings, "calibration_source", None))
     if auto_tpose is None:
         auto_tpose = (
             bool(pending.get("auto_tpose", getattr(settings, "auto_tpose", True)))
@@ -105,17 +108,19 @@ def calibrate_rig(
             else mode != "AUTO_REST"
         )
     snapshot = None
-    if mode == 'MANUAL_SNAPSHOT':
+    if mode == "MANUAL_SNAPSHOT":
         matrices = rig_profile.profile_snapshot(pending)
         if matrices is None and settings:
             matrices = {item.name: item.matrix for item in settings.tpose_snapshot}
-        snapshot = {name: blender_mat4_to_unity(tuple(matrix[i:i+4] for i in range(0, 16, 4)))
-                    for name, matrix in (matrices or {}).items()}
+        snapshot = {
+            name: blender_mat4_to_unity(tuple(matrix[i : i + 4] for i in range(0, 16, 4)))
+            for name, matrix in (matrices or {}).items()
+        }
     if description is None:
         description = _avatar_description(armature_obj)
     has_foot_height = any(
         human in mapping and (limit := description.limits.get(human)) and limit.length > 0.0
-        for human in ('LeftFoot', 'RightFoot')
+        for human in ("LeftFoot", "RightFoot")
     )
     calibration = calibrate_humanoid_rig(
         rest,
@@ -130,9 +135,7 @@ def calibrate_rig(
         pending.get("has_translation_dof", getattr(settings, "has_translation_dof", False))
     )
     local_rest = {
-        name: mat4_mul(mat4_inv_trs(rest[parent]), rest[name])
-        if (parent := parents[name])
-        else rest[name]
+        name: mat4_mul(mat4_inv_trs(rest[parent]), rest[name]) if (parent := parents[name]) else rest[name]
         for name in mapping.values()
     }
     return calibration, local_rest
