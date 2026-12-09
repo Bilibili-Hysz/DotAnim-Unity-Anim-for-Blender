@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Small in-memory session state updated by DotAnim operations."""
+"""Keep lightweight in-memory session caches and export-path approvals under explicit operator control.
+Refresh on demand without background dependency graph or undo handlers. Clear on load_post and unregister.
+"""
 
 from pathlib import Path
 
@@ -18,6 +20,7 @@ _io_directory: Path | None = None
 _approved_exports: dict[tuple[int, str], str] = {}
 
 
+# Quick Re-Export requires the user to review each linked destination before reusing it in a Blender session.
 def approve_export_path(action, slot, resolved_path: Path) -> None:
     _approved_exports[action.session_uid, slot_binding_key(action, slot)] = str(resolved_path)
 

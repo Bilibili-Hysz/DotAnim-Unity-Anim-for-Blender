@@ -56,8 +56,7 @@ def _clear_session_caches() -> None:
 
 @bpy.app.handlers.persistent
 def _on_load_post(_filepath: str) -> None:
-    """Loading a new .blend invalidates rig and Action cache identities, the last I/O directory,
-    session notices, and any active 2D viewport HUD overlay."""
+    """DotAnim's sole application handler clears per-file caches, notices, and the active 2D HUD on .blend load."""
     _clear_session_caches()
 
 
@@ -74,6 +73,7 @@ def register() -> None:
             if not cls.is_registered:
                 bpy.utils.register_class(cls)
                 rollback.append((bpy.utils.unregister_class, (cls,)))
+        # Preserve another add-on's RNA property by rolling back partial registration on a name collision.
         if hasattr(bpy.types.Object, "dotanim_settings"):
             raise RuntimeError("bpy.types.Object.dotanim_settings is already registered")
         bpy.types.Object.dotanim_settings = bpy.props.PointerProperty(
@@ -99,6 +99,7 @@ def _menu_callbacks():
 
 def unregister() -> None:
     handlers = bpy.app.handlers.load_post
+    # Finish unregistering even if session cache cleanup raises.
     try:
         if _on_load_post in handlers:
             _clear_session_caches()
@@ -113,6 +114,7 @@ def unregister() -> None:
         if (
             settings_type.is_registered
             and prop is not None
+            # Remove the property only if its RNA type identifies it as DotAnim's.
             and getattr(prop, "fixed_type", None) == settings_type.bl_rna
         ):
             del bpy.types.Object.dotanim_settings

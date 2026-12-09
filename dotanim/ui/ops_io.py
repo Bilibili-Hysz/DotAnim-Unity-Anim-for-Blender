@@ -126,6 +126,7 @@ def _report_messages(
 
 
 def _set_io_notice(level: str, text: str, *, summary: str) -> None:
+    # Keep English keys so the panel resolves summary and details with bpy.app.translations.pgettext_iface.
     if summary:
         set_notice(level, summary, details=text)
     else:
@@ -628,6 +629,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
             return {"CANCELLED"}
         try:
             target = service.resolve_linked_export_path(action, slot)
+            # Confirm paths on first use each session and again for external edits or copied or renamed Actions.
             approved = is_export_path_approved(action, slot, target)
             newer = read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION
             changed, live = check_external_conflict(target, get_sync_stamp(action, slot), verify_hash=True)
@@ -782,6 +784,7 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
         source_path = get_source_path(action, active_action_slot(rig)) if action is not None else None
         if (folder := preferred_io_directory(source_path)) is not None:
             self.directory = join(folder, "")
+        # Capture this area's visible Action UIDs before the picker so execute can recheck live compatibility.
         self._picker_binding = picker_binding(context, bind_action=False)
         candidates = bpy.data.actions[:]
         visible = cached_rig_action_mask(rig, candidates, scene=context.scene, area=context.area)

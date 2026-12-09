@@ -85,6 +85,7 @@ IK_GOAL_ATTRS = _ik_goal_attributes()
 SOURCE_PATH_KEY = "dotanim_source_path"
 SYNC_STAMP_KEY = "dotanim_sync_stamp"
 LINKED_ACTION_NAME_KEY = "dotanim_linked_action_name"
+# Quick Re-Export requires explicit confirmation before overwriting a clip tagged with a newer schema.
 CLIP_METADATA_SCHEMA_VERSION = 1
 BLENDSHAPE_TO_UNITY = 100.0
 BLENDSHAPE_FROM_UNITY = 1.0 / BLENDSHAPE_TO_UNITY

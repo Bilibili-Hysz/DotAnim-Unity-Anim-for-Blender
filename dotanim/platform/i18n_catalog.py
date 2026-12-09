@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
+# Static translation dictionary registered via bpy.app.translations in __init__.py.
+# Use "DotAnim" for UI strings and "*" for default-context operator reports, descriptions, and poll messages.
 
 CONTEXT = "DotAnim"
 

@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Import and export Unity animation files directly against Blender data."""
+"""Use AnimClipIR between the pure-Python Unity YAML codec and Blender's animation pipelines.
+Route conversion through the Humanoid or Generic pipeline, with optional Exact Source snapshot passthrough.
+Replace exported files atomically and retain a rolling backup on overwrite.
+"""
 
 from __future__ import annotations
 

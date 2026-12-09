@@ -257,6 +257,7 @@ def _draw_notice(layout, context):
 
 
 def _editable_settings(layout, rig):
+    """Guard PointerProperty with is_property_set so redraws skip IDProperty allocation on unset or linked rigs."""
     if rig.is_property_set(RIG_PROPERTY):
         return rig_options(rig)
     if rig.is_editable:
@@ -284,6 +285,7 @@ class DOTANIM_PT_main(bpy.types.Panel):
         settings = rig_options(rig) if rig.is_property_set(RIG_PROPERTY) else None
         action = rig_action(rig)
         slot = active_action_slot(rig)
+        # Use cached_only=True for constant-time clip, sync, and backup reads without disk I/O or F-Curve scans.
         clip_type = export_clip_type(action, settings, slot=slot, cached_only=True)
         kind = bpy.app.translations.pgettext_iface(clip_type.value.title(), CONTEXT)
         if settings is None or settings.export_clip_type == "AUTO":
@@ -358,6 +360,7 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
         actions = getattr(data, propname)
         if rig is None:
             return [0] * len(actions), []
+        # Key the search by viewport area so two 3D Views of the same rig can filter independently.
         mask = cached_rig_action_mask(rig, actions, query=self.filter_name, scene=context.scene, area=context.area)
         return [self.bitflag_filter_item if show else 0 for show in mask], []
 
@@ -509,6 +512,7 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
                 text=" · ".join((clip_type, loop, _frame_range_text(summary.frame_range), rate)), translate=False
             )
         slot = active_action_slot(rig)
+        # Read cached source fidelity so panel redraws never decompress snapshot payloads.
         snapshot = inspect_source_fidelity(
             action,
             slot,

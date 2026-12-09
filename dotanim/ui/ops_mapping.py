@@ -76,6 +76,8 @@ class MappingOperator:
 
 
 class EditableMappingOperator(MappingOperator):
+    """Require armature.is_editable for mapping edits so exports and focus commands can still use linked rigs."""
+
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         if not super().poll(context):

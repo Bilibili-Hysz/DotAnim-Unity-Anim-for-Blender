@@ -49,6 +49,7 @@ _presence: dict[tuple[Path | None, Path], bool] = {}
 
 
 def _storage_root(root, *, create):
+    # Keep pre-overwrite .anim copies in extension_path_user to avoid .bak clutter and Unity AssetDatabase reimports.
     trusted = extension_user_root(root, create=False, unavailable="Could not access the backup folder")
     if "assets" in (part.casefold() for part in trusted.resolve().parts):
         raise OSError("Backup storage must be outside Unity Assets and the clip folder")
@@ -405,8 +406,9 @@ def commit_file_with_backup(
     max_backups: int = 1,
     root: Path | None = None,
 ) -> CommitResult:
-    """Publish serialized bytes and their rollback copy under one destination lock."""
+    """Publish a complete clip with a recoverable previous version."""
     destination = Path(_dos_path(str(destination.resolve())))
+    # A per-destination lock covers rollback staging and atomic replacement from a temp file.
     with _destination_lock(destination, root):
         if (
             require_stamp_match

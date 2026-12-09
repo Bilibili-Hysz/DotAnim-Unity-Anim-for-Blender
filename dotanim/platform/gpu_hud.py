@@ -103,7 +103,7 @@ def _owner_key(window, area):
 
 
 def overlay_area(context):
-    """Find the overlay's original viewport if it is still available."""
+    """Read the overlay's owning viewport and leave stale owners for lifecycle cleanup."""
     if _owner is None:
         return None
     manager = context.window_manager
@@ -113,6 +113,7 @@ def overlay_area(context):
 
 
 def is_overlay_active(rig_uid: int | None = None, *, context=None) -> bool:
+    """Check overlay activity read-only so cleanup stays in the modal lifecycle, load_post, and unregister."""
     if _draw_handle is None:
         return False
     context_to_check = bpy.context if context is None else context
@@ -170,6 +171,7 @@ def interactive_region(context):
 
 
 def _start_modal(context, operator):
+    # Isolate modal registration so headless tests can stub it.
     return context.window_manager.modal_handler_add(operator)
 
 
@@ -430,6 +432,7 @@ def _draw_hud(geometry) -> None:
     solid, line, batches, text = geometry
     blend = gpu.state.blend_get()
     depth = gpu.state.depth_test_get()
+    # Restore blend and depth state even on failure so Blender's next viewport pass inherits its own settings.
     try:
         gpu.state.blend_set("ALPHA")
         try:
@@ -455,6 +458,7 @@ def _draw_hud(geometry) -> None:
 
 
 def _draw_callback() -> None:
+    """Render only in POST_PIXEL and leave Blender data, status-bar, and handler changes to the lifecycle."""
     context = bpy.context
     if not is_overlay_active(context=context) or context.region is None:
         return

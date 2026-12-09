@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Validate paths under Blender's extension user directory."""
+"""Keep user presets and backups under bpy.utils.extension_path_user, separate from installs and projects.
+Reject symlinks, junctions, and other reparse points in managed paths to prevent redirected writes.
+"""
 
 import os
 from pathlib import Path

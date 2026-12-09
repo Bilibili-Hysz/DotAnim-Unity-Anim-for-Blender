@@ -157,6 +157,7 @@ class DOTANIM_OT_toggle_hud(MappingOperator, bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
+        # Own workspace/area teardown and status hints here. Send joint clicks to undoable dotanim.silhouette_picker.
         if self._overlay is None or self._overlay != gpu_hud.overlay_handle():
             return {"FINISHED"}
         area = gpu_hud.overlay_area(context)
