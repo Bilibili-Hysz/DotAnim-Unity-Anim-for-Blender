@@ -60,22 +60,38 @@ def _on_load_post(_filepath: str) -> None:
     _clear_session_caches()
 
 
+def _check_registration(classes: tuple[type, ...]) -> None:
+    if hasattr(bpy.types.Object, "dotanim_settings"):
+        raise RuntimeError("bpy.types.Object.dotanim_settings is already registered")
+    for cls in classes:
+        if cls.is_registered:
+            continue
+        existing = getattr(bpy.types, cls.__name__, None)
+        if existing is not None and existing is not cls:
+            raise RuntimeError(f"bpy.types.{cls.__name__} is already registered")
+        if issubclass(cls, bpy.types.Operator) and "." in (bl_idname := getattr(cls, "bl_idname", "")):
+            prefix, name = bl_idname.split(".", 1)
+            op_type = f"{prefix.upper()}_OT_{name}"
+            existing_op = getattr(bpy.types, op_type, None)
+            if existing_op is not None and existing_op is not cls:
+                raise RuntimeError(f"Operator {bl_idname} is already registered")
+
+
 def register() -> None:
     handlers = bpy.app.handlers.load_post
     if _on_load_post in handlers:
         return
 
+    classes = _classes()
+    _check_registration(classes)
     rollback = []
     try:
         bpy.app.translations.register(__package__, platform.i18n_catalog.TRANSLATIONS_DICT)
         rollback.append((bpy.app.translations.unregister, (__package__,)))
-        for cls in _classes():
+        for cls in classes:
             if not cls.is_registered:
                 bpy.utils.register_class(cls)
                 rollback.append((bpy.utils.unregister_class, (cls,)))
-        # Preserve another add-on's RNA property by rolling back partial registration on a name collision.
-        if hasattr(bpy.types.Object, "dotanim_settings"):
-            raise RuntimeError("bpy.types.Object.dotanim_settings is already registered")
         bpy.types.Object.dotanim_settings = bpy.props.PointerProperty(
             type=state.rig_settings.DOTANIM_PG_rig_settings,
         )

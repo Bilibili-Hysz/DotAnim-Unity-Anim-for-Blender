@@ -236,11 +236,6 @@ def blender_quat_to_unity(q: Quat) -> Quat:
     return q[0], q[1], -q[3], q[2]
 
 
-def unity_mat4_to_blender(m: Mat4) -> Mat4:
-    """Apply the Unity-to-Blender similarity transformation."""
-    return mat4_mul(mat4_mul(_BASIS, m), _BASIS_INV)
-
-
 def blender_mat4_to_unity(m: Mat4) -> Mat4:
     """Apply the Blender-to-Unity similarity transformation."""
     return mat4_mul(mat4_mul(_BASIS_INV, m), _BASIS)

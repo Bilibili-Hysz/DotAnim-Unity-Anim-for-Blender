@@ -24,7 +24,7 @@ from ..core.math_utils import (
     mat4_mul,
     quat_dot,
 )
-from ..platform.namespace import RIG_PROPERTY, rig_options
+from ..platform.namespace import rig_options, stored_rig_options
 from ..platform.rig_inspector import RigInfo, estimate_rig_ground_y_unity
 from ..state import rig_profile
 
@@ -98,7 +98,7 @@ def calibrate_rig(
         raise MissingHumanoidHipsError("Humanoid sync requires Hips mapped to an existing rig bone")
 
     rest = {name: blender_mat4_to_unity(bone.rest_local) for name, bone in rig.bones.items()}
-    settings = rig_options(armature_obj) if hydrate_profile or armature_obj.is_property_set(RIG_PROPERTY) else None
+    settings = rig_options(armature_obj) if hydrate_profile else stored_rig_options(armature_obj)
     pending = {} if hydrate_profile else rig_profile.pending_calibration_profile(armature_obj, settings)
     mode = pending.get("calibration_source", getattr(settings, "calibration_source", None))
     if auto_tpose is None:

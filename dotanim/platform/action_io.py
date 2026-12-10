@@ -25,6 +25,14 @@ _LEGACY_COMPANION_FLAG = "_dotanim_companion_only"
 _KEY_OWNER = "_dotanim_key_owner"
 _KEY_OWNERS = "_dotanim_key_owners"
 LEGACY_SLOT_NAME = "unity_anim_legacy_slot_name"
+_ALL_SLOTS = object()
+POSE_CHANNEL_DEFAULTS = {
+    "location": (0.0, 0.0, 0.0),
+    "rotation_quaternion": (1.0, 0.0, 0.0, 0.0),
+    "rotation_euler": (0.0, 0.0, 0.0),
+    "rotation_axis_angle": (0.0, 0.0, 1.0, 0.0),
+    "scale": (1.0, 1.0, 1.0),
+}
 
 
 @dataclass(frozen=True)
@@ -134,15 +142,15 @@ def authored_key_count(action: bpy.types.Action) -> int:
 
 
 def action_frame_range(
-    action: bpy.types.Action, *, object_slot: ActionSlot | None = None, key_slots: Collection[ActionSlot] | None = None
+    action: bpy.types.Action, *, object_slot=_ALL_SLOTS, key_slots: Collection[ActionSlot] | None = None
 ) -> tuple[float, float] | None:
     """Return the frame bounds of populated curves, optionally scoped to selected bindings."""
-    if not SUPPORTS_SLOTTED_ACTIONS:
-        object_slot = None
     bounds = None
     for target, slot in _action_bindings(action):
-        if object_slot is not None and slot.target_id_type == "OBJECT" and slot != object_slot:
-            continue
+        if slot.target_id_type == "OBJECT" and object_slot is not _ALL_SLOTS and slot != object_slot:
+            # A flat binding can have a different display name depending on how it was found.
+            if SUPPORTS_SLOTTED_ACTIONS or object_slot is None or slot.target != object_slot.target:
+                continue
         if key_slots is not None and slot.target_id_type == "KEY" and slot not in key_slots:
             continue
         for curve in iter_slot_fcurves(target, slot):
@@ -163,6 +171,13 @@ def active_action_slot(datablock: bpy.types.ID | None) -> ActionSlot | None:
         return animation.action_slot
     return _flat_slot(
         animation.action, datablock.name, owner_type="KEY" if isinstance(datablock, bpy.types.Key) else "OBJECT"
+    )
+
+
+def is_active_action(owner, action, slot) -> bool:
+    animation = owner.animation_data
+    return bool(
+        animation and animation.action == action and (not SUPPORTS_SLOTTED_ACTIONS or animation.action_slot == slot)
     )
 
 
@@ -929,6 +944,16 @@ def find_key_action_slot(
     return find_legacy_companion_key_action(action, keys, bindings=bindings) or (action, None)
 
 
+def rig_key_action_slots(action, meshes) -> set[ActionSlot]:
+    """Collect this rig's ShapeKey slots on the clip and its companion Actions."""
+    return {
+        slot
+        for mesh in meshes
+        if (keys := mesh.data.shape_keys) is not None
+        if (slot := find_key_action_slot(action, keys)[1]) is not None
+    }
+
+
 def _shape_curves(
     action: bpy.types.Action,
     keys: bpy.types.Key,
@@ -1038,7 +1063,7 @@ def action_channel_signature(
     object_slot: ActionSlot | None = None,
     include_key_values: bool = True,
 ) -> tuple[int, ...]:
-    """Track authored curve edits, optionally limiting the scan to one object binding."""
+    """Track authored edits for an object binding and its faces, or for a single facial binding."""
     if not SUPPORTS_SLOTTED_ACTIONS:
         object_slot = None
     slots, curves, points, muted = 0, 0, 0, 0
@@ -1046,6 +1071,12 @@ def action_channel_signature(
     details = []
     for target, slot in _action_bindings(action):
         if object_slot is not None and slot.target_id_type == "OBJECT" and slot != object_slot:
+            continue
+        if (
+            object_slot is not None
+            and object_slot.target_id_type == "KEY"
+            and (target != action or slot != object_slot)
+        ):
             continue
         slots += 1
         if slot.target_id_type == "KEY":

@@ -9,7 +9,7 @@ from math import isfinite
 import bpy
 
 from ..core.humanoid import HUMAN_BONES
-from ..platform.namespace import RIG_PROPERTY, rig_options
+from ..platform.namespace import RIG_PROPERTY, rig_options, stored_rig_options
 
 MANUAL_SNAPSHOT_MODE = 2
 PROFILE_KEY = "dotanim_rig_profile_v1"
@@ -187,7 +187,7 @@ def _peek_pending_profile(armature: bpy.types.Object, settings: bpy.types.Proper
 def peek_stored_bone_map(armature: bpy.types.Object) -> dict[str, str]:
     """Read the current mapping or a pending saved profile without hydrating RNA."""
     # Blender 4.x allocates IDProperty storage when an unset RNA pointer is read.
-    settings = rig_options(armature) if armature.is_property_set(RIG_PROPERTY) else None
+    settings = stored_rig_options(armature)
     if settings is not None and (mapping := _bone_map(settings)):
         return mapping
     return _profile_bone_map(_peek_pending_profile(armature, settings).get("bone_map"))
@@ -195,7 +195,7 @@ def peek_stored_bone_map(armature: bpy.types.Object) -> dict[str, str]:
 
 def peek_calibration_source(armature: bpy.types.Object) -> str | None:
     """Read the calibration mode that would be used after profile hydration."""
-    settings = rig_options(armature) if armature.is_property_set(RIG_PROPERTY) else None
+    settings = stored_rig_options(armature)
     mode = pending_calibration_profile(armature, settings).get("calibration_source")
     if any(mode == identifier for identifier, _, _ in CALIBRATION_SOURCES):
         return mode
@@ -339,6 +339,7 @@ def _detached_properties(owner: bpy.types.bpy_struct, keys: Iterable[str]) -> di
 @contextmanager
 def mapping_transaction(armature: bpy.types.Object, *property_keys: str) -> Iterator[None]:
     """Restore the rig profile and Avatar metadata if a mapping import fails."""
+    had_settings = armature.is_property_set(RIG_PROPERTY)
     settings = rig_options(armature)
     state_keys = (_LOADED_PROFILE, "calibration_source", "snapshot_auto_tpose")
     object_keys = (PROFILE_KEY, *property_keys)
@@ -372,6 +373,8 @@ def mapping_transaction(armature: bpy.types.Object, *property_keys: str) -> Iter
                 for key, value in previous.items():
                     if current.get(key) != value:
                         owner[key] = value
+            if not had_settings:
+                armature.property_unset(RIG_PROPERTY)
         if isinstance(error, (ValueError, OSError)):
             raise
         raise ValueError(str(error)) from error
@@ -383,6 +386,13 @@ def set_stored_bone_map(armature_obj: bpy.types.Object, bone_map: dict[str, str]
     hydrate_rig_profile(armature_obj)
     _replace_mapping(armature_obj, bone_map)
     mapping_changed(armature_obj)
+
+
+def ensure_mapping_rows(armature: bpy.types.Object) -> None:
+    """Materialize editable rows while retaining any saved bindings."""
+    hydrate_rig_profile(armature)
+    if not rig_options(armature).bone_mappings:
+        _replace_mapping(armature, {})
 
 
 def set_bone_binding(armature_obj: bpy.types.Object, human: str, name: str) -> None:

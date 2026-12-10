@@ -19,6 +19,7 @@ from uuid import uuid4
 from ..math_utils import Quat, Vec3
 from ..yaml_lexer import (
     Lines,
+    flow_items,
     flow_mapping,
     format_scalar,
     mapping,
@@ -133,10 +134,12 @@ def _read_limits(entries: Iterable[tuple[str, str]], fields: dict) -> None:
             fields[name] = parse_bool(scalar)
 
 
-def _read_human(lines: Lines, indent: int, first: str, result: HumanDescription) -> None:
+def _read_human(
+    entries: Iterable[tuple[str, str]], result: HumanDescription, lines: Lines | None = None, indent: int = 0
+) -> None:
     human = rig = ""
     fields = {}
-    for key, value in mapping(lines, indent, first):
+    for key, value in entries:
         if key == "boneName":
             rig = parse_string(value)
         elif key == "humanName":
@@ -147,13 +150,25 @@ def _read_human(lines: Lines, indent: int, first: str, result: HumanDescription)
         elif key == "limit":
             if plain_scalar(value):
                 _read_limits(flow_mapping(value), fields)
-            elif lines.current and lines.current[0] > indent:
+            elif lines is not None and lines.current and lines.current[0] > indent:
                 if lines.current[1].startswith("{"):
                     raise ValueError("Unsupported indented flow-style bone limit in FBX metadata")
                 _read_limits(mapping(lines, lines.current[0]), fields)
     if human and rig:
         result.bone_map[human] = rig
         result.limits[human] = HumanLimit(**fields)
+
+
+def _read_skeleton_bone(entries: Iterable[tuple[str, str]], result: HumanDescription) -> None:
+    fields = dict(entries)
+    name = parse_string(fields["name"])
+    result.skeleton[name] = SkeletonBonePose(
+        name,
+        _vec3(fields["position"]),
+        cast(Quat, parse_vector(fields["rotation"], "wxyz")),
+        _vec3(fields["scale"]),
+        parse_string(fields.get("parentName", "")) or None,
+    )
 
 
 def _parse_description(block: list[str]) -> HumanDescription:
@@ -167,20 +182,20 @@ def _parse_description(block: list[str]) -> HumanDescription:
         raise ValueError("Unsupported flow-style humanDescription in FBX metadata")
     depth = lines.current[0]
     for key, value in mapping(lines, depth):
-        if key in ("human", "skeleton") and not plain_scalar(value):
-            for item_depth, first in sequence(lines, depth):
-                if key == "human":
-                    _read_human(lines, item_depth, first, result)
-                else:
-                    fields = dict(mapping(lines, item_depth, first))
-                    name = parse_string(fields["name"])
-                    result.skeleton[name] = SkeletonBonePose(
-                        name,
-                        _vec3(fields["position"]),
-                        cast(Quat, parse_vector(fields["rotation"], "wxyz")),
-                        _vec3(fields["scale"]),
-                        parse_string(fields.get("parentName", "")) or None,
-                    )
+        if key in ("human", "skeleton"):
+            if plain_scalar(value):
+                read_entry = _read_human if key == "human" else _read_skeleton_bone
+                for item in flow_items(value, "["):
+                    read_entry(flow_mapping(item), result)
+            else:
+                if lines.current and lines.current[0] > depth and lines.current[1].startswith("["):
+                    raise ValueError(f"Unsupported indented flow-style {key} entries in FBX metadata")
+                for item_depth, first in sequence(lines, depth):
+                    entries = mapping(lines, item_depth, first)
+                    if key == "human":
+                        _read_human(entries, result, lines, item_depth)
+                    else:
+                        _read_skeleton_bone(entries, result)
         elif key in _SETTINGS:
             setattr(result, _SETTINGS[key], _finite_setting(parse_float(value), key))
         elif key == "hasTranslationDoF":
@@ -398,7 +413,8 @@ def write_fbx_meta_file(
     has_translation_dof: bool = False,
 ) -> None:
     """Write Humanoid mapping metadata, preserving the target's GUID and other importer settings."""
-    if unknown := next((human for human in bone_map if human and human not in HUMAN_BONES), None):
+    unknown = next((human for human in bone_map if human not in HUMAN_BONES), None)
+    if unknown is not None:
         raise ValueError(f"Unknown human bone: {unknown!r}")
     destination = Path(path).resolve()
     raw, stamp = _read_meta_source(destination)

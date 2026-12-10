@@ -219,6 +219,7 @@ def align_quaternion_keys(channels, infinity=None):
     modes = infinity or [(CONSTANT_INFINITY, CONSTANT_INFINITY)] * 4
     times = sorted({key.time for keys in channels for key in keys})
     flips = set()
+    zero_knots = set()
     previous = None
     for time in times:
         values = tuple(
@@ -228,6 +229,7 @@ def align_quaternion_keys(channels, infinity=None):
         # Staggered components can give a zero vector between antipodal source
         # keys. Only an actual orientation can establish a hemisphere.
         if not any(values):
+            zero_knots.add(time)
             continue
         if previous is not None and quat_dot(previous, values) < 0:
             values = tuple(-value for value in values)
@@ -235,15 +237,27 @@ def align_quaternion_keys(channels, infinity=None):
         previous = values
     if not flips:
         return channels
-    return tuple(
-        [
-            replace(key, value=-key.value, in_slope=-key.in_slope, out_slope=-key.out_slope)
-            if key.time in flips
-            else key
-            for key in keys
-        ]
-        for keys in channels
-    )
+    aligned = []
+    for i, (keys, (pre, post)) in enumerate(zip(channels, modes, strict=True)):
+        target_times = times
+        if zero_knots:
+            # Keep authored zero keys but do not introduce an artificial zero quaternion.
+            authored = {key.time for key in keys}
+            target_times = [time for time in times if time not in zero_knots or time in authored]
+        subdivided = (
+            align_keys(keys, target_times, pre, post)
+            if keys
+            else [Keyframe(time, float(i == 3)) for time in target_times]
+        )
+        aligned.append(
+            [
+                replace(key, value=-key.value, in_slope=-key.in_slope, out_slope=-key.out_slope)
+                if key.time in flips
+                else key
+                for key in subdivided
+            ]
+        )
+    return tuple(aligned)
 
 
 def evaluate_quaternion_channels(channels, times):

@@ -23,3 +23,10 @@ RIG_PROPERTY = "dotanim_settings"
 def rig_options(armature: bpy.types.Object) -> bpy.types.PropertyGroup | None:
     """Return the armature settings registered by this extension."""
     return getattr(armature, RIG_PROPERTY, None)
+
+
+def stored_rig_options(armature: bpy.types.Object | None) -> bpy.types.PropertyGroup | None:
+    """Read rig settings without allocating storage, including in standalone callers."""
+    if armature is not None and RIG_PROPERTY in armature.bl_rna.properties and armature.is_property_set(RIG_PROPERTY):
+        return rig_options(armature)
+    return None

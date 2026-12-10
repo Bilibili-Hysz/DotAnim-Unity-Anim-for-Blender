@@ -77,7 +77,7 @@ _MIDDLE_SCAN_OVERLAP = 64
 _MIDDLE_SCALAR_WINDOW = 256
 _MIDDLE_SETTINGS_WINDOW = 4096
 _CLIP_START = re.compile(rb"(?m)^(?:\A\xef\xbb\xbf)?AnimationClip:")
-_MIDDLE_FIELD = re.compile(rb"m_(?:SampleRate|AnimationClipSettings|FloatCurves|EditorCurves):")
+_MIDDLE_FIELD = re.compile(rb"m_(?:SampleRate|AnimationClipSettings|FloatCurves|EditorCurves|IntCurves):")
 _UNSUPPORTED_SECTIONS = ("m_PPtrCurves", "m_CompressedRotationCurves", "m_IntCurves")
 _EDITOR_SECTIONS = ("m_EditorCurves", "m_EulerEditorCurves")
 _BLOCK_SECTIONS = (
@@ -1047,8 +1047,10 @@ def _preview_middle_fields(
     need_rate: bool,
     need_settings: bool,
     check_float_curves: bool,
+    check_int_curves: bool,
 ) -> Iterator[tuple[str, str, Lines]]:
-    end = min(size, _PREVIEW_WINDOW + _MIDDLE_SCAN_LIMIT)
+    # Include enough of the tail to classify a block starting at the window boundary.
+    end = min(_PREVIEW_WINDOW + _MIDDLE_SCAN_LIMIT, size - _PREVIEW_WINDOW + _MIDDLE_SETTINGS_WINDOW)
     offset = min(len(chunk), end)
     seek_needed = True
 
@@ -1075,6 +1077,8 @@ def _preview_middle_fields(
     if check_float_curves:
         markers[float_marker] = _MIDDLE_SCALAR_WINDOW
         markers[editor_marker] = 0
+    if check_int_curves:
+        markers[b"m_IntCurves:"] = _MIDDLE_SETTINGS_WINDOW
 
     # Include the line that may have been cut off at the end of the head.
     start = max(0, chunk.rfind(b"\n", 0, _PREVIEW_WINDOW))
@@ -1240,10 +1244,11 @@ def _scan_preview_middle(
     seen_in_head: set[str],
     complete: bool,
     head: Lines,
+    unsupported: dict[str, None],
 ) -> None:
     float_in_head = "m_FloatCurves" in seen_in_head
     curves_in_head = float_in_head or not seen_in_head.isdisjoint(TRANSFORM_SECTIONS)
-    if complete or head.current is not None or not curves_in_head:
+    if complete or head.current is not None:
         return
     if float_in_head and not (state.humanoid or state.blendshapes or state.legacy):
         for track in _preview_chunk_tracks(chunk, indent):
@@ -1251,30 +1256,31 @@ def _scan_preview_middle(
             state.blendshapes |= is_blendshape_float_track(track)
             if state.humanoid:
                 break
-    need_settings = state.timing[:2] == (None, None)
-    if state.rate is None or need_settings:
-        check_float_curves = (
-            state.legacy_seen
-            and state.transforms
-            and not (state.legacy or state.humanoid or state.blendshapes or float_in_head)
-        )
-        for key, value, lines in _preview_middle_fields(
-            source,
-            chunk,
-            size,
-            indent,
-            need_rate=state.rate is None,
-            need_settings=need_settings,
-            check_float_curves=check_float_curves,
-        ):
-            if key == "m_SampleRate":
-                state.rate = _sample_rate(value)
-            elif key == "m_AnimationClipSettings":
-                state.timing = _preview_settings(lines, indent, state.timing)
-            elif key == "m_FloatCurves":
-                state.float_curves_empty = "".join(plain_scalar(value).split()) == "[]"
-            if state.rate is not None and state.timing[:2] != (None, None):
-                break
+    need_rate = curves_in_head and state.rate is None
+    need_settings = curves_in_head and state.timing[:2] == (None, None)
+    check_int_curves = "m_IntCurves" not in unsupported
+    if not (need_rate or need_settings or check_int_curves):
+        return
+    check_float_curves = (
+        (need_rate or need_settings)
+        and state.legacy_seen
+        and state.transforms
+        and not (state.legacy or state.humanoid or state.blendshapes or float_in_head)
+    )
+    for key, value, lines in _preview_middle_fields(
+        source,
+        chunk,
+        size,
+        indent,
+        need_rate=need_rate,
+        need_settings=need_settings,
+        check_float_curves=check_float_curves,
+        check_int_curves=check_int_curves,
+    ):
+        if key == "m_FloatCurves":
+            state.float_curves_empty = "".join(plain_scalar(value).split()) == "[]"
+        else:
+            _read_preview_field(state, key, value, lines, indent, False, size, unsupported)
 
 
 def _finish_preview(
@@ -1320,7 +1326,7 @@ def _read_anim_preview(source: BinaryIO, name: str) -> AnimHeaderPreview:
         if tail is not None and head.current is None and (lines := _preview_tail(tail, indent, seen_in_head)):
             for key, value in mapping(lines, indent):
                 _read_preview_field(state, key, value, lines, indent, True, size, unsupported)
-        _scan_preview_middle(state, source, chunk, size, indent, seen_in_head, complete, head)
+        _scan_preview_middle(state, source, chunk, size, indent, seen_in_head, complete, head, unsupported)
     return _finish_preview(state, chunk, complete, unsupported)
 
 

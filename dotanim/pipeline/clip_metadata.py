@@ -69,6 +69,7 @@ from ..platform.clip_properties import (
     object_slot_handle,
     set_clip_property,
 )
+from ..platform.rig_inspector import resolve_bone_name
 from ..platform.session_state import has_multiple_object_slots, mark_action_dirty
 
 
@@ -675,10 +676,22 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
                 old_binding = replace(binding, path=binding_hash(source))
                 path_changes[binding_key(old_binding)] = new_path
     by_path = {track.path: track for track in clip.transform_tracks}
+    by_bone = {}
+    if rig is not None:
+        for track in clip.transform_tracks:
+            if bone := resolve_bone_name(rig, track.path):
+                by_bone.setdefault(bone, track)
     for track in stored:
         if not include_transforms:
             continue
-        if (existing := by_path.get(track.path)) is None:
+        existing = by_path.get(track.path)
+        if existing is None and rig is not None and (name := resolve_bone_name(rig, track.path)):
+            # Leaf resolution can map distinct imported Unity paths to the same Blender bone.
+            # Collapse the canonical relative/prefixed aliases while retaining those conflicting paths.
+            relative = rig.bones[name].path
+            if track.path in {relative, f"{rig.armature_name}/{relative}", f"Armature/{relative}"}:
+                existing = by_bone.get(name)
+        if existing is None:
             clip.transform_tracks.append(track)
             by_path[track.path] = track
         else:

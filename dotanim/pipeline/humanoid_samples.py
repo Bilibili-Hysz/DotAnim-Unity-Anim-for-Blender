@@ -31,6 +31,7 @@ from ..core.math_utils import (
     quat_mul,
     quat_normalize,
 )
+from ..platform.action_io import POSE_CHANNEL_DEFAULTS
 from .curve_export import ExportGrid, encode_scalar, encode_vector
 from .humanoid_calibration import transform_position
 from .track_codec import (
@@ -96,6 +97,7 @@ def sample_local_pose(
     local_rest: dict[str, Mat4],
     frame: float,
     *,
+    is_active: bool,
     rotation_bones: set[str] | None = None,
     location_bones: set[str] | None = None,
 ) -> dict[str, tuple[Vec3 | None, Quat]]:
@@ -103,12 +105,14 @@ def sample_local_pose(
     for name, moved in motion.items():
         rotation = calibration.bones[calibration.rig_to_human[name]].rest_local_q
         if rotation_bones is None or name in rotation_bones:
-            values = evaluate_channels(moved.rotation, moved.rotation_default, frame)
+            defaults = moved.rotation_default if is_active else POSE_CHANNEL_DEFAULTS[moved.rotation_mode]
+            values = evaluate_channels(moved.rotation, defaults, frame)
             quat = basis_rotation(armature_obj.pose.bones[name], moved.rotation_mode, values)
             rotation = quat_normalize(quat_mul(rotation, blender_quat_to_unity(quat)))
         local_position = None
         if any(moved.location) if location_bones is None else name in location_bones:
-            position = cast(Vec3, evaluate_channels(moved.location, moved.location_default, frame))
+            defaults = moved.location_default if is_active else POSE_CHANNEL_DEFAULTS["location"]
+            position = cast(Vec3, evaluate_channels(moved.location, defaults, frame))
             local_position = transform_position(local_rest[name], blender_pos_to_unity(position))
         local[name] = local_position, rotation
     return local
@@ -235,7 +239,11 @@ def encode_humanoid_curves(
     if samples.goals:
         moving = _moving_human_bones(calibration, names)
         for human, channels in samples.goals.items():
-            if (samples.groups is not None or human in moving) and channels[0]:
+            if channels[0] and (samples.groups is not None or human in moving or _goal_changed(channels)):
                 tracks.extend(vector([f"{human}T.{axis}" for axis in "xyz"], channels[:3]))
                 tracks.extend(vector([f"{human}Q.{axis}" for axis in "xyzw"], channels[3:], rotation=True))
     return tracks
+
+
+def _goal_changed(channels):
+    return any(max(channel) - min(channel) > 1e-6 for channel in channels)

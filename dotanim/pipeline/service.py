@@ -46,6 +46,7 @@ from ..platform.action_io import (
     collect_action_channel_summary,
     find_action_slot,
     object_slot_count,
+    rig_key_action_slots,
     supports_slotted_actions,
 )
 from ..platform.backup_store import (
@@ -58,7 +59,7 @@ from ..platform.backup_store import (
     has_backup,
     restore_backup_with_stamp,
 )
-from ..platform.namespace import rig_options
+from ..platform.namespace import stored_rig_options
 from ..platform.rig_inspector import inspect_armature
 from ..platform.session_state import (
     approve_export_path,
@@ -221,14 +222,12 @@ def import_anim_file(
             )
             auto_mapping = {}
             if clip.clip_type is ClipType.HUMANOID:
-                settings = rig_options(armature)
                 action = import_humanoid_clip(
                     clip,
                     armature,
                     auto_map_unmapped=options.auto_map_unmapped,
                     auto_map_out=auto_mapping,
-                    auto_tpose=getattr(settings, "auto_tpose", True),
-                    has_translation_dof=getattr(settings, "has_translation_dof", False),
+                    auto_tpose=None,
                     **import_options,
                 )
                 if (message := _passthrough_goals_info(clip, action)) is not None:
@@ -505,9 +504,7 @@ def _check_export_destination(
     return overwrites_source
 
 
-def _build_export_clip(
-    action, armature, slot, clip_type, settings, options, clip_options, warnings, *, overwrites_source
-):
+def _build_export_clip(action, armature, slot, clip_type, options, clip_options, warnings, *, overwrites_source):
     frame_range = options.frame_range
     if frame_range is None:
         frame_range = _resolve_export_frame_range(options.frame_range_mode, clip_options["scene"], warnings.append)
@@ -516,11 +513,12 @@ def _build_export_clip(
         if not (isfinite(first) and isfinite(last) and first <= last):
             raise ValueError("Export frame range must be finite and in chronological order")
         clip_options["visual_frame_range"] = frame_range
+    clip_options["binding_slot"] = slot
     if clip_type is ClipType.HUMANOID:
         clip = export_humanoid_clip(
             action,
             armature,
-            auto_tpose=getattr(settings, "auto_tpose", True),
+            auto_tpose=None,
             include_ik_goals=options.include_ik_goals,
             translation_dof_override=options.has_translation_dof,
             **clip_options,
@@ -560,6 +558,23 @@ def _resolve_export_slot(action, armature):
         if count == 1 and supports_slotted_actions():
             raise ValueError("The Action has no compatible OBJECT slot for the armature")
     return slot
+
+
+def resolve_export_slot(action, armature, *, scene=None):
+    """Resolve the binding that owns this rig's export metadata and linked path."""
+    if action is None or armature is None:
+        raise ValueError("Choose an existing Action")
+    slot = _resolve_export_slot(action, armature)
+    if slot is not None or not supports_slotted_actions() or object_slot_count(action):
+        return slot
+    all_keys = {slot for slot in action.slots if slot.target_id_type == "KEY"}
+    if len(all_keys) > 1:
+        rig_keys = all_keys & rig_key_action_slots(action, inspect_armature(armature, scene=scene).meshes.values())
+        if rig_keys != all_keys:
+            if len(rig_keys) == 1:
+                return next(iter(rig_keys))
+            raise ValueError("The Action has no unambiguous slot for this armature")
+    return None
 
 
 def _update_export_link(action, slot, target, stamp, clip, rig, *, include_armature_prefix):
@@ -604,9 +619,8 @@ def export_anim_file(
 ) -> ExportResult:
     """Export one Action. Failures retain any prior messages in ``warnings``."""
     _require_editable_action(action)
-    slot = _resolve_export_slot(action, armature)
-    rig_profile.hydrate_rig_profile(armature)
-    settings = rig_options(armature)
+    slot = resolve_export_slot(action, armature, scene=scene)
+    settings = stored_rig_options(armature)
     warnings: list[str] = []
     scene = scene or bpy.context.scene
     clip_options = dict(
@@ -636,7 +650,6 @@ def export_anim_file(
             armature,
             slot,
             clip_type,
-            settings,
             options,
             clip_options,
             warnings,
@@ -744,7 +757,7 @@ def quick_reexport_action(
     """Export again to the Action's last saved Unity file path."""
     if is_derived_action(action):
         raise ValueError("Choose the original Action to re-export")
-    slot = _resolve_export_slot(action, armature)
+    slot = resolve_export_slot(action, armature, scene=scene)
     if skipped := get_skipped_sections(action, slot):
         raise ValueError(
             f"Cannot Quick Re-Export: original clip had skipped sections ({', '.join(skipped)}); "

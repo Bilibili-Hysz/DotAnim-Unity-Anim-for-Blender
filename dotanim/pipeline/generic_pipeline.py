@@ -29,6 +29,7 @@ from ..platform.action_io import (
     action_has_multiple_layers,
     ensure_armature_pose,
     ensure_slot_channelbag,
+    is_active_action,
     is_modifier_only,
     object_slot_for_export,
 )
@@ -187,13 +188,19 @@ def use_visual_export(
     *,
     relevant_bones: set[str] | None = None,
     include_blendshapes: bool = True,
+    include_live_shapekeys: bool = True,
 ) -> bool:
     if mode not in {"AUTO", "FCURVE", "DEPSGRAPH"}:
         raise ValueError(f"Unknown export evaluation mode {mode!r}")
     return mode == "DEPSGRAPH" or (
         mode == "AUTO"
         and has_visual_animation(
-            armature, rig, action, relevant_bones=relevant_bones, include_blendshapes=include_blendshapes
+            armature,
+            rig,
+            action,
+            relevant_bones=relevant_bones,
+            include_blendshapes=include_blendshapes,
+            include_live_shapekeys=include_live_shapekeys,
         )
     )
 
@@ -505,7 +512,7 @@ def sample_visual_export(
     scene = scene or bpy.context.scene
     slot = object_slot_for_export(action, armature, meshes=rig.meshes.values())
     curves = _visual_object_curves(action, armature, slot)
-    is_active = bool(armature.animation_data and armature.animation_data.action == action)
+    is_active = is_active_action(armature, action, slot)
     bindings, shape_curves, shape_samples, shape_paths = _visual_shape_bindings(
         action,
         rig,
@@ -526,7 +533,12 @@ def sample_visual_export(
         preserve_cycles=visual_frame_range is None
         and not action_has_multiple_layers(action)
         and not has_visual_animation(
-            armature, rig, action, relevant_bones=relevant_bones, include_blendshapes=include_shapes
+            armature,
+            rig,
+            action,
+            relevant_bones=relevant_bones,
+            include_blendshapes=include_shapes,
+            include_live_shapekeys=include_live_shapekeys,
         ),
     )
     cycle_bounds = set()
@@ -622,19 +634,28 @@ def export_generic_clip(
     visual_frame_range: tuple[float, float] | None = None,
     scene: bpy.types.Scene | None = None,
     warn: Callable[[str], None] | None = None,
+    binding_slot: ActionSlot | None = None,
 ) -> AnimClipIR:
     """Export a single Action's bone transforms and linked ShapeKeys to a Unity clip."""
     scene = scene or bpy.context.scene
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj, scene=scene)
     slot = object_slot_for_export(action, armature_obj, meshes=rig.meshes.values())
-    rate = action_rate(action, sample_rate, slot=slot, scene=scene)
+    metadata_slot = slot if binding_slot is None else binding_slot
+    rate = action_rate(action, sample_rate, slot=metadata_slot, scene=scene)
     _validate_settings(clip_type, rate)
     clip = AnimClipIR(action.name, clip_type, rate)
-    frame_start = export_origin(action, frame_start, slot)
-    visual = use_visual_export(evaluation_mode, armature_obj, rig, action, include_blendshapes=include_blendshapes)
+    frame_start = export_origin(action, frame_start, metadata_slot)
+    visual = use_visual_export(
+        evaluation_mode,
+        armature_obj,
+        rig,
+        action,
+        include_blendshapes=include_blendshapes,
+        include_live_shapekeys=include_live_shapekeys,
+    )
     if visual:
-        fps = action_rate(action, None, slot=slot, scene=scene)
+        fps = action_rate(action, None, slot=metadata_slot, scene=scene)
         validate_rate(fps)
         sample_visual_export(
             clip,
@@ -653,9 +674,12 @@ def export_generic_clip(
     else:
         warn_fcurve(armature_obj, action, warn)
         bounds = direct_frame_range(action, slot, scene, visual_frame_range)
+        is_active = is_active_action(armature_obj, action, slot)
         if include_extra_transforms:
             fcurves = slot_fcurves(action, slot)
-            root_track = export_object_transform(armature_obj, fcurves, rate, frame_start, frame_range=bounds)
+            root_track = export_object_transform(
+                armature_obj, fcurves, rate, frame_start, is_active=is_active, frame_range=bounds
+            )
             bone_tracks = export_extra_transforms(
                 rig,
                 armature_obj,
@@ -663,11 +687,11 @@ def export_generic_clip(
                 rate,
                 frame_start,
                 include_armature_prefix,
+                is_active=is_active,
                 frame_range=bounds,
             )
             clip.transform_tracks = [root_track, *bone_tracks] if root_track is not None else bone_tracks
         if include_blendshapes:
-            is_active = bool(armature_obj.animation_data and armature_obj.animation_data.action == action)
             clip.float_tracks = export_blendshapes(
                 rig,
                 action,
@@ -680,7 +704,7 @@ def export_generic_clip(
     restore_clip_metadata(
         action,
         clip,
-        slot=slot,
+        slot=metadata_slot,
         rig=rig,
         preserve_imported_paths=preserve_imported_paths,
         include_transforms=include_extra_transforms,

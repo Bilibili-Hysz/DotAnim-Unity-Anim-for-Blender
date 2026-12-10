@@ -2,7 +2,7 @@
 """Standalone core tests. Run with python -m unittest discover -s tests."""
 
 from io import BytesIO
-from math import inf, isfinite, isnan
+from math import acos, inf, isfinite, isnan
 import os
 from pathlib import Path
 from stat import S_IFIFO
@@ -34,6 +34,29 @@ from dotanim.core.math_utils import compose_trs, quat_dot, unity_keyframes_to_bl
 
 
 class QuaternionSamplingTests(unittest.TestCase):
+    def test_staggered_knots_flip_all_components(self):
+        from dotanim.core.evaluator import align_quaternion_keys, evaluate_quaternion_channels
+
+        channels = ([], [Keyframe(0, .6), Keyframe(2, .6)], [], [Keyframe(0, .8), Keyframe(1, -.8)])
+        times = [0, 1, 2]
+        aligned = align_quaternion_keys(channels)
+        self.assertEqual([[key.time for key in keys] for keys in aligned], [times] * 4)
+        self.assertEqual([[key.time for key in keys] for keys in channels], [[], [0, 2], [], [0, 1]])
+        self.assertEqual(tuple(keys[1].value for keys in aligned), (0., -.6, 0., .8))
+        control = [
+            [Keyframe(time, value) for time, value in zip(times, values, strict=True)]
+            for values in ((0, 0, 0), (.6, .6, .6), (0, 0, 0), (.8, -.8, -.8))
+        ]
+        probes = [0, .5, 1, 1.5, 2]
+        samples = evaluate_quaternion_channels([(keys, 2, 2) for keys in channels], probes)
+        expected = evaluate_quaternion_channels([(keys, 2, 2) for keys in control], probes)
+        for sample, target in zip(samples, expected, strict=True):
+            error = 2 * acos(min(1., abs(quat_dot(sample, target))))
+            self.assertLess(error, 1e-4)
+        no_flip = (*channels[:3], [Keyframe(0, .8), Keyframe(1, .8)])
+        self.assertIs(align_quaternion_keys(no_flip), no_flip)
+        self.assertTrue(all(len(keys) == len(times) for keys in align_quaternion_keys(control)))
+
     def test_aligned_tangents_and_antipodal_half_turn(self):
         from dotanim.core.evaluator import align_quaternion_keys, evaluate_quaternion_channels
         from dotanim.core.ir import Keyframe
@@ -535,7 +558,7 @@ class CoreRoundTrips(unittest.TestCase):
                 'Preview', 'Humanoid', 30.0, .25, 1.25, True, True, True, 1, ('m_PPtrCurves',), True,
             ))
 
-    def test_large_preview_reads_only_head_and_tail_even_when_tail_starts_inside_curve(self):
+    def test_large_preview_reads_windows_and_checks_middle_for_integer_curves(self):
         head = (
             b'AnimationClip:\n  m_Name: Large Clip\n  m_PositionCurves:\n  - path: Hips\n'
             b'  m_FloatCurves:\n  - attribute: blendShape.Blink\n    classID: 137\n    path: Face\n'
@@ -560,9 +583,11 @@ class CoreRoundTrips(unittest.TestCase):
                 patch.object(stream, 'seek', wraps=stream.seek) as seek,
             ):
                 preview = inspect_anim_preview(path)
-            self.assertEqual([call.args for call in read.call_args_list], [(512 * 1024 + 1,), (128 * 1024 + 1,)])
+            head_end, tail_start = 512 * 1024 + 1, len(data) - 128 * 1024
+            self.assertEqual([call.args for call in read.call_args_list],
+                             [(head_end,), (128 * 1024 + 1,), (tail_start - head_end + 4096,)])
             self.assertEqual([call.args for call in seek.call_args_list],
-                             [(0, os.SEEK_END), (len(data) - 128 * 1024 - 1,)])
+                             [(0, os.SEEK_END), (tail_start - 1,), (head_end,)])
             self.assertEqual(preview, AnimHeaderPreview(
                 'Large Clip', 'Legacy', 48.0, .5, 2.5, False, True, True, 2,
                 ('m_CompressedRotationCurves',), False,
@@ -641,9 +666,11 @@ class CoreRoundTrips(unittest.TestCase):
                 patch.object(stream, 'seek', wraps=stream.seek) as seek,
             ):
                 preview = inspect_anim_preview(path)
-            self.assertEqual([call.args for call in read.call_args_list], [(512 * 1024 + 1,), (128 * 1024 + 1,)])
+            head_end, tail_start = 512 * 1024 + 1, len(data) - 128 * 1024
+            self.assertEqual([call.args for call in read.call_args_list],
+                             [(head_end,), (128 * 1024 + 1,), (tail_start - head_end + 4096,)])
             self.assertEqual([call.args for call in seek.call_args_list],
-                             [(0, os.SEEK_END), (len(data) - 128 * 1024 - 1,)])
+                             [(0, os.SEEK_END), (tail_start - 1,), (head_end,)])
             self.assertEqual(preview, AnimHeaderPreview(
                 'AssetRipper', 'Humanoid', 30., 0., 2., False, True, False, 0, (), False,
             ))
@@ -1033,6 +1060,31 @@ class CoreRoundTrips(unittest.TestCase):
 
 
 class AvatarMetadata(unittest.TestCase):
+    def test_fbx_writer_rejects_empty_human_bone_keys(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / 'avatar.fbx.meta'
+        for name in ('', '  '):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Unknown human bone'):
+                write_fbx_meta_file({name: 'Root'}, path)
+            self.assertFalse(path.exists())
+
+    def test_flow_style_human_description_preserves_authored_limits(self):
+        text = (
+            'ModelImporter:\n  humanDescription:\n'
+            '    human: [{boneName: Root, humanName: Hips, limit: {length: 0.44, modified: 1}}]\n'
+            '    skeleton: [{name: Root, position: {x: 1, y: 2, z: 3}, rotation: {x: 0, y: 0, z: 0, w: 1}, '
+            'scale: {x: 1, y: 1, z: 1}}]\n'
+        )
+        path = Path(self.enterContext(TemporaryDirectory())) / 'avatar.fbx.meta'
+        path.write_text(text, encoding='utf-8')
+        source = parse_human_description_file(path)
+        self.assertEqual(source.bone_map, {'Hips': 'Root'})
+        self.assertEqual(source.limits['Hips'], HumanLimit(length=.44, modified=True))
+        self.assertEqual(source.skeleton['Root'].position, (1., 2., 3.))
+        write_fbx_meta_file({'Hips': 'Root'}, path)
+        updated = parse_human_description_file(path)
+        self.assertEqual(updated.limits, source.limits)
+        self.assertEqual(updated.skeleton, source.skeleton)
+
     def test_flow_human_description_is_rejected_without_replacing_importer_settings(self):
         path = Path(self.enterContext(TemporaryDirectory())) / 'Model.fbx.meta'
         for value in (b' {armTwist: 0.125}', b'\n    {armTwist: 0.125}'):
@@ -1339,6 +1391,20 @@ if __name__ == '__main__':
 
 
 class NamespacedBoneMapping(unittest.TestCase):
+    def test_pipe_namespaces_map_to_humanoid_slots(self):
+        from dotanim.core.humanoid.bone_mapper import auto_map_humanoid_bones
+
+        expected = {'Hips': 'Armature|Hips', 'LeftUpperArm': 'Hero:Armature|LeftUpperArm'}
+        self.assertEqual(auto_map_humanoid_bones(expected.values()), expected)
+
+    def test_duplicate_existing_rig_bones_are_reported_per_slot(self):
+        from dotanim.core.humanoid.bone_mapper import DuplicateBoneBinding, validate_bone_map
+
+        mapping = {'Hips': 'Root', 'Spine': 'Root', 'Head': 'Missing', 'Neck': 'Missing', 'unknown': 'Root'}
+        _, invalid = validate_bone_map(mapping, ['Root'])
+        expected = ['Missing', DuplicateBoneBinding('Hips', 'Root'), DuplicateBoneBinding('Spine', 'Root')]
+        self.assertEqual(invalid, expected)
+
     def test_namespaced_humanoid_bone_names(self):
         from dotanim.core.humanoid.bone_mapper import auto_map_humanoid_bones
 
@@ -1360,6 +1426,24 @@ class NamespacedBoneMapping(unittest.TestCase):
 
 
 class Wave3CodecTests(unittest.TestCase):
+    def test_large_preview_detects_populated_integer_curves_in_middle(self):
+        head = (
+            b'AnimationClip:\n  m_Name: Integer Curves\n  m_SampleRate: 24\n'
+            b'  m_AnimationClipSettings:\n    m_StartTime: 0\n    m_StopTime: 1\n'
+        )
+        padding = b'  # padding\n' * 55_000
+        path = Path(self.enterContext(TemporaryDirectory())) / 'large.anim'
+        for section, expected in (
+            (b' []\n', ()),
+            (b'\n  - curve: []\n    attribute: state\n', ('m_IntCurves',)),
+            (b' [{attribute: state, path: Door}]\n', ('m_IntCurves',)),
+        ):
+            with self.subTest(section=section):
+                path.write_bytes(head + padding + b'  m_IntCurves:' + section + padding)
+                preview = inspect_anim_preview(path)
+                self.assertFalse(preview.complete)
+                self.assertEqual(preview.unsupported_sections, expected)
+
     def test_v8_integer_curves_only_flag_populated_sections(self):
         path = Path(self.enterContext(TemporaryDirectory())) / 'Door.anim'
         for value, expected in (

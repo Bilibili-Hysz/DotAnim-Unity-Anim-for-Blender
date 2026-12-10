@@ -16,6 +16,7 @@ from ..pipeline.source_fidelity import SOURCE_FIDELITY_KEY, clear_source_fidelit
 from ..platform.action_io import (
     action_frame_range,
     active_action_slot,
+    rig_key_action_slots,
     set_shapekey_curves_mute,
 )
 from ..platform.backup_store import has_backup
@@ -25,6 +26,7 @@ from ..platform.session_state import bump_cache_revision, mark_action_dirty
 from .common import (
     activate_object,
     active_armature,
+    active_clip_binding,
     focus_rig_bone,
     rig_action,
     scene_fps,
@@ -111,14 +113,14 @@ class DOTANIM_OT_refresh_clip_summary(_ClipCommand, bpy.types.Operator):
 
     def execute(self, context):
         rig = active_armature(context)
-        action = rig_action(rig)
         bump_cache_revision()
         clear_inspector_cache()
+        refresh_clip_list_cache(rig, scene=context.scene)
+        action, slot = active_clip_binding(context, rig)
         if action is not None:
             inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene), force=True)
-            if (source_path := get_source_path(action, active_action_slot(rig))) is not None:
+            if (source_path := get_source_path(action, slot)) is not None:
                 has_backup(source_path)
-        refresh_clip_list_cache(rig)
         return {"FINISHED"}
 
 
@@ -225,7 +227,13 @@ class DOTANIM_OT_sync_scene_range(_ClipCommand, bpy.types.Operator):
     bl_description = "Set the scene start and end frames to the active Action range"
 
     def run(self, context, rig):
-        bounds = action_frame_range(_named_action("", rig), object_slot=active_action_slot(rig))
+        action, _ = active_clip_binding(context, rig)
+        if action is None:
+            raise ValueError("Choose an existing Action")
+        meshes = inspect_armature(rig, scene=context.scene).meshes.values()
+        bounds = action_frame_range(
+            action, object_slot=active_action_slot(rig), key_slots=rig_key_action_slots(action, meshes)
+        )
         if bounds is None:
             raise ValueError("The Action has no frame range")
         set_scene_frame_range(context.scene, floor(bounds[0]), ceil(bounds[1]))

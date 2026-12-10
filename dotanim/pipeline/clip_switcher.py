@@ -11,6 +11,7 @@ import bpy
 from mathutils import Matrix
 
 from ..platform.action_io import (
+    POSE_CHANNEL_DEFAULTS,
     action_frame_range,
     action_owns_key_binding,
     action_slot_animated_bone_components,
@@ -21,6 +22,7 @@ from ..platform.action_io import (
     clear_action_binding,
     ensure_armature_pose,
     find_key_action_slot,
+    iter_action_slots,
     object_slot_for_export,
     other_action_users,
     record_key_slot_owner,
@@ -29,6 +31,7 @@ from ..platform.action_io import (
     reset_shapekey_values,
     stage_action_binding,
     staged_import_action,
+    supports_slotted_actions,
 )
 from ..platform.backup_store import has_backup
 from ..platform.namespace import rig_options
@@ -37,19 +40,11 @@ from ..platform.session_state import bump_cache_revision
 from .clip_inspector import clear_inspector_cache, refresh_clip_list_cache
 from .clip_metadata import get_source_path
 
-_NEUTRAL_POSE_CHANNELS = (
-    ("location", (0.0, 0.0, 0.0)),
-    ("rotation_quaternion", (1.0, 0.0, 0.0, 0.0)),
-    ("rotation_euler", (0.0, 0.0, 0.0)),
-    ("rotation_axis_angle", (0.0, 0.0, 1.0, 0.0)),
-    ("scale", (1.0, 1.0, 1.0)),
-)
-
 
 def _reset_pose_channels(armature, animated, rollback=None):
     for bone in armature.pose.bones:
         properties = animated.get(bone.name, {})
-        for prop, neutral in _NEUTRAL_POSE_CHANNELS:
+        for prop, neutral in POSE_CHANNEL_DEFAULTS.items():
             previous = tuple(getattr(bone, prop))
             keep = properties.get(prop, ())
             target = tuple(previous[i] if i in keep else value for i, value in enumerate(neutral)) if keep else neutral
@@ -136,10 +131,14 @@ def switch_rig_action(
     with ExitStack() as rollback:
         _reset_pose_channels(armature, action_slot_animated_bone_components(target_action, slot), rollback)
         stage_action_binding(armature, rollback, protect_previous=protect_previous)
-        if slot is None:
-            assign_action_without_slot(armature, target_action)
-        else:
+        if slot is not None:
             assign_action_slot(armature, target_action, slot)
+        elif not supports_slotted_actions() and any(
+            binding.target_id_type == "OBJECT" for binding in iter_action_slots(target_action)
+        ):
+            clear_action_binding(armature)
+        else:
+            assign_action_without_slot(armature, target_action)
         for keys in local_keys:
             owns_keys = previous is not None and action_owns_key_binding(previous, keys)
             if not owns_keys and keys.animation_data is not None and keys.animation_data.action is not None:

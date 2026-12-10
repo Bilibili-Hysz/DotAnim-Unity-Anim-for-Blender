@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Access clip IDProperties through their stable OBJECT slot handles."""
+"""Access clip IDProperties through their stable binding handles."""
 
 import json
 from collections.abc import Mapping
@@ -60,11 +60,24 @@ def ensure_group(owner, key):
 def object_slot_handle(action, slot):
     if slot is None and hasattr(action, "slots") and object_slot_count(action) <= 1:
         slot = next((s for s in action.slots if s.target_id_type == "OBJECT"), None)
-    return slot_binding_key(action, slot) if slot is None or slot.target_id_type == "OBJECT" else ""
+    if slot is not None and (
+        slot.target_id_type == "OBJECT" or (slot.target_id_type == "KEY" and object_slot_count(action) == 0)
+    ):
+        return slot_binding_key(action, slot)
+    return ""
+
+
+def key_slot_count(action):
+    return sum(slot.target_id_type == "KEY" for slot in getattr(action, "slots", ()))
 
 
 def legacy_clip_properties_allowed(action, handle):
-    return object_slot_count(action) <= 1 and action.get(_LEGACY_OWNER, handle) == handle
+    count = object_slot_count(action)
+    if count > 1 or action.get(_LEGACY_OWNER, handle) != handle:
+        return False
+    if count == 0 and key_slot_count(action) > 1:
+        return not handle and not any(as_mapping(action.get(SLOT_BINDINGS)))
+    return True
 
 
 def get_binding_property(action, slot, key, *, allow_legacy=True, cached_only=False):
@@ -73,12 +86,9 @@ def get_binding_property(action, slot, key, *, allow_legacy=True, cached_only=Fa
     scoped = as_mapping(bindings.get(handle))
     if key in scoped:
         return scoped[key]
-    if key == SKIPPED_SECTIONS_KEY and handle and action.get(_LEGACY_OWNER) == handle:
+    if key == SKIPPED_SECTIONS_KEY and handle and object_slot_count(action) and action.get(_LEGACY_OWNER) == handle:
         return action.get(key)
-    owns_legacy = (
-        action.get(_LEGACY_OWNER, handle) == handle if cached_only else legacy_clip_properties_allowed(action, handle)
-    )
-    if allow_legacy and owns_legacy and (not bindings or handle in bindings):
+    if allow_legacy and (not bindings or handle in bindings) and legacy_clip_properties_allowed(action, handle):
         return action.get(key)
     return None
 

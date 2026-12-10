@@ -13,7 +13,6 @@ from ..pipeline.clip_inspector import cached_clip_summary, cached_rig_action_mas
 from ..pipeline.clip_metadata import export_clip_type, get_source_path
 from ..pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY
 from ..pipeline.source_fidelity import inspect_source_fidelity
-from ..platform.action_io import active_action_slot
 from ..platform.backup_store import has_backup
 from ..platform.gpu_hud import is_overlay_active, overlay_tab
 from ..platform.i18n_catalog import CONTEXT
@@ -23,6 +22,7 @@ from ..state.rig_settings import HUD_TAB_ITEMS
 from ..state.session_notice import get_notice
 from .common import (
     active_armature,
+    active_clip_binding,
     bone_in_region,
     label_joined,
     label_multiline,
@@ -283,8 +283,7 @@ class DOTANIM_PT_main(bpy.types.Panel):
             _draw_notice(layout, context)
             return
         settings = rig_options(rig) if rig.is_property_set(RIG_PROPERTY) else None
-        action = rig_action(rig)
-        slot = active_action_slot(rig)
+        action, slot = active_clip_binding(context, rig)
         # Use cached_only=True for constant-time clip, sync, and backup reads without disk I/O or F-Curve scans.
         clip_type = export_clip_type(action, settings, slot=slot, cached_only=True)
         kind = bpy.app.translations.pgettext_iface(clip_type.value.title(), CONTEXT)
@@ -479,7 +478,7 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
         settings = _editable_settings(layout, rig)
         if settings is None:
             return
-        action = rig_action(rig)
+        action, slot = active_clip_binding(context, rig)
         row = layout.row(align=True)
         row.operator_context = "INVOKE_DEFAULT"
         row.prop(settings, "clip_list_filter", text="")
@@ -511,7 +510,6 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
             layout.label(
                 text=" · ".join((clip_type, loop, _frame_range_text(summary.frame_range), rate)), translate=False
             )
-        slot = active_action_slot(rig)
         # Read cached source fidelity so panel redraws never decompress snapshot payloads.
         snapshot = inspect_source_fidelity(
             action,

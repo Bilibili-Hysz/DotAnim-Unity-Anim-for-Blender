@@ -53,6 +53,7 @@ from ..platform.action_io import (
     Channelbag,
     ensure_armature_pose,
     ensure_slot_channelbag,
+    is_active_action,
     object_slot_for_export,
     pose_bone_from_path,
 )
@@ -63,7 +64,7 @@ from ..platform.clip_properties import (
     get_clip_property,
     set_clip_property,
 )
-from ..platform.namespace import rig_options
+from ..platform.namespace import RIG_PROPERTY
 from ..platform.rig_inspector import RigInfo, inspect_armature
 from ..state import rig_profile
 from .clip_metadata import (
@@ -502,7 +503,7 @@ def import_humanoid_clip(
     *,
     bone_map: dict[str, str] | None = None,
     human_description: HumanDescription | None = None,
-    auto_tpose: bool = True,
+    auto_tpose: bool | None = True,
     fps: float | None = None,
     frame_start: float = 1.0,
     action_name: str | None = None,
@@ -525,7 +526,7 @@ def import_humanoid_clip(
     validate_import_timing(clip, rate, frame_start)
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj, scene=scene)
-    had_stored_mapping = bool(rig_profile.get_stored_bone_map(armature_obj))
+    had_stored_mapping = bool(rig_profile.peek_stored_bone_map(armature_obj))
     calibration, local_rest = calibrate_rig(
         rig,
         armature_obj,
@@ -533,6 +534,7 @@ def import_humanoid_clip(
         human_description,
         auto_tpose,
         auto_map_unmapped=auto_map_unmapped,
+        hydrate_profile=False,
     )
     calibration.has_translation_dof |= has_translation_dof
     pose = _prepare_humanoid_pose(clip, calibration, local_rest)
@@ -633,7 +635,7 @@ def import_humanoid_clip(
             and auto_map_unmapped
             and not had_stored_mapping
             and calibration.bone_map
-            and rig_options(armature_obj) is not None
+            and hasattr(bpy.types.Object, RIG_PROPERTY)
         ):
             if auto_map_out is None:
                 rollback.enter_context(rig_profile.mapping_transaction(armature_obj))
@@ -889,13 +891,15 @@ def _humanoid_export_translations(action, slot, calibration, has_translation_dof
     return translated, use_tdof
 
 
-def _scaled_humanoid_bones(armature_obj, calibration, fcurves):
+def _scaled_humanoid_bones(armature_obj, calibration, fcurves, *, is_active):
     animated_paths = {path for path, _ in fcurves.keys() | active_driver_channels(armature_obj.animation_data)}
     return {
         bone.name
         for bone in armature_obj.pose.bones
         if bone.name in calibration.rig_to_human
-        and (any(abs(s - 1.0) > 1e-5 for s in bone.scale) or bone.path_from_id("scale") in animated_paths)
+        and (
+            bone.path_from_id("scale") in animated_paths or (is_active and any(abs(s - 1.0) > 1e-5 for s in bone.scale))
+        )
     }
 
 
@@ -924,17 +928,17 @@ def _export_keyed_extras(
             frame_start,
             include_armature_prefix,
             exclude=pose.mapped,
+            is_active=pose.is_active,
             frame_range=bounds,
         )
     if include_blendshapes:
-        is_active = bool(armature_obj.animation_data and armature_obj.animation_data.action == action)
         clip.float_tracks.extend(
             export_blendshapes(
                 rig,
                 action,
                 rate,
                 frame_start,
-                is_active=is_active,
+                is_active=pose.is_active,
                 include_live_shapekeys=include_live_shapekeys,
                 modifier_frame_range=bounds,
             )
@@ -951,12 +955,14 @@ def _prepare_humanoid_export_pose(
     translated,
     *,
     evaluation_mode,
+    is_active,
     include_blendshapes,
+    include_live_shapekeys,
     include_ik_goals,
     use_tdof,
     warn,
 ):
-    scaled = _scaled_humanoid_bones(armature_obj, calibration, fcurves)
+    scaled = _scaled_humanoid_bones(armature_obj, calibration, fcurves, is_active=is_active)
     relevant_bones = _export_bones(armature_obj, calibration, fcurves)
     visual = use_visual_export(
         evaluation_mode,
@@ -965,6 +971,7 @@ def _prepare_humanoid_export_pose(
         action,
         relevant_bones=relevant_bones,
         include_blendshapes=include_blendshapes,
+        include_live_shapekeys=include_live_shapekeys,
     ) or (evaluation_mode == "AUTO" and (bool(scaled) or _has_armature_object_motion(armature_obj, fcurves)))
     motion = human_motion(armature_obj, calibration, fcurves, extra, translated, keyed_export=not visual)
     locations = {name for name, moved in motion.items() if any(moved.location)}
@@ -974,7 +981,7 @@ def _prepare_humanoid_export_pose(
     elif scaled:
         (warn or logging.getLogger(__name__).warning)("Mapped bone scale requires visual Humanoid evaluation.")
     pose = _HumanoidExportPose(
-        calibration, extra, translated, names, locations, include_ik_goals, use_tdof, bool(scaled)
+        calibration, extra, translated, names, locations, include_ik_goals, use_tdof, bool(scaled), is_active
     )
     return pose, motion, visual, relevant_bones
 
@@ -985,7 +992,7 @@ def export_humanoid_clip(
     *,
     bone_map: dict[str, str] | None = None,
     human_description: HumanDescription | None = None,
-    auto_tpose: bool = True,
+    auto_tpose: bool | None = True,
     sample_rate: float | None = None,
     frame_start: float = 1.0,
     include_extra_transforms: bool = True,
@@ -1002,22 +1009,26 @@ def export_humanoid_clip(
     rebalance_parallel_twist: bool = True,
     translation_dof_override: bool | None = None,
     scene: bpy.types.Scene | None = None,
+    binding_slot=None,
 ) -> AnimClipIR:
     """Export an Action as a Unity Humanoid clip."""
     scene = scene or bpy.context.scene
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj, scene=scene)
-    calibration, local_rest = calibrate_rig(rig, armature_obj, bone_map, human_description, auto_tpose)
+    calibration, local_rest = calibrate_rig(
+        rig, armature_obj, bone_map, human_description, auto_tpose, hydrate_profile=False
+    )
     slot = object_slot_for_export(action, armature_obj, meshes=rig.meshes.values())
-    rate = action_rate(action, sample_rate, slot=slot, scene=scene)
+    metadata_slot = slot if binding_slot is None else binding_slot
+    rate = action_rate(action, sample_rate, slot=metadata_slot, scene=scene)
     validate_rate(rate)
-    frame_start = export_origin(action, frame_start, slot)
+    frame_start = export_origin(action, frame_start, metadata_slot)
     fcurves = slot_fcurves(action, slot)
     bounds = direct_frame_range(action, slot, scene, visual_frame_range)
-    extra = set(as_mapping(get_clip_property(action, slot, EXTRA_MAPPED)))
+    extra = set(as_mapping(get_clip_property(action, metadata_slot, EXTRA_MAPPED)))
     translated, use_tdof = _humanoid_export_translations(
         action,
-        slot,
+        metadata_slot,
         calibration,
         has_translation_dof,
         translation_dof_override,
@@ -1033,7 +1044,9 @@ def export_humanoid_clip(
         extra,
         translated,
         evaluation_mode=evaluation_mode,
+        is_active=is_active_action(armature_obj, action, slot),
         include_blendshapes=include_blendshapes,
+        include_live_shapekeys=include_live_shapekeys,
         include_ik_goals=include_ik_goals,
         use_tdof=use_tdof,
         warn=warn,
@@ -1050,7 +1063,7 @@ def export_humanoid_clip(
     grid = None
     visual_motion: _VisualMotion = {}
     if visual:
-        rate = action_rate(action, None, slot=slot, scene=scene)
+        rate = action_rate(action, None, slot=metadata_slot, scene=scene)
         validate_rate(rate)
         grid, samples, visual_motion = _sample_visual_humanoid(
             clip,
@@ -1070,7 +1083,7 @@ def export_humanoid_clip(
         human_tracks = encode_humanoid_curves(samples, pose.names, pose.locations, grid, rate, frame_start)
     else:
         warn_fcurve(armature_obj, action, warn, relevant_bones=relevant_bones)
-        snapshot = load_humanoid_source_fidelity(action, slot)
+        snapshot = load_humanoid_source_fidelity(action, metadata_slot)
         if snapshot and abs(snapshot["rate"] - rate) <= 1e-9 and abs(snapshot["frame_start"] - frame_start) <= 1e-9:
             source_groups = snapshot["groups"]
         human_tracks, suppressed_goals = _sample_keyed_humanoid(
@@ -1115,7 +1128,7 @@ def export_humanoid_clip(
         action,
         clip,
         include_transforms=include_extra_transforms,
-        slot=slot,
+        slot=metadata_slot,
         rig=rig,
         preserve_imported_paths=preserve_imported_paths,
         include_blendshapes=include_blendshapes,
@@ -1123,7 +1136,7 @@ def export_humanoid_clip(
         solved_ik_goals=emitted_goals | suppressed_goals,
         encoded_motion=encoded_motion,
         include_tdof=use_tdof,
-        goal_source_rate=snapshot["rate"] if snapshot else read_clip_sample_rate(action, slot),
+        goal_source_rate=snapshot["rate"] if snapshot else read_clip_sample_rate(action, metadata_slot),
     )
     if not visual:
         clip.float_tracks.sort(key=_track_order)
@@ -1140,6 +1153,7 @@ class _HumanoidExportPose:
     include_ik_goals: bool
     use_tdof: bool
     scaled: bool
+    is_active: bool
 
     @property
     def mapped(self) -> set[str]:
@@ -1306,6 +1320,9 @@ def _keyed_schedule(start, frame_range):
             if span <= 0:
                 continue
             delta = abs(b.co.y - a.co.y)
+            if angular and a.interpolation != "LINEAR":
+                values = (a.co.y, *(curve.evaluate(a.co.x + span * u) for u in (0.25, 0.5, 0.75)), b.co.y)
+                delta = max(delta, sum(abs(right - left) for left, right in pairwise(values)))
             if angular and delta > pi / 3:
                 # Intermediate poses preserve winding when the endpoints have the same orientation.
                 segments = delta / (pi / 4)
@@ -1390,6 +1407,7 @@ def _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps
                 calibration,
                 local_rest,
                 frame,
+                is_active=pose.is_active,
                 rotation_bones=batch.rotation_bones,
                 location_bones=batch.location_bones,
             )

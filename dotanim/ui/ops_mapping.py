@@ -25,7 +25,7 @@ from ..core.humanoid import (
     write_fbx_meta_file,
     write_human_template_file,
 )
-from ..core.humanoid.bone_mapper import BoneHierarchyIssue
+from ..core.humanoid.bone_mapper import BoneHierarchyIssue, DuplicateBoneBinding
 from ..pipeline.clip_inspector import inspect_rig_clip, refresh_clip_list_cache
 from ..pipeline.clip_metadata import get_source_path
 from ..pipeline.clip_switcher import preview_tpose_snapshot
@@ -39,10 +39,11 @@ from ..pipeline.humanoid_calibration import (
 from ..platform.action_io import active_action_slot, ensure_armature_pose
 from ..platform.backup_store import has_backup
 from ..platform.i18n_catalog import CONTEXT
-from ..platform.namespace import rig_options
+from ..platform.namespace import RIG_PROPERTY, rig_options
 from ..platform.presets import preset_directory, preset_file
 from ..platform.rig_inspector import save_pose_matrices
 from ..state.rig_profile import (
+    ensure_mapping_rows,
     get_stored_bone_map,
     mapping_transaction,
     set_bone_binding,
@@ -300,8 +301,14 @@ class DOTANIM_OT_clear_mapping(EditableMappingOperator, bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        """Reset the mapping on the active armature."""
-        set_stored_bone_map(prepare_rig(active_armature(context)), {})
+        """Initialize or clear the editable mapping on the active armature."""
+        armature = active_armature(context)
+        has_rows = armature.is_property_set(RIG_PROPERTY) and bool(rig_options(armature).bone_mappings)
+        prepare_rig(armature)
+        if has_rows:
+            set_stored_bone_map(armature, {})
+        else:
+            ensure_mapping_rows(armature)
         return {"FINISHED"}
 
 
@@ -479,13 +486,12 @@ class DOTANIM_MT_mapping_presets(bpy.types.Menu):
         try:
             directory = preset_directory(create=False)
             with scandir(directory) as entries:
-                for index, entry in enumerate(islice(entries, 65)):
+                candidates = (entry for entry in islice(entries, 4096) if entry.name.lower().endswith(".json"))
+                for index, entry in enumerate(islice(candidates, 65)):
                     if index == 64:
                         overflow = True
                         break
                     path = directory / entry.name
-                    if path.suffix.casefold() != ".json":
-                        continue
                     try:
                         if preset_file(path, root=directory.parent, managed_only=True).is_file():
                             paths.append(path)
@@ -577,7 +583,8 @@ def load_avatar_mapping(
                 bpy.app.translations.pgettext_rpt("{count} hierarchy issues: {issues}", CONTEXT).format(
                     count=len(hierarchy),
                     issues=", ".join(
-                        issue.message if isinstance(issue, BoneHierarchyIssue) else issue for issue in hierarchy
+                        issue.message if isinstance(issue, (BoneHierarchyIssue, DuplicateBoneBinding)) else issue
+                        for issue in hierarchy
                     ),
                 )
             )

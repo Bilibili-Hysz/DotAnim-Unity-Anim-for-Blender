@@ -3,15 +3,26 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Iterable
 from textwrap import wrap
 
 import bpy
 
 from ..core.humanoid import FINGER_BONES, REQUIRED_HUMAN_BONES
-from ..core.humanoid.bone_mapper import BoneHierarchyIssue, validate_bone_map
+from ..core.humanoid.bone_mapper import (
+    BoneHierarchyIssue,
+    DuplicateBoneBinding,
+    validate_bone_map,
+)
 from ..core.ir import ClipType
+from ..pipeline.clip_inspector import cached_rig_keys
+from ..platform.action_io import (
+    active_action_slot,
+    object_slot_count,
+    slot_binding_key,
+    supports_slotted_actions,
+)
+from ..platform.clip_properties import SLOT_BINDINGS, as_mapping, key_slot_count
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import WEBSITE
 from ..platform.session_state import cache_revision
@@ -35,6 +46,40 @@ def active_bone(rig: bpy.types.Object) -> bpy.types.EditBone | bpy.types.PoseBon
 
 def rig_action(rig: bpy.types.Object | None) -> bpy.types.Action | None:
     return rig.animation_data.action if rig is not None and rig.animation_data else None
+
+
+def _live_key_bindings(context, rig):
+    cached_keys = cached_rig_keys(rig, getattr(context, "scene", None))
+    active = getattr(context, "active_object", None)
+    active_keys = active.data.shape_keys if active is not None and active.type == "MESH" else None
+    for keys in (*cached_keys, active_keys):
+        try:
+            animation = keys.animation_data if keys is not None else None
+        except ReferenceError:
+            continue  # A cached ShapeKey datablock was removed since inspection.
+        if animation and animation.action and (slot := animation.action_slot) and slot.target_id_type == "KEY":
+            yield animation.action, slot
+
+
+def active_clip_binding(context, rig):
+    """Read the live clip binding for export controls without inspecting curves or walking the scene."""
+    action, slot = rig_action(rig), active_action_slot(rig)
+    if rig is None or slot is not None or not supports_slotted_actions():
+        return action, slot
+    if action is not None and (len(action.slots) <= 1 or object_slot_count(action)):
+        return action, None
+    bindings = set(_live_key_bindings(context, rig))
+    if action is None:
+        actions = {target for target, _ in bindings if object_slot_count(target) == 0}
+        if len(actions) != 1:
+            return None, None
+        action = actions.pop()
+    slots = {slot for target, slot in bindings if target == action}
+    if len(slots) == 1 and key_slot_count(action) > 1:
+        slot = slots.pop()
+        if slot_binding_key(action, slot) in as_mapping(action.get(SLOT_BINDINGS)):
+            return action, slot
+    return action, None
 
 
 def scene_fps(scene: bpy.types.Scene) -> float:
@@ -151,12 +196,10 @@ def label_joined(layout: bpy.types.UILayout, parts: Iterable[str], *, translate:
     layout.label(text=" · ".join(parts), translate=False)
 
 
-_parent_maps = {}
 _mapping_status = {}
 
 
 def clear_mapping_cache() -> None:
-    _parent_maps.clear()
     _mapping_status.clear()
 
 
@@ -167,28 +210,40 @@ def mapping_status(
     use_cache: bool = True,
 ) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
     """Validate bindings and retain each invalid row's diagnostic messages."""
+    if not rows:
+        return {}, {}
+    bindings = tuple((row.human_bone, row.rig_bone) for row in rows)
     edit = rig.mode == "EDIT"
     bones = rig.data.edit_bones if edit else rig.data.bones
-    bindings = tuple((row.human_bone, row.rig_bone) for row in rows)
-    if not use_cache or edit:
-        if use_cache:
-            clear_mapping_cache()
-        return _validate_bindings(bindings, _bone_parents(bones))
+    parents = _mapped_bone_parents(bones, bindings)
+    if not use_cache:
+        return _validate_bindings(bindings, parents)
 
-    hierarchy = tuple((bone.name, bone.parent.name if bone.parent else None) for bone in bones)
-    key = (cache_revision(), rig.session_uid, hierarchy)
-    status_key = (key, bindings, bpy.app.translations.locale, bpy.context.preferences.view.use_translate_interface)
+    status_key = (
+        cache_revision(),
+        rig.session_uid,
+        edit,
+        tuple(parents.items()),
+        bindings,
+        bpy.app.translations.locale,
+        bpy.context.preferences.view.use_translate_interface,
+    )
     if status_key not in _mapping_status:
-        if key not in _parent_maps:
-            _parent_maps.clear()
-            _parent_maps[key] = dict(hierarchy)
         _mapping_status.clear()
-        _mapping_status[status_key] = _validate_bindings(bindings, _parent_maps[key])
+        _mapping_status[status_key] = _validate_bindings(bindings, parents)
     return _mapping_status[status_key]
 
 
-def _bone_parents(bones) -> dict[str, str | None]:
-    return {bone.name: bone.parent.name if bone.parent else None for bone in bones}
+def _mapped_bone_parents(bones, bindings) -> dict[str, str | None]:
+    parents = {}
+    for name in dict.fromkeys(name for _, name in bindings if name):
+        if name in parents:
+            continue
+        bone = bones.get(name)
+        while bone is not None and (name := bone.name) not in parents:
+            bone = bone.parent
+            parents[name] = bone.name if bone is not None else None
+    return parents
 
 
 def _validate_bindings(bindings, parents):
@@ -198,7 +253,9 @@ def _validate_bindings(bindings, parents):
     for issue in hierarchy:
         if isinstance(issue, BoneHierarchyIssue):
             invalid.setdefault(issue.human_bone, []).append(issue.message)
-    counts = Counter(mapping.values())
+        elif isinstance(issue, DuplicateBoneBinding):
+            message = bpy.app.translations.pgettext_iface("Rig bone {name} is bound to multiple slots", CONTEXT)
+            invalid.setdefault(issue.human_bone, []).append(message.format(name=issue.rig_bone))
     states = {}
     reasons = {}
     for human, name in bindings:
@@ -209,12 +266,6 @@ def _validate_bindings(bindings, parents):
             if name not in parents:
                 messages.append(
                     bpy.app.translations.pgettext_iface("Rig bone {name} does not exist", CONTEXT).format(name=name)
-                )
-            if counts[name] > 1:
-                messages.append(
-                    bpy.app.translations.pgettext_iface("Rig bone {name} is bound to multiple slots", CONTEXT).format(
-                        name=name
-                    )
                 )
             state = "INVALID" if messages else "MAPPED"
             if messages:

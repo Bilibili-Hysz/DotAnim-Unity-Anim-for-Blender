@@ -10,12 +10,16 @@ from .action_io import (
     object_slot_count,
     slot_binding_key,
 )
-from .clip_properties import clip_metadata_digest
+from .clip_properties import (
+    clip_metadata_digest,
+    legacy_clip_properties_allowed,
+    object_slot_handle,
+)
 
 _cache_revision = 0
 _sync_states: dict[int, dict[str, str]] = {}
 _synced_signatures: dict[int, dict[str, tuple]] = {}
-_slot_counts: dict[int, tuple[int, int]] = {}
+_slot_counts: dict[int, tuple[tuple[int, ...], int]] = {}
 _io_directory: Path | None = None
 _approved_exports: dict[tuple[int, str], str] = {}
 
@@ -84,10 +88,12 @@ def mark_action_synced(action, slot=None) -> None:
 
 def mark_action_dirty(action, slot=None, *, clear_baseline: bool = False) -> None:
     states = _sync_states.setdefault(action.session_uid, {})
-    if slot is not None and slot.target_id_type == "OBJECT":
-        handles = [slot_binding_key(action, slot)]
+    if slot is not None and (handle := object_slot_handle(action, slot)):
+        handles = [handle]
     else:
-        handles = [str(s.handle) for s in getattr(action, "slots", ()) if s.target_id_type == "OBJECT"] or [""]
+        handles = [str(s.handle) for s in getattr(action, "slots", ()) if s.target_id_type == "OBJECT"]
+        if not handles:
+            handles = ["", *states]
     states.update(dict.fromkeys(handles, "DIRTY"))
     if clear_baseline and (baselines := _synced_signatures.get(action.session_uid)):
         for handle in handles:
@@ -101,7 +107,9 @@ def action_sync_status(action, slot=None, *, cached_only=False) -> str:
     states = _sync_states.get(action.session_uid, {})
     key = slot_binding_key(action, slot)
     if slot is None and len(states) == 1 and not has_multiple_object_slots(action, cached_only=True):
-        key = next(iter(states))
+        candidate = next(iter(states))
+        if legacy_clip_properties_allowed(action, candidate):
+            key = candidate
     state = states.get(key, "UNKNOWN")
     if not cached_only and state == "SYNCED":
         baseline = _synced_signatures.get(action.session_uid, {}).get(key)
@@ -138,16 +146,18 @@ def has_multiple_object_slots(action, *, cached_only=False) -> bool:
     slots = getattr(action, "slots", ())
     if len(slots) <= 1:
         return False
+    handles = tuple(slot.handle for slot in slots)
     cached = _slot_counts.get(action.session_uid)
     if cached_only:
-        return not cached or cached[0] != len(slots) or cached[1] > 1
+        return not cached or cached[0] != handles or cached[1] > 1
     count = object_slot_count(action)
-    _slot_counts[action.session_uid] = len(slots), count
+    _slot_counts[action.session_uid] = handles, count
     return count > 1
 
 
 def index_legacy_snapshot_slots(action) -> None:
-    _slot_counts[action.session_uid] = len(getattr(action, "slots", ())), object_slot_count(action)
+    handles = tuple(slot.handle for slot in getattr(action, "slots", ()))
+    _slot_counts[action.session_uid] = handles, object_slot_count(action)
 
 
 def cache_revision() -> int:

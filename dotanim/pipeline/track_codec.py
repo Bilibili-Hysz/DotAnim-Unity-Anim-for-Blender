@@ -46,6 +46,7 @@ from ..core.math_utils import (
 )
 from ..platform.action_io import (
     LEGACY_SLOT_NAME,
+    POSE_CHANNEL_DEFAULTS,
     Channelbag,
     action_owns_key_binding,
     ensure_slot_channelbag,
@@ -158,6 +159,7 @@ def has_visual_animation(
     *,
     relevant_bones: set[str] | None = None,
     include_blendshapes: bool = True,
+    include_live_shapekeys: bool = True,
 ) -> bool:
     if _has_object_delta(armature) or _has_visual_parent(armature):
         return True
@@ -195,7 +197,7 @@ def has_visual_animation(
             )
         ):
             return True
-    return bool(include_blendshapes) and _has_visual_blendshapes(rig)
+    return bool(include_blendshapes and include_live_shapekeys) and _has_visual_blendshapes(rig)
 
 
 def parent_rest(rig: RigInfo, bone: BoneInfo) -> Mat4 | None:
@@ -1049,6 +1051,8 @@ def _export_transform(
     start: float,
     path: str,
     frame_range: tuple[float, float] | None,
+    *,
+    is_active: bool,
 ) -> TransformTrack | None:
     rotation = rotation_channel(pose_bone)
     groups = {
@@ -1061,7 +1065,8 @@ def _export_transform(
     relative_rest = pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest)
 
     def evaluate(name: str, frame: float, overrides) -> tuple[float, ...]:
-        return evaluate_channels(groups[name], tuple(getattr(pose_bone, name)), frame, overrides)
+        defaults = tuple(getattr(pose_bone, name)) if is_active else POSE_CHANNEL_DEFAULTS[name]
+        return evaluate_channels(groups[name], defaults, frame, overrides)
 
     def eval_position(frame: float, overrides=None) -> Vec3:
         pos = cast(Vec3, evaluate("location", frame, overrides))
@@ -1098,6 +1103,7 @@ def export_object_transform(
     rate: float,
     start: float,
     *,
+    is_active: bool = True,
     frame_range: tuple[float, float] | None = None,
 ) -> TransformTrack | None:
     rot_channel = rotation_channel(obj)
@@ -1115,7 +1121,8 @@ def export_object_transform(
     non_quat_rot = has_rot and rot_channel != "rotation_quaternion"
 
     def evaluate(name: str, frame: float, overrides) -> tuple[float, ...]:
-        return evaluate_channels(groups[name], tuple(getattr(obj, name)), frame, overrides)
+        defaults = tuple(getattr(obj, name)) if is_active else POSE_CHANNEL_DEFAULTS[name]
+        return evaluate_channels(groups[name], defaults, frame, overrides)
 
     def eval_position(frame: float, overrides=None) -> Vec3:
         pos = evaluate("location", frame, overrides)
@@ -1161,6 +1168,7 @@ def export_extra_transforms(
     frame_start: float,
     include_armature_prefix: bool,
     *,
+    is_active: bool = True,
     exclude: set[str] | None = None,
     frame_range: tuple[float, float] | None = None,
 ) -> list[TransformTrack]:
@@ -1178,6 +1186,7 @@ def export_extra_transforms(
             frame_start,
             path,
             frame_range,
+            is_active=is_active,
         )
         if track is not None:
             tracks.append(track)

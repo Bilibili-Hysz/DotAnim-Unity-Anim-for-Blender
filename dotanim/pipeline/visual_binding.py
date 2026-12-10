@@ -9,8 +9,10 @@ from contextlib import ExitStack, contextmanager
 import bpy
 
 from ..platform.action_io import (
+    POSE_CHANNEL_DEFAULTS,
     active_action_slot,
     assign_action_slot,
+    is_active_action,
     is_curve_muted,
     is_modifier_only,
     iter_slot_fcurves,
@@ -96,6 +98,19 @@ def _restore_visual_action(owner, ad, previous, previous_slot, last_identifier, 
     ad.action_influence = influence
 
 
+def _restore_pose(snapshot, view_layer=None):
+    for owner, channels in snapshot:
+        for name, values in zip(POSE_CHANNEL_DEFAULTS, channels, strict=True):
+            if tuple(getattr(owner, name)) != values:
+                setattr(owner, name, values)
+    if view_layer is not None:
+        view_layer.update()
+
+
+def _snapshot_pose(owners):
+    return [(owner, tuple(tuple(getattr(owner, name)) for name in POSE_CHANNEL_DEFAULTS)) for owner in owners]
+
+
 @contextmanager
 def _visual_binding(
     owner: bpy.types.ID,
@@ -112,16 +127,21 @@ def _visual_binding(
     created = owner.animation_data is None
     ad = owner.animation_data_create()
     previous, previous_slot, use_nla = ad.action, active_action_slot(owner), ad.use_nla
-    if previous_slot == slot and (not supports_slotted_actions() or previous == action):
+    if is_active_action(owner, action, slot):
         with _active_visual_action(ad, use_nla):
             yield
         return
     last_identifier = getattr(ad, "last_slot_identifier", None)
     blend = getattr(ad, "action_blend_type", "REPLACE")
     influence = getattr(ad, "action_influence", 1.0)
+    is_armature = getattr(owner, "type", None) == "ARMATURE"
     restore = ExitStack()
     try:
+        if is_armature:
+            restore.callback(_restore_pose, _snapshot_pose(owner.pose.bones))
         _save_keyed_properties(restore, owner, action, slot)
+        if is_armature:
+            _restore_pose((bone, POSE_CHANNEL_DEFAULTS.values()) for bone in owner.pose.bones)
         ad.use_nla = False
         ad.action_blend_type = "REPLACE"
         ad.action_influence = 1.0
@@ -186,6 +206,7 @@ def visual_evaluation(
         raise ValueError("Exit NLA Tweak Mode before visual export.")
     with context.temp_override(scene=scene, view_layer=view_layer), ExitStack() as stack:
         stack.enter_context(_object_mode_for_sampling(armature))
+        stack.callback(_restore_pose, _snapshot_pose((armature, *armature.pose.bones)), view_layer)
         stack.callback(scene.frame_set, current, subframe=subframe)
         for owner, (action, slot) in bindings.items():
             # Keep unbound owners out of single-Action evaluation.

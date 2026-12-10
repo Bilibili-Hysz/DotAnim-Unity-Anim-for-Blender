@@ -14,15 +14,15 @@ import bpy
 from ..core.codec import inspect_anim_preview
 from ..core.humanoid import auto_map_humanoid_bones
 from ..pipeline.humanoid_calibration import stored_avatar_description
-from ..platform.action_io import active_action_slot, slot_binding_key
+from ..platform.action_io import slot_binding_key
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.session_state import cache_revision
 from ..state import rig_profile
 from .common import (
     active_armature,
+    active_clip_binding,
     label_joined,
     label_multiline,
-    rig_action,
     scene_fps,
 )
 
@@ -42,13 +42,13 @@ def _probe_auto_map_count(rig, signature) -> int:
 
 def picker_binding(context, *, bind_action=True):
     rig = active_armature(context)
-    action = rig_action(rig) if bind_action else None
+    action, slot = active_clip_binding(context, rig) if bind_action else (None, None)
     scene = getattr(context, "scene", None)
     return (
         scene.session_uid if scene is not None else 0,
         rig.session_uid if rig is not None else 0,
         action.session_uid if action is not None else 0,
-        slot_binding_key(action, active_action_slot(rig)) if action is not None else "",
+        slot_binding_key(action, slot) if action is not None else "",
     )
 
 

@@ -30,7 +30,7 @@ from ..pipeline.clip_metadata import (
 )
 from ..pipeline.humanoid_calibration import MissingHumanoidHipsError
 from ..pipeline.options import ExportOptions, ExportResult, ImportOptions
-from ..platform.action_io import active_action_slot
+from ..platform.action_io import active_action_slot, slot_binding_key
 from ..platform.backup_store import (
     capture_sync_stamp,
     check_external_conflict,
@@ -63,6 +63,7 @@ from ..state.session_notice import clear_notice, set_notice
 from .common import (
     accepts_rig_drop,
     active_armature,
+    active_clip_binding,
     label_path,
     rig_action,
     scene_fps,
@@ -77,7 +78,12 @@ from .file_browser import (
     selected_paths,
 )
 from .ops_mapping import MappingOperator, load_avatar_mapping
-from .preferences import import_frame_defaults, prepare_rig
+from .preferences import (
+    export_defaults,
+    import_frame_defaults,
+    new_rig_defaults,
+    prepare_rig,
+)
 from .support import record_error
 
 
@@ -310,7 +316,6 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         """Use the active rig's FPS preference when opening the file browser."""
         armature = active_armature(context)
-        prepare_rig(armature)
         self._read_frame_preferences(armature)
         if self.files or (self.properties.is_property_set("filepath", ghost=False) and self.filepath):
             return self.execute(context)
@@ -342,8 +347,8 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
             self.report({"WARNING"}, "Select a Unity .anim file to import")
             return {"CANCELLED"}
         armature = active_armature(context)
-        prepare_rig(armature)
         self._read_frame_preferences(armature)
+        defaults = new_rig_defaults(armature)
         result = _import_paths(
             self,
             context,
@@ -355,10 +360,12 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
             use_clip_fps=self.use_clip_fps,
             set_frame_range=self.set_frame_range,
         )
-        if result == {"FINISHED"} and self.save_as_rig_default:
-            settings = rig_options(armature)
-            settings.use_clip_fps = self.use_clip_fps
-            settings.set_frame_range_on_import = self.set_frame_range
+        if result == {"FINISHED"}:
+            prepare_rig(armature, defaults=defaults)
+            if self.save_as_rig_default:
+                settings = rig_options(armature)
+                settings.use_clip_fps = self.use_clip_fps
+                settings.set_frame_range_on_import = self.set_frame_range
         return result
 
 
@@ -379,13 +386,14 @@ _ExportSettings = dict[str, str | bool]
 
 
 def _export_options(
-    settings: bpy.types.PropertyGroup,
+    armature: bpy.types.Object,
     operator: bpy.types.Operator | None = None,
 ) -> _ExportSettings:
+    defaults = export_defaults(armature, _EXPORT_OPTIONS.values())
     return {
         name: getattr(operator, name)
         if operator is not None and operator.properties.is_property_set(name, ghost=False)
-        else getattr(settings, property_name)
+        else defaults[property_name]
         for name, property_name in _EXPORT_OPTIONS.items()
     }
 
@@ -395,15 +403,14 @@ def _poll_export(operator: type[bpy.types.Operator], context: bpy.types.Context)
     if armature is None:
         operator.poll_message_set("Select an armature to export")
         return False
-    if rig_action(armature) is None:
+    if active_clip_binding(context, armature)[0] is None:
         operator.poll_message_set("Assign an Action to the armature")
         return False
     return True
 
 
 def _make_export_options(armature: bpy.types.Object, operator: bpy.types.Operator | None = None) -> ExportOptions:
-    prepare_rig(armature)
-    values = _export_options(rig_options(armature), operator)
+    values = _export_options(armature, operator)
     if operator is None or not operator.properties.is_property_set("has_translation_dof", ghost=False):
         values.pop("has_translation_dof")
     return ExportOptions(**{**values, "yaml_version": int(str(values["yaml_version"])[1:])})
@@ -522,14 +529,13 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         armature = active_armature(context)
         explicit_path = self.properties.is_property_set("filepath", ghost=False)
         if armature is not None:
-            prepare_rig(armature)
-            for name, value in _export_options(rig_options(armature), self).items():
+            for name, value in _export_options(armature, self).items():
                 if not self.properties.is_property_set(name, ghost=False):
                     setattr(self, name, value)
-            action = rig_action(armature)
+            action, slot = active_clip_binding(context, armature)
             if not explicit_path and action is not None:
                 filename = f"{service.action_filename_stem(action.name)}.anim"
-                folder = preferred_io_directory(get_source_path(action, active_action_slot(armature)))
+                folder = preferred_io_directory(get_source_path(action, slot))
                 self.filepath = str(folder / filename) if folder is not None else filename
                 self._picker_binding = picker_binding(context)
                 context.window_manager.fileselect_add(self)
@@ -539,9 +545,8 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     def draw(self, context: bpy.types.Context) -> None:
         """Display per-file export options."""
         armature = active_armature(context)
-        clip_type = export_clip_type(
-            rig_action(armature), None, slot=active_action_slot(armature), override=self.clip_type
-        )
+        action, slot = active_clip_binding(context, armature)
+        clip_type = export_clip_type(action, None, slot=slot, override=self.clip_type)
         for name in _EXPORT_OPTIONS:
             if name == "zero_origin" and self.frame_range_mode == "ACTION":
                 continue
@@ -557,7 +562,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         if not revalidate_picker(self, context):
             return {"CANCELLED"}
         armature = active_armature(context)
-        action = rig_action(armature)
+        action, _ = active_clip_binding(context, armature)
         if not self.filepath or action is None:
             self.report({"WARNING"}, "Select an armature and a Unity .anim export path")
             return {"CANCELLED"}
@@ -569,6 +574,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, getattr(error, "warnings", ()), error=error)
             return {"CANCELLED"}
+        prepare_rig(armature)
         remember_io_directory(target.parent)
         inspect_rig_clip(armature, action, scene_fps=scene_fps(context.scene))
         _report_export(self, result)
@@ -588,6 +594,10 @@ def _report_export(operator, result: ExportResult):
     )
 
 
+def _linked_export_binding(context, action, slot):
+    return picker_binding(context, bind_action=False), action.session_uid, slot_binding_key(action, slot)
+
+
 class DOTANIM_OT_quick_reexport(bpy.types.Operator):
     bl_idname = "dotanim.quick_reexport"
     bl_label = "DotAnim: Quick Re-Export"
@@ -604,11 +614,11 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         if not _poll_export(cls, context):
             return False
         rig = active_armature(context)
-        action = rig_action(rig)
+        action, slot = active_clip_binding(context, rig)
         if is_derived_action(action):
             cls.poll_message_set("Choose the original Action to re-export")
             return False
-        if get_source_path(action, active_action_slot(rig), cached_only=True) is None:
+        if get_source_path(action, slot, cached_only=True) is None:
             cls.poll_message_set("No previous .anim path is saved on this Action")
             return False
         return True
@@ -617,17 +627,20 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         self._confirmed_binding = None
         self._reviewed_stamp = ...
         rig = active_armature(context)
-        action, slot = rig_action(rig), active_action_slot(rig)
-        if skipped := get_skipped_sections(action, slot):
-            text = bpy.app.translations.pgettext_rpt(
-                "Cannot Quick Re-Export: original clip had skipped sections ({sections}); "
-                "use Export to save a new file",
-                CONTEXT,
-            ).format(sections=", ".join(skipped))
-            self.report({"ERROR"}, text)
-            set_notice("ERROR", "Cannot Quick Re-Export: the original clip had skipped sections. Export to a new file.")
-            return {"CANCELLED"}
+        action, _ = active_clip_binding(context, rig)
         try:
+            slot = service.resolve_export_slot(action, rig, scene=getattr(context, "scene", None))
+            if skipped := get_skipped_sections(action, slot):
+                text = bpy.app.translations.pgettext_rpt(
+                    "Cannot Quick Re-Export: original clip had skipped sections ({sections}); "
+                    "use Export to save a new file",
+                    CONTEXT,
+                ).format(sections=", ".join(skipped))
+                self.report({"ERROR"}, text)
+                set_notice(
+                    "ERROR", "Cannot Quick Re-Export: the original clip had skipped sections. Export to a new file."
+                )
+                return {"CANCELLED"}
             target = service.resolve_linked_export_path(action, slot)
             # Confirm paths on first use each session and again for external edits or copied or renamed Actions.
             approved = is_export_path_approved(action, slot, target)
@@ -640,7 +653,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, (), error=error)
             return {"CANCELLED"}
-        self._confirmed_binding = picker_binding(context), target
+        self._confirmed_binding = _linked_export_binding(context, action, slot), target
         if newer:
             self._warning = "This Action uses a newer clip metadata version"
         elif changed:
@@ -659,11 +672,12 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
 
     def execute(self, context):
         armature = active_armature(context)
-        action, slot = rig_action(armature), active_action_slot(armature)
+        action, _ = active_clip_binding(context, armature)
         try:
+            slot = service.resolve_export_slot(action, armature, scene=context.scene)
             target = service.resolve_linked_export_path(action, slot)
             reviewed = getattr(self, "_confirmed_binding", None)
-            if reviewed is not None and reviewed != (picker_binding(context), target):
+            if reviewed is not None and reviewed != (_linked_export_binding(context, action, slot), target):
                 raise ValueError("The linked export destination changed; review the path again")
             if reviewed is None and not is_export_path_approved(action, slot, target):
                 raise ValueError("Confirm the linked export destination for this Blender session")
@@ -701,15 +715,15 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         rig = active_armature(context)
-        action = rig_action(rig)
-        return action is not None and has_backup(
-            get_source_path(action, active_action_slot(rig), cached_only=True), cached_only=True
-        )
+        action, slot = active_clip_binding(context, rig)
+        return action is not None and has_backup(get_source_path(action, slot, cached_only=True), cached_only=True)
 
     def invoke(self, context, event):
         rig = active_armature(context)
+        action, _ = active_clip_binding(context, rig)
         try:
-            target = service.resolve_linked_export_path(rig_action(rig), active_action_slot(rig))
+            slot = service.resolve_export_slot(action, rig, scene=getattr(context, "scene", None))
+            target = service.resolve_linked_export_path(action, slot)
             self._selected = latest_backup(target)
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, (), error=error)
@@ -717,7 +731,7 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
         if self._selected is None:
             self.report({"WARNING"}, "No matching backup is available")
             return {"CANCELLED"}
-        self._reviewed_binding = picker_binding(context), target
+        self._reviewed_binding = _linked_export_binding(context, action, slot), target
         return context.window_manager.invoke_props_dialog(
             self, title="Restore Previous Export", cancel_default=True, text_ctxt=CONTEXT
         )
@@ -740,13 +754,15 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
 
     def execute(self, context):
         rig = active_armature(context)
+        action, _ = active_clip_binding(context, rig)
         try:
+            slot = service.resolve_export_slot(action, rig, scene=context.scene)
             reviewed = getattr(self, "_reviewed_binding", None)
-            if reviewed is not None and reviewed[0] != picker_binding(context):
+            if reviewed is not None and reviewed[0] != _linked_export_binding(context, action, slot):
                 raise ValueError("The linked export destination changed; review the path again")
             target = service.restore_previous_export(
-                rig_action(rig),
-                active_action_slot(rig),
+                action,
+                slot,
                 backup_id=self._selected.backup_id if self._selected else None,
                 reviewed_path=reviewed[1] if reviewed is not None else None,
             )
@@ -759,7 +775,7 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
                 "Restored previous {name} — switch back to Unity to auto-reload", CONTEXT
             ).format(name=target.name),
         )
-        inspect_rig_clip(rig, rig_action(rig), scene_fps=scene_fps(context.scene))
+        inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene))
         refresh_clip_list_cache(rig)
         return {"FINISHED"}
 
@@ -875,8 +891,8 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, MappingOperator, bpy.type
     def execute(self, context: bpy.types.Context) -> set[str]:
         """Load dropped mappings first, then import the clips on the same rig."""
         rig = active_armature(context)
-        prepare_rig(rig, include_frames=False)
         self._read_frame_preferences(rig)
+        defaults = new_rig_defaults(rig, include_frames=False)
         clear_last_import_summary()
         directory = Path(bpy.path.abspath(self.directory))
         paths = list(dict.fromkeys(directory / item.name for item in self.files if item.name))
@@ -909,7 +925,10 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, MappingOperator, bpy.type
                 keep_actions=self.keep_action or mapped,
             )
             if imported == {"FINISHED"}:
+                prepare_rig(rig, defaults=defaults)
                 return imported
+        if mapped:
+            prepare_rig(rig, defaults=defaults)
         if not clips and not mappings:
             self.report({"WARNING"}, "Drop Unity .anim, .ht or .meta files")
         return {"FINISHED"} if mapped else {"CANCELLED"}

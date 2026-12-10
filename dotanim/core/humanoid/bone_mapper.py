@@ -3,6 +3,7 @@
 
 import json
 import re
+from collections import Counter
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -135,7 +136,7 @@ _LOCAL_DIGIT_ALIASES = {"Thumb": ("拇指", "大拇指"), "Index": ("人差指",
 
 
 def _bone_leaf(name: str) -> str:
-    return normalize("NFKC", name).rsplit(":", 1)[-1].strip()
+    return re.split(r"[:|]", normalize("NFKC", name))[-1].strip()
 
 
 def _strip_prefixes(name: str) -> str:
@@ -534,13 +535,28 @@ class BoneHierarchyIssue:
     message: str
 
 
+@dataclass(frozen=True, slots=True)
+class DuplicateBoneBinding:
+    """An existing rig bone is shared by multiple Humanoid slots."""
+
+    human_bone: str
+    rig_bone: str
+
+    @property
+    def message(self) -> str:
+        return f"Rig bone {self.rig_bone} is bound to multiple slots"
+
+
 def validate_bone_map(
     bone_map: dict[str, str], rig_bones: Iterable[str], *, parent_map: dict[str, str | None] | None = None
-) -> tuple[list[str], list[str | BoneHierarchyIssue]]:
-    """Return missing required names and invalid bindings (including optional ancestry checks)."""
+) -> tuple[list[str], list[str | BoneHierarchyIssue | DuplicateBoneBinding]]:
+    """Return missing required names and invalid bindings, including duplicates and ancestry issues."""
     existing = set(rig_bones)
     missing = sorted(human for human in REQUIRED_HUMAN_BONES if bone_map.get(human) not in existing)
-    invalid: list[str | BoneHierarchyIssue] = sorted(set(bone_map.values()) - existing)
+    invalid: list[str | BoneHierarchyIssue | DuplicateBoneBinding] = sorted(set(bone_map.values()) - existing)
+    known = {human: bone for human, bone in bone_map.items() if human in HUMAN_BONES and bone and bone in existing}
+    counts = Counter(known.values())
+    invalid.extend(DuplicateBoneBinding(human, bone) for human, bone in known.items() if counts[bone] > 1)
     if parent_map is not None:
         for human, bone in bone_map.items():
             ancestor = HUMAN_BONE_PARENTS.get(human)
