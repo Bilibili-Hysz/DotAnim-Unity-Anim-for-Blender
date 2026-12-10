@@ -643,7 +643,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
                 return {"CANCELLED"}
             target = service.resolve_linked_export_path(action, slot)
             # Confirm paths on first use each session and again for external edits or copied or renamed Actions.
-            approved = is_export_path_approved(action, slot, target)
+            approved = is_export_path_approved(action, slot, target, rig=rig)
             newer = read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION
             changed, live = check_external_conflict(target, get_sync_stamp(action, slot), verify_hash=True)
             copied = is_copied_or_renamed_action(action, slot)
@@ -679,9 +679,9 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
             reviewed = getattr(self, "_confirmed_binding", None)
             if reviewed is not None and reviewed != (_linked_export_binding(context, action, slot), target):
                 raise ValueError("The linked export destination changed; review the path again")
-            if reviewed is None and not is_export_path_approved(action, slot, target):
+            if reviewed is None and not is_export_path_approved(action, slot, target, rig=armature):
                 raise ValueError("Confirm the linked export destination for this Blender session")
-            prepare_rig(armature)
+            defaults = new_rig_defaults(armature)
             options = _make_export_options(armature)
             if (version := read_clip_yaml_version(action, slot)) is not None:
                 options = replace(options, yaml_version=version)
@@ -697,6 +697,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, getattr(error, "warnings", ()), error=error)
             return {"CANCELLED"}
+        prepare_rig(armature, defaults=defaults)
         remember_io_directory(result.path.parent)
         inspect_rig_clip(armature, action, scene_fps=scene_fps(context.scene))
         _report_export(self, result)

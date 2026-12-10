@@ -8,6 +8,7 @@ from array import array
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from itertools import chain
 from math import ceil, floor, inf
 from types import EllipsisType
 from typing import TYPE_CHECKING, Protocol
@@ -820,26 +821,27 @@ class SlotBindingIndex:
     nla: dict[tuple[bpy.types.ID, bpy.types.Action], set[int | None]]
 
 
-def index_slot_bindings() -> SlotBindingIndex:
+def index_slot_bindings(owners: Iterable[bpy.types.ID] | None = None) -> SlotBindingIndex:
     """Index current and NLA bindings once for a batch of slot lookups."""
+    if owners is None:
+        owners = chain(bpy.data.objects, bpy.data.shape_keys)
     index = SlotBindingIndex({}, {})
-    for candidates in (bpy.data.objects, bpy.data.shape_keys):
-        for owner in candidates:
-            animation = owner.animation_data
-            if (
-                animation is not None
-                and animation.action is not None
-                and (not SUPPORTS_SLOTTED_ACTIONS or animation.action_slot is not None)
-            ):
-                handle = animation.action_slot.handle if SUPPORTS_SLOTTED_ACTIONS else None
-                index.owners.setdefault((animation.action, handle), set()).add(owner)
-            for _, strip in _action_nla_strips(owner):
-                if (action := strip.action) is None:
-                    continue
-                slot = nla_strip_slot(strip) if SUPPORTS_SLOTTED_ACTIONS else None
-                handle = slot.handle if slot is not None else None
-                index.nla.setdefault((owner, action), set()).add(handle)
-                index.owners.setdefault((action, handle), set()).add(owner)
+    for owner in owners:
+        animation = owner.animation_data
+        if (
+            animation is not None
+            and animation.action is not None
+            and (not SUPPORTS_SLOTTED_ACTIONS or animation.action_slot is not None)
+        ):
+            handle = animation.action_slot.handle if SUPPORTS_SLOTTED_ACTIONS else None
+            index.owners.setdefault((animation.action, handle), set()).add(owner)
+        for _, strip in _action_nla_strips(owner):
+            if (action := strip.action) is None:
+                continue
+            slot = nla_strip_slot(strip) if SUPPORTS_SLOTTED_ACTIONS else None
+            handle = slot.handle if slot is not None else None
+            index.nla.setdefault((owner, action), set()).add(handle)
+            index.owners.setdefault((action, handle), set()).add(owner)
     return index
 
 
@@ -944,13 +946,13 @@ def find_key_action_slot(
     return find_legacy_companion_key_action(action, keys, bindings=bindings) or (action, None)
 
 
-def rig_key_action_slots(action, meshes) -> set[ActionSlot]:
+def rig_key_action_slots(action, meshes, *, bindings: SlotBindingIndex | None = None) -> set[ActionSlot]:
     """Collect this rig's ShapeKey slots on the clip and its companion Actions."""
     return {
         slot
         for mesh in meshes
         if (keys := mesh.data.shape_keys) is not None
-        if (slot := find_key_action_slot(action, keys)[1]) is not None
+        if (slot := find_key_action_slot(action, keys, bindings=bindings)[1]) is not None
     }
 
 

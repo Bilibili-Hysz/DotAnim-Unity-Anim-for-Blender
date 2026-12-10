@@ -28,6 +28,7 @@ from .common import (
     active_armature,
     active_clip_binding,
     focus_rig_bone,
+    live_facial_action,
     rig_action,
     scene_fps,
     set_scene_frame_range,
@@ -228,12 +229,13 @@ class DOTANIM_OT_sync_scene_range(_ClipCommand, bpy.types.Operator):
 
     def run(self, context, rig):
         action, _ = active_clip_binding(context, rig)
+        meshes = inspect_armature(rig, scene=context.scene).meshes.values()
+        if action is None:
+            action = live_facial_action(context, rig, meshes)
         if action is None:
             raise ValueError("Choose an existing Action")
-        meshes = inspect_armature(rig, scene=context.scene).meshes.values()
-        bounds = action_frame_range(
-            action, object_slot=active_action_slot(rig), key_slots=rig_key_action_slots(action, meshes)
-        )
+        slot = active_action_slot(rig) if rig_action(rig) == action else None
+        bounds = action_frame_range(action, object_slot=slot, key_slots=rig_key_action_slots(action, meshes))
         if bounds is None:
             raise ValueError("The Action has no frame range")
         set_scene_frame_range(context.scene, floor(bounds[0]), ceil(bounds[1]))
@@ -259,9 +261,11 @@ class DOTANIM_OT_toggle_shapekey_mute(_ClipCommand, bpy.types.Operator):
 
     def run(self, context, rig):
         _, keys = _mesh_keys(context, self.mesh_name)
-        action = _named_action("", rig)
+        action, slot = active_clip_binding(context, rig)
+        if action is None:
+            action = _named_action("", rig)
         if set_shapekey_curves_mute(action, keys, key_name=self.key_name or None, mute=self.mute):
-            mark_action_dirty(action, active_action_slot(rig))
+            mark_action_dirty(action, slot)
             bump_cache_revision()
             context.view_layer.update()
             inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene))
@@ -328,10 +332,8 @@ class DOTANIM_OT_reveal_clip_folder(bpy.types.Operator):
     @staticmethod
     def _folder(context, *, cached_only: bool = False):
         rig = active_armature(context)
-        action = rig_action(rig)
-        target = (
-            get_source_path(action, active_action_slot(rig), cached_only=cached_only) if action is not None else None
-        )
+        action, slot = active_clip_binding(context, rig)
+        target = get_source_path(action, slot, cached_only=cached_only) if action is not None else None
         return target.parent if target is not None else None
 
     @classmethod

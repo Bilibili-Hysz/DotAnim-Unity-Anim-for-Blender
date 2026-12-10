@@ -60,6 +60,12 @@ def _on_load_post(_filepath: str) -> None:
     _clear_session_caches()
 
 
+def _iter_subclasses(base):
+    for cls in base.__subclasses__():
+        yield cls
+        yield from _iter_subclasses(cls)
+
+
 def _check_registration(classes: tuple[type, ...]) -> None:
     if hasattr(bpy.types.Object, "dotanim_settings"):
         raise RuntimeError("bpy.types.Object.dotanim_settings is already registered")
@@ -69,7 +75,14 @@ def _check_registration(classes: tuple[type, ...]) -> None:
         existing = getattr(bpy.types, cls.__name__, None)
         if existing is not None and existing is not cls:
             raise RuntimeError(f"bpy.types.{cls.__name__} is already registered")
-        if issubclass(cls, bpy.types.Operator) and "." in (bl_idname := getattr(cls, "bl_idname", "")):
+        bl_idname = getattr(cls, "bl_idname", "")
+        if issubclass(cls, bpy.types.AddonPreferences) and bl_idname:
+            if any(
+                sub is not cls and sub.is_registered and getattr(sub, "bl_idname", None) == bl_idname
+                for sub in _iter_subclasses(bpy.types.AddonPreferences)
+            ):
+                raise RuntimeError(f"AddonPreferences {bl_idname} is already registered")
+        if issubclass(cls, bpy.types.Operator) and "." in bl_idname:
             prefix, name = bl_idname.split(".", 1)
             op_type = f"{prefix.upper()}_OT_{name}"
             existing_op = getattr(bpy.types, op_type, None)

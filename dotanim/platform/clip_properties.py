@@ -27,6 +27,7 @@ PASSTHROUGH_TRANSFORMS = "unity_anim_clip_passthrough_transforms"
 
 SLOT_BINDINGS = "dotanim_slot_bindings"
 SLOT_METADATA = "dotanim_slot_clip_metadata"
+ACTION_WIDE_BINDING = "action"
 
 
 _LEGACY_OWNER = "dotanim_legacy_metadata_slot"
@@ -80,11 +81,25 @@ def legacy_clip_properties_allowed(action, handle):
     return True
 
 
+def metadata_write_handle(action, handle):
+    """Store a combined facial export alongside existing per-slot metadata."""
+    if (
+        not handle
+        and object_slot_count(action) == 0
+        and (
+            ACTION_WIDE_BINDING in as_mapping(action.get(SLOT_BINDINGS))
+            or not legacy_clip_properties_allowed(action, handle)
+        )
+    ):
+        return ACTION_WIDE_BINDING
+    return handle
+
+
 def get_binding_property(action, slot, key, *, allow_legacy=True, cached_only=False):
     handle = slot_binding_key(action, slot) if cached_only else object_slot_handle(action, slot)
     bindings = as_mapping(action.get(SLOT_BINDINGS))
-    scoped = as_mapping(bindings.get(handle))
-    if key in scoped:
+    scoped = as_mapping(bindings.get(handle or ACTION_WIDE_BINDING))
+    if key in scoped and (handle or not object_slot_count(action)):
         return scoped[key]
     if key == SKIPPED_SECTIONS_KEY and handle and object_slot_count(action) and action.get(_LEGACY_OWNER) == handle:
         return action.get(key)
@@ -96,8 +111,8 @@ def get_binding_property(action, slot, key, *, allow_legacy=True, cached_only=Fa
 def get_clip_property(action, slot, key, default=None):
     """Read a clip-owned IDProperty for the selected OBJECT binding."""
     handle = object_slot_handle(action, slot)
-    scoped = as_mapping(as_mapping(action.get(SLOT_BINDINGS)).get(handle))
-    if key in scoped:
+    scoped = as_mapping(as_mapping(action.get(SLOT_BINDINGS)).get(handle or ACTION_WIDE_BINDING))
+    if key in scoped and (handle or not object_slot_count(action)):
         return scoped[key]
     if legacy_clip_properties_allowed(action, handle):
         return action.get(key, default)
@@ -109,7 +124,7 @@ def set_clip_property(action, slot, key, value, *, mirror=False):
     handle = object_slot_handle(action, slot)
     if not handle and object_slot_count(action) > 1:
         raise ValueError("Select an Action slot")
-    if handle:
+    if scoped_handle := metadata_write_handle(action, handle):
         bindings = ensure_group(action, SLOT_BINDINGS)
         owner = action.get(_LEGACY_OWNER)
         if (
@@ -120,7 +135,7 @@ def set_clip_property(action, slot, key, value, *, mirror=False):
         ):
             ensure_group(bindings, owner)[SKIPPED_SECTIONS_KEY] = skipped
             del action[SKIPPED_SECTIONS_KEY]
-        scoped = ensure_group(bindings, handle)
+        scoped = ensure_group(bindings, scoped_handle)
         if value is None:
             scoped.pop(key, None)
         else:
@@ -136,7 +151,9 @@ def set_clip_property(action, slot, key, value, *, mirror=False):
 
 def clip_metadata_record(action, slot):
     handle = object_slot_handle(action, slot)
-    scoped = as_mapping(as_mapping(action.get(SLOT_METADATA)).get(handle))
+    scoped = as_mapping(as_mapping(action.get(SLOT_METADATA)).get(handle or ACTION_WIDE_BINDING))
+    if not handle and scoped:
+        return scoped if object_slot_count(action) == 0 else {}
     return as_mapping(action.get(METADATA, scoped)) if legacy_clip_properties_allowed(action, handle) else scoped
 
 

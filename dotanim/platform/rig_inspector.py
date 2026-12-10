@@ -46,7 +46,8 @@ class RigInfo:
     meshes: dict[str, bpy.types.Object]
 
 
-def _mesh_armatures(obj: bpy.types.Object):
+def mesh_armatures(obj: bpy.types.Object) -> set[bpy.types.Object]:
+    """Read the mesh's armature modifiers and parent chain."""
     rigs = {mod.object for mod in obj.modifiers if mod.type == "ARMATURE" and mod.object is not None}
     parent = obj.parent
     while parent is not None:
@@ -67,7 +68,7 @@ def shared_shape_keys(keys, armature, scene) -> set[bpy.types.Key]:
         for obj in bpy.data.objects
         if obj.type == "MESH"
         and (key := obj.data.shape_keys) in keys
-        and (obj.users_scene != (scene,) or _mesh_armatures(obj) != {armature})
+        and (obj.users_scene != (scene,) or mesh_armatures(obj) != {armature})
     }
 
 
@@ -88,7 +89,7 @@ def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene |
     scene = scene if scene is not None else getattr(bpy.context, "scene", None)
     meshes = {}
     for obj in scene.objects if scene is not None else ():
-        if obj.type == "MESH" and armature_obj in _mesh_armatures(obj):
+        if obj.type == "MESH" and armature_obj in mesh_armatures(obj):
             meshes[obj.name] = obj
     return RigInfo(armature_obj.name, bones, {bone.path: bone.name for bone in bones.values()}, meshes)
 

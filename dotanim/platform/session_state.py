@@ -21,16 +21,17 @@ _sync_states: dict[int, dict[str, str]] = {}
 _synced_signatures: dict[int, dict[str, tuple]] = {}
 _slot_counts: dict[int, tuple[tuple[int, ...], int]] = {}
 _io_directory: Path | None = None
-_approved_exports: dict[tuple[int, str], str] = {}
+_approved_exports: dict[tuple[int, str, int], str] = {}
 
 
 # Quick Re-Export requires the user to review each linked destination before reusing it in a Blender session.
-def approve_export_path(action, slot, resolved_path: Path) -> None:
-    _approved_exports[action.session_uid, slot_binding_key(action, slot)] = str(resolved_path)
+def approve_export_path(action, slot, resolved_path: Path, *, rig=None) -> None:
+    key = action.session_uid, slot_binding_key(action, slot), rig.session_uid if rig is not None else 0
+    _approved_exports[key] = str(resolved_path)
 
 
-def is_export_path_approved(action, slot, resolved_path: Path) -> bool:
-    key = action.session_uid, slot_binding_key(action, slot)
+def is_export_path_approved(action, slot, resolved_path: Path, *, rig=None) -> bool:
+    key = action.session_uid, slot_binding_key(action, slot), rig.session_uid if rig is not None else 0
     if _approved_exports.get(key) == str(resolved_path) and resolved_path.is_file():
         return True
     _approved_exports.pop(key, None)

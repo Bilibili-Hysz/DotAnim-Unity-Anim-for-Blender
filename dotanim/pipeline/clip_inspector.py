@@ -15,6 +15,7 @@ from ..platform.action_io import (
     SlotBindingIndex,
     action_frame_range,
     active_action_slot,
+    companion_actions,
     collect_action_channel_summary,
     find_action_slot,
     find_key_action_slot,
@@ -85,10 +86,10 @@ _CACHE_LIMIT = 128
 
 _cache: OrderedDict[tuple[int, int, int, float, str], ClipContentSummary] = OrderedDict()
 _inspected_slots: OrderedDict[tuple[int, int, int, float], str] = OrderedDict()
-_clip_visibility: OrderedDict[
-    tuple[int, int, int, int], tuple[dict[int, bool], set[int], tuple[bpy.types.Key, ...]]
-] = OrderedDict()
-_inspected_rig_keys: OrderedDict[tuple[int, int], tuple[bpy.types.Key, ...]] = OrderedDict()
+_MeshKeys = tuple[tuple[bpy.types.Object, bpy.types.Key], ...]
+_clip_visibility: OrderedDict[tuple[int, int, int, int], tuple[dict[int, bool], set[int], _MeshKeys]] = OrderedDict()
+_inspected_rig_keys: OrderedDict[tuple[int, int], _MeshKeys] = OrderedDict()
+_legacy_companion_parents: dict[int, bpy.types.Action | None] = {}
 _clip_queries: dict[tuple[int, int, int], str] = {}
 
 
@@ -188,13 +189,11 @@ def inspect_rig_clip(
     return summary
 
 
-def _rig_keys(armature: bpy.types.Object, *, scene=None) -> tuple[bpy.types.Key, ...]:
+def _rig_mesh_keys(armature: bpy.types.Object, *, scene=None) -> _MeshKeys:
     return tuple(
-        dict.fromkeys(
-            keys
-            for mesh in inspect_armature(armature, scene=scene).meshes.values()
-            if (keys := mesh.data.shape_keys) is not None
-        )
+        (mesh, keys)
+        for mesh in inspect_armature(armature, scene=scene).meshes.values()
+        if (keys := mesh.data.shape_keys) is not None
     )
 
 
@@ -216,7 +215,8 @@ def _has_visible_binding(
 
 def _scan_visibility(armature, actions, *, scene=None):
     companions = legacy_companion_action_pointers()
-    keys = _rig_keys(armature, scene=scene)
+    mesh_keys = _rig_mesh_keys(armature, scene=scene)
+    keys = tuple(dict.fromkeys(keys for _, keys in mesh_keys))
     bindings = index_slot_bindings()
     visible = {}
     imported = set()
@@ -227,7 +227,7 @@ def _scan_visibility(armature, actions, *, scene=None):
             slot = find_action_slot(action, armature, "OBJECT", bindings=bindings)
             if get_clip_property(action, slot, CLIP_TYPE_KEY) is not None:
                 imported.add(uid)
-    return visible, imported, keys
+    return visible, imported, mesh_keys
 
 
 def _filter_visibility(actions, visibility, mode, query):
@@ -257,6 +257,7 @@ def clear_clip_list_cache() -> None:
     _clip_visibility.clear()
     _clip_queries.clear()
     _inspected_rig_keys.clear()
+    _legacy_companion_parents.clear()
 
 
 def _query_key(rig, scene, area) -> tuple[int, int, int]:
@@ -287,8 +288,21 @@ def _visibility_entry(rig, actions, scene):
 
 
 def cached_rig_keys(rig, scene):
-    """Look up the ShapeKey datablocks discovered during clip-list inspection."""
+    """Look up inspected mesh and ShapeKey pairs for live ownership checks."""
     return _inspected_rig_keys.get((rig.session_uid, scene.session_uid if scene is not None else 0), ())
+
+
+def legacy_companion_parents(*, cached_only):
+    """Resolve flat companion Actions to their clip, omitting ambiguous parent bindings."""
+    if not cached_only:
+        _legacy_companion_parents.clear()
+        for parent in bpy.data.actions:
+            for companion in companion_actions(parent):
+                if companion != parent:
+                    uid = companion.session_uid
+                    if _legacy_companion_parents.setdefault(uid, parent) != parent:
+                        _legacy_companion_parents[uid] = None
+    return _legacy_companion_parents
 
 
 def refresh_clip_list_cache(rig, *, scene=None) -> None:
@@ -297,6 +311,8 @@ def refresh_clip_list_cache(rig, *, scene=None) -> None:
         return
     scene = scene if scene is not None else getattr(bpy.context, "scene", None)
     actions = bpy.data.actions
+    if not supports_slotted_actions():
+        legacy_companion_parents(cached_only=False)
     _clip_visibility.pop(_visibility_key(rig, actions, scene), None)
     _, _, keys = _visibility_entry(rig, actions, scene)
     key = rig.session_uid, scene.session_uid if scene is not None else 0

@@ -3,7 +3,6 @@
 
 import re
 from dataclasses import asdict
-from itertools import islice
 from os import scandir
 from os.path import join
 from pathlib import Path
@@ -486,11 +485,17 @@ class DOTANIM_MT_mapping_presets(bpy.types.Menu):
         try:
             directory = preset_directory(create=False)
             with scandir(directory) as entries:
-                candidates = (entry for entry in islice(entries, 4096) if entry.name.lower().endswith(".json"))
-                for index, entry in enumerate(islice(candidates, 65)):
-                    if index == 64:
+                candidates = 0
+                for scanned, entry in enumerate(entries):
+                    if scanned >= 4096:
                         overflow = True
                         break
+                    if not entry.name.lower().endswith(".json"):
+                        continue
+                    if candidates == 64:
+                        overflow = True
+                        break
+                    candidates += 1
                     path = directory / entry.name
                     try:
                         if preset_file(path, root=directory.parent, managed_only=True).is_file():

@@ -43,9 +43,10 @@ from ..core.ir import (
     is_valid_document_file_id,
     iter_keyframe_channels,
 )
-from ..platform.action_io import iter_action_slots, iter_slot_fcurves
+from ..platform.action_io import iter_action_slots, iter_slot_fcurves, object_slot_count
 from ..platform.backup_store import SyncStamp
 from ..platform.clip_properties import (
+    ACTION_WIDE_BINDING,
     BINDING_METADATA,
     CLIP_FRAME_START_KEY,
     CLIP_SAMPLE_RATE_KEY,
@@ -59,6 +60,7 @@ from ..platform.clip_properties import (
     PASSTHROUGH_TRANSFORMS,
     SETTINGS,
     SKIPPED_SECTIONS_KEY,
+    SLOT_BINDINGS,
     SLOT_METADATA,
     as_mapping,
     clip_metadata_record,
@@ -66,6 +68,7 @@ from ..platform.clip_properties import (
     get_binding_property,
     get_clip_property,
     legacy_clip_properties_allowed,
+    metadata_write_handle,
     object_slot_handle,
     set_clip_property,
 )
@@ -191,8 +194,8 @@ def read_clip_metadata_schema_version(action: bpy.types.Action, slot=None) -> in
 
 def ensure_clip_metadata_version(action, slot):
     handle = object_slot_handle(action, slot)
-    if handle:
-        metadata = ensure_group(ensure_group(action, SLOT_METADATA), handle)
+    if scoped_handle := metadata_write_handle(action, handle):
+        metadata = ensure_group(ensure_group(action, SLOT_METADATA), scoped_handle)
         if "schema_version" not in metadata:
             metadata["schema_version"] = CLIP_METADATA_SCHEMA_VERSION
     if legacy_clip_properties_allowed(action, handle):
@@ -264,11 +267,17 @@ def legacy_lossy_sources(action):
 
 
 def lossy_sources(action: bpy.types.Action) -> Iterable[tuple[Path, tuple[str, ...]]]:
-    """Yield lossy source links from both Action-wide and OBJECT slot metadata."""
+    """Yield lossy source links from Action-wide and export slot metadata."""
     yield from legacy_lossy_sources(action)
+    combined = as_mapping(as_mapping(action.get(SLOT_BINDINGS)).get(ACTION_WIDE_BINDING))
+    if (path := _anim_source_path(combined.get(SOURCE_PATH_KEY))) is not None and (
+        skipped := _skipped_sections(combined.get(SKIPPED_SECTIONS_KEY))
+    ):
+        yield path, skipped
+    key_only = object_slot_count(action) == 0
     for slot in iter_action_slots(action):
         if (
-            slot.target_id_type == "OBJECT"
+            (slot.target_id_type == "OBJECT" or (key_only and slot.target_id_type == "KEY"))
             and (skipped := get_skipped_sections(action, slot))
             and (path := get_source_path(action, slot)) is not None
         ):
@@ -452,8 +461,8 @@ def store_clip_metadata(
     if source_max_time is not None:
         clip_metadata["source_max_time"] = float(source_max_time)
     handle = object_slot_handle(action, slot)
-    if handle:
-        ensure_group(action, SLOT_METADATA)[handle] = clip_metadata
+    if scoped_handle := metadata_write_handle(action, handle):
+        ensure_group(action, SLOT_METADATA)[scoped_handle] = clip_metadata
     if legacy_clip_properties_allowed(action, handle):
         action[METADATA] = clip_metadata
     set_clip_property(action, slot, CLIP_TYPE_KEY, clip.clip_type.value)
@@ -677,7 +686,11 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
                 path_changes[binding_key(old_binding)] = new_path
     by_path = {track.path: track for track in clip.transform_tracks}
     by_bone = {}
-    if rig is not None:
+    if (
+        rig is not None
+        and clip.clip_type is not ClipType.HUMANOID
+        and export_clip_type(action, None, slot=slot) is ClipType.HUMANOID
+    ):
         for track in clip.transform_tracks:
             if bone := resolve_bone_name(rig, track.path):
                 by_bone.setdefault(bone, track)
@@ -685,7 +698,7 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
         if not include_transforms:
             continue
         existing = by_path.get(track.path)
-        if existing is None and rig is not None and (name := resolve_bone_name(rig, track.path)):
+        if existing is None and by_bone and (name := resolve_bone_name(rig, track.path)):
             # Leaf resolution can map distinct imported Unity paths to the same Blender bone.
             # Collapse the canonical relative/prefixed aliases while retaining those conflicting paths.
             relative = rig.bones[name].path
@@ -775,8 +788,8 @@ def set_clip_yaml_version(action: bpy.types.Action, version: int, slot=None) -> 
     if version not in (6, 7, 8):
         return
     handle = object_slot_handle(action, slot)
-    if handle:
-        ensure_group(ensure_group(action, SLOT_METADATA), handle)["yaml_version"] = version
+    if scoped_handle := metadata_write_handle(action, handle):
+        ensure_group(ensure_group(action, SLOT_METADATA), scoped_handle)["yaml_version"] = version
     if legacy_clip_properties_allowed(action, handle):
         ensure_group(action, METADATA)["yaml_version"] = version
 

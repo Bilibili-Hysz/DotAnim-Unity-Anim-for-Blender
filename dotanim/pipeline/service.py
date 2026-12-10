@@ -45,6 +45,7 @@ from ..platform.action_io import (
     authored_key_count,
     collect_action_channel_summary,
     find_action_slot,
+    index_slot_bindings,
     object_slot_count,
     rig_key_action_slots,
     supports_slotted_actions,
@@ -259,7 +260,7 @@ def import_anim_file(
             error.warnings = _import_warnings(captured)
             error.info = info
             raise
-    approve_export_path(action, slot, source)
+    approve_export_path(action, slot, source, rig=armature)
     has_backup(source, use_cache=True)
     refresh_clip_list_cache(armature, scene=scene)
     return ImportResult(
@@ -568,12 +569,20 @@ def resolve_export_slot(action, armature, *, scene=None):
     if slot is not None or not supports_slotted_actions() or object_slot_count(action):
         return slot
     all_keys = {slot for slot in action.slots if slot.target_id_type == "KEY"}
-    if len(all_keys) > 1:
-        rig_keys = all_keys & rig_key_action_slots(action, inspect_armature(armature, scene=scene).meshes.values())
-        if rig_keys != all_keys:
-            if len(rig_keys) == 1:
-                return next(iter(rig_keys))
-            raise ValueError("The Action has no unambiguous slot for this armature")
+    if not all_keys:
+        return None
+    meshes = inspect_armature(armature, scene=scene).meshes.values()
+    rig_keys = {keys for mesh in meshes if (keys := mesh.data.shape_keys) is not None}
+    bindings = index_slot_bindings(bpy.data.shape_keys)
+    rig_slots = all_keys & rig_key_action_slots(action, meshes, bindings=bindings)
+    if not rig_slots:
+        raise ValueError("The Action has no compatible slot for this armature")
+    if any(bindings.owners.get((action, slot.handle), set()) - rig_keys for slot in rig_slots):
+        raise ValueError("The Action's ShapeKey slot is shared with another armature")
+    if rig_slots != all_keys:
+        if len(rig_slots) == 1:
+            return next(iter(rig_slots))
+        raise ValueError("The Action has no unambiguous slot for this armature")
     return None
 
 
@@ -690,7 +699,7 @@ def export_anim_file(
         error.warnings = tuple(warnings)
         raise
     if update_source_link:
-        approve_export_path(action, slot, target.resolve())
+        approve_export_path(action, slot, target.resolve(), rig=armature)
         has_backup(target, use_cache=True)
     if _batch_names is None:
         refresh_clip_list_cache(armature, scene=scene)

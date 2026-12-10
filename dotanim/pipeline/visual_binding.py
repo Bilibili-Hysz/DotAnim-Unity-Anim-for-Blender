@@ -22,6 +22,13 @@ from ..platform.action_io import (
 )
 
 FCurves = dict[tuple[str, int], bpy.types.FCurve]
+_OBJECT_CHANNEL_DEFAULTS = {
+    **POSE_CHANNEL_DEFAULTS,
+    "delta_location": (0.0, 0.0, 0.0),
+    "delta_rotation_euler": (0.0, 0.0, 0.0),
+    "delta_rotation_quaternion": (1.0, 0.0, 0.0, 0.0),
+    "delta_scale": (1.0, 1.0, 1.0),
+}
 
 
 def active_driver_channels(animation: bpy.types.AnimData | None) -> set[tuple[str, int]]:
@@ -98,17 +105,31 @@ def _restore_visual_action(owner, ad, previous, previous_slot, last_identifier, 
     ad.action_influence = influence
 
 
-def _restore_pose(snapshot, view_layer=None):
+def _restore_pose(snapshot):
     for owner, channels in snapshot:
-        for name, values in zip(POSE_CHANNEL_DEFAULTS, channels, strict=True):
+        for name, values in channels.items():
             if tuple(getattr(owner, name)) != values:
                 setattr(owner, name, values)
-    if view_layer is not None:
-        view_layer.update()
 
 
 def _snapshot_pose(owners):
-    return [(owner, tuple(tuple(getattr(owner, name)) for name in POSE_CHANNEL_DEFAULTS)) for owner in owners]
+    return [
+        (
+            owner,
+            {
+                name: tuple(getattr(owner, name))
+                for name in (_OBJECT_CHANNEL_DEFAULTS if isinstance(owner, bpy.types.Object) else POSE_CHANNEL_DEFAULTS)
+            },
+        )
+        for owner in owners
+    ]
+
+
+def _reset_outgoing_object_channels(owner, action, slot):
+    for path, index in slot_fcurves(action, slot):
+        defaults = _OBJECT_CHANNEL_DEFAULTS.get(path)
+        if defaults is not None and 0 <= index < len(defaults):
+            getattr(owner, path)[index] = defaults[index]
 
 
 @contextmanager
@@ -138,10 +159,11 @@ def _visual_binding(
     restore = ExitStack()
     try:
         if is_armature:
-            restore.callback(_restore_pose, _snapshot_pose(owner.pose.bones))
+            restore.callback(_restore_pose, _snapshot_pose((owner, *owner.pose.bones)))
         _save_keyed_properties(restore, owner, action, slot)
         if is_armature:
-            _restore_pose((bone, POSE_CHANNEL_DEFAULTS.values()) for bone in owner.pose.bones)
+            _restore_pose((bone, POSE_CHANNEL_DEFAULTS) for bone in owner.pose.bones)
+            _reset_outgoing_object_channels(owner, previous, previous_slot)
         ad.use_nla = False
         ad.action_blend_type = "REPLACE"
         ad.action_influence = 1.0
@@ -192,6 +214,26 @@ def _sampling_view_layer(scene: bpy.types.Scene, armature: bpy.types.Object) -> 
     return view_layer
 
 
+def _restore_shape_values(snapshot):
+    for block, value in snapshot:
+        if block.value != value:
+            block.value = value
+
+
+def _snapshot_view_layer(restore, view_layer, bindings):
+    armatures = (obj for obj in view_layer.objects if obj.type == "ARMATURE")
+    poses = _snapshot_pose(owner for rig in armatures for owner in (rig, *(rig.pose.bones if rig.pose else ())))
+    key_datablocks = {owner for owner in bindings if isinstance(owner, bpy.types.Key)}
+    key_datablocks.update(
+        keys for obj in view_layer.objects if obj.type == "MESH" and (keys := obj.data.shape_keys) is not None
+    )
+    restore.callback(view_layer.update)
+    restore.callback(_restore_pose, poses)
+    restore.callback(
+        _restore_shape_values, [(block, block.value) for keys in key_datablocks for block in keys.key_blocks]
+    )
+
+
 @contextmanager
 def visual_evaluation(
     scene: bpy.types.Scene,
@@ -206,7 +248,8 @@ def visual_evaluation(
         raise ValueError("Exit NLA Tweak Mode before visual export.")
     with context.temp_override(scene=scene, view_layer=view_layer), ExitStack() as stack:
         stack.enter_context(_object_mode_for_sampling(armature))
-        stack.callback(_restore_pose, _snapshot_pose((armature, *armature.pose.bones)), view_layer)
+        # ExitStack restores the frame before reapplying live edits overwritten by frame evaluation.
+        _snapshot_view_layer(stack, view_layer, bindings)
         stack.callback(scene.frame_set, current, subframe=subframe)
         for owner, (action, slot) in bindings.items():
             # Keep unbound owners out of single-Action evaluation.

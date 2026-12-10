@@ -22,6 +22,7 @@ from ..platform.action_io import (
     clear_action_binding,
     ensure_armature_pose,
     find_key_action_slot,
+    is_companion_action,
     iter_action_slots,
     object_slot_for_export,
     other_action_users,
@@ -140,11 +141,17 @@ def switch_rig_action(
         else:
             assign_action_without_slot(armature, target_action)
         for keys in local_keys:
-            owns_keys = previous is not None and action_owns_key_binding(previous, keys)
-            if not owns_keys and keys.animation_data is not None and keys.animation_data.action is not None:
+            animation = keys.animation_data
+            live = animation.action if animation is not None else None
+            owns_keys = (
+                action_owns_key_binding(previous, keys)
+                if previous is not None
+                else not supports_slotted_actions() and live is not None and is_companion_action(live)
+            )
+            if not owns_keys and live is not None:
                 continue
             if owns_keys and (previous_slot := active_action_slot(keys)) is not None:
-                record_key_slot_owner(keys, keys.animation_data.action, previous_slot, rollback=rollback)
+                record_key_slot_owner(keys, live, previous_slot, rollback=rollback)
             action, key_slot = find_key_action_slot(target_action, keys)
             if key_slot is None and not owns_keys:
                 continue
