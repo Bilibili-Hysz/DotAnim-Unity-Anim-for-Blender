@@ -19,7 +19,7 @@ from ..pipeline.clip_inspector import cached_rig_keys, legacy_companion_parents
 from ..platform.action_io import (
     active_action_slot,
     companion_actions,
-    legacy_companion_action_pointers,
+    is_companion_action,
     object_slot_count,
     slot_binding_key,
     supports_slotted_actions,
@@ -51,44 +51,43 @@ def rig_action(rig: bpy.types.Object | None) -> bpy.types.Action | None:
     return rig.animation_data.action if rig is not None and rig.animation_data else None
 
 
-def _live_key_bindings(context, rig, *, meshes=None):
+def _iter_rig_key_pairs(context, rig, meshes):
     scene = getattr(context, "scene", None)
-    inspected = meshes is not None
     if meshes is None:
         pairs = cached_rig_keys(rig, scene)
-        inspected = bool(pairs)
         active = getattr(context, "active_object", None)
         if active is not None and active.type == "MESH" and (keys := active.data.shape_keys) is not None:
             pairs = (*pairs, (active, keys))
     else:
         pairs = ((mesh, mesh.data.shape_keys) for mesh in meshes)
-    slotted = supports_slotted_actions()
-    parents = {} if slotted else legacy_companion_parents(cached_only=meshes is None)
     for mesh, keys in pairs:
         try:
             if keys is None or mesh.type != "MESH" or mesh.data.shape_keys != keys:
                 continue
             if scene is not None and scene.objects.get(mesh.name) != mesh:
                 continue
-            if rig not in mesh_armatures(mesh):
-                continue
-            animation = keys.animation_data
-            if animation is None or (action := animation.action) is None:
-                continue
-            if slotted:
-                if (slot := animation.action_slot) is not None and slot.target_id_type == "KEY":
-                    yield action, slot
-            elif action.session_uid in parents:
-                parent = parents[action.session_uid]
-                if meshes is not None and parent is not None and action in companion_actions(parent):
-                    yield parent, None
-            # Check the tag even before a refresh has indexed the companion's parent.
-            elif action.id_root == "KEY" and action.as_pointer() not in legacy_companion_action_pointers((action,)):
-                # Other users can include an untagged companion's parent Action.
-                if inspected or action.users <= 1 + action.use_fake_user:
-                    yield action, None
+            if rig in mesh_armatures(mesh):
+                yield mesh, keys
         except ReferenceError:
             continue  # An inspected datablock was removed.
+
+
+def _live_key_bindings(context, rig, *, meshes=None):
+    slotted = supports_slotted_actions()
+    parents = {} if slotted else legacy_companion_parents(cached_only=meshes is None)
+    for _, keys in _iter_rig_key_pairs(context, rig, meshes):
+        animation = keys.animation_data
+        if animation is None or (action := animation.action) is None:
+            continue
+        if slotted:
+            if (slot := animation.action_slot) is not None and slot.target_id_type == "KEY":
+                yield action, slot
+        elif action.session_uid in parents:
+            parent = parents[action.session_uid]
+            if meshes is not None and parent is not None and action in companion_actions(parent):
+                yield parent, None
+        elif action.id_root == "KEY" and not is_companion_action(action, scan=False):
+            yield action, None
 
 
 def live_facial_action(context, rig, meshes):

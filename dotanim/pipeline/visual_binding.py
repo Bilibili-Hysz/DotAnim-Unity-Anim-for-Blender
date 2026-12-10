@@ -231,14 +231,9 @@ def _restore_shape_values(snapshot):
             block.value = value
 
 
-def _snapshot_view_layer(restore, view_layer, bindings):
-    poses = _snapshot_pose(
-        owner for obj in view_layer.objects for owner in (obj, *(obj.pose.bones if obj.pose else ()))
-    )
+def _snapshot_rig_state(restore, view_layer, armature, bindings):
+    poses = _snapshot_pose((armature, *(armature.pose.bones if armature.pose else ())))
     key_datablocks = {owner for owner in bindings if isinstance(owner, bpy.types.Key)}
-    key_datablocks.update(
-        keys for obj in view_layer.objects if obj.type == "MESH" and (keys := obj.data.shape_keys) is not None
-    )
     restore.callback(view_layer.update)
     restore.callback(_restore_pose, poses)
     restore.callback(
@@ -261,7 +256,7 @@ def visual_evaluation(
     with context.temp_override(scene=scene, view_layer=view_layer), ExitStack() as stack:
         stack.enter_context(_object_mode_for_sampling(armature))
         # ExitStack restores the frame before reapplying live edits overwritten by frame evaluation.
-        _snapshot_view_layer(stack, view_layer, bindings)
+        _snapshot_rig_state(stack, view_layer, armature, bindings)
         stack.callback(scene.frame_set, current, subframe=subframe)
         for owner, (action, slot) in bindings.items():
             # Keep unbound owners out of single-Action evaluation.

@@ -170,10 +170,7 @@ class StaticGuards(unittest.TestCase):
                     self.assertEqual(ast.unparse(reload_block.test), f'{sentinel!r} in locals()')
                     if name == 'dotanim':
                         start = tree.body.index(reload_block) + 1
-                        self.assertEqual(
-                            [ast.unparse(node) for node in tree.body[start:start + 2]],
-                            ['from contextlib import suppress', 'import bpy'],
-                        )
+                        self.assertEqual(ast.unparse(tree.body[start]), 'import bpy')
                     self.assertEqual(
                         [ast.unparse(node) for node in reload_block.body],
                         ['import importlib', *(f'{child} = importlib.reload({child})' for child in children)],

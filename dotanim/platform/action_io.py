@@ -529,11 +529,11 @@ def staged_import_action(name: str, armature: bpy.types.Object, rollback: ExitSt
     return action
 
 
-def is_companion_action(action: bpy.types.Action) -> bool:
-    """Recognize tagged companions and references saved by earlier releases."""
-    return bool(action.get(_LEGACY_COMPANION_FLAG)) or any(
-        action in companion_actions(other) for other in bpy.data.actions if other != action
-    )
+def is_companion_action(action: bpy.types.Action, *, scan: bool = True) -> bool:
+    """Recognize tagged companions and, when scanning is allowed, legacy parent references."""
+    if action.get(_LEGACY_COMPANION_FLAG):
+        return True
+    return scan and any(action in companion_actions(other) for other in bpy.data.actions if other != action)
 
 
 def legacy_companion_action_pointers(actions: Iterable[bpy.types.Action] | None = None) -> set[int]:

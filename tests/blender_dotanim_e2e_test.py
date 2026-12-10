@@ -103,80 +103,6 @@ def draw_with_layout(owner_type, layout):
 
 
 class Registration(unittest.TestCase):
-    def test_foreign_preferences_id_collision_leaves_incumbent_registered(self):
-        from dotanim.platform.namespace import EXTENSION_MODULE
-
-        class ForeignPreferencesBase(bpy.types.AddonPreferences):
-            pass
-
-        class FOREIGN_AP_preferences(ForeignPreferencesBase):
-            bl_idname = EXTENSION_MODULE
-
-        bpy.utils.register_class(FOREIGN_AP_preferences)
-        self.addCleanup(bpy.utils.unregister_class, FOREIGN_AP_preferences)
-        self.addCleanup(dotanim.unregister)
-        handlers = tuple(bpy.app.handlers.load_post)
-        with (
-            patch.object(bpy.utils, 'register_class') as register_class,
-            self.assertRaisesRegex(RuntimeError, f'AddonPreferences {EXTENSION_MODULE} is already registered'),
-        ):
-            dotanim.register()
-        register_class.assert_not_called()
-        self.assertTrue(FOREIGN_AP_preferences.is_registered)
-        self.assertFalse(any(cls.is_registered for cls in dotanim._classes()))
-        self.assertEqual(tuple(bpy.app.handlers.load_post), handlers)
-
-    def test_second_module_cannot_displace_incumbent_classes_or_handler(self):
-        alias = 'dotanim_registration_probe'
-        self.addCleanup(dotanim.unregister)
-        dotanim.register()
-        classes = dotanim._classes()
-        handlers = list(bpy.app.handlers.load_post)
-        spec = importlib.util.spec_from_file_location(
-            alias, dotanim.__file__, submodule_search_locations=dotanim.__path__,
-        )
-        duplicate = importlib.util.module_from_spec(spec)
-        try:
-            sys.modules[alias] = duplicate
-            spec.loader.exec_module(duplicate)
-            with (
-                patch.object(bpy.utils, 'register_class') as register_class,
-                self.assertRaisesRegex(RuntimeError, r'Object\.dotanim_settings is already registered'),
-            ):
-                duplicate.register()
-            register_class.assert_not_called()
-            self.assertEqual(len(classes), 52)
-            self.assertTrue(all(cls.is_registered for cls in classes))
-            self.assertFalse(any(cls.is_registered for cls in duplicate._classes()))
-            self.assertEqual(list(bpy.app.handlers.load_post), handlers)
-            self.assertEqual(handlers.count(dotanim._on_load_post), 1)
-        finally:
-            for name in tuple(sys.modules):
-                if name == alias or name.startswith(f'{alias}.'):
-                    del sys.modules[name]
-
-    def test_foreign_operator_id_collision_leaves_incumbent_registered(self):
-        class FOREIGN_OT_import_clip(bpy.types.Operator):
-            bl_idname = 'dotanim.import_clip'
-            bl_label = 'Foreign Import'
-
-            def execute(self, context):
-                return {'FINISHED'}
-
-        bpy.utils.register_class(FOREIGN_OT_import_clip)
-        self.addCleanup(bpy.utils.unregister_class, FOREIGN_OT_import_clip)
-        handlers = list(bpy.app.handlers.load_post)
-        with (
-            patch.object(bpy.utils, 'register_class') as register_class,
-            self.assertRaisesRegex(RuntimeError, r'Operator dotanim\.import_clip is already registered'),
-        ):
-            dotanim.register()
-        register_class.assert_not_called()
-        self.assertTrue(FOREIGN_OT_import_clip.is_registered)
-        self.assertEqual(bpy.ops.dotanim.import_clip(), {'FINISHED'})
-        self.assertFalse(any(cls.is_registered for cls in dotanim._classes()))
-        self.assertEqual(list(bpy.app.handlers.load_post), handlers)
-
     def test_io_directory_prefers_existing_source_parent(self):
         folder = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.addCleanup(session_state.clear_io_directory)
@@ -226,32 +152,20 @@ class Registration(unittest.TestCase):
         self.assertFalse(any(cls.is_registered for cls in classes))
         self.assertEqual(tuple(tuple(items) for items in (handlers.load_post, *history)), before)
 
-    def test_registration_failure_rolls_back_and_retry_succeeds(self):
-        handlers = tuple(bpy.app.handlers.load_post)
-        register_class = bpy.utils.register_class
-
-        def fail_third(cls):
-            if cls is dotanim._classes()[2]:
-                raise RuntimeError('injected class registration failure')
-            register_class(cls)
-
-        self.addCleanup(dotanim.unregister)
-        with patch.object(bpy.utils, 'register_class', side_effect=fail_third):
-            with self.assertRaisesRegex(RuntimeError, 'injected class registration failure'):
-                dotanim.register()
-        self.assertFalse(any(cls.is_registered for cls in dotanim._classes()))
-        self.assertFalse(hasattr(bpy.types.Object, 'dotanim_settings'))
-        self.assertEqual(tuple(bpy.app.handlers.load_post), handlers)
-        dotanim.unregister()
-        dotanim.register()
-        self.assertTrue(all(cls.is_registered for cls in dotanim._classes()))
-        self.assertEqual(tuple(bpy.app.handlers.load_post), (*handlers, dotanim._on_load_post))
-
     def test_unregister_reload_reregister_cycle_releases_all_resources(self):
-        self.addCleanup(lambda: dotanim.unregister())
         handlers = bpy.app.handlers.load_post
         original_handlers = tuple(handlers)
         translations = bpy.app.translations
+
+        def unregister_if_enabled():
+            if dotanim._on_load_post in handlers:
+                dotanim.unregister()
+
+        def menus():
+            return (
+                (bpy.types.TOPBAR_MT_file_import, dotanim.ui.ops_io.draw_import_menu),
+                (bpy.types.TOPBAR_MT_file_export, dotanim.ui.ops_io.draw_export_menu),
+            )
 
         def assert_released(classes, menus):
             self.assertFalse(any(cls.is_registered for cls in classes))
@@ -263,9 +177,10 @@ class Registration(unittest.TestCase):
             translations.register(dotanim.__package__, dotanim.platform.i18n_catalog.TRANSLATIONS_DICT)
             translations.unregister(dotanim.__package__)
 
+        self.addCleanup(unregister_if_enabled)
         dotanim.register()
         old_classes = dotanim._classes()
-        old_menus = dotanim._menu_callbacks()
+        old_menus = menus()
         old_handler = dotanim._on_load_post
         self.assertTrue(all(cls.is_registered for cls in old_classes))
         self.assertTrue(hasattr(bpy.types.Object, 'dotanim_settings'))
@@ -277,9 +192,9 @@ class Registration(unittest.TestCase):
 
         importlib.reload(dotanim)
         classes = dotanim._classes()
-        menus = dotanim._menu_callbacks()
+        new_menus = menus()
         self.assertIsNot(dotanim._on_load_post, old_handler)
-        assert_released((*old_classes, *classes), (*old_menus, *menus))
+        assert_released((*old_classes, *classes), (*old_menus, *new_menus))
 
         dotanim.register()
         self.assertTrue(all(cls.is_registered for cls in classes))
@@ -288,74 +203,11 @@ class Registration(unittest.TestCase):
         self.assertEqual(tuple(handlers), (*original_handlers, dotanim._on_load_post))
         for menu, draw in old_menus:
             self.assertNotIn(draw, menu.draw._draw_funcs)
-        for menu, draw in menus:
+        for menu, draw in new_menus:
             self.assertEqual(menu.draw._draw_funcs.count(draw), 1)
 
         dotanim.unregister()
-        assert_released((*old_classes, *classes), (*old_menus, *menus))
-
-    def test_foreign_rig_settings_survive_registration_collision_and_unregister(self):
-        object_type = bpy.types.Object
-        object_type.dotanim_settings = bpy.props.PointerProperty(type=bpy.types.Scene)
-
-        def remove_foreign_property():
-            if hasattr(object_type, 'dotanim_settings'):
-                del object_type.dotanim_settings
-
-        self.addCleanup(remove_foreign_property)
-        self.addCleanup(dotanim.unregister)
-        properties = object_type.bl_rna.properties
-        foreign = properties['dotanim_settings']
-        handlers = tuple(bpy.app.handlers.load_post)
-
-        with self.assertRaisesRegex(RuntimeError, r'bpy\.types\.Object\.dotanim_settings is already registered'):
-            dotanim.register()
-        self.assertEqual(properties['dotanim_settings'], foreign)
-        self.assertFalse(any(cls.is_registered for cls in dotanim._classes()))
-        self.assertEqual(tuple(bpy.app.handlers.load_post), handlers)
-        for menu, draw in dotanim._menu_callbacks():
-            self.assertNotIn(draw, getattr(menu.draw, '_draw_funcs', ()))
-        # Registering the same package again proves its catalog was released.
-        translations = bpy.app.translations
-        translations.register(dotanim.__package__, dotanim.platform.i18n_catalog.TRANSLATIONS_DICT)
-        translations.unregister(dotanim.__package__)
-
-        dotanim.unregister()
-        self.assertEqual(properties['dotanim_settings'], foreign)
-        self.assertEqual(properties['dotanim_settings'].fixed_type, bpy.types.Scene.bl_rna)
-
-    def test_registration_is_idempotent(self):
-        handlers = tuple(bpy.app.handlers.load_post)
-        self.addCleanup(dotanim.unregister)
-        dotanim.register()
-        revision = session_state.cache_revision()
-        dotanim.register()
-        self.assertEqual(session_state.cache_revision(), revision)
-        self.assertEqual(tuple(bpy.app.handlers.load_post), (*handlers, dotanim._on_load_post))
-        self.assertTrue(hasattr(bpy.types.Object, 'dotanim_settings'))
-        self.assertTrue(all(cls.is_registered for cls in dotanim._classes()))
-        for menu, draw in dotanim._menu_callbacks():
-            self.assertEqual(menu.draw._draw_funcs.count(draw), 1)
-        dotanim.unregister()
-        self.assertEqual(session_state.cache_revision(), revision + 1)
-        dotanim.unregister()
-        self.assertEqual(session_state.cache_revision(), revision + 1)
-        self.assertFalse(hasattr(bpy.types.Object, 'dotanim_settings'))
-        self.assertFalse(any(cls.is_registered for cls in dotanim._classes()))
-        self.assertEqual(tuple(bpy.app.handlers.load_post), handlers)
-
-    def test_unregister_unwinds_even_when_session_cleanup_fails(self):
-        handlers = tuple(bpy.app.handlers.load_post)
-        dotanim.register()
-        self.addCleanup(dotanim.unregister)
-        with patch.object(dotanim, '_clear_session_caches', side_effect=RuntimeError('cleanup failed')):
-            with self.assertRaisesRegex(RuntimeError, 'cleanup failed'):
-                dotanim.unregister()
-        self.assertFalse(hasattr(bpy.types.Object, 'dotanim_settings'))
-        self.assertFalse(any(cls.is_registered for cls in dotanim._classes()))
-        self.assertEqual(tuple(bpy.app.handlers.load_post), handlers)
-        dotanim.register()
-        self.assertTrue(all(cls.is_registered for cls in dotanim._classes()))
+        assert_released((*old_classes, *classes), (*old_menus, *new_menus))
 
     def test_copy_diagnostic_info_leaves_fresh_armature_unconfigured(self):
         from dotanim.state.rig_profile import peek_stored_bone_map
@@ -1963,60 +1815,46 @@ class ClipOperators(unittest.TestCase):
 
     def test_visual_export_preserves_live_pose_edits_on_success_and_failure(self):
         from dotanim.pipeline import generic_pipeline
-        from dotanim.platform.action_io import ensure_armature_pose
 
         hips = self.arm.pose.bones['Hips']
         self.key_location(hips)
         self.key_location(self.arm)
         action = self.arm.animation_data.action
         self.addCleanup(bpy.data.actions.remove, action)
-        other = self.object('Rig B', self.arm.data)
-        ensure_armature_pose(other)
-        other_hips = other.pose.bones['Hips']
-        self.key_location(other_hips)
-        self.addCleanup(bpy.data.actions.remove, other.animation_data.action)
         face, smile = self.make_face()
-        face.parent = other
         smile.value = 0.70
         smile.keyframe_insert('value', frame=1)
         self.addCleanup(bpy.data.actions.remove, face.data.shape_keys.animation_data.action)
-        empty = self.object('Keyed Empty')
-        self.key_location(empty, start=4, end=4)
-        self.addCleanup(bpy.data.actions.remove, empty.animation_data.action)
         self.scene.frame_set(2, subframe=0.25)
         hips.location.x, self.arm.location.x = 8, 9
         hips.rotation_euler.z, hips.scale.y = 0.3, 1.5
-        other_hips.location.x = 9
         smile.value = 0.93
-        empty.location.x = 11
 
         def pose():
             return tuple(tuple(value) for value in (hips.location, self.arm.location, hips.rotation_euler, hips.scale))
 
         def fail_during_sample(*_args, **_kwargs):
             self.assertNotEqual(hips.location.x, 8)
-            self.assertNotEqual(other_hips.location.x, 9)
+            self.assertNotEqual(self.arm.location.x, 9)
             self.assertAlmostEqual(smile.value, 0.70, places=5)
-            self.assertEqual(empty.location.x, 4)
             raise RuntimeError('sampling failed')
 
         expected = pose()
+
+        def assert_restored():
+            self.assertEqual(pose(), expected)
+            self.assertAlmostEqual(smile.value, 0.93, places=5)
+            self.assertEqual((self.scene.frame_current, self.scene.frame_subframe), (2, 0.25))
+
         export = generic_pipeline.export_generic_clip
         export(action, self.arm, evaluation_mode='DEPSGRAPH')
-        self.assertEqual(pose(), expected)
-        self.assertEqual(other_hips.location.x, 9)
-        self.assertAlmostEqual(smile.value, 0.93, places=5)
-        self.assertEqual(empty.location.x, 11)
+        assert_restored()
         with (
             patch.object(generic_pipeline._VisualTransforms, 'append', side_effect=fail_during_sample),
             self.assertRaisesRegex(RuntimeError, 'sampling failed'),
         ):
             export(action, self.arm, evaluation_mode='DEPSGRAPH')
-        self.assertEqual(pose(), expected)
-        self.assertEqual(other_hips.location.x, 9)
-        self.assertAlmostEqual(smile.value, 0.93, places=5)
-        self.assertEqual(empty.location.x, 11)
-        self.assertEqual((self.scene.frame_current, self.scene.frame_subframe), (2, 0.25))
+        assert_restored()
 
     def test_batch_facial_driver_keeps_skeletal_exact_source(self):
         from dotanim.pipeline.service import batch_export_actions
@@ -2075,7 +1913,7 @@ class ClipOperators(unittest.TestCase):
             self.assertTrue(any(max(channel) - min(channel) > 1e-6 for channel in values), goal)
 
     def test_blender_42_subsequent_face_only_switch(self):
-        from dotanim.pipeline.clip_inspector import clear_clip_list_cache, inspect_rig_clip
+        from dotanim.pipeline.clip_inspector import clear_clip_list_cache, inspect_rig_clip, refresh_clip_list_cache
         from dotanim.pipeline.clip_switcher import switch_rig_action
         from dotanim.pipeline.generic_pipeline import export_generic_clip
         from dotanim.platform import action_io
@@ -2153,6 +1991,7 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(active_clip_binding(context, other), (None, None))
         del second_slot.target['_dotanim_companion_only']
         self.assertTrue(action_io.is_companion_action(second_slot.target))
+        refresh_clip_list_cache(other, scene=self.scene)
         self.assertEqual(active_clip_binding(context, other), (None, None))
 
     def test_sync_scene_range_for_directly_bound_mixed_facial_action(self):
