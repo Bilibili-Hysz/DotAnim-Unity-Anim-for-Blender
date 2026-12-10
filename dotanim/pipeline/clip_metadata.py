@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, replace
 from math import isfinite, isnan
@@ -43,10 +44,9 @@ from ..core.ir import (
     is_valid_document_file_id,
     iter_keyframe_channels,
 )
-from ..platform.action_io import iter_action_slots, iter_slot_fcurves, object_slot_count
+from ..platform.action_io import iter_action_slots, iter_slot_fcurves
 from ..platform.backup_store import SyncStamp
 from ..platform.clip_properties import (
-    ACTION_WIDE_BINDING,
     BINDING_METADATA,
     CLIP_FRAME_START_KEY,
     CLIP_SAMPLE_RATE_KEY,
@@ -269,18 +269,14 @@ def legacy_lossy_sources(action):
 def lossy_sources(action: bpy.types.Action) -> Iterable[tuple[Path, tuple[str, ...]]]:
     """Yield lossy source links from Action-wide and export slot metadata."""
     yield from legacy_lossy_sources(action)
-    combined = as_mapping(as_mapping(action.get(SLOT_BINDINGS)).get(ACTION_WIDE_BINDING))
-    if (path := _anim_source_path(combined.get(SOURCE_PATH_KEY))) is not None and (
-        skipped := _skipped_sections(combined.get(SKIPPED_SECTIONS_KEY))
-    ):
-        yield path, skipped
-    key_only = object_slot_count(action) == 0
-    for slot in iter_action_slots(action):
-        if (
-            (slot.target_id_type == "OBJECT" or (key_only and slot.target_id_type == "KEY"))
-            and (skipped := get_skipped_sections(action, slot))
-            and (path := get_source_path(action, slot)) is not None
+    for record in as_mapping(action.get(SLOT_BINDINGS)).values():
+        entry = as_mapping(record)
+        if (path := _anim_source_path(entry.get(SOURCE_PATH_KEY))) is not None and (
+            skipped := _skipped_sections(entry.get(SKIPPED_SECTIONS_KEY))
         ):
+            yield path, skipped
+    for slot in iter_action_slots(action):
+        if (skipped := get_skipped_sections(action, slot)) and (path := get_source_path(action, slot)) is not None:
             yield path, skipped
 
 
@@ -686,11 +682,13 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
                 path_changes[binding_key(old_binding)] = new_path
     by_path = {track.path: track for track in clip.transform_tracks}
     by_bone = {}
+    bone_counts = Counter()
     if (
         rig is not None
         and clip.clip_type is not ClipType.HUMANOID
         and export_clip_type(action, None, slot=slot) is ClipType.HUMANOID
     ):
+        bone_counts.update(name for track in stored if (name := resolve_bone_name(rig, track.path)) is not None)
         for track in clip.transform_tracks:
             if bone := resolve_bone_name(rig, track.path):
                 by_bone.setdefault(bone, track)
@@ -698,7 +696,7 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
         if not include_transforms:
             continue
         existing = by_path.get(track.path)
-        if existing is None and by_bone and (name := resolve_bone_name(rig, track.path)):
+        if existing is None and by_bone and (name := resolve_bone_name(rig, track.path)) and bone_counts[name] == 1:
             # Leaf resolution can map distinct imported Unity paths to the same Blender bone.
             # Collapse the canonical relative/prefixed aliases while retaining those conflicting paths.
             relative = rig.bones[name].path

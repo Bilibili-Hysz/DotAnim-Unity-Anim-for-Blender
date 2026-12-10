@@ -1415,6 +1415,34 @@ class ClipOperators(unittest.TestCase):
         exported = parse_anim_file(face_target)
         self.assertEqual([track.attribute for track in exported.float_tracks], ['blendShape.Smile'])
 
+    def test_key_only_export_rejects_face_moved_to_another_scene(self):
+        from dotanim.pipeline import clip_inspector, service
+
+        face, smile = self.make_face()
+        for frame, value in ((1, 0.4), (25, 0.8)):
+            smile.value = value
+            smile.keyframe_insert('value', frame=frame)
+        action = face.data.shape_keys.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, action)
+        target = self.directory / 'Face.anim'
+        options = ExportOptions()
+        export_anim_file(action, self.arm, target, options=options)
+        clip_inspector.refresh_clip_list_cache(self.arm, scene=self.scene)
+        self.assertTrue(bpy.ops.dotanim.quick_reexport.poll())
+        self.assertEqual(len(parse_anim_file(target).float_tracks), 1)
+        original = target.read_bytes()
+
+        other_scene = bpy.data.scenes.new('Other Scene')
+        self.addCleanup(bpy.data.scenes.remove, other_scene)
+        other_scene.collection.objects.link(face)
+        self.scene.collection.objects.unlink(face)
+        self.assertEqual(face.parent, self.arm)
+        self.assertTrue(clip_inspector.cached_rig_keys(self.arm, self.scene))
+        self.assertFalse(bpy.ops.dotanim.quick_reexport.poll())
+        with self.assertRaisesRegex(ValueError, 'no compatible slot for this armature'):
+            service.quick_reexport_action(action, self.arm, options=options, scene=self.scene)
+        self.assertEqual(target.read_bytes(), original)
+
     def test_shared_key_only_action_quick_reexport_isolates_links(self):
         from dotanim.pipeline import clip_metadata as meta, service
         from dotanim.platform import action_io
@@ -1618,6 +1646,13 @@ class ClipOperators(unittest.TestCase):
                 export_anim_file(action, rig, source, options=ExportOptions())
             self.assertEqual(source.read_bytes(), original)
 
+        object_slot, _ = action_io.ensure_slot_channelbag(action, 'OBJECT', other.name)
+        action_io.assign_action_slot(other, action, object_slot)
+        self.key_location(other)
+        with self.assertRaisesRegex(ValueError, 'm_IntCurves'):
+            export_anim_file(action, other, source, options=ExportOptions())
+        self.assertEqual(source.read_bytes(), original)
+
     def test_same_size_slot_replacement_invalidates_object_slot_count(self):
         from dotanim.platform import action_io
 
@@ -1658,8 +1693,10 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(len(parse_anim_file(target).float_tracks), 2)
 
     def test_combined_facial_export_keeps_its_link_alongside_scoped_links(self):
-        from dotanim.pipeline import clip_metadata as meta, service
+        from dotanim.pipeline import clip_inspector, clip_metadata as meta, service
         from dotanim.platform import action_io
+        from dotanim.ui.ops_io import DOTANIM_OT_quick_reexport as quick
+        from dotanim.ui.panels import DOTANIM_PT_main
 
         if not action_io.supports_slotted_actions():
             self.skipTest('Requires native Action slots')
@@ -1685,6 +1722,27 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(meta.read_clip_yaml_version(action), 7)
         self.assertTrue(bpy.ops.dotanim.quick_reexport.poll())
         originals = [(source, source.read_bytes()) for _, _, source in faces.values()]
+
+        face_b.parent = other
+        clip_inspector.refresh_clip_list_cache(self.arm, scene=self.scene)
+        face_b.parent = self.arm
+        panel = RecordingLayout()
+        DOTANIM_PT_main.draw(SimpleNamespace(layout=panel), context)
+        self.assertTrue(any(faces[self.arm][2].name in label for label in panel.labels))
+        self.assertIsNone(service.resolve_export_slot(action, self.arm, scene=self.scene))
+        self.assertTrue(session_state.is_export_path_approved(action, None, target, rig=self.arm))
+        wm = Mock()
+        wm.invoke_props_dialog.return_value = {'RUNNING_MODAL'}
+        ctx = SimpleNamespace(active_object=self.arm, scene=self.scene, window_manager=wm)
+        op = SimpleNamespace(
+            execute=Mock(return_value={'FINISHED'}), report=Mock(), layout=RecordingLayout(),
+        )
+        self.assertEqual(quick.invoke(op, ctx, None), {'RUNNING_MODAL'})
+        op.execute.assert_not_called()
+        wm.invoke_props_dialog.assert_called_once()
+        quick.draw(op, ctx)
+        self.assertEqual(''.join(op.layout.labels[1:]), str(target))
+
         self.assertEqual(bpy.ops.dotanim.quick_reexport(), {'FINISHED'})
         self.assertEqual({track.path for track in parse_anim_file(target).float_tracks},
                          {face.name for face, _, _ in faces.values()})
@@ -1774,6 +1832,25 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(track.path, 'Hero/Hips')
         self.assertIsNotNone(track.position)
         self.assertEqual(track.scale, scale)
+
+    def test_hybrid_humanoid_to_prefixed_generic_preserves_distinct_hips_tracks(self):
+        self.arm.name = 'Hero'
+        self.arm.dotanim_settings.auto_tpose = False
+        constant = [Keyframe(0, 1), Keyframe(1, 1)]
+        tracks = [
+            TransformTrack(path, scale=([Keyframe(0, 1), Keyframe(1, end)], constant, constant))
+            for path, end in (('Hips', 2), ('Hero/Hips', 9))
+        ]
+        root = FloatTrack('', 'RootT.x', 95, [Keyframe(0, 0), Keyframe(1, 0.25)])
+        self.import_clip(AnimClipIR('Hybrid', ClipType.HUMANOID, 24, tracks, [root]))
+        action = self.arm.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, action)
+        path = self.directory / 'Generic.anim'
+        options = ExportOptions(clip_type=ClipType.GENERIC, include_armature_prefix=True, evaluation_mode='FCURVE')
+        export_anim_file(action, self.arm, path, options=options)
+        exported = parse_anim_file(path).transform_tracks
+        self.assertEqual(len(exported), 2)
+        self.assertEqual({track.path: track.scale[0][-1].value for track in exported}, {'Hips': 2, 'Hero/Hips': 9})
 
     def test_quick_reexport_keeps_distinct_generic_paths_with_the_same_bone_alias(self):
         from dotanim.pipeline.service import quick_reexport_action
@@ -1869,6 +1946,21 @@ class ClipOperators(unittest.TestCase):
         root, = export_generic_clip(inactive, self.arm, evaluation_mode='DEPSGRAPH').transform_tracks
         self.assertTrue(all(key.value == -4 for key in root.position[0]))
 
+        track = self.arm.animation_data.nla_tracks.new()
+        strip = track.strips.new(active.name, 1, active)
+        if action_io.supports_slotted_actions():
+            strip.action_slot = active_slot
+        self.scene.frame_set(25)
+        self.assertEqual(self.arm.location.x, 8)
+        root, = export_generic_clip(inactive, self.arm, evaluation_mode='DEPSGRAPH').transform_tracks
+        self.assertTrue(all(key.value == 0 for key in root.position[0]))
+        self.assertEqual(self.arm.location.x, 8)
+        self.assertTrue(self.arm.animation_data.use_nla)
+        strip.mute = True
+        self.arm.location.x = 4
+        root, = export_generic_clip(inactive, self.arm, evaluation_mode='DEPSGRAPH').transform_tracks
+        self.assertTrue(all(key.value == -4 for key in root.position[0]))
+
     def test_visual_export_preserves_live_pose_edits_on_success_and_failure(self):
         from dotanim.pipeline import generic_pipeline
         from dotanim.platform.action_io import ensure_armature_pose
@@ -1888,11 +1980,15 @@ class ClipOperators(unittest.TestCase):
         smile.value = 0.70
         smile.keyframe_insert('value', frame=1)
         self.addCleanup(bpy.data.actions.remove, face.data.shape_keys.animation_data.action)
+        empty = self.object('Keyed Empty')
+        self.key_location(empty, start=4, end=4)
+        self.addCleanup(bpy.data.actions.remove, empty.animation_data.action)
         self.scene.frame_set(2, subframe=0.25)
         hips.location.x, self.arm.location.x = 8, 9
         hips.rotation_euler.z, hips.scale.y = 0.3, 1.5
         other_hips.location.x = 9
         smile.value = 0.93
+        empty.location.x = 11
 
         def pose():
             return tuple(tuple(value) for value in (hips.location, self.arm.location, hips.rotation_euler, hips.scale))
@@ -1901,6 +1997,7 @@ class ClipOperators(unittest.TestCase):
             self.assertNotEqual(hips.location.x, 8)
             self.assertNotEqual(other_hips.location.x, 9)
             self.assertAlmostEqual(smile.value, 0.70, places=5)
+            self.assertEqual(empty.location.x, 4)
             raise RuntimeError('sampling failed')
 
         expected = pose()
@@ -1909,6 +2006,7 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(pose(), expected)
         self.assertEqual(other_hips.location.x, 9)
         self.assertAlmostEqual(smile.value, 0.93, places=5)
+        self.assertEqual(empty.location.x, 11)
         with (
             patch.object(generic_pipeline._VisualTransforms, 'append', side_effect=fail_during_sample),
             self.assertRaisesRegex(RuntimeError, 'sampling failed'),
@@ -1917,6 +2015,7 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(pose(), expected)
         self.assertEqual(other_hips.location.x, 9)
         self.assertAlmostEqual(smile.value, 0.93, places=5)
+        self.assertEqual(empty.location.x, 11)
         self.assertEqual((self.scene.frame_current, self.scene.frame_subframe), (2, 0.25))
 
     def test_batch_facial_driver_keeps_skeletal_exact_source(self):
@@ -1975,9 +2074,8 @@ class ClipOperators(unittest.TestCase):
             values = [[key.value for key in track.keyframes] for track in tracks]
             self.assertTrue(any(max(channel) - min(channel) > 1e-6 for channel in values), goal)
 
-    def test_flat_face_only_switch_does_not_assign_foreign_skeletal_action(self):
-        from dotanim.pipeline.clip_metadata import set_source_path
-        from dotanim.pipeline.clip_inspector import inspect_rig_clip
+    def test_blender_42_subsequent_face_only_switch(self):
+        from dotanim.pipeline.clip_inspector import clear_clip_list_cache, inspect_rig_clip
         from dotanim.pipeline.clip_switcher import switch_rig_action
         from dotanim.pipeline.generic_pipeline import export_generic_clip
         from dotanim.platform import action_io
@@ -2027,21 +2125,35 @@ class ClipOperators(unittest.TestCase):
         curve = action_io.channelbag_fcurves(bag).new(smile.path_from_id('value'))
         curve.keyframe_points.insert(30, 0.1)
         curve.keyframe_points.insert(42, 0.8)
-        set_source_path(second, self.directory / 'C2.anim', action_io.active_action_slot(self.arm))
+        source = self.directory / 'RigA.anim'
+        for _ in range(2):
+            export_anim_file(second, self.arm, source, options=ExportOptions())
+        original = source.read_bytes()
+        self.assertTrue(bpy.ops.dotanim.quick_reexport.poll())
+        self.assertTrue(bpy.ops.dotanim.restore_previous_export.poll())
         self.assertEqual(switch_rig_action(other, second, scene=self.scene, sync_scene_range=True), (30, 42))
         self.scene.frame_set(42)
         self.assertIsNone(other.animation_data.action)
         self.assertEqual(keys.animation_data.action, second_slot.target)
         self.assertAlmostEqual(smile.value, 0.8)
         context.view_layer.objects.active = other
-        self.assertEqual(active_clip_binding(context, other), (second, None))
+        self.assertEqual(active_clip_binding(context, other), (None, None))
+        self.assertFalse(bpy.ops.dotanim.quick_reexport.poll())
+        self.assertFalse(bpy.ops.dotanim.restore_previous_export.poll())
         self.scene.frame_start, self.scene.frame_end = 1, 100
         self.assertEqual(bpy.ops.dotanim.sync_scene_range(), {'FINISHED'})
         self.assertEqual((self.scene.frame_start, self.scene.frame_end), (30, 42))
-        self.assertTrue(bpy.ops.dotanim.reveal_clip_folder.poll())
+        self.assertFalse(bpy.ops.dotanim.reveal_clip_folder.poll())
         self.assertEqual(bpy.ops.dotanim.toggle_shapekey_mute(mesh_name=face.name, key_name='Smile', mute=True),
                          {'FINISHED'})
         self.assertTrue(curve.mute)
+        self.assertEqual(source.read_bytes(), original)
+        clear_clip_list_cache()
+        context.view_layer.objects.active = face
+        self.assertEqual(active_clip_binding(context, other), (None, None))
+        del second_slot.target['_dotanim_companion_only']
+        self.assertTrue(action_io.is_companion_action(second_slot.target))
+        self.assertEqual(active_clip_binding(context, other), (None, None))
 
     def test_sync_scene_range_for_directly_bound_mixed_facial_action(self):
         from dotanim.pipeline.clip_inspector import clear_clip_list_cache, refresh_clip_list_cache
@@ -2070,8 +2182,7 @@ class ClipOperators(unittest.TestCase):
                 clear_clip_list_cache()
                 if cached:
                     refresh_clip_list_cache(self.arm, scene=self.scene)
-                self.assertEqual(active_clip_binding(context, self.arm), (action if cached and not slotted else None,
-                                                                          None))
+                self.assertEqual(active_clip_binding(context, self.arm), (None, None))
                 self.scene.frame_start, self.scene.frame_end = 1, 100
                 self.assertEqual(bpy.ops.dotanim.sync_scene_range(), {'FINISHED'})
                 self.assertEqual((self.scene.frame_start, self.scene.frame_end), (12, 18))

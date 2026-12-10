@@ -627,7 +627,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         self._confirmed_binding = None
         self._reviewed_stamp = ...
         rig = active_armature(context)
-        action, _ = active_clip_binding(context, rig)
+        action, displayed_slot = active_clip_binding(context, rig)
         try:
             slot = service.resolve_export_slot(action, rig, scene=getattr(context, "scene", None))
             if skipped := get_skipped_sections(action, slot):
@@ -644,6 +644,9 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
             target = service.resolve_linked_export_path(action, slot)
             # Confirm paths on first use each session and again for external edits or copied or renamed Actions.
             approved = is_export_path_approved(action, slot, target, rig=rig)
+            displayed = get_source_path(action, displayed_slot, cached_only=True)
+            if displayed is not None and Path(bpy.path.abspath(str(displayed))).resolve() != target:
+                approved = False
             newer = read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION
             changed, live = check_external_conflict(target, get_sync_stamp(action, slot), verify_hash=True)
             copied = is_copied_or_renamed_action(action, slot)

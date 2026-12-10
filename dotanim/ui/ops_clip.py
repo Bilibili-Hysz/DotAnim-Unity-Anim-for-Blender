@@ -260,10 +260,12 @@ class DOTANIM_OT_toggle_shapekey_mute(_ClipCommand, bpy.types.Operator):
     mute: bpy.props.BoolProperty(name="Mute", translation_context=CONTEXT, options={"SKIP_SAVE"})
 
     def run(self, context, rig):
-        _, keys = _mesh_keys(context, self.mesh_name)
+        mesh, keys = _mesh_keys(context, self.mesh_name)
         action, slot = active_clip_binding(context, rig)
         if action is None:
-            action = _named_action("", rig)
+            action = live_facial_action(context, rig, (mesh,))
+            if action is None:
+                raise ValueError("Choose an existing Action")
         if set_shapekey_curves_mute(action, keys, key_name=self.key_name or None, mute=self.mute):
             mark_action_dirty(action, slot)
             bump_cache_revision()

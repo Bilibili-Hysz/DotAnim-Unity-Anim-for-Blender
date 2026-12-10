@@ -16,6 +16,7 @@ from ..platform.action_io import (
     is_curve_muted,
     is_modifier_only,
     iter_slot_fcurves,
+    nla_strip_slot,
     set_action_slot,
     supports_slotted_actions,
     suspended_action,
@@ -126,7 +127,17 @@ def _snapshot_pose(owners):
 
 
 def _reset_outgoing_object_channels(owner, action, slot):
-    for path, index in slot_fcurves(action, slot):
+    channels = set(slot_fcurves(action, slot))
+    animation = owner.animation_data
+    if animation.use_nla:
+        tracks = animation.nla_tracks
+        solo = any(track.is_solo for track in tracks)
+        for track in tracks:
+            if not track.mute and (track.is_solo or not solo):
+                for strip in track.strips:
+                    if strip.action is not None and not strip.mute:
+                        channels.update(slot_fcurves(strip.action, nla_strip_slot(strip)))
+    for path, index in channels:
         defaults = _OBJECT_CHANNEL_DEFAULTS.get(path)
         if defaults is not None and 0 <= index < len(defaults):
             getattr(owner, path)[index] = defaults[index]
@@ -221,8 +232,9 @@ def _restore_shape_values(snapshot):
 
 
 def _snapshot_view_layer(restore, view_layer, bindings):
-    armatures = (obj for obj in view_layer.objects if obj.type == "ARMATURE")
-    poses = _snapshot_pose(owner for rig in armatures for owner in (rig, *(rig.pose.bones if rig.pose else ())))
+    poses = _snapshot_pose(
+        owner for obj in view_layer.objects for owner in (obj, *(obj.pose.bones if obj.pose else ()))
+    )
     key_datablocks = {owner for owner in bindings if isinstance(owner, bpy.types.Key)}
     key_datablocks.update(
         keys for obj in view_layer.objects if obj.type == "MESH" and (keys := obj.data.shape_keys) is not None

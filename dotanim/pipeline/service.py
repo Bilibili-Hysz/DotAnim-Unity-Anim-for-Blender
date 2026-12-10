@@ -46,6 +46,7 @@ from ..platform.action_io import (
     collect_action_channel_summary,
     find_action_slot,
     index_slot_bindings,
+    iter_action_slots,
     object_slot_count,
     rig_key_action_slots,
     supports_slotted_actions,
@@ -566,7 +567,15 @@ def resolve_export_slot(action, armature, *, scene=None):
     if action is None or armature is None:
         raise ValueError("Choose an existing Action")
     slot = _resolve_export_slot(action, armature)
-    if slot is not None or not supports_slotted_actions() or object_slot_count(action):
+    if not supports_slotted_actions():
+        if getattr(action, "id_root", "") == "KEY" or not any(
+            binding.target_id_type == "OBJECT" for binding in iter_action_slots(action)
+        ):
+            meshes = inspect_armature(armature, scene=scene).meshes.values()
+            if not rig_key_action_slots(action, meshes):
+                raise ValueError("The Action has no compatible slot for this armature")
+        return slot
+    if slot is not None or object_slot_count(action):
         return slot
     all_keys = {slot for slot in action.slots if slot.target_id_type == "KEY"}
     if not all_keys:
