@@ -1,5 +1,12 @@
 # DotAnim changelog
 
+## 1.7.2
+
+- Fix Humanoid export on rotated and uniformly scaled armatures. Improve virtual T-pose alignment, hand orientation, ground estimation and root travel on fresh rigs. Existing Avatar calibration and manual snapshots take precedence.
+- Reduce sudden arm and leg flips near extension while preserving deliberate fast twist keys. Improve wrist and ankle tracking and numbered limb mapping.
+- Recheck export and restore destinations before replacement and protect verified backups during rollback.
+- Re-export affected actions from Blender. Existing clips are not rewritten. Check the target Avatar mapping if Unity selects different bones. Twist and skin deformation can still differ.
+
 ## 1.7.1
 
 - Use Blender's native `bpy.app.translations` registration (`register` / `unregister` plus standard `pgettext_iface` / `pgettext_rpt`) with a static `TRANSLATIONS_DICT`, removing all custom translation wrappers and language-override preferences.

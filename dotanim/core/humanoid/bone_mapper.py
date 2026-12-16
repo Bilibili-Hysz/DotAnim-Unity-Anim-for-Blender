@@ -329,19 +329,80 @@ def _candidate_key(leaf: str, rigify_spine: bool) -> tuple[str, bool, bool] | No
     return None
 
 
-def _disambiguate_aliases(keys: set[str]) -> dict[str, str]:
-    overrides = {}
+_Candidates = dict[str, list[tuple[bool, bool, bool, str]]]
+
+
+def _disambiguate_aliases(
+    candidates: _Candidates, parents: dict[str, str | None], mapping: dict[str, str]
+) -> dict[str, str | None]:
+    """Resolve overlapping names against the original candidates before moving any aliases."""
+    keys = set(candidates)
+    unique = {}
+    for key, options in candidates.items():
+        best = min(options)
+        if sum(option[:3] == best[:3] for option in options) == 1:
+            unique[key] = best[-1]
+
+    def chain(names: tuple[str, ...], *, signature: bool = False) -> bool:
+        if not all(name in unique for name in names):
+            return False
+        bones = [unique[name] for name in names]
+        for parent, child in zip(bones, bones[1:]):
+            if child in parents:
+                if parents[child] != parent:
+                    return False
+            elif not signature or parent.removesuffix(_bone_leaf(parent)) != child.removesuffix(_bone_leaf(child)):
+                return False
+        return True
+
+    overrides: dict[str, str | None] = {}
+    torso = ("hips", "spine1", "spine2", "chest")
+    numbered = keys.isdisjoint(_ALIASES["Spine"]) and keys.intersection(_ALIASES["UpperChest"]) == {"spine2"}
+    soma = numbered and chain((*torso, "neck1", "neck2", "head"), signature=True)
+    if numbered and (soma or chain(torso)) and mapping.get("Chest") != unique["chest"]:
+        overrides.update(spine1="spine", spine2="chest", chest="upperchest")
+
     for side, short, _ in _SIDES:
         upper_leg = side + "UpperLeg"
         leg_keys = set(map(_alias_key, _sided("Leg", side, short)))
         knee_keys = set(map(_alias_key, _sided("Knee", side, short)))
-        if not keys.intersection(_ALIASES[upper_leg]) and keys & knee_keys:
-            overrides.update(dict.fromkeys(keys & leg_keys, _alias_key(upper_leg)))
+        prefix = side.casefold()
+        leg, shin, foot = (prefix + joint for joint in ("leg", "shin", "foot"))
+        if keys.isdisjoint(_ALIASES[upper_leg]):
+            if keys & knee_keys:
+                overrides.update(dict.fromkeys(keys & leg_keys, _alias_key(upper_leg)))
+            elif (
+                upper_leg not in mapping
+                and chain(("hips", leg, shin, foot), signature=soma)
+                and mapping.get(side + "LowerLeg") != unique[leg]
+            ):
+                overrides[leg] = _alias_key(upper_leg)
 
         *zero_based, fourth = _THUMB_KEYS[side]
         if all(keys & forms for forms in zero_based) and not keys & fourth:
             for joint, forms in zip(_JOINTS, zero_based, strict=True):
                 overrides.update(dict.fromkeys(forms, _alias_key(side + "Thumb" + joint)))
+
+        if not soma:
+            continue
+        hand = prefix + "hand"
+        for digit in ("Index", "Middle", "Ring", "Little"):
+            label = "pinky" if digit == "Little" else digit.casefold()
+            stem = hand + label if hand + label + "1" in keys else prefix + label
+            links = tuple(stem + str(index) for index in range(1, 5))
+            end = stem + "end"
+            sequence = (hand, *links, end) if end in keys else (hand, *links)
+            if not chain(sequence, signature=end in keys) or keys.intersection((stem + "0", stem + "5")):
+                continue
+            humans = tuple(side + digit + joint for joint in _JOINTS)
+            if any(
+                keys.intersection(_ALIASES[human]) != {key} or mapping.get(human) == unique[key]
+                for human, key in zip(humans, links[:3], strict=True)
+            ):
+                continue
+            overrides[links[0]] = None
+            for key, human in zip(links[1:], humans, strict=True):
+                overrides[key] = _alias_key(human)
     return overrides
 
 
@@ -412,9 +473,22 @@ def _infer_joints(
         if bone in anatomical and parent is not None and parent in existing:
             children[parent].append(bone)
 
-    for side, _, _ in _SIDES:
+    def fill_numbered_foot(side: str, short: str) -> None:
+        lower_leg = mapping.get(side + "LowerLeg")
+        if lower_leg is None or len(children[lower_leg]) != 1:
+            return
+        foot = children[lower_leg][0]
+        stem = f"foot.{short.casefold()}."
+        if _bone_leaf(foot).casefold() != stem + "001" or len(children[foot]) != 1:
+            return
+        toes = children[foot][0]
+        if _bone_leaf(toes).casefold() == stem + "002":
+            fill((side + "Foot", side + "Toes"), [foot, toes])
+
+    for side, short, _ in _SIDES:
         fill_gap(side + "UpperArm", side + "LowerArm", side + "Hand")
         fill_gap(side + "UpperLeg", side + "LowerLeg", side + "Foot")
+        fill_numbered_foot(side, short)
         hand = mapping.get(side + "Hand")
         if hand is None:
             continue
@@ -445,7 +519,7 @@ def auto_map_humanoid_bones(
     deform_set = set(deform_bones or ())
     leaves = {bone: _bone_leaf(bone) for bone in existing}
     rigify_spine = _RIGIFY_SPINE_CHAIN.issubset(leaf.casefold() for leaf in leaves.values())
-    candidates: dict[str, list[tuple[bool, bool, bool, str]]] = defaultdict(list)
+    candidates: _Candidates = defaultdict(list)
     for bone, leaf in leaves.items():
         candidate = _candidate_key(leaf, rigify_spine)
         if candidate is None:
@@ -454,8 +528,11 @@ def auto_map_humanoid_bones(
         non_deform = bool(deform_set) and bone not in deform_set
         if not (non_deform and org):
             candidates[key].append((fallback, non_deform, org, bone))
-    for key, target in _disambiguate_aliases(set(candidates)).items():
-        candidates[target].extend(candidates.pop(key, ()))
+    overrides = _disambiguate_aliases(candidates, parent_map or {}, mapping)
+    moved = [(target, candidates.pop(key, ())) for key, target in overrides.items()]
+    for target, options in moved:
+        if target is not None:
+            candidates[target].extend(options)
     for human, aliases in _ALIASES.items():
         if human in mapping:
             continue

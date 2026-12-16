@@ -4,9 +4,7 @@
 from math import cos, radians, sin
 import unittest
 
-from _core_import import expose_dotanim
-
-expose_dotanim()
+import _core_import  # noqa: F401 - expose standalone modules before importing dotanim
 
 from dotanim.core.humanoid import (
     ForearmTwistMetrics, calibrate_humanoid_rig, measure_parallel_twist_error, rebalance_parallel_distal_twist,

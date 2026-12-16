@@ -27,8 +27,8 @@ from .muscle_solver import (
     muscle_quat_to_dof_angles,
     muscle_to_angle_deg,
     posed_humanoid_world,
+    prepare_humanoid_inverse,
     solve_humanoid_frame_forward,
-    solve_humanoid_frame_inverse,
     twist_links,
 )
 from .visual_pose import fold_limb_twist_quats
@@ -299,8 +299,8 @@ def measure_parallel_twist_error(
 ) -> ForearmTwistMetrics:
     """Measure public inverse/forward world errors and the remaining wrist muscle-frame X angle.
 
-    Both passes include serial folding and use the public solver's unclamped
-    muscles. Only supplied, calibrated hands contribute to the maxima.
+    Isolate the parallel allocation from whole-limb projection in both passes.
+    Only supplied, calibrated hands contribute to the maxima.
     """
     hands = [name for name in _HANDS if name in mapped_world_unity and name in calibration.bones]
     if not hands:
@@ -308,6 +308,7 @@ def measure_parallel_twist_error(
     errors = []
     residual = 0.0
     links = twist_links(calibration)
+    inverse = prepare_humanoid_inverse(calibration, project_bones=set())
     for enabled in (False, True):
         effective = resolve_effective_limb_rotations(
             calibration,
@@ -325,7 +326,7 @@ def measure_parallel_twist_error(
                     else _parent_frame(bone, effective, non_mapped_parent_unity)
                 )
                 pose[bone.rig_bone] = None, _relative(frame, effective[human])
-        muscles, root_t, root_q = solve_humanoid_frame_inverse(pose, calibration)
+        muscles, root_t, root_q = inverse(pose)
         decoded = solve_humanoid_frame_forward(muscles, root_t, root_q, calibration)
         world = {human: q for human, (_, q) in posed_humanoid_world(decoded, calibration).items()}
         # Public FK starts at Hips. A separately rooted arm is attached to

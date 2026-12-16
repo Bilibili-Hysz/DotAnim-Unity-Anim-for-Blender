@@ -11,9 +11,7 @@ from sys import stdlib_module_names
 import tomllib
 import unittest
 
-from _core_import import expose_dotanim
-
-expose_dotanim()
+import _core_import  # noqa: F401 - expose standalone modules before importing dotanim
 
 from dotanim.platform.i18n_catalog import CONTEXT, TRANSLATIONS_DICT
 

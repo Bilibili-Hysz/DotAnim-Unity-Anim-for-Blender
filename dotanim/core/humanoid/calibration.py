@@ -4,7 +4,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
-from math import cos, hypot, isfinite, radians
+from math import atan2, cos, hypot, isfinite, radians, sin
 from typing import cast
 
 from ..math_utils import (
@@ -20,6 +20,7 @@ from ..math_utils import (
     mat4_inv_trs,
     mat4_mul,
     quat_conjugate,
+    quat_dot,
     quat_mul,
     quat_normalize,
 )
@@ -30,6 +31,7 @@ from .human_trait import (
     CANONICAL_TPOSE_AXES,
     FINGER_BONES,
     HUMAN_BONE_PARENTS,
+    REQUIRED_HUMAN_BONES,
 )
 
 _IDENTITY: Quat = (1.0, 0.0, 0.0, 0.0)
@@ -148,6 +150,26 @@ _TPOSE_LIMB_BONES = {
     side + joint for side in ("Left", "Right") for joint in ("UpperArm", "LowerArm", "UpperLeg", "LowerLeg")
 }
 _TPOSE_AIM_BONES = _TPOSE_LIMB_BONES | {"LeftHand", "RightHand"} | (set(FINGER_BONES) & _AIM_CHILDREN.keys())
+_DEFAULT_AIM_TOLERANCE_DEG = 15.0
+_HAND_ELEVATION_LIMIT_DEG = 10.0
+_ARM_TOLERANCE_DEG = {
+    side + joint: limit
+    for side in ("Left", "Right")
+    for joint, limit in (("Shoulder", 20.0), ("UpperArm", 5.0), ("LowerArm", 5.0))
+}
+
+
+def _arm_swing(aligned: Vec3, direction: Vec3, normal: Vec3, limit_deg: float) -> Quat:
+    """Swing just inside the anatomical cone, allowing 5% of the incoming angle as margin."""
+    swing = _aim(aligned, direction, normal)
+    length = hypot(*swing[1:])
+    half_angle = atan2(length, swing[0])
+    half_limit = radians(limit_deg) / 2
+    if half_angle <= half_limit + 1e-12:
+        return _IDENTITY
+    correction = min(half_angle, 1.05 * half_angle - half_limit)
+    scale = sin(correction) / length
+    return (cos(correction), swing[1] * scale, swing[2] * scale, swing[3] * scale)
 
 
 def _joint_direction(positions: Mapping[str, Vec3], start: str, end: str) -> Vec3 | None:
@@ -246,6 +268,29 @@ def _ground_height(
     return 0.0
 
 
+def _supported_mesh_ground(
+    rest: Mapping[str, Mat4], bone_map: Mapping[str, str], mesh_ground: float
+) -> float:
+    """Trust the origin only when both low toes contradict the mesh minimum.
+
+    A toe pivot must be in the bottom third of the ankle height and within
+    5% of the hip-to-ankle span. A positive sole beneath either toe remains
+    evidence for an elevated rig, not a reason to snap it down.
+    """
+    hips = rest[bone_map["Hips"]][1][3]
+    for side in ("Left", "Right"):
+        toes = bone_map.get(side + "Toes")
+        if toes is None:
+            return mesh_ground
+        ankle = rest[bone_map[side + "Foot"]][1][3]
+        toe = rest[toes][1][3]
+        if not (0.0 < ankle < hips and 0.0 <= toe <= min(ankle / 3.0, 0.05 * (hips - ankle))):
+            return mesh_ground
+        if 0.0 <= mesh_ground <= toe:
+            return mesh_ground
+    return 0.0
+
+
 class _RigFit:
     """Fit mapped bones in parent order and retain the frames needed by their children."""
 
@@ -256,7 +301,7 @@ class _RigFit:
         parents: dict[str, str | None],
         human_description: HumanDescription | None,
         auto_tpose: bool,
-        aim_tolerance_deg: float,
+        aim_tolerance_deg: float | None,
         ground_y_unity: float | None,
         end_sites_unity: Mapping[str, Vec3] | None,
     ) -> None:
@@ -265,7 +310,8 @@ class _RigFit:
         self.parents = parents
         self.human_description = human_description
         self.auto_tpose = auto_tpose
-        self.aim_tolerance_deg = aim_tolerance_deg
+        self.anatomical_arms = auto_tpose and human_description is None and aim_tolerance_deg is None
+        self.aim_tolerance_deg = _DEFAULT_AIM_TOLERANCE_DEG if aim_tolerance_deg is None else aim_tolerance_deg
         self.end_sites_unity = end_sites_unity
         self.inverse_map = {rig: human for human, rig in bone_map.items()}
         if "Hips" not in bone_map or len(self.inverse_map) != len(bone_map):
@@ -389,7 +435,26 @@ class _RigFit:
         if human in FINGER_BONES and compatible_pose:
             avatar_local = _relative(self.avatar_deltas.get(parent, _IDENTITY), self.avatar_deltas[rig])
             delta = quat_mul(parent_delta, avatar_local)
-        if compatible_pose and human in _TPOSE_LIMB_BONES and aim:
+        arm_aim = None
+        if self.anatomical_arms and human in _ARM_TOLERANCE_DEG:
+            child = self.bone_map.get(_AIM_CHILDREN[human][0])
+            if child is not None:
+                arm_aim = _joint_direction(self.positions, rig, child)
+        if self.anatomical_arms and human.endswith("Hand"):
+            middle = self.bone_map.get(human.removesuffix("Hand") + "MiddleProximal")
+            hand_aim = _joint_direction(self.positions, rig, middle) if middle is not None else None
+            if hand_aim:
+                aligned = rotate_vector(parent_delta, hand_aim)
+                lateral, _, depth = aligned
+                span = hypot(lateral, depth)
+                if span > 1e-10:
+                    horizontal = (lateral / span, 0.0, depth / span)
+                    swing = _arm_swing(aligned, horizontal, normal, _HAND_ELEVATION_LIMIT_DEG)
+                    delta = quat_mul(swing, parent_delta)
+        elif arm_aim:
+            aligned = rotate_vector(parent_delta, arm_aim)
+            delta = quat_mul(_arm_swing(aligned, direction, normal, _ARM_TOLERANCE_DEG[human]), parent_delta)
+        elif compatible_pose and human in _TPOSE_LIMB_BONES and aim:
             aligned = rotate_vector(parent_delta, aim)
             if dot(aligned, direction) < cos(radians(self.aim_tolerance_deg)):
                 delta = quat_mul(_aim(aligned, direction, normal), parent_delta)
@@ -495,7 +560,7 @@ def _fit_rig(
     parents: dict[str, str | None],
     human_description: HumanDescription | None,
     auto_tpose: bool = True,
-    aim_tolerance_deg: float = 15.0,
+    aim_tolerance_deg: float | None = None,
     ground_y_unity: float | None = None,
     end_sites_unity: Mapping[str, Vec3] | None = None,
 ) -> HumanoidCalibration:
@@ -550,6 +615,8 @@ def _pose_geometry(
     parents: Mapping[str, str | None],
     calib: HumanoidCalibration,
     snapshot: Mapping[str, Mat4],
+    *,
+    targets: list[str] | None = None,
 ) -> dict[str, Mat4]:
     @cache
     def world(name: str) -> Mat4:
@@ -562,7 +629,35 @@ def _pose_geometry(
             local = compose_trs(position, calib.bones[calib.rig_to_human[name]].tpose_local_q, scale)
         return mat4_mul(world(parent), local) if parent else local
 
-    return {name: world(name) for name in rest}
+    return {name: world(name) for name in (rest if targets is None else targets)}
+
+
+def _scale_center_y(
+    rest: Mapping[str, Mat4], parents: Mapping[str, str | None], bind: HumanoidCalibration, *, anatomical_arms: bool
+) -> float:
+    """Measure a bilateral A-pose without baking the virtual arm cone into HumanScale."""
+    targets = []
+    for side in ("Left", "Right"):
+        arm = bind.bones[side + "UpperArm"]
+        elbow = bind.bone_map[side + "LowerArm"]
+        unchanged = abs(quat_dot(arm.rest_local_q, arm.tpose_local_q)) >= 1.0 - 1e-10
+        if unchanged or rest[elbow][1][3] >= rest[arm.rig_bone][1][3]:
+            return bind.body_rest_pos[1]
+        targets.extend((elbow, bind.bone_map[side + "Hand"]))
+    neutral = {} if anatomical_arms else _pose_geometry(rest, parents, bind, {}, targets=targets)
+    joints = {
+        human: cast(Vec3, tuple(row[3] for row in neutral.get(name, rest[name])[:3]))
+        for human, name in bind.bone_map.items()
+    }
+    if anatomical_arms:
+        for side in ("Left", "Right"):
+            upper, elbow, hand = side + "UpperArm", side + "LowerArm", side + "Hand"
+            if bind.bones[elbow].parent_human_bone != upper or bind.bones[hand].parent_human_bone != elbow:
+                return bind.body_rest_pos[1]
+            for joint in (elbow, hand):
+                lateral, _, depth = joints[joint]
+                joints[joint] = lateral, joints[upper][1], depth
+    return body_frame(joints)[0][1]
 
 
 def estimate_tpose_world_mats_unity(
@@ -571,9 +666,9 @@ def estimate_tpose_world_mats_unity(
     *,
     parent_map: Mapping[str, str | None] | None = None,
     human_description: HumanDescription | None = None,
-    aim_tolerance_deg: float = 15.0,
+    aim_tolerance_deg: float | None = None,
 ) -> dict[str, Mat4]:
-    """Compose estimated T-pose locals, propagating through unmapped helpers and leaves."""
+    """Compose estimated T-pose locals; an explicit tolerance overrides anatomical arm fitting."""
     parents = _parents(bone_map, parent_map)
     fitted = _fit_rig(
         rest_world_mats_unity,
@@ -594,20 +689,44 @@ def calibrate_humanoid_rig(
     auto_tpose: bool = True,
     tpose_world_mats_unity: Mapping[str, Mat4] | None = None,
     ground_y_unity: float | None = None,
+    mesh_ground_y_unity: float | None = None,
     end_sites_unity: Mapping[str, Vec3] | None = None,
 ) -> HumanoidCalibration:
-    """Fit excursion axes in virtual pose space, optionally using bind-world leaf tip positions."""
+    """Fit excursion axes in virtual pose space, optionally using bind-world leaf tip positions.
+
+    Pass vertex minima as mesh_ground_y_unity, never as authored ground_y_unity.
+    Avatar foot heights and explicit ground retain precedence over mesh evidence.
+    """
     rest = rest_world_mats_unity
     parents = _parents(bone_map, parent_map)
+    estimate_scale = False
+    if ground_y_unity is None and mesh_ground_y_unity is not None:
+        ground_y_unity = mesh_ground_y_unity
+        estimate_scale = (
+            tpose_world_mats_unity is None
+            and (human_description is None or human_description == HumanDescription())
+            and REQUIRED_HUMAN_BONES.issubset(bone_map)
+        )
+        if estimate_scale:
+            ground_y_unity = _supported_mesh_ground(rest, bone_map, mesh_ground_y_unity)
     bind = _fit_rig(
         rest,
         bone_map,
         parents=parents,
         human_description=human_description,
         auto_tpose=auto_tpose,
+        aim_tolerance_deg=_DEFAULT_AIM_TOLERANCE_DEG if tpose_world_mats_unity is not None else None,
         ground_y_unity=ground_y_unity,
         end_sites_unity=end_sites_unity,
     )
+    if estimate_scale and ground_y_unity is not None:
+        height = bind.body_rest_pos[1]
+        if auto_tpose:
+            height = _scale_center_y(rest, parents, bind, anatomical_arms=human_description is None)
+        if min(height, bind.hips_rest_pos_unity[1]) > ground_y_unity and all(
+            bind.bones[foot].axis_length > 0.0 for foot in ("LeftFoot", "RightFoot")
+        ):
+            bind.human_scale = height - ground_y_unity
     if not tpose_world_mats_unity:
         return bind
     pose = _pose_geometry(rest, parents, bind, tpose_world_mats_unity)

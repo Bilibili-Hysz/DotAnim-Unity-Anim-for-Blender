@@ -15,3 +15,6 @@ def expose_dotanim() -> None:
             spec = ModuleSpec(name, loader=None, is_package=True)
             spec.submodule_search_locations = [str(directory)]
             sys.modules[name] = module_from_spec(spec)
+
+
+expose_dotanim()

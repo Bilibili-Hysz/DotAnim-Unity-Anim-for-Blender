@@ -11,13 +11,16 @@ from pathlib import Path
 from stat import S_IMODE, S_ISREG
 from tempfile import NamedTemporaryFile
 from time import monotonic, sleep, time_ns
+from types import EllipsisType
 
 if os.name == "nt":
     import msvcrt
 else:
     import fcntl
 
+from . import managed_storage
 from .managed_storage import extension_user_root, managed_path
+from .namespace import EXTENSION_ID
 
 _MAX_INDEX_BYTES = 1024 * 1024
 _MAX_ENTRIES = 256
@@ -95,11 +98,10 @@ def _copy_bounded(source, target):
             output.write(chunk)
 
 
-def _replace_preserving_mode(temporary, destination):
+def _preserve_mode(temporary, destination):
     if os.name != "nt":
         with suppress(OSError):
             os.chmod(temporary, S_IMODE(destination.stat().st_mode))
-    os.replace(temporary, destination)
 
 
 def _dos_path(name: str) -> str:
@@ -112,6 +114,22 @@ def _dos_path(name: str) -> str:
 
 def canonical_path_str(path: Path) -> str:
     return os.path.normcase(_dos_path(str(Path(_dos_path(str(path))).resolve())))
+
+
+def _export_path(path, root, *, new_file=False):
+    resolved = Path(_dos_path(str(path.resolve())))
+    standalone = new_file and root is None and managed_storage.EXTENSION_MODULE == EXTENSION_ID
+    if standalone and not hasattr(getattr(managed_storage.bpy, "utils", None), "extension_path_user"):
+        return resolved
+    try:
+        directory = backup_root(create=False, root=root)
+    except ValueError as error:
+        if not standalone or "does not name an extension" not in str(error):
+            raise
+        return resolved
+    if Path(os.path.abspath(path)).is_relative_to(directory) or resolved.is_relative_to(canonical_path_str(directory)):
+        raise OSError("Cannot export into managed backup storage")
+    return resolved
 
 
 def capture_sync_stamp_from_bytes(path: Path, raw_bytes: bytes, stat: os.stat_result) -> SyncStamp:
@@ -279,14 +297,89 @@ def _backup_bucket(source, root):
     return bucket
 
 
-def _restore_staged_original(source: Path, entry: BackupEntry) -> None:
-    with _temporary(source.parent) as original:
-        _copy_bounded(entry.path, original)
-        _replace_preserving_mode(original, source)
+@dataclass(frozen=True, slots=True)
+class _FileState:
+    identity: tuple[int, ...]
+    digest: str
+
+
+def _file_identity(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ExternalConflictError("Expected a regular file without aliases")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode
+
+
+def _file_state(path) -> _FileState | None:
+    identity = _file_identity(path)
+    if identity is None:
+        return None
+    try:
+        digest = file_sha256(path)
+    except FileNotFoundError as error:
+        raise ExternalConflictError("The linked file disappeared") from error
+    if identity != _file_identity(path):
+        raise ExternalConflictError("The linked file changed during verification")
+    return _FileState(identity, digest)
+
+
+class _Replacement:
+    """Verify immediately before rename. Uncooperative writers can still race the final os.replace."""
+
+    def __init__(self, requested, destination):
+        self.requested = requested
+        self.destination = destination
+        self.before = _file_state(destination)
+
+    def require_stamp(self, expected_stamp: SyncStamp | None):
+        if expected_stamp is None:
+            matches = self.before is None
+        else:
+            matches = (
+                self.before is not None
+                and canonical_path_str(self.destination) == canonical_path_str(Path(expected_stamp.source_path))
+                and self.before.digest == expected_stamp.sha256
+            )
+        if not matches:
+            raise ExternalConflictError("The linked file has changed or has no verified baseline")
+
+    def _verify(self, expected):
+        if (
+            _file_state(self.destination) != expected
+            or canonical_path_str(self.requested) != os.path.normcase(str(self.destination))
+        ):
+            raise ExternalConflictError("The linked file changed before replacement")
+
+    def replace(self, temporary, digest, backup, limit):
+        _preserve_mode(temporary, self.destination)
+        self.written = _FileState(_file_identity(temporary), digest)
+        if limit > 0 and self.before is not None:
+            if backup is None or backup.sha256 != self.before.digest:
+                raise ExternalConflictError("The backup does not match the original file")
+            staged = _file_state(managed_path(backup.path.parents[2], backup.path))
+            if staged is None or staged.digest != backup.sha256:
+                raise ExternalConflictError("Backup checksum verification failed")
+        self._verify(self.before)
+        os.replace(temporary, self.destination)
+
+    def rollback(self, entry):
+        with _temporary(self.destination.parent) as original:
+            _copy_bounded(entry.path, original)
+            if file_sha256(original) != entry.sha256:
+                raise OSError("Backup checksum verification failed during rollback")
+            _preserve_mode(original, self.destination)
+            try:
+                self._verify(self.written)
+            except ExternalConflictError as error:
+                raise OSError(f"Destination changed. Original retained at {entry.path}") from error
+            os.replace(original, self.destination)
 
 
 @contextmanager
-def _publish_backup(bucket, source, trusted, index_path, staged, entry, entries, kept, rollback_destination):
+def _publish_backup(bucket, trusted, index_path, staged, entry, entries, kept, rollback):
     with _temporary(bucket) as index:
         rows = [dict(created_ns=e.created_ns, size=e.size, sha256=e.sha256) for e in kept]
         index.write_text(json.dumps(rows), encoding="utf-8")
@@ -299,10 +392,9 @@ def _publish_backup(bucket, source, trusted, index_path, staged, entry, entries,
             try:
                 os.replace(index, managed_path(trusted, index_path))
             except OSError:
-                if rollback_destination:
-                    # If rollback itself fails, leave the staged original recoverable.
+                if rollback is not None:
                     preserve_staged = True
-                    _restore_staged_original(source, entry)
+                    rollback(entry)
                     preserve_staged = False
                 raise
             preserve_staged = True
@@ -311,12 +403,12 @@ def _publish_backup(bucket, source, trusted, index_path, staged, entry, entries,
                 entry.path.unlink(missing_ok=True)
         for old in entries:
             if old not in kept:
-                with suppress(FileNotFoundError, PermissionError):
+                with suppress(OSError):
                     old.path.unlink()
 
 
 @contextmanager
-def _staged_backup(source, root, limit, *, retain=None, rollback_destination=False):
+def _staged_backup(source, root, limit, *, rollback=None, retain=None):
     """Stage the old file. Publish the index only if the caller's write succeeds."""
     if limit <= 0 or not source.is_file():
         yield None
@@ -343,9 +435,7 @@ def _staged_backup(source, root, limit, *, retain=None, rollback_destination=Fal
         if kept == entries:
             yield entry
         else:
-            with _publish_backup(
-                bucket, source, trusted, index_path, staged, entry, entries, kept, rollback_destination
-            ):
+            with _publish_backup(bucket, trusted, index_path, staged, entry, entries, kept, rollback):
                 yield entry
     _presence[root, Path(_dos_path(str(source)))] = True
     _presence[root, Path(source_path)] = True
@@ -357,10 +447,13 @@ class CommitResult:
     backup: BackupEntry | None
 
 
-def commit_new_file(target_dir: Path, stem: str, used: set[str], payload: bytes) -> tuple[Path, CommitResult]:
+def commit_new_file(
+    target_dir: Path, stem: str, used: set[str], payload: bytes, *, root: Path | None = None
+) -> tuple[Path, CommitResult]:
     """Publish a complete new clip under the first available batch filename."""
     if not payload:
         raise ValueError("Expected a nonempty clip payload")
+    _export_path(target_dir, root, new_file=True)
     with _temporary(target_dir, prefix=".dotanim_", suffix=".tmp") as temporary:
         temporary.write_bytes(payload)
         suffix = 1
@@ -371,6 +464,7 @@ def commit_new_file(target_dir: Path, stem: str, used: set[str], payload: bytes)
             destination = target_dir / f"{name}.anim"
             if folded in used or os.path.lexists(destination):
                 continue
+            _export_path(destination, root, new_file=True)
             try:
                 try:
                     os.link(temporary, destination)
@@ -407,24 +501,20 @@ def commit_file_with_backup(
     root: Path | None = None,
 ) -> CommitResult:
     """Publish a complete clip with a recoverable previous version."""
-    destination = Path(_dos_path(str(destination.resolve())))
+    requested = destination
+    destination = _export_path(requested, root)
     # A per-destination lock covers rollback staging and atomic replacement from a temp file.
     with _destination_lock(destination, root):
-        if (
-            require_stamp_match
-            and not allow_overwrite_conflict
-            and (
-                (expected_stamp is not None and not destination.is_file())
-                or check_external_conflict(destination, expected_stamp, verify_hash=True)[0]
-            )
-        ):
-            raise ExternalConflictError("The linked file has changed or has no verified baseline")
+        replacement = _Replacement(requested, destination)
+        if require_stamp_match and not allow_overwrite_conflict:
+            replacement.require_stamp(expected_stamp)
+        limit = max_backups if replacement.before is not None else 0
         with (
-            _staged_backup(destination, root, max_backups, rollback_destination=True) as backup,
+            _staged_backup(destination, root, limit, rollback=replacement.rollback) as backup,
             _temporary(destination.parent) as temporary,
         ):
             temporary.write_bytes(payload_bytes)
-            _replace_preserving_mode(temporary, destination)
+            replacement.replace(temporary, sha256(payload_bytes).hexdigest(), backup, limit)
         stamp = capture_sync_stamp_from_bytes(destination, payload_bytes, destination.stat())
         return CommitResult(stamp, backup)
 
@@ -435,8 +525,11 @@ def restore_backup_with_stamp(
     *,
     root: Path | None = None,
     max_backups: int = 1,
+    expected_stamp: SyncStamp | None | EllipsisType = ...,
 ) -> tuple[BackupEntry, SyncStamp]:
-    source = Path(_dos_path(str(source.resolve())))
+    """Restore a backup. Omit expected_stamp to skip review, or pass None to require absence."""
+    requested = source
+    source = _export_path(requested, root)
     with _destination_lock(source, root):
         entries = list_backups(source, root=root)
         entry = next((e for e in entries if backup_id is None or e.backup_id == backup_id), None)
@@ -444,12 +537,16 @@ def restore_backup_with_stamp(
             raise FileNotFoundError("No matching backup is available")
         if not source.parent.is_dir():
             raise FileNotFoundError("The clip folder is unavailable")
+        replacement = _Replacement(requested, source)
+        if expected_stamp is not ...:
+            replacement.require_stamp(expected_stamp)
         with _temporary(source.parent) as temporary:
             _copy_bounded(entry.path, temporary)
             if file_sha256(temporary) != entry.sha256:
                 raise ValueError("Backup checksum verification failed")
-            limit = max(max_backups, 2) if source.is_file() and file_sha256(source) != entry.sha256 else 0
-            with _staged_backup(source, root, limit, retain=entry, rollback_destination=True):
-                _replace_preserving_mode(temporary, source)
+            changed = replacement.before is not None and replacement.before.digest != entry.sha256
+            limit = max(max_backups, 2) if changed else 0
+            with _staged_backup(source, root, limit, retain=entry, rollback=replacement.rollback) as backup:
+                replacement.replace(temporary, entry.sha256, backup, limit)
         _presence[root, source] = True
         return entry, SyncStamp(canonical_path_str(source), source.stat().st_mtime_ns, entry.size, entry.sha256)

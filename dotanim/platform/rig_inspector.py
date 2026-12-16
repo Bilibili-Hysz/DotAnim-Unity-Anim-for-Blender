@@ -5,9 +5,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from math import isfinite
 from typing import cast
 
 import bpy
+from mathutils import Matrix
 
 from ..core.math_utils import Mat4
 
@@ -44,6 +46,26 @@ class RigInfo:
     bones: dict[str, BoneInfo]
     path_to_bone: dict[str, str]
     meshes: dict[str, bpy.types.Object]
+    humanoid_basis: Matrix | None = None
+
+    @property
+    def humanoid_unit_scale(self) -> float:
+        return self.humanoid_basis.col[0].length if self.humanoid_basis is not None else 1.0
+
+
+def _humanoid_basis(world: Matrix) -> Matrix | None:
+    """Freeze the origin-free object basis, retaining local space for unsupported affine transforms."""
+    linear = world.to_3x3()
+    if linear.is_identity or not linear.determinant() > 0.0:
+        return None
+    first, second, third = linear.col
+    lengths = (first.length_squared, second.length_squared, third.length_squared)
+    tolerance = 1e-6 * max(lengths)
+    if not isfinite(tolerance) or min(lengths) <= 0.0 or max(lengths) - min(lengths) > tolerance:
+        return None
+    if max(abs(first.dot(second)), abs(second.dot(third)), abs(third.dot(first))) > tolerance:
+        return None
+    return linear.to_4x4()
 
 
 def mesh_armatures(obj: bpy.types.Object) -> set[bpy.types.Object]:
@@ -91,17 +113,24 @@ def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene |
     for obj in scene.objects if scene is not None else ():
         if obj.type == "MESH" and armature_obj in mesh_armatures(obj):
             meshes[obj.name] = obj
-    return RigInfo(armature_obj.name, bones, {bone.path: bone.name for bone in bones.values()}, meshes)
+    return RigInfo(
+        armature_obj.name,
+        bones,
+        {bone.path: bone.name for bone in bones.values()},
+        meshes,
+        humanoid_basis=_humanoid_basis(armature_obj.matrix_world),
+    )
 
 
 def estimate_rig_ground_y_unity(rig_info: RigInfo, armature_obj: bpy.types.Object) -> float | None:
-    """Find the lowest rest vertex in armature coordinates (Blender Z is Unity Y)."""
-    inverse = armature_obj.matrix_world.inverted_safe()
+    """Find the lowest rest vertex in the origin-relative Humanoid frame."""
+    world = armature_obj.matrix_world
+    to_rig = Matrix.Translation(-world.translation) if rig_info.humanoid_basis is not None else world.inverted_safe()
     lowest = None
     for mesh in rig_info.meshes.values():
         if mesh.data.vertices:
-            to_armature = inverse @ mesh.matrix_world
-            height = min((to_armature @ vertex.co).z for vertex in mesh.data.vertices)
+            to_humanoid = to_rig @ mesh.matrix_world
+            height = min((to_humanoid @ vertex.co).z for vertex in mesh.data.vertices)
             lowest = height if lowest is None else min(lowest, height)
     return lowest
 

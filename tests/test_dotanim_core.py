@@ -11,9 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
-from _core_import import expose_dotanim
-
-expose_dotanim()
+import _core_import  # noqa: F401 - expose standalone modules before importing dotanim
 
 from dotanim.core.codec import (
     AnimHeaderPreview, inspect_anim_header, inspect_anim_preview, parse_anim_file, parse_anim_text, parse_clip,

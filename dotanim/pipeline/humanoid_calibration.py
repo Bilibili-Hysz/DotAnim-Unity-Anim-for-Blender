@@ -27,11 +27,13 @@ from ..core.math_utils import (
 from ..platform.namespace import rig_options, stored_rig_options
 from ..platform.rig_inspector import RigInfo, estimate_rig_ground_y_unity
 from ..state import rig_profile
+from .track_codec import mat4_from_bpy
 
 FOOT_LENGTHS_KEY = "unity_anim_clip_foot_lengths"
 LEG_STRETCH_KEY = "unity_anim_leg_stretch"
 ARM_STRETCH_KEY = "unity_anim_arm_stretch"
 AVATAR_DESCRIPTION_KEY = "unity_anim_clip_avatar_description"
+_GROUND_SNAP_HIP_FRACTION = 0.005
 
 
 class MissingHumanoidHipsError(ValueError):
@@ -79,6 +81,7 @@ def calibrate_rig(
     auto_map_unmapped: bool = True,
     hydrate_profile: bool = True,
 ) -> tuple[HumanoidCalibration, dict[str, Mat4]]:
+    hydrate_profile = hydrate_profile and getattr(armature_obj, "is_editable", armature_obj.library is None)
     if hydrate_profile:
         rig_profile.hydrate_rig_profile(armature_obj)
     parents = {name: bone.parent_name for name, bone in rig.bones.items()}
@@ -97,7 +100,18 @@ def calibrate_rig(
     if "Hips" not in mapping:
         raise MissingHumanoidHipsError("Humanoid sync requires Hips mapped to an existing rig bone")
 
-    rest = {name: blender_mat4_to_unity(bone.rest_local) for name, bone in rig.bones.items()}
+    basis = mat4_from_bpy(rig.humanoid_basis) if rig.humanoid_basis is not None else None
+    scale = rig.humanoid_unit_scale
+    units: Mat4 = ((scale, 0, 0, 0), (0, scale, 0, 0), (0, 0, scale, 0), (0, 0, 0, 1))
+    inverse_units = mat4_inv_trs(units)
+
+    def world_matrix(matrix: Mat4) -> Mat4:
+        """Rotate the whole skeleton, scaling distances but not inherited bone axes."""
+        if basis is not None:
+            matrix = mat4_mul(mat4_mul(basis, matrix), inverse_units)
+        return blender_mat4_to_unity(matrix)
+
+    rest = {name: world_matrix(bone.rest_local) for name, bone in rig.bones.items()}
     settings = rig_options(armature_obj) if hydrate_profile else stored_rig_options(armature_obj)
     pending = {} if hydrate_profile else rig_profile.pending_calibration_profile(armature_obj, settings)
     mode = pending.get("calibration_source", getattr(settings, "calibration_source", None))
@@ -113,35 +127,42 @@ def calibrate_rig(
         if matrices is None and settings:
             matrices = {item.name: item.matrix for item in settings.tpose_snapshot}
         snapshot = {
-            name: blender_mat4_to_unity(tuple(matrix[i : i + 4] for i in range(0, 16, 4)))
+            name: world_matrix(tuple(matrix[i : i + 4] for i in range(0, 16, 4)))
             for name, matrix in (matrices or {}).items()
         }
     if description is None:
         description = _avatar_description(armature_obj)
-    has_foot_height = any(
+        if auto_tpose and mode in (None, "AUTO_VIRTUAL") and description == HumanDescription():
+            description = None
+    has_foot_height = description is not None and any(
         human in mapping and (limit := description.limits.get(human)) and limit.length > 0.0
         for human in ("LeftFoot", "RightFoot")
     )
+    ground_y = None if has_foot_height else estimate_rig_ground_y_unity(rig, armature_obj)
+    rest_hip_y = rest[mapping["Hips"]][1][3]
+    if ground_y is not None and rest_hip_y > 0.0 and abs(ground_y) <= _GROUND_SNAP_HIP_FRACTION * rest_hip_y:
+        ground_y = 0.0
     calibration = calibrate_humanoid_rig(
         rest,
         mapping,
         parent_map=parents,
         auto_tpose=auto_tpose,
         human_description=description,
-        ground_y_unity=None if has_foot_height else estimate_rig_ground_y_unity(rig, armature_obj),
+        mesh_ground_y_unity=ground_y,
         tpose_world_mats_unity=snapshot,
     )
     calibration.has_translation_dof |= bool(
         pending.get("has_translation_dof", getattr(settings, "has_translation_dof", False))
     )
-    local_rest = {
-        name: mat4_mul(mat4_inv_trs(rest[parent]), rest[name]) if (parent := parents[name]) else rest[name]
-        for name in mapping.values()
-    }
+    local_rest = {}
+    for name in mapping.values():
+        parent = parents[name]
+        local = mat4_mul(mat4_inv_trs(rest[parent]), rest[name]) if parent else rest[name]
+        local_rest[name] = mat4_mul(local, units) if scale != 1.0 else local
     return calibration, local_rest
 
 
 def transform_position(matrix: Mat4, position: Vec3) -> Vec3:
-    """Transform a point without mixing rest scale into the rotation conversion."""
+    """Map a bone location through its unit-aware rest transform or its inverse on import."""
     point = (*position, 1.0)
     return cast(Vec3, tuple(quat_dot(row, point) for row in matrix[:3]))

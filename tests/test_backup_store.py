@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Verify backup isolation, retention and sync stamps without a Blender runtime."""
 
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
@@ -12,12 +13,10 @@ from time import monotonic
 import unittest
 from unittest.mock import patch
 
-from _core_import import expose_dotanim
-
-expose_dotanim()
+import _core_import  # noqa: F401 - expose standalone modules before importing dotanim
 
 from dotanim.platform import backup_store as store
-from dotanim.platform import presets
+from dotanim.platform import managed_storage, presets
 
 
 class BackupStoreTests(unittest.TestCase):
@@ -51,6 +50,26 @@ class BackupStoreTests(unittest.TestCase):
         self.assertEqual(set(self.backups.rglob('*.anim')), {entries[-1].path})
         self.assertEqual(list(self.source.parent.iterdir()), [self.source])
 
+    def test_obsolete_backup_cleanup_error_keeps_published_commit(self):
+        obsolete = self.save(b'prior')
+        self.source.write_bytes(b'current')
+        store.clear_backup_cache()
+        unlink = Path.unlink
+
+        def fail_obsolete(path, **kwargs):
+            if path == obsolete.path:
+                self.assertEqual(self.source.read_bytes(), b'export')
+                self.assertEqual(store.latest_backup(self.source, root=self.root).path.read_bytes(), b'current')
+                raise OSError('obsolete backup is busy')
+            return unlink(path, **kwargs)
+
+        with patch.object(Path, 'unlink', fail_obsolete):
+            result = store.commit_file_with_backup(self.source, b'export', root=self.root)
+        self.assertEqual(result.stamp, store.capture_sync_stamp(self.source))
+        self.assertEqual(store.list_backups(self.source, root=self.root), (result.backup,))
+        self.assertTrue(store.has_backup(self.source, root=self.root, cached_only=True))
+        self.assertEqual(obsolete.path.read_bytes(), b'prior')
+
     def test_restore_verifies_the_bytes_before_replacing(self):
         old = self.save(b'old', 3)
         self.save(b'new', 3)
@@ -72,6 +91,49 @@ class BackupStoreTests(unittest.TestCase):
             store.restore_backup_with_stamp(self.source, recoverable.backup_id, root=self.root)
         self.assertEqual(self.source.read_bytes(), b'changed')
         self.assertEqual(list(self.source.parent.iterdir()), [self.source])
+
+    def test_restore_checks_reviewed_content_under_lock(self):
+        prior = self.save(b'prior')
+        self.source.write_bytes(b'local')
+        stamp = store.capture_sync_stamp(self.source)
+        lock = store._destination_lock
+
+        @contextmanager
+        def changed_at_lock(destination, root):
+            with lock(destination, root):
+                self.source.write_bytes(b'other')
+                os.utime(self.source, ns=(stamp.mtime_ns, stamp.mtime_ns))
+                yield
+
+        with patch.object(store, '_destination_lock', changed_at_lock), self.assertRaises(store.ExternalConflictError):
+            store.restore_backup_with_stamp(self.source, root=self.root, expected_stamp=stamp)
+        self.assertEqual(self.source.read_bytes(), b'other')
+        self.assertEqual(store.list_backups(self.source, root=self.root), (prior,))
+        other = self.source.with_name('other.anim')
+        other.write_bytes(b'other')
+        with self.assertRaises(store.ExternalConflictError):
+            store.restore_backup_with_stamp(self.source, root=self.root, expected_stamp=store.capture_sync_stamp(other))
+        current = store.capture_sync_stamp(self.source)
+        restored, stamp = store.restore_backup_with_stamp(self.source, root=self.root, expected_stamp=current)
+        self.assertEqual((restored, stamp), (prior, store.capture_sync_stamp(self.source)))
+        self.assertEqual(self.source.read_bytes(), b'prior')
+        self.assertEqual(store.latest_backup(self.source, root=self.root).path.read_bytes(), b'other')
+
+    def test_restore_distinguishes_reviewed_absence_from_omitted_stamp(self):
+        prior = self.save(b'prior')
+        self.source.write_bytes(b'appeared')
+        stamp = store.capture_sync_stamp(self.source)
+        with self.assertRaises(store.ExternalConflictError):
+            store.restore_backup_with_stamp(self.source, root=self.root, expected_stamp=None)
+        self.assertEqual(self.source.read_bytes(), b'appeared')
+        self.source.unlink()
+        with self.assertRaises(store.ExternalConflictError):
+            store.restore_backup_with_stamp(self.source, root=self.root, expected_stamp=stamp)
+        self.assertFalse(self.source.exists())
+        restored, stamp = store.restore_backup_with_stamp(self.source, root=self.root, expected_stamp=None)
+        self.assertEqual((restored, stamp), (prior, store.capture_sync_stamp(self.source)))
+        self.assertEqual(self.source.read_bytes(), b'prior')
+        self.assertEqual(store.list_backups(self.source, root=self.root), (prior,))
 
     def test_rejects_backup_storage_inside_assets(self):
         self.source.write_bytes(b'clip')
@@ -125,6 +187,30 @@ class BackupStoreTests(unittest.TestCase):
         self.assertEqual(store.latest_backup(self.source, root=self.root), first)
         self.assertEqual(set(self.backups.rglob('*.anim')), {first.path})
 
+    def test_backup_only_publishes_without_replacing_source(self):
+        self.source.write_bytes(b'original')
+        with store._destination_lock(self.source, self.root), store._staged_backup(self.source, self.root, 1) as entry:
+            self.assertEqual(entry.path.read_bytes(), b'original')
+            self.assertEqual(store.list_backups(self.source, root=self.root), ())
+        self.assertEqual(store.latest_backup(self.source, root=self.root), entry)
+        self.assertEqual(self.source.read_bytes(), b'original')
+
+    def test_backup_only_index_failure_cleans_stage_and_preserves_error(self):
+        prior = self.save(b'prior')
+        self.source.write_bytes(b'current')
+        index = prior.path.with_name('index.json')
+        before = index.read_bytes()
+        failure = PermissionError('index is locked')
+        with self.assertRaises(PermissionError) as raised:
+            with store._staged_backup(self.source, self.root, 1) as staged:
+                self.assertEqual(staged.path.read_bytes(), b'current')
+                self.source.write_bytes(b'external')
+                self.enterContext(patch.object(os, 'replace', side_effect=failure))
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(self.source.read_bytes(), b'external')
+        self.assertEqual(index.read_bytes(), before)
+        self.assertEqual(set(index.parent.iterdir()), {index, prior.path})
+
     def test_external_conflict_fast_path_and_content_changes(self):
         self.assertIsNone(store.capture_sync_stamp(self.source))
         self.source.write_bytes(b'first')
@@ -166,6 +252,17 @@ class BackupStoreTests(unittest.TestCase):
         self.assertEqual(result.stamp, store.capture_sync_stamp(self.source))
         self.assertEqual(result.backup.path.read_bytes(), b'other')
 
+    def test_locked_commit_accepts_reviewed_absence_and_unchanged_bytes(self):
+        created = store.commit_file_with_backup(self.source, b'local', expected_stamp=None,
+                                                require_stamp_match=True, root=self.root)
+        self.assertIsNone(created.backup)
+        later = created.stamp.mtime_ns + 2_000_000_000
+        os.utime(self.source, ns=(later, later))
+        result = store.commit_file_with_backup(self.source, b'export', expected_stamp=created.stamp,
+                                               require_stamp_match=True, root=self.root)
+        self.assertEqual(result.backup.path.read_bytes(), b'local')
+        self.assertEqual(self.source.read_bytes(), b'export')
+
     def test_failed_commit_preserves_last_good_backup_and_disk(self):
         prior = self.save(b'last good')
         self.source.write_bytes(b'on disk')
@@ -180,6 +277,205 @@ class BackupStoreTests(unittest.TestCase):
             self.assertEqual(self.source.read_bytes(), b'on disk')
             self.assertEqual(store.list_backups(self.source, root=self.root), (prior,))
             self.assertEqual(set(self.backups.rglob('*.anim')), {prior.path})
+
+    def after_payload_write(self, change):
+        write = Path.write_bytes
+
+        def inject(path, data):
+            size = write(path, data)
+            if data == b'export' and path.parent == self.source.parent and path != self.source:
+                change()
+            return size
+
+        return patch.object(Path, 'write_bytes', inject)
+
+    def test_rechecks_disk_after_staging_and_writing_payload(self):
+        prior = self.save(b'prior')
+        for change in ('edit', 'same size', 'replacement', 'removed', 'appeared', 'override', 'disabled'):
+            with self.subTest(change=change):
+                self.source.unlink(missing_ok=True)
+                if change != 'appeared':
+                    self.source.write_bytes(b'local')
+                stamp = store.capture_sync_stamp(self.source)
+                external = {'same size': b'other', 'replacement': b'local'}.get(change, b'external')
+
+                def race():
+                    if change == 'removed':
+                        self.source.unlink()
+                    elif change == 'replacement':
+                        other = self.source.with_name('other.anim')
+                        other.write_bytes(external)
+                        other.replace(self.source)
+                    else:
+                        self.source.write_bytes(external)
+                    if change in ('same size', 'replacement'):
+                        os.utime(self.source, ns=(stamp.mtime_ns, stamp.mtime_ns))
+
+                with self.after_payload_write(race), self.assertRaises(store.ExternalConflictError):
+                    store.commit_file_with_backup(
+                        self.source, b'export', expected_stamp=stamp, require_stamp_match=change != 'disabled',
+                        allow_overwrite_conflict=change == 'override', max_backups=int(change != 'disabled'),
+                        root=self.root,
+                    )
+                if change == 'removed':
+                    self.assertFalse(self.source.exists())
+                else:
+                    self.assertEqual(self.source.read_bytes(), external)
+                self.assertEqual(store.list_backups(self.source, root=self.root), (prior,))
+                self.assertEqual(set(self.backups.rglob('*.anim')), {prior.path})
+
+    def test_rechecks_staged_and_reused_backup_bytes(self):
+        for reuse in (False, True):
+            with self.subTest(reuse=reuse):
+                prior = self.save(b'local' if reuse else b'prior')
+                self.source.write_bytes(b'local')
+                index = prior.path.with_name('index.json')
+                before = index.read_bytes()
+
+                def tamper():
+                    staged = prior.path if reuse else next(path for path in self.backups.rglob('*.anim') if path != prior.path)
+                    staged.write_bytes(b'other')
+
+                with self.after_payload_write(tamper), self.assertRaises(ValueError):
+                    store.commit_file_with_backup(self.source, b'export', root=self.root)
+                self.assertEqual(self.source.read_bytes(), b'local')
+                self.assertEqual(index.read_bytes(), before)
+                self.assertEqual(set(self.backups.rglob('*.anim')), {prior.path})
+
+    def test_corrupt_copy_cannot_supply_its_own_baseline(self):
+        self.source.write_bytes(b'local')
+
+        def corrupt_copy(source, staged):
+            staged.write_bytes(b'other')
+
+        with patch.object(store, '_copy_bounded', corrupt_copy), self.assertRaises(store.ExternalConflictError):
+            store.commit_file_with_backup(self.source, b'export', root=self.root)
+        self.assertEqual(self.source.read_bytes(), b'local')
+        self.assertFalse(list(self.backups.rglob('*.anim')))
+        self.assertFalse(store.has_backup(self.source, root=self.root, cached_only=True))
+
+    def test_new_hardlink_after_staging_cancels_replacement(self):
+        self.source.write_bytes(b'local')
+        alias = self.source.with_name('alias.anim')
+        with self.after_payload_write(lambda: alias.hardlink_to(self.source)), self.assertRaises(store.ExternalConflictError):
+            store.commit_file_with_backup(self.source, b'export', root=self.root)
+        self.assertTrue(alias.samefile(self.source))
+        self.assertEqual(self.source.read_bytes(), b'local')
+        self.assertFalse(list(self.backups.rglob('*.anim')))
+
+    def test_failed_publish_keeps_external_change_and_recoverable_original(self):
+        prior = self.save(b'prior')
+        replace = os.replace
+        for change in ('edit', 'replacement', 'removed', 'rollback blocked'):
+            with self.subTest(change=change):
+                self.source.write_bytes(b'local')
+                before = set(self.backups.rglob('*.anim'))
+
+                def fail_index(source, target):
+                    if target.name == 'index.json':
+                        self.assertEqual(self.source.read_bytes(), b'export')
+                        timestamp = self.source.stat().st_mtime_ns
+                        if change == 'removed':
+                            self.source.unlink()
+                        elif change == 'edit':
+                            self.source.write_bytes(b'edited')
+                        elif change == 'replacement':
+                            other = self.source.with_name('other.anim')
+                            other.write_bytes(b'export')
+                            replace(other, self.source)
+                        if change in ('edit', 'replacement'):
+                            os.utime(self.source, ns=(timestamp, timestamp))
+                        raise PermissionError('index is locked')
+                    if change == 'rollback blocked' and target == self.source and source.read_bytes() == b'local':
+                        raise PermissionError('rollback is blocked')
+                    replace(source, target)
+
+                with patch.object(os, 'replace', side_effect=fail_index), self.assertRaises(OSError):
+                    store.commit_file_with_backup(self.source, b'export', root=self.root)
+                if change == 'removed':
+                    self.assertFalse(self.source.exists())
+                else:
+                    self.assertEqual(self.source.read_bytes(), b'edited' if change == 'edit' else b'export')
+                self.assertEqual(store.list_backups(self.source, root=self.root), (prior,))
+                [recovery] = set(self.backups.rglob('*.anim')) - before
+                self.assertEqual(recovery.read_bytes(), b'local')
+
+    def test_exports_reject_only_managed_backup_tree(self):
+        entry = self.save(b'original')
+        nested = entry.path.parent / 'nested'
+        nested.mkdir()
+        used = set()
+        for path in (entry.path, nested / 'New.anim'):
+            with self.subTest(path=path), self.assertRaises(OSError):
+                store.commit_file_with_backup(path, b'export', root=self.root, max_backups=0)
+        with self.assertRaises(OSError):
+            store.commit_new_file(nested, 'Batch', used, b'export', root=self.root)
+        with patch.object(managed_storage, 'bpy') as blender:
+            blender.utils.extension_path_user.return_value = str(self.root)
+            with self.assertRaises(OSError):
+                store.commit_new_file(nested, 'Batch', used, b'export')
+        self.assertEqual(used, set())
+        self.assertEqual(list(nested.iterdir()), [])
+        self.assertEqual(entry.path.read_bytes(), b'original')
+        outside = self.root.parent / 'backups'
+        outside.mkdir()
+        target, _ = store.commit_new_file(outside, 'Batch', used, b'export', root=self.root)
+        store.commit_file_with_backup(target, b'updated', root=self.root)
+        self.assertEqual(target.read_bytes(), b'updated')
+
+    def test_direct_blender_import_can_export_new_file_without_extension(self):
+        used = set()
+        with patch.object(managed_storage, 'bpy') as blender:
+            blender.utils.extension_path_user.side_effect = ValueError('The "package" does not name an extension')
+            path, result = store.commit_new_file(self.source.parent, 'Walk', used, b'export')
+        self.assertEqual(path, self.source)
+        self.assertEqual(path.read_bytes(), b'export')
+        self.assertEqual(result.stamp, store.capture_sync_stamp(path))
+        self.assertEqual(used, {'walk'})
+
+    def test_new_file_propagates_storage_errors(self):
+        used = set()
+        with patch.object(managed_storage, 'bpy') as blender:
+            lookup = blender.utils.extension_path_user
+            lookup.side_effect = ValueError('The "package" does not name an extension')
+            with patch.object(managed_storage, 'EXTENSION_MODULE', 'bl_ext.repo.dotanim'), self.assertRaises(ValueError):
+                store.commit_new_file(self.source.parent, 'Walk', used, b'export')
+            lookup.side_effect = ValueError('invalid storage path')
+            with self.assertRaisesRegex(ValueError, 'invalid storage path'):
+                store.commit_new_file(self.source.parent, 'Walk', used, b'export')
+            lookup.side_effect = PermissionError('storage unavailable')
+            with self.assertRaises(PermissionError):
+                store.commit_new_file(self.source.parent, 'Walk', used, b'export')
+            self.root.write_bytes(b'not a directory')
+            with self.assertRaisesRegex(OSError, 'Managed storage path is unsafe'):
+                store.commit_new_file(self.source.parent, 'Walk', used, b'export', root=self.root)
+        self.assertEqual(used, set())
+        self.assertEqual(list(self.source.parent.iterdir()), [])
+
+    def test_redirected_directory_cannot_target_backups(self):
+        entry = self.save(b'original')
+        alias = self.root.parent / 'alias'
+
+        def redirect(directory):
+            if os.name == 'nt':
+                from _winapi import CreateJunction
+                CreateJunction(str(directory), str(alias))
+            else:
+                alias.symlink_to(directory, target_is_directory=True)
+
+        def retarget():
+            alias.rmdir() if os.name == 'nt' else alias.unlink()
+            redirect(entry.path.parent)
+
+        redirect(self.source.parent)
+        with self.after_payload_write(retarget), self.assertRaises(store.ExternalConflictError):
+            store.commit_file_with_backup(alias / self.source.name, b'export', root=self.root)
+        with self.assertRaises(OSError):
+            store.commit_file_with_backup(alias / entry.path.name, b'export', root=self.root)
+        with self.assertRaises(OSError):
+            store.commit_new_file(alias, 'Batch', set(), b'export', root=self.root)
+        self.assertEqual(entry.path.read_bytes(), b'original')
+        self.assertEqual(self.source.read_bytes(), b'original')
 
     def test_explicit_refresh_and_independent_cache_entries(self):
         self.assertFalse(store.has_backup(self.source, root=self.root))

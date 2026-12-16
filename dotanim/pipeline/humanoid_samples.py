@@ -18,8 +18,8 @@ from ..core.humanoid import (
     HumanoidCalibration,
     get_ik_goal_tq,
     posed_humanoid_world,
-    solve_humanoid_frame_inverse,
 )
+from ..core.humanoid.muscle_solver import prepare_humanoid_inverse
 from ..core.ir import FloatTrack, Keyframe
 from ..core.math_utils import (
     Mat4,
@@ -142,6 +142,7 @@ class HumanoidSamples:
         include_ik_goals: bool,
         *,
         visual: bool = False,
+        project_limbs: bool = True,
         use_tdof: bool = True,
         groups: set[str] | None = None,
     ) -> None:
@@ -163,11 +164,14 @@ class HumanoidSamples:
         self.rotation = tuple(array("d") for _ in ROOT_Q)
         self.root_moved = groups is not None and "root_t" in groups
         self.root_turned = groups is not None and "root_q" in groups
-        self.rest = solve_humanoid_frame_inverse({}, calibration)[1:] if visual else None
+        self._solve = prepare_humanoid_inverse(
+            calibration, continuous=True, project_bones=names if project_limbs else set(),
+        )
+        self.rest = self._solve({})[1:] if visual else None
 
     def append(self, local: LocalPose, visual_goals: dict[str, tuple[Vec3, Quat]] | None = None) -> None:
         calibration = self.calibration
-        values, root_t, root_q = solve_humanoid_frame_inverse(local, calibration)
+        values, root_t, root_q = self._solve(local)
         for name, samples in self.muscles.items():
             samples.append(values[name])
         _append_components(self.translation, root_t)
