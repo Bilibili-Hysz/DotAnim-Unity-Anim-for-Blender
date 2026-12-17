@@ -7,7 +7,6 @@ from collections.abc import Iterator
 from dataclasses import replace
 from io import StringIO
 from itertools import chain
-from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TextIO
@@ -35,7 +34,7 @@ from .yaml_bindings import (
     float_clip_binding,
     transform_clip_bindings,
 )
-from .yaml_parser import parse_anim_file, validate_key_numbers
+from .yaml_parser import parse_anim_file, validate_key_numbers, validate_key_time
 
 
 def _vector(axes: str, values: tuple[float, ...]) -> str:
@@ -64,8 +63,7 @@ def _emit_curve(
     for keys in zip(*channels, strict=True):
         first = keys[0]
         for key in keys:
-            if not isfinite(key.time):
-                raise ValueError("Animation timing must be finite (time)")
+            validate_key_time(key.time)
             validate_key_numbers(key.value, key.in_slope, key.out_slope, key.in_weight, key.out_weight)
         if axes and any(
             key.time != first.time

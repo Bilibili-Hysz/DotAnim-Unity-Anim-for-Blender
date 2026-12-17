@@ -12,7 +12,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from io import BufferedReader, BytesIO, RawIOBase, StringIO, TextIOWrapper
 from itertools import pairwise
-from math import isfinite, isnan, remainder
+from math import inf, isfinite, isinf, remainder
 from os import SEEK_END, PathLike, fstat
 from pathlib import Path
 from stat import S_ISREG
@@ -69,6 +69,9 @@ from .yaml_bindings import (
 DEFAULT_MAX_ANIM_BYTES = 256 * 1024 * 1024
 _TRACK_FIELDS = {"attribute": "attribute", "classID": "class_id", "flags": "flags"}
 _KEY_NUMBERS = ("value", "inSlope", "outSlope", "inWeight", "outWeight")
+# Halfway from the largest binary32 value to 2**128, ties round to infinity.
+_FLOAT32_OVERFLOW = 2.0**128 - 2.0**103
+_STEP_SLOPE = re.compile(r"[+-]?(?:inf(?:inity)?|\.inf|1\.#inf|∞)|−∞", re.IGNORECASE)
 _HEADER_SCAN_LIMIT = 512 * 1024
 _PREVIEW_WINDOW = 128 * 1024
 _MIDDLE_SCAN_LIMIT = 16 * 1024 * 1024
@@ -147,16 +150,51 @@ def _sample_rate(text: str) -> float:
     return rate
 
 
+def validate_key_time(time: float) -> float:
+    if abs(time) < _FLOAT32_OVERFLOW:
+        return time
+    raise ValueError("Animation timing must be finite (time)")
+
+
 def validate_key_numbers(value: float, in_slope: float, out_slope: float, in_weight: float, out_weight: float) -> None:
     # Unity uses infinite slopes for stepped interpolation.
-    if (
-        not isfinite(value)
-        or isnan(in_slope)
-        or isnan(out_slope)
-        or not isfinite(in_weight)
-        or not isfinite(out_weight)
+    if not (
+        abs(value) < _FLOAT32_OVERFLOW
+        and (abs(in_slope) < _FLOAT32_OVERFLOW or abs(in_slope) == inf)
+        and (abs(out_slope) < _FLOAT32_OVERFLOW or abs(out_slope) == inf)
+        and abs(in_weight) < _FLOAT32_OVERFLOW
+        and abs(out_weight) < _FLOAT32_OVERFLOW
     ):
         raise ValueError("Animation keyframe values must be finite")
+
+
+def _require_step_token(text: str) -> None:
+    # float() also returns infinity for overflowing decimal literals like 1e400.
+    if not _STEP_SLOPE.fullmatch(plain_scalar(text)):
+        raise ValueError("Animation keyframe values must be finite")
+
+
+def _parse_slope(text: str) -> float:
+    slope = parse_float(text)
+    if isinf(slope):
+        _require_step_token(text)
+    return slope
+
+
+def _vector_slopes(text: str, axes: str) -> tuple[float, ...]:
+    if not text.startswith("{"):
+        return (_parse_slope(text),) * len(axes)
+    slopes = parse_vector(text, axes)
+    if any(map(isinf, slopes)):
+        # Match parse_vector's literal axis names and last-entry precedence.
+        tokens = {}
+        for entry in plain_scalar(text)[1:-1].split(","):
+            axis, _, token = entry.partition(":")
+            tokens[axis.strip()] = token
+        for axis, slope in zip(axes, slopes, strict=True):
+            if isinf(slope):
+                _require_step_token(tokens[axis])
+    return slopes
 
 
 def _read_reference(text: str, lines: Lines, indent: int) -> str:
@@ -202,13 +240,15 @@ def _read_keys(rows, axes: str, components: tuple[list[Keyframe], ...], budget: 
             continue
         if "time" not in fields or "value" not in fields:
             raise ValueError("Unity keyframes require time and value")
-        time = _timing_float(fields["time"], "time")
+        time = validate_key_time(parse_float(fields["time"]))
         tangent = _int(fields.get("tangentMode", "0"))
         weighted = _int(fields.get("weightedMode", "0"))
         numbers = []
         for index, key in enumerate(_KEY_NUMBERS):
             if key not in fields:
                 values = ((0.0 if index < 3 else 1.0 / 3.0),) * len(axes)
+            elif key in ("inSlope", "outSlope"):
+                values = _vector_slopes(fields[key], axes)
             elif fields[key].startswith("{"):
                 values = parse_vector(fields[key], axes)
             else:
@@ -223,12 +263,14 @@ def _read_keys(rows, axes: str, components: tuple[list[Keyframe], ...], budget: 
 def _scalar_key(fields: dict[str, str]) -> Keyframe:
     if "time" not in fields or "value" not in fields:
         raise ValueError("Unity keyframes require time and value")
-    value, in_slope, out_slope = (parse_float(fields.get(key, "0")) for key in _KEY_NUMBERS[:3])
+    value = parse_float(fields["value"])
+    in_slope = _parse_slope(fields.get("inSlope", "0"))
+    out_slope = _parse_slope(fields.get("outSlope", "0"))
     in_weight = parse_float(fields["inWeight"]) if "inWeight" in fields else 1.0 / 3.0
     out_weight = parse_float(fields["outWeight"]) if "outWeight" in fields else 1.0 / 3.0
     validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
     return Keyframe(
-        _timing_float(fields["time"], "time"),
+        validate_key_time(parse_float(fields["time"])),
         value,
         in_slope,
         out_slope,
