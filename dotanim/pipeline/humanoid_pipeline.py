@@ -10,13 +10,13 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import cache, lru_cache
 from itertools import pairwise
-from math import ceil, pi
+from math import ceil, isfinite, pi
 from typing import cast
 
 import bpy
 from mathutils import Matrix
 
-from ..core.codec.yaml_bindings import is_humanoid_float_track
+from ..core.codec.yaml_bindings import is_empty_script_ref, is_humanoid_float_track
 from ..core.evaluator import CYCLE_INFINITY, PING_PONG_INFINITY, curve_value_range
 from ..core.humanoid import (
     BONE_MUSCLES,
@@ -56,6 +56,7 @@ from ..platform.action_io import (
     is_active_action,
     object_slot_for_export,
     pose_bone_from_path,
+    slot_binding_key,
 )
 from ..platform.clip_properties import (
     BINDING_METADATA,
@@ -78,6 +79,7 @@ from .clip_metadata import (
     export_origin,
     get_source_path,
     read_clip_sample_rate,
+    read_decoded_root_level,
     restore_clip_metadata,
     store_clip_metadata,
 )
@@ -147,6 +149,7 @@ from .visual_binding import FCurves, active_driver_channels, slot_fcurves
 _IDENTITY = (1.0, 0.0, 0.0, 0.0)
 _UNBOUND_HIPS_PARENT = "dotanim_unbound_hips_parent"
 _WRAPPED_INFINITY = CYCLE_INFINITY | PING_PONG_INFINITY
+_SUPPORTED_INFINITY = _WRAPPED_INFINITY.union(CLAMPED)
 _PoseGrid = tuple[tuple[float, ...], Infinity, frozenset[float]]
 
 
@@ -189,6 +192,50 @@ def _driven_bones(tracks: dict[str, FloatTrack], calibration: HumanoidCalibratio
     return {calibration.bone_map[human] for human in driven if human in calibration.bone_map}
 
 
+def _import_root_level(clip: AnimClipIR, hips) -> float:
+    """Unity's baked, original Y offset is in humanScale units.
+
+    Require three unique Animator RootT curves. Hybrid transforms, binding
+    overrides, motion channels and additional offsets are outside this case.
+    Connected hips cannot reproduce an independent local translation in Blender.
+    """
+    settings = clip.settings
+    level = settings.level
+    if (
+        type(level) not in (int, float) or not level or not isfinite(level)
+        or clip.clip_type is not ClipType.HUMANOID
+        or settings.keep_original_position_y is not True
+        or settings.loop_blend_position_y is not True
+        or settings.height_from_feet is not False
+        or settings.mirror is not False
+        or settings.has_additive_reference_pose is not False
+        or not isinstance(settings.additive_reference_pose_clip, str)
+        or not is_empty_script_ref(settings.additive_reference_pose_clip)
+        or settings.additive_reference_pose_time
+        or settings.cycle_offset or settings.orientation_offset_y
+        or clip.compressed or clip.has_multiple_documents or clip.unsupported_sections
+        or clip.has_generic_root_transform or clip.has_motion_float_curves
+        or clip.transform_tracks or clip.bindings or hips.bone.use_connect
+    ):
+        return 0.0
+    seen = set()
+    for track in clip.float_tracks:
+        if (
+            track.class_id != 95 or not is_humanoid_float_track(track)
+            or track.attribute.startswith(("MotionT.", "MotionQ."))
+            or track.attribute in seen or track.is_int_curve or not track.keyframes
+        ):
+            return 0.0
+        seen.add(track.attribute)
+        if track.attribute in ROOT_T and (
+            track.flags not in (0, 16)
+            or track.pre_infinity not in _SUPPORTED_INFINITY or track.post_infinity not in _SUPPORTED_INFINITY
+            or any(a.time >= b.time for a, b in pairwise(track.keyframes))
+        ):
+            return 0.0
+    return float(level) if seen.issuperset(ROOT_T) else 0.0
+
+
 @dataclass(slots=True)
 class _HumanoidPoseImport:
     calibration: HumanoidCalibration
@@ -196,6 +243,7 @@ class _HumanoidPoseImport:
     rotations: set[str]
     translations: set[str]
     tracks: dict[str, FloatTrack]
+    root_level: float = 0.0
 
     @property
     def outputs(self) -> set[str]:
@@ -206,6 +254,7 @@ def _humanoid_pose_solver(
     calibration: HumanoidCalibration,
     bones: set[str],
     tracks: Collection[str],
+    root_level: float = 0.0,
 ) -> Callable[[dict[str, float]], LocalPose]:
     include_root = calibration.bone_map["Hips"] in bones
     solve = prepare_humanoid_forward(calibration, active_bones=bones, include_root=include_root)
@@ -214,6 +263,8 @@ def _humanoid_pose_solver(
 
     def sample(values: dict[str, float]) -> LocalPose:
         root_t = cast(Vec3, tuple(values.get(name, 0.0) for name in ROOT_T)) if has_translation else None
+        if root_t is not None and root_level:
+            root_t = root_t[0], root_t[1] - root_level, root_t[2]
         root_q = None
         if has_rotation:
             root_q = cast(Quat, tuple(values.get(f"RootQ.{axis}", float(axis == "w")) for axis in "wxyz"))
@@ -405,7 +456,7 @@ def _write_humanoid_source_groups(pose_import, bag, rate, start, format_pose, eu
         )
 
         sample_group = _humanoid_group_sampler(
-            _humanoid_pose_solver(calibration, solve_bones, group_tracks),
+            _humanoid_pose_solver(calibration, solve_bones, group_tracks, pose_import.root_level),
             names,
             track_items,
             includes_hips,
@@ -430,7 +481,9 @@ def _write_humanoid_source_groups(pose_import, bag, rate, start, format_pose, eu
 def _write_humanoid_sampled_pose(
     pose_import, bag, rate, start, dense_rate, names, format_pose, euler_orders, *, exact_source, linear_samples
 ):
-    solve = _humanoid_pose_solver(pose_import.calibration, pose_import.outputs, pose_import.tracks)
+    solve = _humanoid_pose_solver(
+        pose_import.calibration, pose_import.outputs, pose_import.tracks, pose_import.root_level,
+    )
 
     @lru_cache(maxsize=1024)
     def sample_pose(time: float) -> PoseChannels:
@@ -542,6 +595,8 @@ def import_humanoid_clip(
     )
     calibration.has_translation_dof |= has_translation_dof
     pose = _prepare_humanoid_pose(clip, calibration, local_rest)
+    hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
+    pose.root_level = _import_root_level(clip, hips)
     explicit = {
         track.attribute: track for track in clip.float_tracks if track.keyframes and is_humanoid_float_track(track)
     }
@@ -597,7 +652,6 @@ def import_humanoid_clip(
             )
             if mapped_extras := extra.intersection(calibration.rig_to_human):
                 set_clip_property(action, slot, EXTRA_MAPPED, dict.fromkeys(mapped_extras, True))
-            hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
             parent = _top_hips_parent(hips, calibration) if hips.bone.use_connect else None
             if parent and parent.name not in extra:
                 set_clip_property(action, slot, _UNBOUND_HIPS_PARENT, parent.name)
@@ -635,6 +689,7 @@ def import_humanoid_clip(
             frame_start=frame_start,
             exclude_float_ids=consumed_floats,
             passthrough_transforms=unmatched_transforms,
+            decoded_root_level=pose.root_level,
         )
         # Standalone Blender callers can import without registering the rig settings.
         if (
@@ -1088,6 +1143,15 @@ def _prepare_humanoid_export_pose(
     return pose, motion, visual, relevant_bones
 
 
+def _restore_solved_root_level(tracks: list[FloatTrack], level: float) -> None:
+    """Translate fresh inverse results before merging exact source or passthrough curves."""
+    if level:
+        for track in tracks:
+            if track.attribute == "RootT.y" and is_humanoid_float_track(track):
+                for key in track.keyframes:
+                    key.value += level
+
+
 def export_humanoid_clip(
     action: bpy.types.Action,
     armature_obj: bpy.types.Object,
@@ -1122,6 +1186,14 @@ def export_humanoid_clip(
     )
     slot = object_slot_for_export(action, armature_obj, meshes=rig.meshes.values())
     metadata_slot = slot if binding_slot is None else binding_slot
+    root_level = read_decoded_root_level(action, metadata_slot)
+    if (
+        binding_slot is not None and slot_binding_key(action, slot) != slot_binding_key(action, binding_slot)
+        and (root_level or read_decoded_root_level(action, slot))
+    ):
+        raise ValueError("Decoded Humanoid root level requires the matching Action slot")
+    if root_level and armature_obj.pose.bones[calibration.bone_map["Hips"]].bone.use_connect:
+        raise ValueError("Decoded Humanoid root level requires disconnected Hips")
     rate = action_rate(action, sample_rate, slot=metadata_slot, scene=scene)
     validate_rate(rate)
     frame_start = export_origin(action, frame_start, metadata_slot)
@@ -1189,6 +1261,7 @@ def export_humanoid_clip(
             **extra_options,
         )
         human_tracks = encode_humanoid_curves(samples, pose.names, pose.locations, grid, rate, frame_start)
+        _restore_solved_root_level(human_tracks, root_level)
     else:
         warn_fcurve(armature_obj, action, warn, relevant_bones=relevant_bones)
         snapshot = load_humanoid_source_fidelity(action, metadata_slot)
@@ -1204,6 +1277,7 @@ def export_humanoid_clip(
             rate,
             frame_start,
             original_groups=snapshot["groups"] if snapshot else {},
+            root_level=root_level,
             use_tdof=use_tdof,
             frame_range=bounds,
         )
@@ -1591,6 +1665,7 @@ def _sample_keyed_humanoid(
     original_groups,
     use_tdof,
     frame_range,
+    root_level=0.0,
 ) -> tuple[list[FloatTrack], set[str]]:
     calibration = pose.calibration
     dependencies = humanoid_dependencies(calibration)
@@ -1610,7 +1685,9 @@ def _sample_keyed_humanoid(
         use_tdof=use_tdof,
     )
     for (frames, jumps), batch in batches.items():
-        tracks.extend(
+        solved = list(
             _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps, rate, start, original_groups)
         )
+        _restore_solved_root_level(solved, root_level)
+        tracks.extend(solved)
     return tracks, suppressed_goals

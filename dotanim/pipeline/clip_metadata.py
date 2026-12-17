@@ -315,6 +315,18 @@ def read_clip_sample_rate(action: bpy.types.Action, slot=None) -> float | None:
     return rate if rate is not None and rate > 0 else None
 
 
+def read_decoded_root_level(action, slot) -> float:
+    """Only new imports record the offset actually removed from the pose."""
+    metadata = clip_metadata_record(action, slot)
+    if "decoded_root_level" not in metadata:
+        return 0.0
+    level = _finite_number(metadata["decoded_root_level"])
+    settings = as_mapping(get_clip_property(action, slot, SETTINGS))
+    if not level or _finite_number(settings.get("level")) is None:
+        raise ValueError("Missing or invalid Humanoid root level metadata")
+    return level
+
+
 def _inspector_events(action: bpy.types.Action, slot=None, *, clip=None) -> tuple[AnimEvent, ...]:
     events = []
     defaults = asdict(AnimEvent())
@@ -431,6 +443,7 @@ def store_clip_metadata(
     frame_start: float = 1.0,
     exclude_float_ids: set[int] | None = None,
     passthrough_transforms: list[TransformTrack | FloatTrack] | None = None,
+    decoded_root_level: float = 0.0,
 ) -> None:
     source_max_time = max(
         (key.time for keys in iter_keyframe_channels(clip) for key in keys),
@@ -449,6 +462,8 @@ def store_clip_metadata(
             if _is_motion_track(track)
         },
     }
+    if decoded_root_level:
+        clip_metadata["decoded_root_level"] = decoded_root_level
     if is_valid_document_file_id(clip.document_file_id):
         clip_metadata["document_file_id"] = clip.document_file_id
     if flags := clip.object_hide_flags:
