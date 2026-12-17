@@ -672,8 +672,8 @@ def _above_both_knees(rest: Mapping[str, Mat4], bind: HumanoidCalibration, mesh_
     return abs(knees[0] - knees[1]) <= 0.1 * hip
 
 
-def _plausible_mesh_origin(rest: Mapping[str, Mat4], bone_map: Mapping[str, str]) -> bool:
-    """Check stature at zero independently of vertex-derived foot lengths."""
+def _plausible_mesh_origin(rest: Mapping[str, Mat4], bone_map: Mapping[str, str], mesh_ground: float) -> bool:
+    """Check stature at zero and reject mesh depths exceeding a positive toe clearance."""
     hip = rest[bone_map["Hips"]][1][3]
     if not 0.0 < 1.25 * hip < rest[bone_map["Head"]][1][3] < 2.5 * hip:
         return False
@@ -682,8 +682,10 @@ def _plausible_mesh_origin(rest: Mapping[str, Mat4], bone_map: Mapping[str, str]
         if not 0.0 < ankle <= 0.18 * hip:
             return False
         toes = bone_map.get(side + "Toes")
-        if toes is not None and not -0.02 * hip <= rest[toes][1][3] <= min(ankle, 0.07 * hip):
-            return False
+        if toes is not None:
+            toe = rest[toes][1][3]
+            if not -0.02 * hip <= toe <= min(ankle, 0.07 * hip) or 0.0 < toe < -mesh_ground:
+                return False
     return True
 
 
@@ -819,7 +821,9 @@ def calibrate_humanoid_rig(
                 )
             else:
                 repair_feet = _above_both_knees(rest, bind, ground_y_unity)
-                measure_scale = repair_feet or (mesh_origin_y_unity == 0.0 and _plausible_mesh_origin(rest, bone_map))
+                measure_scale = repair_feet or (
+                    mesh_origin_y_unity == 0.0 and _plausible_mesh_origin(rest, bone_map, ground_y_unity)
+                )
         bind.body_rest_q, reference_height = _virtual_body_reference(rest, parents, bind, measure_scale=measure_scale)
     if reference_height is not None:
         bind.human_scale = reference_height
