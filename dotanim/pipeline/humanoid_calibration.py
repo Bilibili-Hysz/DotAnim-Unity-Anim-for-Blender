@@ -25,7 +25,7 @@ from ..core.math_utils import (
     quat_dot,
 )
 from ..platform.namespace import rig_options, stored_rig_options
-from ..platform.rig_inspector import RigInfo, estimate_rig_ground_y_unity
+from ..platform.rig_inspector import RigInfo, estimate_mesh_origin_y_unity, estimate_rig_ground_y_unity
 from ..state import rig_profile
 from .track_codec import mat4_from_bpy
 
@@ -130,9 +130,10 @@ def calibrate_rig(
             name: world_matrix(tuple(matrix[i : i + 4] for i in range(0, 16, 4)))
             for name, matrix in (matrices or {}).items()
         }
+    auto_virtual = auto_tpose and mode in (None, "AUTO_VIRTUAL")
     if description is None:
         description = _avatar_description(armature_obj)
-        if auto_tpose and mode in (None, "AUTO_VIRTUAL") and description == HumanDescription():
+        if auto_virtual and description == HumanDescription():
             description = None
     has_foot_height = description is not None and any(
         human in mapping and (limit := description.limits.get(human)) and limit.length > 0.0
@@ -142,6 +143,9 @@ def calibrate_rig(
     rest_hip_y = rest[mapping["Hips"]][1][3]
     if ground_y is not None and rest_hip_y > 0.0 and abs(ground_y) <= _GROUND_SNAP_HIP_FRACTION * rest_hip_y:
         ground_y = 0.0
+    mesh_origin_y = None
+    if auto_virtual and description is None and ground_y not in (None, 0.0) and "Head" in mapping:
+        mesh_origin_y = estimate_mesh_origin_y_unity(rig, armature_obj, rest[mapping["Head"]][1][3] - rest_hip_y)
     calibration = calibrate_humanoid_rig(
         rest,
         mapping,
@@ -149,6 +153,7 @@ def calibrate_rig(
         auto_tpose=auto_tpose,
         human_description=description,
         mesh_ground_y_unity=ground_y,
+        mesh_origin_y_unity=mesh_origin_y,
         tpose_world_mats_unity=snapshot,
     )
     calibration.has_translation_dof |= bool(

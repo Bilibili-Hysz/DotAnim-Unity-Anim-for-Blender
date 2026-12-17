@@ -645,8 +645,46 @@ def _standard_mass_chains(bind: HumanoidCalibration) -> bool:
             return False
         if parent and not human.endswith("Toes") and hypot(*bone.ancestor_offset) <= 1e-10:
             return False
+    return True
+
+
+def _above_both_knees(rest: Mapping[str, Mat4], bind: HumanoidCalibration, mesh_ground: float) -> bool:
+    """Discard a partial mesh minimum only for an upright body with plausible legs."""
+
+    def height(joint: str) -> float:
+        return rest[bind.bone_map[joint]][1][3]
+
     hip = bind.hips_rest_pos_unity[1]
-    return all(0.0 < bind.bones[foot].axis_length < hip for foot in ("LeftFoot", "RightFoot"))
+    if not height("Head") > hip > 0.0 or rotate_vector(bind.body_rest_q, (0.0, 1.0, 0.0))[1] < cos(radians(15.0)):
+        return False
+    knees = []
+    for side in ("Left", "Right"):
+        ankle = height(side + "Foot")
+        knee = height(side + "LowerLeg")
+        if not (0.0 < ankle <= 0.15 * hip and ankle < knee < min(hip, height(side + "UpperLeg"), mesh_ground)):
+            return False
+        if not 0.3 <= (knee - ankle) / (hip - ankle) <= 0.7:
+            return False
+        toes = side + "Toes"
+        if toes in bind.bones and not 0.0 <= height(toes) < ankle:
+            return False
+        knees.append(knee)
+    return abs(knees[0] - knees[1]) <= 0.1 * hip
+
+
+def _plausible_mesh_origin(rest: Mapping[str, Mat4], bone_map: Mapping[str, str]) -> bool:
+    """Check stature at zero independently of vertex-derived foot lengths."""
+    hip = rest[bone_map["Hips"]][1][3]
+    if not 0.0 < 1.25 * hip < rest[bone_map["Head"]][1][3] < 2.5 * hip:
+        return False
+    for side in ("Left", "Right"):
+        ankle = rest[bone_map[side + "Foot"]][1][3]
+        if not 0.0 < ankle <= 0.18 * hip:
+            return False
+        toes = bone_map.get(side + "Toes")
+        if toes is not None and not -0.02 * hip <= rest[toes][1][3] <= min(ankle, 0.07 * hip):
+            return False
+    return True
 
 
 def _virtual_body_reference(
@@ -665,7 +703,6 @@ def _virtual_body_reference(
     if body_orientation(original) is None:
         return bind.body_rest_q, None
 
-    measure_scale = measure_scale and _standard_mass_chains(bind)
     names = HUMAN_BONE_DEFAULT_MASS if measure_scale else landmarks
     targets = [bind.bone_map[human] for human in names if human in bind.bone_map]
     pose = _pose_geometry(rest, parents, bind, {}, targets=targets)
@@ -739,11 +776,13 @@ def calibrate_humanoid_rig(
     tpose_world_mats_unity: Mapping[str, Mat4] | None = None,
     ground_y_unity: float | None = None,
     mesh_ground_y_unity: float | None = None,
+    mesh_origin_y_unity: float | None = None,
     end_sites_unity: Mapping[str, Vec3] | None = None,
 ) -> HumanoidCalibration:
     """Fit excursion axes in virtual pose space, optionally using bind-world leaf tip positions.
 
     Pass vertex minima as mesh_ground_y_unity, never as authored ground_y_unity.
+    A corroborated zero mesh origin supports virtual scale only, not foot fitting.
     Avatar foot heights and explicit ground retain precedence over mesh evidence.
     """
     rest = rest_world_mats_unity
@@ -769,12 +808,24 @@ def calibrate_humanoid_rig(
         end_sites_unity=end_sites_unity,
     )
     reference_height = None
+    repair_feet = False
     if auto_tpose and human_description is None and tpose_world_mats_unity is None:
-        bind.body_rest_q, reference_height = _virtual_body_reference(
-            rest, parents, bind, measure_scale=estimate_scale and ground_y_unity == 0.0
-        )
+        measure_scale = False
+        if estimate_scale and ground_y_unity is not None and isfinite(ground_y_unity) and _standard_mass_chains(bind):
+            if ground_y_unity == 0.0:
+                measure_scale = all(
+                    0.0 < bind.bones[foot].axis_length < bind.hips_rest_pos_unity[1]
+                    for foot in ("LeftFoot", "RightFoot")
+                )
+            else:
+                repair_feet = _above_both_knees(rest, bind, ground_y_unity)
+                measure_scale = repair_feet or (mesh_origin_y_unity == 0.0 and _plausible_mesh_origin(rest, bone_map))
+        bind.body_rest_q, reference_height = _virtual_body_reference(rest, parents, bind, measure_scale=measure_scale)
     if reference_height is not None:
         bind.human_scale = reference_height
+        if repair_feet:
+            for foot in ("LeftFoot", "RightFoot"):
+                bind.bones[foot].axis_length = rest[bone_map[foot]][1][3]
     elif estimate_scale and ground_y_unity is not None:
         height = bind.body_rest_pos[1]
         if auto_tpose:

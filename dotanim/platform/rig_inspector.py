@@ -135,6 +135,69 @@ def estimate_rig_ground_y_unity(rig_info: RigInfo, armature_obj: bpy.types.Objec
     return lowest
 
 
+def _unrotated_chain(obj: bpy.types.Object | None, stop: bpy.types.Object | None = None) -> bool:
+    """Allow translation and positive uniform scale, including FBX roundoff."""
+    while obj is not None and obj != stop:
+        world = obj.matrix_world
+        if not world.to_3x3().is_identity:
+            basis = _humanoid_basis(world)
+            if basis is None:
+                return False
+            axes = basis.to_3x3().normalized()
+            if any((axis - unit).length > 1e-5 for axis, unit in zip(axes.col, Matrix.Identity(3).col)):
+                return False
+        obj = obj.parent
+    return True
+
+
+def estimate_mesh_origin_y_unity(
+    rig_info: RigInfo, armature_obj: bpy.types.Object, torso_height: float
+) -> float | None:
+    """Corroborate zero only with independent upright skins coincident with the armature."""
+    if not isfinite(torso_height) or torso_height <= 0.0 or not _unrotated_chain(armature_obj):
+        return None
+    origin = armature_obj.matrix_world.translation
+    tolerance = 1e-4 * torso_height
+    heights = [0.0]
+    skins = set()
+    lateral = None
+    for mesh in rig_info.meshes.values():
+        if not mesh.data.vertices:
+            continue
+        modifiers = [
+            mod for mod in mesh.modifiers
+            if mod.type == "ARMATURE" and mod.show_viewport and mod.object is not None
+            and (mod.use_vertex_groups or mod.use_bone_envelopes)
+        ]
+        targets = {mod.object for mod in modifiers}
+        if armature_obj not in targets:
+            continue
+        if not any(mod.use_bone_envelopes for mod in modifiers):
+            groups = {
+                group.index for group in mesh.vertex_groups
+                if (bone := rig_info.bones.get(group.name)) and bone.use_deform
+            }
+            if not groups or not any(
+                item.group in groups and item.weight > 0.0 for vertex in mesh.data.vertices for item in vertex.groups
+            ):
+                continue
+        world = mesh.matrix_world
+        basis = _humanoid_basis(world)
+        if len(targets) != 1 or basis is None or not _unrotated_chain(mesh.parent, armature_obj):
+            return None
+        offset = world.translation - origin
+        if not offset.length <= tolerance:
+            return None
+        heights.append(offset.z)
+        axes = basis.to_3x3().normalized()
+        if axes.col[1].z < 1.0 - 1e-6 or (lateral is not None and lateral.dot(axes.col[0]) < 1.0 - 1e-6):
+            return None
+        if lateral is None:
+            lateral = axes.col[0].copy()
+        skins.add(mesh.data)
+    return 0.0 if len(skins) >= 2 and max(heights) - min(heights) <= tolerance else None
+
+
 def resolve_bone_name(rig_info: RigInfo, unity_path: str) -> str | None:
     """Resolve an exact, armature-prefixed, or unambiguous leaf bone path."""
     if exact := rig_info.path_to_bone.get(unity_path):
