@@ -24,6 +24,7 @@ from types import EllipsisType
 import bpy
 
 from ..core.codec import (
+    DEFAULT_MAX_ANIM_BYTES,
     parse_anim_bytes,
     parse_anim_file,
     read_anim_bytes,
@@ -206,6 +207,8 @@ def import_anim_file(
         try:
             clip, stamp = _load_clip(path, max_bytes=options.max_bytes)
             source = path.resolve()
+            if clip.missing_sample_rate:
+                warnings.warn("Missing m_SampleRate. The clip may be incomplete. Export to a new file.", stacklevel=2)
             if (warning := _unsupported_sections_warning(clip, path)) is not None:
                 warnings.warn(warning, stacklevel=2)
             rate = clip.sample_rate if options.use_clip_fps else scene_fps
@@ -487,23 +490,65 @@ def _sample_crop_clip_range(clip: AnimClipIR, t_start: float, t_end: float, *, z
     clip.settings.stop_time = max(0.0, t_end - t_start) if zero_origin else t_end
 
 
-def _check_export_destination(
-    action, slot, target, warnings, *, batch, require_stamp_match, confirm_newer_schema, allow_overwrite_conflict
-):
-    linked_source = get_source_path(action, slot)
-    resolved_target = target.resolve()
-    overwrites_source = not batch and linked_source is not None and resolved_target == linked_source.resolve()
-    if not batch:
-        for source, sections in lossy_sources(action):
-            if resolved_target == source.resolve():
-                _require_lossless_destination(sections)
-    future_schema = read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION
-    if future_schema:
-        warning = "This Action uses a newer clip metadata version"
-        if require_stamp_match and not (confirm_newer_schema or allow_overwrite_conflict):
-            raise ExternalConflictError(warning)
-        warnings.append(warning)
-    return overwrites_source
+def _check_source_paths(action, linked_source, target, batch_names):
+    # Reserve missing sources too. The batch publisher exclusively creates the first unused name.
+    for source, sections in lossy_sources(action):
+        path = source.resolve()
+        if batch_names is not None and path.parent == target.parent:
+            batch_names.add(path.stem.casefold())
+        elif path == target:
+            _require_lossless_destination(sections)
+    if batch_names is None and linked_source is not None and linked_source.resolve() == target:
+        return True
+    sources = {get_source_path(action, binding) for binding in iter_action_slots(action)}
+    sources.add(linked_source)
+    for source in sources - {None}:
+        path = source.resolve()
+        if batch_names is not None and path.parent == target.parent:
+            batch_names.add(path.stem.casefold())
+        elif path == target:
+            raise ExternalConflictError("The destination is linked to another Action slot")
+    return False
+
+
+def _inspect_export_target(target, expected):
+    """Bind destination validation to the exact bytes checked again by the atomic publisher."""
+    conflict = "The linked file has changed or has no verified baseline"
+    try:
+        raw, stat = read_anim_bytes(target, max_bytes=DEFAULT_MAX_ANIM_BYTES)
+    except FileNotFoundError:
+        if expected is not ... and expected is not None:
+            raise ExternalConflictError(conflict) from None
+        return None
+    live = capture_sync_stamp_from_bytes(target, raw, stat)
+    if expected is not ... and (
+        expected is None or Path(expected.source_path) != Path(live.source_path) or expected.sha256 != live.sha256
+    ):
+        raise ExternalConflictError(conflict)
+    if skipped := parse_anim_bytes(raw).overwrite_blockers:
+        _require_lossless_destination(skipped)
+    return live
+
+
+SKIPPED_COPY_WARNING = "The copy omits skipped sections ({sections})."
+
+
+def check_copy_loss(action, slot, warnings, *, overwriting, skipped_template=SKIPPED_COPY_WARNING):
+    """Return whether a copy must keep the existing link for snapshot recovery."""
+    invalid = inspect_source_fidelity(action, slot).state == "INVALID"
+    if invalid:
+        if overwriting:
+            raise ValueError("Invalid source snapshot. Export to a new file or explicitly clear the snapshot.")
+        warnings.append("Invalid source snapshot. The copy uses resampled curves and loses exact source data.")
+    if skipped := get_skipped_sections(action, slot):
+        if overwriting:
+            _require_lossless_destination(skipped)
+        if "missing m_SampleRate" in skipped:
+            warnings.append("Missing m_SampleRate. The copy uses a fallback rate and may lack source data.")
+            skipped = tuple(section for section in skipped if section != "missing m_SampleRate")
+        if skipped:
+            warnings.append(skipped_template.format(sections=", ".join(skipped)))
+    return invalid
 
 
 def _build_export_clip(action, armature, slot, clip_type, options, clip_options, warnings, *, overwrites_source):
@@ -634,6 +679,7 @@ def export_anim_file(
     expected_stamp: SyncStamp | None | EllipsisType = ...,
     confirm_newer_schema: bool = False,
     update_source_link: bool = True,
+    report_warnings: Callable[[tuple[str, ...]], None] | None = None,
 ) -> ExportResult:
     """Export one Action. Failures retain any prior messages in ``warnings``."""
     _require_editable_action(action)
@@ -652,17 +698,30 @@ def export_anim_file(
         scene=scene,
     )
     clip_type = export_clip_type(action, settings, slot=slot, override=options.clip_type)
-    overwrites_source = _check_export_destination(
-        action,
-        slot,
-        target,
-        warnings,
-        batch=_batch_names is not None,
-        require_stamp_match=require_stamp_match,
-        confirm_newer_schema=confirm_newer_schema,
-        allow_overwrite_conflict=allow_overwrite_conflict,
-    )
+    destination = target.resolve()
+    if target.suffix.casefold() != ".anim" or destination.suffix.casefold() != ".anim":
+        raise ValueError("The export destination must be an .anim file")
+    linked_source = get_source_path(action, slot)
+    baseline = get_sync_stamp(action, slot)
+    overwrites_source = _check_source_paths(action, linked_source, destination, _batch_names)
+    strict = overwrites_source or require_stamp_match
+    if read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION:
+        warning = "This Action uses a newer clip metadata version"
+        if strict and not (confirm_newer_schema or allow_overwrite_conflict):
+            raise ExternalConflictError(warning)
+        warnings.append(warning)
     try:
+        destination_stamp = None
+        if _batch_names is None:
+            if expected_stamp is ... and strict:
+                expected_stamp = baseline
+                if overwrites_source and baseline is None:
+                    raise ExternalConflictError("The linked file has changed or has no verified baseline")
+            destination_stamp = _inspect_export_target(destination, expected_stamp)
+        overwriting = overwrites_source or destination_stamp is not None
+        if check_copy_loss(action, slot, warnings, overwriting=overwriting):
+            # Keep the original linked until the user repairs or explicitly clears the snapshot.
+            update_source_link = False
         clip = _build_export_clip(
             action,
             armature,
@@ -671,23 +730,29 @@ def export_anim_file(
             options,
             clip_options,
             warnings,
-            overwrites_source=overwrites_source,
+            overwrites_source=overwriting,
         )
         if (warning := _empty_export_warning(clip, target, new_file=_batch_names is not None)) is not None:
             warnings.append(warning)
-        _check_integer_curve_downgrade(clip, options.yaml_version, warnings, overwrites_source=overwrites_source)
+        _check_integer_curve_downgrade(clip, options.yaml_version, warnings, overwrites_source=overwriting)
         payload = write_anim_text(clip, yaml_version=options.yaml_version).encode("utf-8")
+        if warnings and report_warnings is not None:
+            report_warnings(tuple(warnings))
+            report_warnings = None
         if options.yaml_version is not None:
             clip.yaml_version = options.yaml_version
         if _batch_names is None:
-            if expected_stamp is ...:
-                expected_stamp = get_sync_stamp(action, slot)
+            if (
+                target.resolve() != destination
+                or get_source_path(action, slot) != linked_source
+                or get_sync_stamp(action, slot) != baseline
+            ):
+                raise ExternalConflictError("The linked export destination changed; review the path again")
             result = commit_file_with_backup(
                 target,
                 payload,
-                expected_stamp=expected_stamp,
-                require_stamp_match=require_stamp_match,
-                allow_overwrite_conflict=allow_overwrite_conflict,
+                expected_stamp=destination_stamp,
+                require_stamp_match=True,
             )
         else:
             target, result = commit_new_file(target.parent, target.stem, _batch_names, payload)
@@ -703,9 +768,10 @@ def export_anim_file(
             )
         else:
             refresh_action_sync_status(action, slot)
-        inspect_source_fidelity(action, slot)
     except (OSError, ValueError, RuntimeError) as error:
         error.warnings = tuple(warnings)
+        if warnings and report_warnings is not None:
+            report_warnings(error.warnings)
         raise
     if update_source_link:
         approve_export_path(action, slot, target.resolve(), rig=armature)
@@ -739,17 +805,25 @@ def resolve_linked_export_path(action, slot=None) -> Path:
 
 
 def restore_previous_export(
-    action: bpy.types.Action, slot=None, *, backup_id=None, reviewed_path: Path | None = None
+    action: bpy.types.Action,
+    slot=None,
+    *,
+    backup_id=None,
+    reviewed_path: Path | None = None,
+    reviewed_stamp: SyncStamp | None | EllipsisType = ...,
 ) -> Path:
     _require_editable_action(action)
     target = resolve_linked_export_path(action, slot)
     if reviewed_path is not None and reviewed_path != target:
         raise ExternalConflictError("The linked export destination changed; review the path again")
     previous = get_sync_stamp(action, slot)
+    expected = previous if reviewed_stamp is ... else reviewed_stamp
+    if expected is None or (reviewed_stamp is not ... and reviewed_path is None):
+        raise ExternalConflictError("The linked file has changed or has no verified baseline")
     linked_name = get_linked_action_name(action, slot)
-    restored, stamp = restore_backup_with_stamp(target, backup_id)
+    restored, stamp = restore_backup_with_stamp(target, backup_id, expected_stamp=expected)
     try:
-        restored_skipped = parse_anim_file(target).unsupported_sections
+        restored_skipped = parse_anim_file(target).overwrite_blockers
     except (ValueError, OSError):
         restored_skipped = (*get_skipped_sections(action, slot), "unverified_backup")
     set_skipped_sections(action, dict.fromkeys(restored_skipped), slot)
@@ -789,6 +863,10 @@ def quick_reexport_action(
     # A scripted overwrite captures the current bytes before serialization. A dialog supplies its earlier review.
     if allow_overwrite_conflict and confirmed_stamp is ...:
         confirmed_stamp = capture_sync_stamp(target)
+        if confirmed_stamp is None:
+            raise ExternalConflictError("The linked file has changed or has no verified baseline")
+    if confirmed_stamp is None and reviewed_path is None:
+        raise ExternalConflictError("Confirm the linked export destination for this Blender session")
     if options.yaml_version is None:
         options = replace(options, yaml_version=read_clip_yaml_version(action, slot))
     return export_anim_file(
@@ -818,6 +896,7 @@ def batch_export_actions(
     *,
     options: ExportOptions,
     scene: bpy.types.Scene | None = None,
+    report_warnings: Callable[[tuple[str, ...]], None] | None = None,
 ) -> BatchExportResult:
     """Export each Action to a unique filename in the chosen directory."""
     try:
@@ -831,7 +910,8 @@ def batch_export_actions(
         try:
             target = target_dir / f"{action_filename_stem(name)}.anim"
             result = export_anim_file(
-                action, armature, target, options=options, scene=scene, _batch_names=used, update_source_link=False
+                action, armature, target, options=options, scene=scene, _batch_names=used, update_source_link=False,
+                report_warnings=report_warnings,
             )
         except (OSError, ValueError, RuntimeError) as error:
             failed.append((name, str(error)))

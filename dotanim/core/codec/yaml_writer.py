@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from io import StringIO
 from itertools import chain
-from math import isnan
+from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TextIO
@@ -35,6 +35,7 @@ from .yaml_bindings import (
     float_clip_binding,
     transform_clip_bindings,
 )
+from .yaml_parser import parse_anim_file, validate_key_numbers
 
 
 def _vector(axes: str, values: tuple[float, ...]) -> str:
@@ -62,8 +63,12 @@ def _emit_curve(
     target.write("      m_Curve:\n" if channels[0] else "      m_Curve: []\n")
     for keys in zip(*channels, strict=True):
         first = keys[0]
+        for key in keys:
+            if not isfinite(key.time):
+                raise ValueError("Animation timing must be finite (time)")
+            validate_key_numbers(key.value, key.in_slope, key.out_slope, key.in_weight, key.out_weight)
         if axes and any(
-            (key.time != first.time and not (isnan(key.time) and isnan(first.time)))
+            key.time != first.time
             or key.tangent_mode != first.tangent_mode
             or key.weighted_mode != first.weighted_mode
             for key in keys[1:]
@@ -279,6 +284,11 @@ def write_anim_file(clip: AnimClipIR, path: str | os.PathLike[str], *, yaml_vers
         ) as target:
             temporary = Path(target.name)
             _emit_clip(target, clip, yaml_version)
+        if destination.exists():
+            if destination.suffix.casefold() != ".anim" or destination.is_symlink():
+                raise ValueError("Expected a regular .anim destination")
+            if skipped := parse_anim_file(destination).overwrite_blockers:
+                raise ValueError(f"Cannot overwrite a clip with skipped sections ({', '.join(skipped)})")
         os.replace(temporary, destination)
     finally:
         if temporary is not None:

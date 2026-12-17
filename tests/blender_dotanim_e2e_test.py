@@ -918,7 +918,7 @@ class HeadlessPipeline(unittest.TestCase):
             options=ExportOptions(include_armature_prefix=False, evaluation_mode='FCURVE', yaml_version=6),
         )
         self.assertEqual(exported.path, self.target)
-        self.assertEqual(exported.warnings, ())
+        self.assertEqual(exported.warnings, ('The copy omits skipped sections (m_PPtrCurves).',))
         written = parse_anim_file(self.target)
         self.assertEqual(written.clip_type, ClipType.LEGACY)
         self.assertEqual(written.yaml_version, 6)
@@ -1185,9 +1185,9 @@ class ClipOperators(unittest.TestCase):
         self.addCleanup(bpy.data.objects.remove, obj, do_unlink=True)
         return obj
 
-    def export(self, mode):
-        path = self.directory / 'output.anim'
-        path.unlink(missing_ok=True)
+    def export(self, mode, filename='output.anim'):
+        # Repeated exports must see the file that established the Action's sync stamp.
+        path = self.directory / filename
         self.assertEqual(bpy.ops.dotanim.export_clip(filepath=str(path), evaluation_mode=mode,
                          include_armature_prefix=False, include_ik_goals=False), {'FINISHED'})
         return parse_anim_file(path)
@@ -2698,8 +2698,15 @@ class ClipOperators(unittest.TestCase):
             bpy.ops.dotanim.quick_reexport('EXEC_DEFAULT')
         target.write_bytes(b'external edit')
         session_state.approve_export_path(action, slot, target.resolve(), rig=self.arm)
+        with self.assertRaisesRegex(RuntimeError, 'No AnimationClip'):
+            bpy.ops.dotanim.quick_reexport('EXEC_DEFAULT', allow_overwrite_conflict=True)
+        self.assertEqual(target.read_bytes(), b'external edit')
+        # Scripted conflict approval still permits a real external clip and backs it up.
+        external = before.replace(b'm_Name: Face', b'm_Name: Edited')
+        self.assertNotEqual(external, before)
+        target.write_bytes(external)
         self.assertEqual(bpy.ops.dotanim.quick_reexport('EXEC_DEFAULT', allow_overwrite_conflict=True), {'FINISHED'})
-        self.assertEqual(backup_store.latest_backup(target).path.read_bytes(), b'external edit')
+        self.assertEqual(backup_store.latest_backup(target).path.read_bytes(), external)
 
     def test_confirmation_dialogs_and_disk_free_polls(self):
         from dotanim.ui import ops_io
@@ -2714,13 +2721,13 @@ class ClipOperators(unittest.TestCase):
         restore = ops_io.DOTANIM_OT_restore_previous_export
         wm = Mock()
         wm.invoke_props_dialog.return_value = {'RUNNING_MODAL'}
-        ctx = SimpleNamespace(active_object=self.arm, window_manager=wm)
+        ctx = SimpleNamespace(active_object=self.arm, scene=self.scene, window_manager=wm)
         with (patch.object(Path, 'stat', side_effect=AssertionError('poll read disk')),
               patch.object(Path, 'resolve', side_effect=AssertionError('poll resolved path'))):
             self.assertTrue(quick.poll(ctx))
             self.assertTrue(restore.poll(ctx))
         for operator in (quick, restore):
-            op = SimpleNamespace(layout=RecordingLayout())
+            op = SimpleNamespace(layout=RecordingLayout(), report=Mock())
             self.assertEqual(operator.invoke(op, ctx, None), {'RUNNING_MODAL'})
             self.assertTrue(wm.invoke_props_dialog.call_args.kwargs['cancel_default'])
             operator.draw(op, ctx)
@@ -2730,7 +2737,17 @@ class ClipOperators(unittest.TestCase):
             else:
                 self.assertEqual(op._selected, entry)
                 self.assertIn('The Blender Action keeps its current curves', op.layout.labels)
+                self.assertIn('The linked file has changed or has no verified baseline', op.layout.labels)
             self.assertEqual(target.read_bytes(), b'external')
+
+        target.write_bytes(b'new edit')
+        self.assertEqual(restore.execute(op, ctx), {'CANCELLED'})
+        self.assertEqual(target.read_bytes(), b'new edit')
+        self.assertEqual(backup_store.latest_backup(target), entry)
+        self.assertEqual(restore.invoke(op, ctx, None), {'RUNNING_MODAL'})
+        self.assertEqual(restore.execute(op, ctx), {'FINISHED'})
+        self.assertEqual(target.read_bytes(), entry.path.read_bytes())
+        self.assertEqual(backup_store.latest_backup(target).path.read_bytes(), b'new edit')
 
     def test_quick_reexport_blocks_skipped_sections_before_conflict_dialog(self):
         from unittest.mock import Mock
@@ -2772,6 +2789,7 @@ class ClipOperators(unittest.TestCase):
     def test_restore_reinstates_quick_reexport_protection_for_unbacked_editor_curves(self):
         from dotanim.core.codec import write_anim_text
         from dotanim.pipeline import clip_metadata as meta, service
+        from dotanim.platform import backup_store
         from dotanim.platform.action_io import active_action_slot
 
         clip = AnimClipIR('Editor data', events=[AnimEvent(function_name='Notify')])
@@ -2789,9 +2807,23 @@ class ClipOperators(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, 'Export to a different path'):
             service.export_anim_file(action, self.arm, target, options=options)
-        target = self.directory / 'Restorable.anim'
+        self.assertEqual(target.read_bytes(), original)
+        target = self.directory / 'Existing.anim'
         target.write_bytes(original)
-        self.assertTrue(service.export_anim_file(action, self.arm, target, options=options).backup_saved)
+        with self.assertRaisesRegex(ValueError, 'skipped sections.*m_EditorCurves'):
+            service.export_anim_file(action, self.arm, target, options=options)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertIsNone(backup_store.latest_backup(target))
+
+        # Recreate an older export's history using the real backup store on a clean copy.
+        target = self.directory / 'Restorable.anim'
+        result = service.export_anim_file(action, self.arm, target, options=options)
+        self.assertIn('m_EditorCurves', ' '.join(result.warnings))
+        clean = target.read_bytes()
+        target.write_bytes(original)
+        seeded = backup_store.commit_file_with_backup(target, clean)
+        self.assertEqual(seeded.backup.path.read_bytes(), original)
+        meta.set_sync_stamp(action, seeded.stamp, slot)
         self.assertEqual(meta.get_skipped_sections(action, slot), ())
         self.assertEqual(parse_anim_file(target).unsupported_sections, ())
         self.assertEqual(bpy.ops.dotanim.restore_previous_export(), {'FINISHED'})
@@ -3278,35 +3310,38 @@ class ClipOperators(unittest.TestCase):
         action, slot = self.arm.animation_data.action, active_action_slot(self.arm)
         saved = get_sync_stamp(action, slot)
         target = self.directory / 'input.anim'
-        target.write_bytes(b'edit B')
+        # Each reviewed edit must be a valid destination to reach the commit-time race check.
+        edit_b, edit_c, edit_d = (write_anim_text(AnimClipIR(name, events=[AnimEvent()])).encode()
+                                  for name in ('edit B', 'edit C', 'edit D'))
+        target.write_bytes(edit_b)
         stat = target.stat()
         wm = Mock()
         wm.invoke_props_dialog.return_value = {'RUNNING_MODAL'}
         ctx = SimpleNamespace(active_object=self.arm, scene=self.scene, window_manager=wm)
         op = SimpleNamespace(report=Mock(), allow_overwrite_conflict=False)
         self.assertEqual(quick.invoke(op, ctx, None), {'RUNNING_MODAL'})
-        target.write_bytes(b'edit C')
+        target.write_bytes(edit_c)
         utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         self.assertEqual(quick.execute(op, ctx), {'CANCELLED'})
         self.assertIn('linked file has changed', op.report.call_args.args[1])
-        self.assertEqual(target.read_bytes(), b'edit C')
+        self.assertEqual(target.read_bytes(), edit_c)
         self.assertEqual(get_sync_stamp(action, slot), saved)
         self.assertIsNone(latest_backup(target))
 
         def edit_during_export(*args, **kwargs):
-            target.write_bytes(b'edit D')
+            target.write_bytes(edit_d)
             return write_anim_text(*args, **kwargs)
 
         self.assertEqual(quick.invoke(op, ctx, None), {'RUNNING_MODAL'})
         with patch.object(service, 'write_anim_text', side_effect=edit_during_export):
             self.assertEqual(quick.execute(op, ctx), {'CANCELLED'})
-        self.assertEqual(target.read_bytes(), b'edit D')
+        self.assertEqual(target.read_bytes(), edit_d)
         self.assertEqual(get_sync_stamp(action, slot), saved)
         self.assertIsNone(latest_backup(target))
 
         self.assertEqual(quick.invoke(op, ctx, None), {'RUNNING_MODAL'})
         self.assertEqual(quick.execute(op, ctx), {'FINISHED'})
-        self.assertEqual(latest_backup(target).path.read_bytes(), b'edit D')
+        self.assertEqual(latest_backup(target).path.read_bytes(), edit_d)
 
     def test_redraw_reuses_filter_and_hierarchy(self):
         from dotanim.ui import common, panels
@@ -5532,7 +5567,8 @@ class ClipOperators(unittest.TestCase):
         self.assertFalse(curve.mute)
         for mode in ('AUTO', 'FCURVE', 'DEPSGRAPH'):
             with self.subTest(mode=mode):
-                self.assertFalse(self.export(mode).transform_tracks)
+                # Empty clips may only be published to new files. Each mode is independent.
+                self.assertFalse(self.export(mode, f'Muted-{mode}.anim').transform_tracks)
                 self.assertFalse(curve.mute)
                 self.assertTrue(curve.group.mute)
 
@@ -6500,7 +6536,8 @@ class ClipOperators(unittest.TestCase):
         service.export_anim_file(action, self.arm, target, options=ExportOptions())
         self.assertEqual(parse_anim_file(target).events[0].function_name, 'Notify')
         target.write_bytes(b'invalid original')
-        commit_file_with_backup(target, original)
+        seeded = commit_file_with_backup(target, original)
+        meta.set_sync_stamp(action, seeded.stamp, slot)
         service.restore_previous_export(action, slot)
         self.assertIn('unverified_backup', meta.get_skipped_sections(action, slot))
         with self.assertRaisesRegex(ValueError, 'Export to a different path'):

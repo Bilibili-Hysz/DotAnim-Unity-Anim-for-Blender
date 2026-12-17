@@ -147,7 +147,7 @@ def _sample_rate(text: str) -> float:
     return rate
 
 
-def _validate_key_numbers(value: float, in_slope: float, out_slope: float, in_weight: float, out_weight: float) -> None:
+def validate_key_numbers(value: float, in_slope: float, out_slope: float, in_weight: float, out_weight: float) -> None:
     # Unity uses infinite slopes for stepped interpolation.
     if (
         not isfinite(value)
@@ -216,7 +216,7 @@ def _read_keys(rows, axes: str, components: tuple[list[Keyframe], ...], budget: 
             numbers.append(values)
         for channel, values in zip(components, zip(*numbers, strict=True), strict=True):
             value, in_slope, out_slope, in_weight, out_weight = values
-            _validate_key_numbers(*values)
+            validate_key_numbers(*values)
             channel.append(Keyframe(time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight))
 
 
@@ -226,7 +226,7 @@ def _scalar_key(fields: dict[str, str]) -> Keyframe:
     value, in_slope, out_slope = (parse_float(fields.get(key, "0")) for key in _KEY_NUMBERS[:3])
     in_weight = parse_float(fields["inWeight"]) if "inWeight" in fields else 1.0 / 3.0
     out_weight = parse_float(fields["outWeight"]) if "outWeight" in fields else 1.0 / 3.0
-    _validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
+    validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
     return Keyframe(
         _timing_float(fields["time"], "time"),
         value,
@@ -335,13 +335,17 @@ def _read_tracks(
 
 
 _FloatIdentity = tuple[str, str, int, tuple[str, ...]]
+_BINDING_FIELDS = frozenset({
+    "serializedVersion", "path", "attribute", "script", "typeID", "customType",
+    "isPPtrCurve", "isIntCurve", "isSerializeReferenceCurve", "metaData",
+})
 
 
 def _read_bindings(lines: Lines, indent: int, unsupported: dict[str, None]) -> Iterator[ClipBinding]:
     count = 0
     for name, value in mapping(lines, indent):
         if name != "genericBindings":
-            if name == "pptrCurveMapping" and _populated_section(value, lines, indent):
+            if name != "pptrCurveMapping" or _populated_section(value, lines, indent):
                 unsupported["m_ClipBindingConstant"] = None
             continue
         if plain_scalar(value):
@@ -361,7 +365,11 @@ def _read_bindings(lines: Lines, indent: int, unsupported: dict[str, None]) -> I
                 continue
             fields = {}
             for field, scalar in mapping(lines, depth, first):
+                if field not in _BINDING_FIELDS or field in fields:
+                    unsupported["m_ClipBindingConstant"] = None
                 fields[field] = _read_reference(scalar, lines, depth) if field == "script" else scalar
+            if plain_scalar(fields.get("serializedVersion", "2")) != "2":
+                unsupported["m_ClipBindingConstant"] = None
             if parse_bool(fields.get("isPPtrCurve", "0")):
                 unsupported["m_ClipBindingConstant"] = None
                 continue
@@ -801,7 +809,7 @@ def _restore_binding_metadata(clip: AnimClipIR, bindings: list[ClipBinding]) -> 
         if binding.is_int_curve
         or binding.is_serialize_reference_curve
         or binding.metadata
-        or binding.custom_type != defaults.get(key, 0)
+        or binding.custom_type != defaults.get(key)
     )
 
 
@@ -817,7 +825,7 @@ def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legac
     return clip
 
 
-def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
+def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
     clip = AnimClipIR("")
     transforms: dict[str, TransformTrack] = {}
     unsupported: dict[str, None] = {}
@@ -825,6 +833,7 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
     bindings: list[ClipBinding] = []
     budget = _DecodeBudget()
     legacy = False
+    has_sample_rate = False
     for key, value in mapping(lines, indent):
         if key in _BLOCK_SECTIONS and not plain_scalar(value) and (flow := _next_flow_value(lines, indent)):
             if _unsupported_flow_row(flow):
@@ -832,7 +841,10 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
             continue
         if key in CLIP_FIELDS:
             _assign(clip, CLIP_FIELDS[key], value, lines, indent)
+            if key == "m_SampleRate":
+                has_sample_rate = True
         elif key == "serializedVersion":
+            serialized = True
             _parse_serialized_version(clip, value, unsupported)
         elif key == "m_Legacy":
             legacy = parse_bool(value)
@@ -849,6 +861,8 @@ def _read_clip(lines: Lines, indent: int) -> AnimClipIR:
             _read_bounds_or_settings(key, value, lines, indent, clip, unsupported)
         elif key == "m_Events":
             _read_events(key, value, lines, indent, clip, budget, unsupported)
+    # Minimal clips can use the default rate. A serialized clip may have been cut after its curves.
+    clip.missing_sample_rate = serialized and not has_sample_rate
     return _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy)
 
 
@@ -856,6 +870,7 @@ def _parse_lines(source: Iterable[str]) -> AnimClipIR:
     lines = Lines(source)
     documents = 0
     anchor = None
+    serialized = False
     while lines.current is not None:
         indent, content = lines.current
         lines.advance()
@@ -863,6 +878,7 @@ def _parse_lines(source: Iterable[str]) -> AnimClipIR:
             continue
         if content.startswith("---"):
             documents += 1
+            serialized = "!u!74" in plain_scalar(content).split()
             anchor = re.search(r"(?<!\S)&([A-Za-z0-9_-]+)(?=\s|$)", plain_scalar(content))
         elif content.startswith("AnimationClip:"):
             break
@@ -871,7 +887,10 @@ def _parse_lines(source: Iterable[str]) -> AnimClipIR:
     else:
         raise ValueError("No AnimationClip mapping found in Unity YAML")
 
-    clip = _read_clip(lines, lines.current[0]) if lines.current and lines.current[0] else AnimClipIR("")
+    if lines.current and lines.current[0]:
+        clip = _read_clip(lines, lines.current[0], serialized=serialized)
+    else:
+        clip = AnimClipIR("", missing_sample_rate=serialized)
     if anchor is not None:
         clip.document_file_id = anchor[1]
     clip.has_multiple_documents = documents > 1

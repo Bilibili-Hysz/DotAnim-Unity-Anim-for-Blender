@@ -14,6 +14,7 @@ import logging
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, replace
+from hashlib import sha256
 from math import isfinite, isnan
 from pathlib import Path
 
@@ -87,6 +88,7 @@ def _ik_goal_attributes() -> frozenset[str]:
 IK_GOAL_ATTRS = _ik_goal_attributes()
 
 SOURCE_PATH_KEY = "dotanim_source_path"
+_LOSSY_ORIGINALS = "dotanim_lossy_originals"
 SYNC_STAMP_KEY = "dotanim_sync_stamp"
 LINKED_ACTION_NAME_KEY = "dotanim_linked_action_name"
 # Quick Re-Export requires explicit confirmation before overwriting a clip tagged with a newer schema.
@@ -149,7 +151,13 @@ def _anim_source_path(raw) -> Path | None:
 
 
 def set_source_path(action: bpy.types.Action, path: Path, slot=None) -> None:
-    if get_source_path(action, slot) != path:
+    previous = get_source_path(action, slot)
+    if previous != path:
+        if previous is not None and (skipped := get_skipped_sections(action, slot)):
+            # A clean copy gets its own link. Keep the old path protected across slot changes and reloads.
+            original = str(previous.resolve())
+            key = sha256(original.encode("utf-8")).hexdigest()[:32]
+            ensure_group(action, _LOSSY_ORIGINALS)[key] = {SOURCE_PATH_KEY: original, SKIPPED_SECTIONS_KEY: list(skipped)}
         set_sync_stamp(action, None, slot)
     set_clip_property(action, slot, SOURCE_PATH_KEY, str(path), mirror=True)
     if get_source_path(action, slot) is not None:
@@ -269,7 +277,8 @@ def legacy_lossy_sources(action):
 def lossy_sources(action: bpy.types.Action) -> Iterable[tuple[Path, tuple[str, ...]]]:
     """Yield lossy source links from Action-wide and export slot metadata."""
     yield from legacy_lossy_sources(action)
-    for record in as_mapping(action.get(SLOT_BINDINGS)).values():
+    records = (*as_mapping(action.get(SLOT_BINDINGS)).values(), *as_mapping(action.get(_LOSSY_ORIGINALS)).values())
+    for record in records:
         entry = as_mapping(record)
         if (path := _anim_source_path(entry.get(SOURCE_PATH_KEY))) is not None and (
             skipped := _skipped_sections(entry.get(SKIPPED_SECTIONS_KEY))
@@ -487,7 +496,7 @@ def store_clip_metadata(
         BINDING_METADATA,
         json.dumps([asdict(binding) for binding in clip.bindings]) if clip.bindings else None,
     )
-    set_skipped_sections(action, clip.unsupported_sections, slot)
+    set_skipped_sections(action, clip.overwrite_blockers, slot)
     if exclude_float_ids is None:
         passthrough = [track for track in clip.float_tracks if _default_passthrough(track, clip.clip_type)]
     else:

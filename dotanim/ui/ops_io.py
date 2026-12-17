@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from math import isfinite
 from os.path import join
 from pathlib import Path
@@ -64,6 +65,7 @@ from .common import (
     accepts_rig_drop,
     active_armature,
     active_clip_binding,
+    label_multiline,
     label_path,
     rig_action,
     scene_fps,
@@ -534,6 +536,11 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
                     setattr(self, name, value)
             action, slot = active_clip_binding(context, armature)
             if not explicit_path and action is not None:
+                self._copy_warnings = []
+                service.check_copy_loss(
+                    action, slot, self._copy_warnings, overwriting=False,
+                    skipped_template=bpy.app.translations.pgettext_iface(service.SKIPPED_COPY_WARNING, CONTEXT),
+                )
                 filename = f"{service.action_filename_stem(action.name)}.anim"
                 folder = preferred_io_directory(get_source_path(action, slot))
                 self.filepath = str(folder / filename) if folder is not None else filename
@@ -547,6 +554,8 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         armature = active_armature(context)
         action, slot = active_clip_binding(context, armature)
         clip_type = export_clip_type(action, None, slot=slot, override=self.clip_type)
+        for warning in getattr(self, "_copy_warnings", ()):
+            label_multiline(self.layout, warning, context.region.width, icon="ERROR")
         for name in _EXPORT_OPTIONS:
             if name == "zero_origin" and self.frame_range_mode == "ACTION":
                 continue
@@ -569,10 +578,11 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         target = Path(self._save_filepath(bpy.path.abspath(self.filepath))).absolute()
         try:
             result = service.export_anim_file(
-                action, armature, target, options=_make_export_options(armature, self), scene=context.scene
+                action, armature, target, options=_make_export_options(armature, self), scene=context.scene,
+                report_warnings=partial(_export_messages, self),
             )
         except (OSError, ValueError, RuntimeError) as error:
-            _export_messages(self, getattr(error, "warnings", ()), error=error)
+            _export_messages(self, (), error=error)
             return {"CANCELLED"}
         prepare_rig(armature)
         remember_io_directory(target.parent)
@@ -582,7 +592,6 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
 
 
 def _report_export(operator, result: ExportResult):
-    _export_messages(operator, result.warnings)
     template = (
         "Synced {name} ({keys} keys, previous version backed up) — switch back to Unity to auto-reload"
         if result.backup_saved
@@ -650,7 +659,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
             newer = read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION
             changed, live = check_external_conflict(target, get_sync_stamp(action, slot), verify_hash=True)
             copied = is_copied_or_renamed_action(action, slot)
-            if approved and not (newer or changed or copied):
+            if approved and live is not None and not (newer or changed or copied):
                 return self.execute(context)
             self._reviewed_stamp = capture_sync_stamp(target) if live is None else live
         except (OSError, ValueError, RuntimeError) as error:
@@ -703,6 +712,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         prepare_rig(armature, defaults=defaults)
         remember_io_directory(result.path.parent)
         inspect_rig_clip(armature, action, scene_fps=scene_fps(context.scene))
+        _export_messages(self, result.warnings)
         _report_export(self, result)
         return {"FINISHED"}
 
@@ -729,6 +739,11 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
             slot = service.resolve_export_slot(action, rig, scene=getattr(context, "scene", None))
             target = service.resolve_linked_export_path(action, slot)
             self._selected = latest_backup(target)
+            self._reviewed_stamp = capture_sync_stamp(target)
+            if self._reviewed_stamp is None:
+                raise ValueError("The linked file has changed or has no verified baseline")
+            baseline = get_sync_stamp(action, slot)
+            self._changed = baseline is None or baseline.sha256 != self._reviewed_stamp.sha256
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, (), error=error)
             return {"CANCELLED"}
@@ -753,6 +768,8 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
             translate=False,
         )
         label_path(self.layout, self._reviewed_binding[-1])
+        if getattr(self, "_changed", False):
+            self.layout.label(text="The linked file has changed or has no verified baseline", text_ctxt=CONTEXT)
         self.layout.label(text="Current disk contents are saved as a recoverable backup", text_ctxt=CONTEXT)
         self.layout.label(text="The Blender Action keeps its current curves", text_ctxt=CONTEXT)
 
@@ -769,6 +786,7 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
                 slot,
                 backup_id=self._selected.backup_id if self._selected else None,
                 reviewed_path=reviewed[1] if reviewed is not None else None,
+                reviewed_stamp=self._reviewed_stamp if reviewed is not None else ...,
             )
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, (), error=error)
@@ -835,8 +853,9 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
                 rig, candidates, filter_mode=rig_options(rig).clip_list_filter, scene=context.scene
             )
         actions = [action for action, show in zip(candidates, visible, strict=True) if show]
-        result = service.batch_export_actions(actions, rig, target, options=options, scene=context.scene)
-        _export_messages(self, result.warnings)
+        result = service.batch_export_actions(
+            actions, rig, target, options=options, scene=context.scene, report_warnings=partial(_export_messages, self)
+        )
         for name, error in result.failed:
             self.report(
                 {"WARNING"},

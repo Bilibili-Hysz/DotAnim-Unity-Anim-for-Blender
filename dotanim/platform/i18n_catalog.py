@@ -82,6 +82,26 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "Export failed\n{details}"): "导出失败\n{details}",
         ("DotAnim", "Export warning\n{details}"): "导出警告\n{details}",
         (
+            "DotAnim",
+            "The copy omits skipped sections ({sections}).",
+        ): "副本会省略已跳过的部分（{sections}）。",
+        (
+            "DotAnim",
+            "Invalid source snapshot. The copy uses resampled curves and loses exact source data.",
+        ): "源快照无效。副本将使用重新采样的曲线，无法保留精确源数据。",
+        (
+            "DotAnim",
+            "Missing m_SampleRate. The copy uses a fallback rate and may lack source data.",
+        ): "缺少 m_SampleRate。副本将使用备用采样率，源数据可能不完整。",
+        (
+            "DotAnim",
+            "Missing m_SampleRate. The clip may be incomplete. Export to a new file.",
+        ): "缺少 m_SampleRate。剪辑可能不完整，请导出到新文件。",
+        (
+            "DotAnim",
+            "Invalid source snapshot. Export to a new file or explicitly clear the snapshot.",
+        ): "源快照无效。请导出到新文件或手动清除快照。",
+        (
             "*",
             "Unity YAML v6 drops integer curve flags (isIntCurve).",
         ): "Unity YAML v6 会丢弃整数曲线标记 (isIntCurve)。",
@@ -845,6 +865,26 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "Import warning\n{details}"): "匯入警告\n{details}",
         ("DotAnim", "Export failed\n{details}"): "匯出失敗\n{details}",
         ("DotAnim", "Export warning\n{details}"): "匯出警告\n{details}",
+        (
+            "DotAnim",
+            "The copy omits skipped sections ({sections}).",
+        ): "副本會省略已略過的區段（{sections}）。",
+        (
+            "DotAnim",
+            "Invalid source snapshot. The copy uses resampled curves and loses exact source data.",
+        ): "來源快照無效。副本將使用重新取樣的曲線，無法保留精確的來源資料。",
+        (
+            "DotAnim",
+            "Missing m_SampleRate. The copy uses a fallback rate and may lack source data.",
+        ): "缺少 m_SampleRate。副本將使用備用取樣率，來源資料可能不完整。",
+        (
+            "DotAnim",
+            "Missing m_SampleRate. The clip may be incomplete. Export to a new file.",
+        ): "缺少 m_SampleRate。剪輯可能不完整，請匯出至新檔案。",
+        (
+            "DotAnim",
+            "Invalid source snapshot. Export to a new file or explicitly clear the snapshot.",
+        ): "來源快照無效。請匯出至新檔案或手動清除快照。",
         (
             "*",
             "Unity YAML v6 drops integer curve flags (isIntCurve).",
@@ -1652,6 +1692,26 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "Import warning\n{details}"): "インポートの警告\n{details}",
         ("DotAnim", "Export failed\n{details}"): "エクスポートに失敗しました\n{details}",
         ("DotAnim", "Export warning\n{details}"): "エクスポートの警告\n{details}",
+        (
+            "DotAnim",
+            "The copy omits skipped sections ({sections}).",
+        ): "コピーではスキップしたセクション（{sections}）が省略されます。",
+        (
+            "DotAnim",
+            "Invalid source snapshot. The copy uses resampled curves and loses exact source data.",
+        ): "ソースのスナップショットが無効です。コピーではカーブを再サンプリングするため、元のデータを正確に保持できません。",
+        (
+            "DotAnim",
+            "Missing m_SampleRate. The copy uses a fallback rate and may lack source data.",
+        ): "m_SampleRate がありません。コピーには代替レートを使用します。元のデータが一部欠けている可能性があります。",
+        (
+            "DotAnim",
+            "Missing m_SampleRate. The clip may be incomplete. Export to a new file.",
+        ): "m_SampleRate がありません。クリップが不完全な可能性があります。新しいファイルにエクスポートしてください。",
+        (
+            "DotAnim",
+            "Invalid source snapshot. Export to a new file or explicitly clear the snapshot.",
+        ): "ソースのスナップショットが無効です。新しいファイルにエクスポートするか、手動でスナップショットを消去してください。",
         (
             "*",
             "Unity YAML v6 drops integer curve flags (isIntCurve).",

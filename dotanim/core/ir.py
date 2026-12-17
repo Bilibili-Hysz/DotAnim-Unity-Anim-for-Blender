@@ -169,6 +169,13 @@ class AnimClipIR:
     has_multiple_documents: bool = field(default=False, compare=False)
     bindings: tuple[ClipBinding, ...] = ()
     object_hide_flags: int = 0
+    missing_sample_rate: bool = field(default=False, compare=False)
+
+    @property
+    def overwrite_blockers(self) -> tuple[str, ...]:
+        if self.missing_sample_rate:
+            return (*self.unsupported_sections, "missing m_SampleRate")
+        return self.unsupported_sections
 
 
 def is_valid_document_file_id(value: object) -> bool:
