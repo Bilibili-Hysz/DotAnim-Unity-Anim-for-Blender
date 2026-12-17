@@ -648,6 +648,59 @@ def _standard_mass_chains(bind: HumanoidCalibration) -> bool:
     return True
 
 
+def _upright_snapshot(joints: dict[str, Vec3]) -> bool:
+    """Check the authored landmarks, independently of the bind orientation."""
+    hip = joints["Hips"][1]
+    body = body_orientation(joints)
+    head = _joint_direction(joints, "Hips", "Head")
+    upright = cos(radians(15.0))
+    if not (body and rotate_vector(body, (0.0, 1.0, 0.0))[1] >= upright):
+        return False
+    if not (head and head[1] >= upright and 1.25 * hip < joints["Head"][1] < 2.5 * hip):
+        return False
+    torso = ("Hips", "Spine", "Chest", "UpperChest", "Neck", "Head")
+    heights = [joints[joint][1] for joint in torso if joint in joints]
+    if not all(lower < upper for lower, upper in zip(heights, heights[1:])):
+        return False
+    for joint in ("Shoulder", "UpperArm", "LowerArm", "Hand", "UpperLeg", "LowerLeg", "Foot"):
+        tolerance = 0.02 if joint == "Foot" else 0.05
+        if not abs(joints["Left" + joint][1] - joints["Right" + joint][1]) <= tolerance * hip:
+            return False
+    for side in ("Left", "Right"):
+        thigh = joints[side + "UpperLeg"][1]
+        knee = joints[side + "LowerLeg"][1]
+        ankle = joints[side + "Foot"][1]
+        if not (0.8 * hip <= thigh <= 1.1 * hip and 0.0 < ankle <= 0.15 * hip):
+            return False
+        if not 0.3 <= (knee - ankle) / (thigh - ankle) <= 0.7:
+            return False
+        for lower, upper in (("Foot", "LowerLeg"), ("LowerLeg", "UpperLeg")):
+            direction = _joint_direction(joints, side + lower, side + upper)
+            if not (direction and direction[1] >= cos(radians(25.0))):
+                return False
+    return True
+
+
+def _snapshot_mesh_ground(pose: Mapping[str, Mat4], bind: HumanoidCalibration, mesh_ground: float) -> float:
+    """Reject a deep bind minimum only with independent frame and bilateral support evidence."""
+    mapping = bind.bone_map
+    hip = pose[mapping["Hips"]][1][3]
+    depth = -mesh_ground
+    if not (isfinite(depth) and depth > 0.25 * hip > 0.0 and _standard_mass_chains(bind)):
+        return mesh_ground
+    shift = abs(hip - bind.hips_rest_pos_unity[1])
+    rest_up = rotate_vector(bind.body_rest_q, (0.0, 1.0, 0.0))[1]
+    if not (depth > hip or shift >= 0.5 * depth or rest_up < cos(radians(45.0))):
+        return mesh_ground
+    joints = {
+        human: cast(Vec3, tuple(row[3] for row in pose[name][:3]))
+        for human, name in mapping.items() if human in HUMAN_BONE_DEFAULT_MASS
+    }
+    if not _upright_snapshot(joints):
+        return mesh_ground
+    return _supported_mesh_ground(pose, mapping, mesh_ground)
+
+
 def _above_both_knees(rest: Mapping[str, Mat4], bind: HumanoidCalibration, mesh_ground: float) -> bool:
     """Discard a partial mesh minimum only for an upright body with plausible legs."""
 
@@ -790,15 +843,18 @@ def calibrate_humanoid_rig(
     rest = rest_world_mats_unity
     parents = _parents(bone_map, parent_map)
     estimate_scale = False
+    snapshot_mesh_ground = None
     if ground_y_unity is None and mesh_ground_y_unity is not None:
         ground_y_unity = mesh_ground_y_unity
-        estimate_scale = (
-            tpose_world_mats_unity is None
-            and (human_description is None or human_description == HumanDescription())
+        if (
+            (human_description is None or human_description == HumanDescription())
             and REQUIRED_HUMAN_BONES.issubset(bone_map)
-        )
-        if estimate_scale:
-            ground_y_unity = _supported_mesh_ground(rest, bone_map, mesh_ground_y_unity)
+        ):
+            if tpose_world_mats_unity is None:
+                estimate_scale = True
+                ground_y_unity = _supported_mesh_ground(rest, bone_map, mesh_ground_y_unity)
+            elif all(name in tpose_world_mats_unity for name in bone_map.values()):
+                snapshot_mesh_ground = mesh_ground_y_unity
     bind = _fit_rig(
         rest,
         bone_map,
@@ -841,6 +897,8 @@ def calibrate_humanoid_rig(
     if not tpose_world_mats_unity:
         return bind
     pose = _pose_geometry(rest, parents, bind, tpose_world_mats_unity)
+    if snapshot_mesh_ground is not None:
+        ground_y_unity = _snapshot_mesh_ground(pose, bind, snapshot_mesh_ground)
     fitted = _fit_rig(
         pose,
         bone_map,
