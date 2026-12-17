@@ -89,6 +89,7 @@ from .curve_export import (
     direct_frame_range,
     encode_scalar,
     encode_scalar_fcurve,
+    humanoid_sample_frames,
     sample_frames,
     warn_fcurve,
 )
@@ -876,6 +877,7 @@ def _encode_motion_tracks(
                     start,
                     frame_range=frame_range,
                     bake_modifiers=True,
+                    humanoid_motion=True,
                     modifier_frame_range=modifier_frame_range,
                 )
                 infinity = curve_infinity(curve) or CLAMPED
@@ -1398,6 +1400,7 @@ def _sample_visual_humanoid(
         scene=scene,
         relevant_bones=relevant_bones,
     )
+    humanoid_sample_frames(grid.frames, fps, start)
     # Unity distributes twist downstream, so include the child's residual rotation.
     if fold_limb_twist and rebalance_parallel_twist:
         for chain, names in _coupled_limbs(calibration, links, pose.mapped):
@@ -1431,6 +1434,7 @@ def _track_order(track: FloatTrack):
 @dataclass(slots=True)
 class _KeyedBatch:
     groups: set[str] = field(default_factory=set)
+    curves: set[bpy.types.FCurve] = field(default_factory=set)
     rotation_bones: set[str] = field(default_factory=set)
     location_bones: set[str] = field(default_factory=set)
     cubic: bool = False
@@ -1530,6 +1534,7 @@ def _collect_keyed_batches(pose, motion, dependencies, source_groups, fingerprin
         knots, cubic = schedule(curves)
         batch = batches.setdefault(knots, _KeyedBatch())
         batch.groups.add(group)
+        batch.curves.update(curves)
         batch.rotation_bones.update(rotations)
         batch.location_bones.update(locations)
         batch.cubic |= cubic
@@ -1539,7 +1544,9 @@ def _collect_keyed_batches(pose, motion, dependencies, source_groups, fingerprin
 
 def _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps, rate, start, original_groups):
     calibration = pose.calibration
-    grid = ExportGrid.from_knots(sorted(frames), jumps, cubic=batch.cubic, rate=rate, start=start)
+    grid = ExportGrid.from_knots(
+        sorted(frames), jumps, cubic=batch.cubic, rate=rate, start=start, humanoid_curves=batch.curves,
+    )
     muscles = {calibration.bone_map[g[5:]] for g in batch.groups if g.startswith("bone:")}
     locations = {calibration.bone_map[g[5:]] for g in batch.groups if g.startswith("tdof:")}
     samples = HumanoidSamples(

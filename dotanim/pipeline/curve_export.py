@@ -5,9 +5,9 @@ from __future__ import annotations
 
 import logging
 from bisect import bisect_left
-from collections.abc import Callable, Iterable, Sequence, Set
+from collections.abc import Callable, Collection, Iterable, Sequence, Set
 from dataclasses import dataclass, field
-from itertools import pairwise
+from itertools import groupby, pairwise
 from math import ceil, floor, isfinite
 from struct import pack, unpack
 
@@ -130,6 +130,70 @@ def _before_jump_frame(a: float, b: float) -> float:
 
 def _float32(value: float) -> float:
     return unpack("<f", pack("<f", value))[0]
+
+
+def humanoid_sample_frames(
+    frames: list[float],
+    rate: float,
+    start: float,
+    *,
+    curves: Collection[bpy.types.FCurve] = (),
+    jumps: Set[float] = frozenset(),
+    cubic: bool = False,
+) -> list[float]:
+    """Collapse redundant knots only where Unity sees the same clip-relative second."""
+    def unity_time(frame):
+        try:
+            time = _float32((frame - start) / rate)
+        except OverflowError:
+            time = float("inf")
+        if not isfinite(time):
+            raise ValueError(f"Humanoid frame {frame} exceeds Unity's time range. Check the clip start and frame rate.")
+        return time
+
+    collisions = []
+    for _, group in groupby(frames, unity_time):
+        run = tuple(group)
+        if len(run) > 1:
+            collisions.append(run)
+    if not collisions:
+        return frames
+
+    def conflict(run, reason):
+        raise ValueError(
+            f"Humanoid frames {run[0]} and {run[-1]} share a Unity float32 time ({reason}). "
+            "Separate the keys or move the clip start closer to them."
+        )
+
+    # Visual samples already share probes with other tracks and cannot be re-fitted here.
+    if not curves:
+        conflict(collisions[0], "visual sampling")
+    removed = set()
+    for run in collisions:
+        if not jumps.isdisjoint(run):
+            conflict(run, "step key")
+        # Keep the first sample, except at the exact end of the clip.
+        removed.update(run[:-1] if run[-1] == frames[-1] else run[1:])
+
+    def check_values(run, values):
+        # Use the cubic fit's absolute value tolerance only after a time collision.
+        if values and (not all(map(isfinite, values)) or max(values) - min(values) > 1e-5):
+            conflict(run, "different curve values")
+
+    for curve in curves:
+        # Blender can snap evaluations to a neighbor. Also compare the actual authored keys.
+        points = curve.keyframe_points or curve.sampled_points
+        authored = {point.co[0]: point.co[1] for point in points}
+        for run in collisions:
+            check_values(run, [authored[f] for f in run if f in authored])
+            values = [curve.evaluate(f) for f in run]
+            # Equal endpoints can still enclose motion at the original cubic probes.
+            if cubic or jumps:
+                for a, b in pairwise(run):
+                    third = (b - a) / 3.0
+                    values.extend((curve.evaluate(a + third), curve.evaluate(b - third)))
+            check_values(run, values)
+    return [frame for frame in frames if frame not in removed]
 
 
 def _previous_float32(value: float) -> float:
@@ -323,17 +387,27 @@ class ExportGrid:
 
     @classmethod
     def from_knots(
-        cls, frames: list[float], jumps: Set[float], *, cubic: bool, rate: float, start: float
+        cls,
+        frames: list[float],
+        jumps: Set[float],
+        *,
+        cubic: bool,
+        rate: float,
+        start: float,
+        humanoid_curves: Collection[bpy.types.FCurve] | None = None,
     ) -> ExportGrid:
         """Build interpolation probes between the supplied sorted output knots."""
         check_sample_count(len(frames))
         if not all(isfinite(frame) for frame in frames):
             raise ValueError("Animation timing must be finite (frame)")
+        if len(frames) >= 2 and (cubic or jumps):
+            check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
+        if humanoid_curves is not None:
+            frames = humanoid_sample_frames(frames, rate, start, curves=humanoid_curves, jumps=jumps, cubic=cubic)
         probes: list[float] = []
         pre_jump_probe: dict[int, int] = {}
         guards = {}
         if len(frames) >= 2 and (cubic or jumps):
-            check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
             for a, b in pairwise(frames):
                 probes.extend((a, a + (b - a) / 3.0, b - (b - a) / 3.0))
             probes.extend(frames[-1:])
@@ -476,6 +550,7 @@ def encode_scalar_fcurve(
     frame_range: tuple[float, float] | None = None,
     *,
     bake_modifiers: bool = False,
+    humanoid_motion: bool = False,
     modifier_frame_range: tuple[float, float] | None = None,
 ) -> list[Keyframe]:
     """Transfer scalar handles, or bake evaluated samples for other Blender representations."""
@@ -498,6 +573,12 @@ def encode_scalar_fcurve(
         first, last = frame_range
         knots = {t for t in knots if first <= t <= last} | {first, last}
     frames = sample_frames(knots)
+    if humanoid_motion:
+        jumps = {
+            b.co.x for a, b in pairwise(curve.keyframe_points)
+            if a.interpolation == "CONSTANT" and a.co.y != b.co.y
+        }
+        frames = humanoid_sample_frames(frames, rate, start, curves=(curve,), jumps=jumps)
     values = tuple(curve.evaluate(frame) / scale for frame in frames)
     return _linear_keys(frames, values, rate, start)
 
