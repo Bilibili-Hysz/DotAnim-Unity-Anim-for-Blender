@@ -23,7 +23,9 @@ from math import (
 )
 from typing import cast
 
-from ..math_utils import Quat, Vec3, cross, divide, dot, quat_conjugate, quat_dot, quat_mul, quat_normalize
+from ..math_utils import (
+    Quat, Vec3, cross, cubic_bezier_controls, divide, dot, quat_conjugate, quat_dot, quat_mul, quat_normalize,
+)
 from .body_frame import HUMAN_BONE_DEFAULT_MASS, body_frame
 from .calibration import BoneCalibration, HumanoidCalibration, rotate_vector
 from .human_trait import BONE_MUSCLES, TDOF_BONES, MuscleSpec
@@ -643,7 +645,7 @@ def _project_limb(
     lower_q, end_frame = _limb_joint(lower_frame, lower, end, lower_share, values[lower_name])
     end_q = quat_mul(end_frame, muscles_to_bone_local_quat(end_name, values[end_name], end))
     baseline = _limb_error(lower, end, target, upper_q, lower_q, end_q)
-    if not outside_centered_range and sum(baseline) < 1e-10:
+    if branch_hint is None and not outside_centered_range and sum(baseline) < 1e-10:
         return
 
     swing, lost_upper = _encode_bone(upper_name, upper_target, upper, upper_share)
@@ -907,6 +909,12 @@ def _angle(first: Quat, second: Quat) -> float:
     return 2 * acos(min(1., abs(quat_dot(first, second))))
 
 
+def _limb_deviations(chain, length, target, decoded):
+    errors = [dist(target[name][0], decoded[name][0]) / length for name in chain[1:]]
+    errors.extend(_angle(target[name][1], decoded[name][1]) for name in chain)
+    return errors
+
+
 class _LimbErrors:
     """Peak and total FK errors in chain lengths and radians, in the same parent frame."""
 
@@ -915,34 +923,49 @@ class _LimbErrors:
         self.total = [0.] * 5
 
     def add(self, chain, length, target, decoded):
-        errors = [dist(target[name][0], decoded[name][0]) / length for name in chain[1:]]
-        errors.extend(_angle(target[name][1], decoded[name][1]) for name in chain)
-        for index, error in enumerate(errors):
+        for index, error in enumerate(_limb_deviations(chain, length, target, decoded)):
             self.peak[index] = max(self.peak[index], error)
             self.total[index] += error
 
-    def improves(self, original, count):
+    def improves(self, original, count, *, joined_cubic=False):
         if self.peak[0] > min(.075, original.peak[0] / 2) or self.total[0] > original.total[0] / 2:
             return False
+        # Only between probes on an exact branch join, allow a sub-permille
+        # position difference if integrated reach and both limb rotations improve.
+        reach_limit = 1e-5
+        if (joined_cubic and self.total[1] < original.total[1]
+                and all(self.peak[i] <= original.peak[i] / 2 and self.total[i] <= original.total[i] / 2
+                        for i in (2, 3))):
+            reach_limit = .0002
         return all(
-            self.peak[index] <= original.peak[index] + 1e-5
+            self.peak[index] <= original.peak[index] + (reach_limit if index == 1 else 1e-5)
             and self.total[index] <= original.total[index] + count * 1e-5
             for index in range(1, len(self.peak))
         )
 
 
-def _extension_samples(poses, original, trial):
-    """Check the cubic through thirds halfway between probes as well as at each probe.
+def _extension_samples(poses, original, trial, subdivisions):
+    """Replay the cubic through thirds at and between the measured probes.
 
     Interpolate sign-aligned source quaternions as a local reference between observations.
     """
+    # Lagrange basis at the four equally spaced samples of each cubic.
+    basis = []
+    for tick in range(3 * subdivisions):
+        x = tick / subdivisions
+        basis.append((
+            (1 - x) * (2 - x) * (3 - x) / 6, x * (2 - x) * (3 - x) / 2,
+            x * (x - 1) * (3 - x) / 2, x * (x - 1) * (x - 2) / 6,
+        ))
     for first in range(0, len(poses) - 1, 3):
-        for offset, weights in enumerate(((5, 15, -5, 1), (-1, 9, 9, -1), (1, -5, 15, 5))):
-            index = first + offset
-            yield poses[index], original[index], trial[index]
+        for tick, weights in enumerate(basis):
+            if tick % subdivisions == 0:
+                index = first + tick // subdivisions
+                yield poses[index], original[index], trial[index]
+                continue
 
             def interpolate(path):
-                return {name: sum(w * path[first + k][name] for k, w in enumerate(weights)) / 16
+                return {name: sum(w * path[first + k][name] for k, w in enumerate(weights))
                         for name in path[first]}
 
             pose = {}
@@ -966,6 +989,9 @@ class LimbBranchReview:
         self.length = sum(hypot(*bones[name].ancestor_offset) for name in chain[1:])
         self.source = array("d")
         self.complete = True
+        upper = chain[0]
+        self._stationary_shoulder = bones.get(upper.removesuffix("UpperArm") + "Shoulder")
+        self._reference_pose = None
 
     @classmethod
     def prepare(cls, calibration: HumanoidCalibration, names: set[str]) -> list["LimbBranchReview"]:
@@ -998,6 +1024,13 @@ class LimbBranchReview:
                 self.complete = False
                 self.source = array("d")
                 return
+            if bone is self._stationary_shoulder:
+                if self._reference_pose is None:
+                    self._reference_pose = position, rotation
+                else:
+                    initial, reference = self._reference_pose
+                    if position != initial or (rotation != reference and rotation != tuple(-v for v in reference)):
+                        self._stationary_shoulder = None
             self.source.extend(rotation)
 
     def _pose(self, index: int) -> _Pose:
@@ -1013,9 +1046,18 @@ class LimbBranchReview:
 
     def alternative(
         self, muscles: dict[str, array], count: int, *, cubic_probes: list[float] | None = None,
+        emitted_bones: set[str] | None = None,
     ) -> dict[str, array]:
-        """A bend sign reversal only triggers inspection; require an actual false pole jump."""
+        """Review suspected branch errors against the measured joint positions."""
         upper, lower, _ = self.chain
+        # A keyed batch can sample a stationary shoulder only as the arm's
+        # reference frame. Only the dense bend review may omit that channel.
+        reference_only = emitted_bones is not None and not self.names <= emitted_bones
+        if reference_only:
+            if self._stationary_shoulder is None or not self.complete or cubic_probes is None:
+                return {}
+            if any(self.bones[name].rig_bone not in emitted_bones for name in self.chain):
+                return {}
         stride = 4 * len(self.bones)
         specs = [spec for name in self.bones for spec in BONE_MUSCLES[name] if spec]
         if count < 3 or len(self.source) != stride * count:
@@ -1027,12 +1069,16 @@ class LimbBranchReview:
         jump, edge = max((abs(first - last), index) for index, (first, last) in enumerate(pairwise(stretch)))
         straight = -hinge.default_center / hinge.default_max
         reversal = (stretch[edge] - straight) * (stretch[edge + 1] - straight) < 0
-        bent_flip = jump * hinge.default_max >= 60 and reversal
-        extension = (
-            upper.endswith("Leg") and self.bones[upper].parent_human_bone == "Hips"
-            and cubic_probes is not None and len(cubic_probes) == count and count % 3 == 1
+        bent_flip = not reference_only and jump * hinge.default_max >= 60 and reversal
+        cubic = cubic_probes is not None and len(cubic_probes) == count and count % 3 == 1
+        extension = cubic and upper.endswith("Leg") and self.bones[upper].parent_human_bone == "Hips"
+        # A roll pressed against the principal range can displace the pole
+        # throughout a bend, even without a sudden change in hinge sign.
+        winding = cubic and any(
+            abs(value) * spec.default_max >= degrees(pi - _ROLL_STEP)
+            for spec in (BONE_MUSCLES[upper][0], BONE_MUSCLES[lower][0]) for value in muscles[spec.name]
         )
-        if not bent_flip and not extension:
+        if not (bent_flip or extension or winding):
             return {}
         anchor = next(iter(self.bones.values())).parent_human_bone
         if anchor not in self.calibration.bones:
@@ -1048,20 +1094,168 @@ class LimbBranchReview:
         selected = {}
         if bent_flip:
             selected = self._reverse_path(muscles, count, specs, world, playback, edge)
-            if not selected:
-                return {}
-        if not extension:
-            return selected
-        for indices in (range(count), range(count)[::-1]):
-            changes = self._extension(selected or muscles, specs, world, playback, indices, cubic_probes)
-            if not changes:
-                continue
-            if not selected:
-                selected = {spec.name: muscles[spec.name][:] for spec in specs}
-            for index, values in changes.items():
-                for name, channel in selected.items():
-                    channel[index] = values[name]
+        if extension and (not bent_flip or selected):
+            for indices in (range(count), range(count)[::-1]):
+                changes = self._extension(selected or muscles, specs, world, playback, indices, cubic_probes)
+                if not changes:
+                    continue
+                if not selected:
+                    selected = {spec.name: muscles[spec.name][:] for spec in specs}
+                for index, values in changes.items():
+                    for name, channel in selected.items():
+                        channel[index] = values[name]
+        if winding and not selected:
+            return self._bend_path(muscles, specs, world, playback, cubic_probes)
         return selected
+
+    def _bend_path(self, muscles, specs, world, playback, probes):
+        """Seed each continuous bend where the pole is well determined."""
+        # Bound the temporary pose dictionaries and dense cubic replay per limb.
+        if len(probes) > 16_384:
+            return {}
+        step = probes[1] - probes[0]
+        if not 0 < step <= 1 / 3 + 1e-6 or any(
+            not abs((b - a) / step - 1) <= 1e-5 for a, b in pairwise(probes)
+        ):
+            return {}
+        upper, lower, end = self.chain
+        parent = self.bones[upper].parent_human_bone
+        if upper.endswith("Arm"):
+            torso = ("Hips", "Spine", "Chest", "UpperChest")
+            if parent == upper.replace("UpperArm", "Shoulder"):
+                parent = self.bones[parent].parent_human_bone
+            if parent not in torso:
+                return {}
+        elif parent != "Hips":
+            return {}
+        bends, errors = array("d"), array("d")
+        previous = None
+        for index in range(len(probes)):
+            pose = self._pose(index)
+            values = {spec.name: muscles[spec.name][index] for spec in specs}
+            if not pose or not all(map(isfinite, values.values())):
+                return {}
+            if previous and any(_angle(pose[name][1], previous[name][1]) > _EXTENSION_LIMIT for name in pose):
+                return {}
+            previous = pose
+            target = world(pose)
+            first = rotate_vector(target[upper][1], self.bones[lower].ancestor_offset)
+            second = rotate_vector(target[lower][1], self.bones[end].ancestor_offset)
+            bends.append(atan2(hypot(*cross(first, second)), dot(first, second)))
+            errors.append(dist(target[lower][0], playback(values)[lower][0]))
+        significant = .15 * self.length
+        worst = max(range(len(errors)), key=errors.__getitem__)
+        if errors[worst] < significant:
+            return {}
+
+        poses = [self._pose(i) for i in range(len(probes))]
+        original = [{spec.name: muscles[spec.name][i] for spec in specs} for i in range(len(probes))]
+        links = twist_links(self.calibration)
+        shoulder = [spec.name for spec in specs if spec.bone not in self.chain]
+
+        def solve(index, state):
+            values = _inverse_muscles(poses[index], self.calibration, links, self.bones, (self.chain,), state)
+            for name in shoulder:
+                values[name] = original[index][name]
+            return values
+
+        def result(trial):
+            return {spec.name: array("d", (values[spec.name] for values in trial))
+                    for spec in specs if spec.bone in self.chain}
+
+        if min(bends[0], bends[-1]) >= 1e-4:
+            joined = self._joined_path(original, bends, solve, worst)
+            if joined and self._extension_improves(
+                poses, original, joined, specs, world, playback, full_path=True, joined=True,
+            ):
+                return result(joined)
+
+        trial = original.copy()
+        straight = [i for i, bend in enumerate(bends) if bend < 1e-4]
+        for index in straight:
+            trial[index] = solve(index, None)
+        for left, right in pairwise([-1, *straight, len(poses)]):
+            if right - left <= 1:
+                continue
+            # Re-establish the pole at the worst deviation. On an already
+            # accurate excursion use maximum flexion, away from extension.
+            excursion = range(left + 1, right)
+            anchor = max(excursion, key=errors.__getitem__)
+            if errors[anchor] < significant:
+                anchor = max(excursion, key=bends.__getitem__)
+            if not _EXTENSION_LIMIT <= bends[anchor] <= pi - _EXTENSION_LIMIT:
+                return {}
+            for indices in (range(anchor, left, -1), range(anchor, right)):
+                state = {}
+                for index in indices:
+                    trial[index] = solve(index, state)
+                if 0 <= indices.stop < len(poses) and not self._join_straight(poses, trial, indices, specs):
+                    return {}
+
+        if not self._extension_improves(poses, original, trial, specs, world, playback, full_path=True):
+            return {}
+        return result(trial)
+
+    @staticmethod
+    def _joined_path(original, bends, solve, worst):
+        # The exporter already solved the forward path continuously. Walk back
+        # independently until a cubic key and both neighbours share that branch.
+        trial = original.copy()
+        state = {}
+        matches = 0
+        for i in reversed(range(len(original))):
+            values = solve(i, state)
+            if (_EXTENSION_LIMIT <= bends[i] <= pi - _EXTENSION_LIMIT
+                    and all(abs(values[name] - value) <= 1e-6 for name, value in original[i].items())):
+                matches += 1
+            else:
+                matches = 0
+            if matches >= 3 and i + 1 < worst and (i + 1) % 3 == 0:
+                trial[i + 1] = original[i + 1]
+                return trial
+            trial[i] = values
+        return None
+
+    def _join_straight(self, poses, trial, indices, specs):
+        """Budget opposite rolls from extension to the first reachable point on the chosen branch."""
+        upper, lower, _ = self.chain
+        roll = BONE_MUSCLES[upper][0]
+        hinge = BONE_MUSCLES[lower][2]
+        start = indices.stop
+        initial = _roll_angle(self.bones[upper], (trial[start][roll.name], 0., 0.))
+        flex = trial[indices.start][hinge.name] * hinge.default_max + hinge.default_center
+        for goal in indices[::-1]:
+            delta = _roll_angle(self.bones[upper], (trial[goal][roll.name], 0., 0.)) - initial
+            bend = trial[goal][hinge.name] * hinge.default_max + hinge.default_center
+            if bend * flex > 0 and abs(delta) <= abs(goal - start) * _ROLL_STEP:
+                break
+        else:
+            return False
+
+        for index in range(start - indices.step, goal, -indices.step):
+            desired = initial + delta * (index - start) / (goal - start)
+            trial[index] = self._refactor(poses[index], trial[index], specs, desired, flex)
+            if not trial[index]:
+                return False
+        return True
+
+    def _refactor(self, pose, values, specs, desired, flex):
+        # Include the shoulder so projection accounts for any discarded axis.
+        joints = {
+            name: tuple(values[spec.name] if spec else 0. for spec in BONE_MUSCLES[name])
+            for name in self.bones
+        }
+        upper, lower, end = (self.bones[name] for name in self.chain)
+        _project_limb(
+            upper, lower, end, .5, .5, pose, joints, self.calibration,
+            prior=None, continuous=False, outside_centered_range=False, branch_hint=(desired, flex),
+        )
+        if abs(_roll_angle(upper, joints[upper.human_bone]) - desired) > 1e-6:
+            return {}
+        hinge = BONE_MUSCLES[lower.human_bone][2]
+        if (joints[lower.human_bone][2] * hinge.default_max + hinge.default_center) * flex <= 0:
+            return {}
+        return {spec.name: joints[spec.bone][spec.dof_axis] for spec in specs}
 
     def _extension(self, muscles, specs, world, playback, indices, probes):
         """Follow a recovered knee branch back to a straight endpoint, within one half turn."""
@@ -1122,33 +1316,32 @@ class LimbBranchReview:
 
         # Approach the first accurate pole using the existing roll budget. Re-factor
         # the entire chain about its reach so that the foot keeps its orientation.
-        thigh, shin, foot = (self.bones[name] for name in self.chain)
+        thigh = self.bones[upper]
         roll = BONE_MUSCLES[upper][0]
         start, goal = (_roll_angle(thigh, (original[j][roll.name], 0., 0.)) for j in (0, anchor))
         if abs(goal - start) >= pi or abs(goal - start) > anchor * _ROLL_STEP + 1e-6:
             return {}
-        links = twist_links(self.calibration)
         trial = original.copy()
         for j in range(1, anchor):
             desired = start + copysign(min(j * _ROLL_STEP, abs(goal - start)), goal - start)
-            joints = {
-                name: tuple(original[j][spec.name] if spec else 0. for spec in BONE_MUSCLES[name])
-                for name in self.chain
-            }
-            _project_limb(
-                thigh, shin, foot, links[upper][1], links[lower][1], poses[j], joints, self.calibration,
-                prior=None, continuous=False, outside_centered_range=False, branch_hint=(desired, flex[flip]),
-            )
-            if abs(_roll_angle(thigh, joints[upper]) - desired) > 1e-6:
-                return {}
-            trial[j] = {spec.name: joints[spec.bone][spec.dof_axis] for spec in specs}
-            if (trial[j][hinge.name] * hinge.default_max + hinge.default_center) * flex[flip] <= 0:
+            trial[j] = self._refactor(poses[j], original[j], specs, desired, flex[flip])
+            if not trial[j]:
                 return {}
         if not self._extension_improves(poses, original, trial, specs, world, playback):
             return {}
         return {indices[j]: trial[j] for j in range(1, anchor)}
 
-    def _extension_improves(self, poses, original, trial, specs, world, playback):
+    def _boundary_errors(self, poses, path, world, playback):
+        # Compare each endpoint separately and preserve closure on looping sources.
+        start, end = world(poses[0]), world(poses[-1])
+        first, last = playback(path[0]), playback(path[-1])
+        errors = _limb_deviations(self.chain, self.length, start, first)
+        errors.extend(_limb_deviations(self.chain, self.length, end, last))
+        if max(_limb_deviations(self.chain, self.length, start, end)) < 1e-5:
+            errors.extend(_limb_deviations(self.chain, self.length, first, last))
+        return errors
+
+    def _extension_improves(self, poses, original, trial, specs, world, playback, *, full_path=False, joined=False):
         for spec in specs:
             scale = max(-spec.default_min, spec.default_max)
             for first, last in pairwise(trial):
@@ -1156,19 +1349,43 @@ class LimbBranchReview:
                     return False
                 if spec.dof_axis == 0 and abs(last[spec.name]) * scale >= 180:
                     return False
+            if full_path and spec.dof_axis == 0:
+                # The convex hull bounds the entire cubic, including excursions
+                # between the sampled points on either side of a key.
+                for i in range(0, len(trial) - 1, 3):
+                    rolls = [values[spec.name] * scale for values in trial[i:i + 4]]
+                    if max(map(abs, (*rolls, *cubic_bezier_controls(*rolls)))) > degrees(_ROLL_LIMIT):
+                        return False
+
+        if full_path:
+            baseline = self._boundary_errors(poses, original, world, playback)
+            candidate = self._boundary_errors(poses, trial, world, playback)
+            if any(new > old + 1e-5 for old, new in zip(baseline, candidate)):
+                return False
 
         before, after = _LimbErrors(), _LimbErrors()
+        measured = (_LimbErrors(), _LimbErrors())
         steps = [[0.] * len(self.chain) for _ in (before, after)]
         previous = [None, None]
-        for sample, (pose, old, new) in enumerate(_extension_samples(poses, original, trial)):
+        last_probe = None
+        subdivisions = 8 if full_path else 2
+        samples = _extension_samples(poses, original, trial, subdivisions)
+        for sample, (pose, old, new) in enumerate(samples):
             target = world(pose)
             for i, (errors, values) in enumerate(((before, old), (after, new))):
                 decoded = playback(values)
-                # Interpolation error must never mask loss of an evaluated foot pose.
-                if i and sample % 2 == 0:
-                    foot = self.chain[-1]
-                    if (dist(target[foot][0], decoded[foot][0]) > self.length * 1e-5
-                            or _angle(target[foot][1], decoded[foot][1]) > 1e-5):
+                if full_path and sample % subdivisions == 0:
+                    measured[i].add(self.chain, self.length, target, decoded)
+                # Interpolation error must never mask loss of a measured hand or foot pose.
+                if i and sample % subdivisions == 0:
+                    if full_path and last_probe and any(
+                        _angle(last_probe[name][1], decoded[name][1]) > radians(20) for name in self.chain
+                    ):
+                        return False
+                    last_probe = decoded
+                    end = self.chain[-1]
+                    if (dist(target[end][0], decoded[end][0]) > self.length * 1e-5
+                            or _angle(target[end][1], decoded[end][1]) > 1e-5):
                         return False
                 errors.add(self.chain, self.length, target, decoded)
                 if previous[i]:
@@ -1177,16 +1394,19 @@ class LimbBranchReview:
                         steps[i][axis] = max(steps[i][axis], step)
                 previous[i] = decoded
 
-        # The branch can redistribute roll earlier, but must reduce both peak
-        # and integrated knee error without buying it with a new angular peak.
-        count = 2 * len(poses) - 1
+        if any(new > old + radians(.1) for old, new in zip(*steps)):
+            return False
+        count = subdivisions * (len(poses) - 1) + 1
+        if full_path:
+            return measured[1].improves(measured[0], len(poses)) and after.improves(before, count, joined_cubic=joined)
+        # A short knee extension can redistribute roll earlier, but must
+        # reduce both peak and integrated knee error.
         return (
             after.peak[0] < .75 * before.peak[0] and after.total[0] < before.total[0]
             and all(after.peak[i] <= before.peak[i] + 1e-5 and after.total[i] <= before.total[i] + count * 1e-5
                     for i in (1, 4))
             and all(after.peak[i] <= before.peak[i] + radians(.1)
                     and after.total[i] <= before.total[i] + count * _EXTENSION_LIMIT for i in (2, 3))
-            and all(new <= old + radians(.1) for old, new in zip(*steps))
         )
 
     def _reverse_path(self, muscles, count, specs, world, playback, edge):

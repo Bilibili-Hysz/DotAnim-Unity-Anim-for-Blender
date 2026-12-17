@@ -220,8 +220,9 @@ class HumanoidSamples:
         )
         probes = grid.probes if dense_cubic else None
         for review in self._reviews:
-            if review.names <= names:
-                overrides.update(review.alternative(self.muscles, grid.main_len, cubic_probes=probes))
+            overrides.update(review.alternative(
+                self.muscles, grid.main_len, cubic_probes=probes, emitted_bones=names,
+            ))
         return overrides
 
 
