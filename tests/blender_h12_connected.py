@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Compare sampled Humanoid RootT with evaluated connected-bone travel."""
 
+import json
 from math import pi
 from pathlib import Path
 import sys
@@ -20,7 +21,9 @@ from dotanim.pipeline.humanoid_calibration import calibrate_rig
 from dotanim.pipeline.humanoid_pipeline import import_humanoid_clip
 from dotanim.pipeline.options import ExportOptions
 from dotanim.pipeline.service import export_anim_file
+from dotanim.pipeline.source_fidelity import clear_source_fidelity
 from dotanim.platform import action_io
+from dotanim.platform.clip_properties import CLIP_TYPE_KEY, CONFLICTING_BONE_PATHS, set_clip_property
 from dotanim.platform.rig_inspector import inspect_armature
 from dotanim.state.rig_profile import set_stored_bone_map
 
@@ -337,16 +340,75 @@ class ConnectedTravel(unittest.TestCase):
         self.assertAlmostEqual(self.travel().z, 2, places=5)
         self.assertFalse(self.extras)
 
-    def test_bound_source_extra_is_not_consumed(self):
+    def import_bound_parent(self, *, prefixed=True):
         self.make_rig()
         self.translate(self.hips, 7)
         self.translate(self.root)
-        self.export(evaluation_mode='FCURVE')
-        original = self.tracks
+        self.export(evaluation_mode='FCURVE', include_armature_prefix=prefixed)
+        self.source_tracks = self.tracks
+        self.source_parent = self.extras['Carrier']
+        self.assertEqual(self.source_parent.path, f'{self.arm.name}/Carrier' if prefixed else 'Carrier')
+        for axis in 'xyz':
+            self.assertEqual(len(self.source_tracks['RootT.' + axis]), 3)
         self.action = import_humanoid_clip(self.clip, self.arm)
         self.addCleanup(bpy.data.actions.remove, self.action)
+        return action_io.active_action_slot(self.arm)
+
+    def assert_bound_parent(self, *, prefixed=True):
+        self.export(include_armature_prefix=prefixed)
+        self.assertEqual(self.tracks, self.source_tracks)
+        parent, = self.clip.transform_tracks
+        self.assertEqual(parent.path, self.source_parent.path)
+        for actual, expected in zip(parent.position, self.source_parent.position, strict=True):
+            self.assertEqual([key.time for key in actual], [key.time for key in expected])
+            for key, source in zip(actual, expected, strict=True):
+                self.assertAlmostEqual(key.value, source.value, delta=1e-4)
+
+    def test_bound_source_extra_is_not_consumed(self):
+        self.import_bound_parent()
+        self.assert_bound_parent()
+
+    def test_nonconflicting_parent_without_path_map(self):
+        for prefixed in (False, True):
+            with self.subTest(prefixed=prefixed):
+                slot = self.import_bound_parent(prefixed=prefixed)
+                set_clip_property(self.action, slot, CONFLICTING_BONE_PATHS, None)
+                self.assert_bound_parent(prefixed=prefixed)
+                set_clip_property(self.action, slot, CLIP_TYPE_KEY, None)
+                self.assert_bound_parent(prefixed=prefixed)
+
+    def test_bound_parent_after_armature_rename(self):
+        slot = self.import_bound_parent()
+        source = self.source_parent.path
+        self.arm.name = 'Renamed'
+        set_clip_property(self.action, slot, CONFLICTING_BONE_PATHS, json.dumps({source: source}))
+        self.assert_bound_parent()
+
+    def test_parent_path_evidence_and_ambiguous_bindings(self):
+        self.make_rig()
+        self.translate(self.root)
+        slot = action_io.active_action_slot(self.arm)
+        for paths in (
+            {'Old/Carrier': 'Carrier'}, {'Other': 'Old/Rig/Carrier'}, {'Other': None}, {'Other': 'Unknown'},
+        ):
+            with self.subTest(paths=paths):
+                set_clip_property(self.action, slot, CONFLICTING_BONE_PATHS, json.dumps(paths))
+                self.export()
+                self.assertFalse(self.tracks)
+                self.assertTrue(self.extras['Carrier'].position)
+        set_clip_property(self.action, slot, CONFLICTING_BONE_PATHS, json.dumps({'Other': 'Old/Other'}))
         self.export()
-        self.assertEqual(self.tracks, original)
+        self.assertAlmostEqual(self.travel().z, 2, places=5)
+        self.assertFalse(self.extras)
+
+    def test_bound_parent_without_snapshot_preserves_hips(self):
+        slot = self.import_bound_parent(prefixed=False)
+        self.assertTrue(clear_source_fidelity(self.action, slot))
+        self.export(evaluation_mode='FCURVE')
+        reference = self.tracks
+        self.assertAlmostEqual(self.travel().z, 7, places=5)
+        self.export()
+        self.assertEqual(self.tracks, reference)
         self.assertTrue(self.extras['Carrier'].position)
 
 

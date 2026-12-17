@@ -58,6 +58,7 @@ from ..platform.action_io import (
     pose_bone_from_path,
 )
 from ..platform.clip_properties import (
+    BINDING_METADATA,
     CLIP_TYPE_KEY,
     CONFLICTING_BONE_PATHS,
     EXTRA_MAPPED,
@@ -69,7 +70,7 @@ from ..platform.clip_properties import (
     set_clip_property,
 )
 from ..platform.namespace import RIG_PROPERTY
-from ..platform.rig_inspector import RigInfo, inspect_armature
+from ..platform.rig_inspector import RigInfo, inspect_armature, resolve_bone_name
 from ..state import rig_profile
 from .clip_metadata import (
     IK_GOAL_ATTRS,
@@ -121,9 +122,11 @@ from .humanoid_samples import (
     sample_local_pose,
 )
 from .source_fidelity import (
+    SOURCE_FIDELITY_KEY,
     capture_humanoid_source_fidelity,
     group_fingerprints,
     humanoid_dependencies,
+    inspect_source_fidelity,
     load_humanoid_source_fidelity,
     motion_curve_digest,
 )
@@ -141,6 +144,7 @@ from .track_codec import (
 from .visual_binding import FCurves, active_driver_channels, slot_fcurves
 
 _IDENTITY = (1.0, 0.0, 0.0, 0.0)
+_UNBOUND_HIPS_PARENT = "dotanim_unbound_hips_parent"
 _WRAPPED_INFINITY = CYCLE_INFINITY | PING_PONG_INFINITY
 _PoseGrid = tuple[tuple[float, ...], Infinity, frozenset[float]]
 
@@ -489,6 +493,13 @@ def _import_humanoid_curves(
         )
 
 
+def _top_hips_parent(hips, calibration):
+    parent = hips.parent
+    if not parent or parent.parent or parent.bone.use_connect or parent.name in calibration.rig_to_human:
+        return None
+    return parent
+
+
 def import_humanoid_clip(
     clip: AnimClipIR,
     armature_obj: bpy.types.Object,
@@ -585,6 +596,10 @@ def import_humanoid_clip(
             )
             if mapped_extras := extra.intersection(calibration.rig_to_human):
                 set_clip_property(action, slot, EXTRA_MAPPED, dict.fromkeys(mapped_extras, True))
+            hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
+            parent = _top_hips_parent(hips, calibration) if hips.bone.use_connect else None
+            if parent and parent.name not in extra:
+                set_clip_property(action, slot, _UNBOUND_HIPS_PARENT, parent.name)
             import_blendshapes(
                 clip,
                 rig,
@@ -958,14 +973,35 @@ def _translation_only_basis(basis):
     )
 
 
-def _travel_root(hips, rig, calibration, fcurves, action, slot, is_active):
+def _has_source_parent(parent, rig, action, slot):
+    """Older imports can omit nonconflicting paths. Only a known unbound parent is new travel."""
+    bindings = get_clip_property(action, slot, CONFLICTING_BONE_PATHS)
+    if bindings is not None:
+        try:
+            paths = json.loads(bindings, object_pairs_hook=tuple)
+        except (ValueError, TypeError, RecursionError):
+            return True
+        if not isinstance(paths, tuple) or len(dict(paths)) != len(paths):
+            return True
+        for key, path in paths:
+            target = key if key in rig.bones else resolve_bone_name(rig, key)
+            if not target or target == parent.name or not isinstance(path, str):
+                return True
+            if resolve_bone_name(rig, path) != target:
+                return True
+    unbound = get_clip_property(action, slot, _UNBOUND_HIPS_PARENT)
+    if unbound is not None:
+        return unbound != parent.name
+    return (
+        get_clip_property(action, slot, CLIP_TYPE_KEY) is not None
+        or get_clip_property(action, slot, BINDING_METADATA) is not None
+        or (SOURCE_FIDELITY_KEY in action and inspect_source_fidelity(action, slot).state != "NONE")
+    )
+
+
+def _travel_root(root, rig, fcurves, is_active):
     """Only consume an unbound, translation-only top bone dedicated to the Hips."""
-    root = hips.parent
-    if not root or root.parent or root.bone.use_connect or root.name in calibration.rig_to_human:
-        return None
-    if not any(bone_channels(root, "location", 3, fcurves)):
-        return None
-    armature = hips.id_data
+    armature = root.id_data
     drivers = active_driver_channels(armature.animation_data)
     if (
         not root.bone.use_local_location
@@ -983,14 +1019,6 @@ def _travel_root(hips, rig, calibration, fcurves, action, slot, is_active):
     location = root.path_from_id("location")
     if any(path != location and pose_bone_from_path(path) == root.name for path, _ in fcurves):
         return None
-    bindings = get_clip_property(action, slot, CONFLICTING_BONE_PATHS)
-    if bindings is not None:
-        try:
-            paths = json.loads(bindings)
-        except (ValueError, TypeError, RecursionError):
-            return None
-        if not isinstance(paths, dict) or root.name in paths or f"{rig.armature_name}/{root.name}" in paths:
-            return None
     return root
 
 
@@ -1028,14 +1056,19 @@ def _prepare_humanoid_export_pose(
     hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
     root = None
     if evaluation_mode == "AUTO" and hips.bone.use_connect and hips.name not in extra:
-        root = _travel_root(hips, rig, calibration, fcurves, action, slot, is_active)
+        parent = _top_hips_parent(hips, calibration)
+        bound = False
+        if parent and any(bone_channels(parent, "location", 3, fcurves)):
+            bound = _has_source_parent(parent, rig, action, slot)
+            if not bound:
+                root = _travel_root(parent, rig, fcurves, is_active)
         if root and not visual:
             motion[hips.name].location = bone_channels(root, "location", 3, fcurves)
             motion[hips.name].location_default = tuple(root.location)
             local_rest[hips.name] = compose_trs(
                 calibration.bones["Hips"].rest_local_pos, _IDENTITY, (rig.humanoid_unit_scale,) * 3
             )
-        elif hips.name in motion:
+        elif not bound and hips.name in motion:
             motion[hips.name].location = (None,) * 3
             motion[hips.name].location_default = (0.0, 0.0, 0.0)
     locations = {name for name, moved in motion.items() if any(moved.location)}
