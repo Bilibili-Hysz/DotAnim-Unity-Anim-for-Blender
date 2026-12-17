@@ -214,9 +214,14 @@ class HumanoidSamples:
         ):
             return {}
         overrides = {}
+        dense_cubic = grid.main_len == 3 * (len(grid.frames) - 1) + 1 and all(
+            grid.probes[3 * i] == frame and (not i or frame - grid.frames[i - 1] <= 1)
+            for i, frame in enumerate(grid.frames)
+        )
+        probes = grid.probes if dense_cubic else None
         for review in self._reviews:
             if review.names <= names:
-                overrides.update(review.alternative(self.muscles, grid.main_len))
+                overrides.update(review.alternative(self.muscles, grid.main_len, cubic_probes=probes))
         return overrides
 
 
