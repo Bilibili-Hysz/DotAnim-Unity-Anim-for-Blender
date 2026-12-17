@@ -2423,7 +2423,7 @@ class ClipOperators(unittest.TestCase):
 
         def execute(owner, _context):
             owner._in_file_browser = True
-            for start, stop in ((0, 1), (2, 1)):
+            for start, stop in ((0, 1), (12, 1)):
                 layout.labels.clear()
                 path.write_text(f'AnimationClip:\n  m_Name: Preview\n  m_AnimationClipSettings:\n'
                                 f'    m_StartTime: {start}\n    m_StopTime: {stop}\n'
