@@ -25,7 +25,7 @@ from ..math_utils import (
     quat_normalize,
 )
 from .avatar_meta import HumanDescription, SkeletonBonePose
-from .body_frame import body_frame
+from .body_frame import COMPLETE_BODY_BONES, HUMAN_BONE_DEFAULT_MASS, body_frame, body_orientation
 from .human_trait import (
     BONE_MUSCLES,
     CANONICAL_TPOSE_AXES,
@@ -632,6 +632,55 @@ def _pose_geometry(
     return {name: world(name) for name in (rest if targets is None else targets)}
 
 
+def _standard_mass_chains(bind: HumanoidCalibration) -> bool:
+    """Check nearest mapped ancestors, allowing unmapped helpers along each chain."""
+    if not COMPLETE_BODY_BONES.issubset(bind.bones):
+        return False
+    for human in HUMAN_BONE_DEFAULT_MASS.keys() & bind.bones.keys():
+        parent = HUMAN_BONE_PARENTS[human]
+        if parent == "UpperChest" and not bind.has_upper_chest:
+            parent = "Chest"
+        bone = bind.bones[human]
+        if bone.parent_human_bone != parent:
+            return False
+        if parent and not human.endswith("Toes") and hypot(*bone.ancestor_offset) <= 1e-10:
+            return False
+    hip = bind.hips_rest_pos_unity[1]
+    return all(0.0 < bind.bones[foot].axis_length < hip for foot in ("LeftFoot", "RightFoot"))
+
+
+def _virtual_body_reference(
+    rest: Mapping[str, Mat4], parents: Mapping[str, str | None], bind: HumanoidCalibration, *, measure_scale: bool
+) -> tuple[Quat, float | None]:
+    """Share one virtual pose between the shoulder frame and the stricter origin-scale estimate."""
+    connected = {"Hips"}
+    for human, bone in bind.bones.items():
+        if bone.parent_human_bone in connected:
+            connected.add(human)
+    if not REQUIRED_HUMAN_BONES.issubset(connected):
+        return bind.body_rest_q, None
+
+    landmarks = ("LeftUpperArm", "RightUpperArm", "LeftUpperLeg", "RightUpperLeg", "Hips")
+    original = {human: cast(Vec3, tuple(row[3] for row in rest[bind.bone_map[human]][:3])) for human in landmarks}
+    if body_orientation(original) is None:
+        return bind.body_rest_q, None
+
+    measure_scale = measure_scale and _standard_mass_chains(bind)
+    names = HUMAN_BONE_DEFAULT_MASS if measure_scale else landmarks
+    targets = [bind.bone_map[human] for human in names if human in bind.bone_map]
+    pose = _pose_geometry(rest, parents, bind, {}, targets=targets)
+    joints = {bind.rig_to_human[name]: cast(Vec3, tuple(row[3] for row in matrix[:3])) for name, matrix in pose.items()}
+    rotation = body_orientation(joints)
+    if rotation is None:
+        return bind.body_rest_q, None
+    rotation = rotation if abs(quat_dot(rotation, bind.body_rest_q)) < 1.0 - 1e-10 else bind.body_rest_q
+    if measure_scale and joints["Head"][1] > joints["Hips"][1]:
+        height = body_frame(joints)[0][1]
+        if isfinite(height) and 0.0 < height < joints["Head"][1]:
+            return rotation, height
+    return rotation, None
+
+
 def _scale_center_y(
     rest: Mapping[str, Mat4], parents: Mapping[str, str | None], bind: HumanoidCalibration, *, anatomical_arms: bool
 ) -> float:
@@ -719,7 +768,14 @@ def calibrate_humanoid_rig(
         ground_y_unity=ground_y_unity,
         end_sites_unity=end_sites_unity,
     )
-    if estimate_scale and ground_y_unity is not None:
+    reference_height = None
+    if auto_tpose and human_description is None and tpose_world_mats_unity is None:
+        bind.body_rest_q, reference_height = _virtual_body_reference(
+            rest, parents, bind, measure_scale=estimate_scale and ground_y_unity == 0.0
+        )
+    if reference_height is not None:
+        bind.human_scale = reference_height
+    elif estimate_scale and ground_y_unity is not None:
         height = bind.body_rest_pos[1]
         if auto_tpose:
             height = _scale_center_y(rest, parents, bind, anatomical_arms=human_description is None)

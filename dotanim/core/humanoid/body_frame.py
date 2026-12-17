@@ -31,6 +31,7 @@ HUMAN_BONE_DEFAULT_MASS: dict[str, float] = {
     "RightHand": 0.5,
 }
 _TOTAL_MASS = sum(HUMAN_BONE_DEFAULT_MASS.values())
+COMPLETE_BODY_BONES = frozenset(HUMAN_BONE_DEFAULT_MASS) - {"UpperChest", "LeftToes", "RightToes"}
 
 
 def _avg(*points: Vec3) -> Vec3:
@@ -38,16 +39,19 @@ def _avg(*points: Vec3) -> Vec3:
 
 
 def _mass_center(positions: dict[str, Vec3]) -> Vec3:
+    """Match Unity's measured landmarks, including the left-only forearm offset, on complete rigs."""
+    complete = COMPLETE_BODY_BONES <= positions.keys()
     hips = positions["Hips"]
     spine = positions.get("Spine", hips)
     chest = positions.get("Chest", spine)
     neck = positions.get("Neck", positions.get("Head", chest))
     head = positions.get("Head", neck)
-    upper_torso = _avg(
+    torso_landmarks = (
         neck,
         positions.get("LeftShoulder", positions["LeftUpperArm"]),
         positions.get("RightShoulder", positions["RightUpperArm"]),
     )
+    upper_torso = _avg(*torso_landmarks)
     centers = {
         "Hips": _avg(positions["LeftUpperLeg"], positions["RightUpperLeg"], spine),
         "UpperChest": upper_torso,
@@ -57,6 +61,8 @@ def _mass_center(positions: dict[str, Vec3]) -> Vec3:
     if "Chest" in positions:
         centers["Spine"] = _avg(spine, chest)
         centers["Chest"] = _avg(chest, positions.get("UpperChest", upper_torso))
+        if complete and "UpperChest" in positions:
+            centers["UpperChest"] = _avg(positions["UpperChest"], *torso_landmarks)
     else:
         centers["Spine"] = centers["Chest"] = _avg(spine, upper_torso) if "Spine" in positions else upper_torso
 
@@ -67,7 +73,7 @@ def _mass_center(positions: dict[str, Vec3]) -> Vec3:
         toes = positions.get(side + "Toes", foot)
         centers[side + "UpperLeg"] = _avg(thigh, shin)
         centers[side + "LowerLeg"] = _avg(shin, foot)
-        centers[side + "Foot"] = _avg(foot, toes)
+        centers[side + "Foot"] = foot if complete else _avg(foot, toes)
         centers[side + "Toes"] = toes
 
         arm = positions[side + "UpperArm"]
@@ -75,7 +81,7 @@ def _mass_center(positions: dict[str, Vec3]) -> Vec3:
         hand = positions.get(side + "Hand", forearm)
         centers[side + "Shoulder"] = _avg(positions.get(side + "Shoulder", arm), arm)
         centers[side + "UpperArm"] = _avg(arm, forearm)
-        centers[side + "LowerArm"] = _avg(forearm, hand)
+        centers[side + "LowerArm"] = _avg(arm if complete and side == "Left" else forearm, hand)
         centers[side + "Hand"] = hand
 
     return cast(
@@ -87,18 +93,23 @@ def _mass_center(positions: dict[str, Vec3]) -> Vec3:
     )
 
 
-def body_frame(positions: dict[str, Vec3]) -> tuple[Vec3, Quat]:
-    """Return Unity's segment mass center and shoulder/pelvis orientation."""
-    if not all(side + joint in positions for side in ("Left", "Right") for joint in ("UpperArm", "UpperLeg")):
-        return positions["Hips"], (1.0, 0.0, 0.0, 0.0)
-    center = _mass_center(positions)
+def body_orientation(positions: dict[str, Vec3]) -> Quat | None:
+    """Return the upper-arm/thigh frame, distinguishing undefined axes from identity."""
     left, right, hip_l, hip_r = (
         positions[name] for name in ("LeftUpperArm", "RightUpperArm", "LeftUpperLeg", "RightUpperLeg")
     )
     up = cast(Vec3, tuple(left[axis] + right[axis] - hip_l[axis] - hip_r[axis] for axis in range(3)))
     across = cast(Vec3, tuple(right[axis] - left[axis] + hip_r[axis] - hip_l[axis] for axis in range(3)))
     forward = cross(across, up)
-    if min(hypot(*up), hypot(*forward)) < 1e-10:
-        return center, (1.0, 0.0, 0.0, 0.0)
-    up, forward = divide(up, hypot(*up)), divide(forward, hypot(*forward))
-    return center, mat3_to_quat(cast(tuple[Vec3, Vec3, Vec3], tuple(zip(cross(up, forward), up, forward, strict=True))))
+    up_length, forward_length = hypot(*up), hypot(*forward)
+    if not (up_length >= 1e-10 and forward_length >= 1e-10):
+        return None
+    up, forward = divide(up, up_length), divide(forward, forward_length)
+    return mat3_to_quat(cast(tuple[Vec3, Vec3, Vec3], tuple(zip(cross(up, forward), up, forward, strict=True))))
+
+
+def body_frame(positions: dict[str, Vec3]) -> tuple[Vec3, Quat]:
+    """Return Unity's segment mass center and shoulder/pelvis orientation."""
+    if not all(side + joint in positions for side in ("Left", "Right") for joint in ("UpperArm", "UpperLeg")):
+        return positions["Hips"], (1.0, 0.0, 0.0, 0.0)
+    return _mass_center(positions), body_orientation(positions) or (1.0, 0.0, 0.0, 0.0)
