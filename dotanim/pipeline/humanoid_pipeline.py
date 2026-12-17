@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Collection, Sequence
 from contextlib import ExitStack, nullcontext
@@ -39,6 +40,7 @@ from ..core.math_utils import (
     Vec3,
     blender_pos_to_unity,
     blender_quat_to_unity,
+    compose_trs,
     mat4_inv_trs,
     quat_conjugate,
     quat_dot,
@@ -57,6 +59,7 @@ from ..platform.action_io import (
 )
 from ..platform.clip_properties import (
     CLIP_TYPE_KEY,
+    CONFLICTING_BONE_PATHS,
     EXTRA_MAPPED,
     SETTINGS,
     TRANSLATED_BONES,
@@ -128,6 +131,7 @@ from .track_codec import (
     BONE_CHANNELS,
     OBJECT_DELTA_CHANNELS,
     align_rotation_keys,
+    bone_channels,
     export_blendshapes,
     export_extra_transforms,
     import_blendshapes,
@@ -673,7 +677,7 @@ def _import_motion_curves(
     return consumed
 
 
-def _has_armature_object_motion(arm: bpy.types.Object, curves: FCurves) -> bool:
+def _has_armature_object_motion(arm: bpy.types.Object, curves: Collection[tuple[str, int]]) -> bool:
     paths = BONE_CHANNELS.keys() | OBJECT_DELTA_CHANNELS
     return any(not c.mute and c.is_valid for c in arm.constraints) or any(path in paths for path, _ in curves)
 
@@ -919,7 +923,7 @@ def _export_keyed_extras(
             rate,
             frame_start,
             include_armature_prefix,
-            exclude=pose.mapped,
+            exclude=pose.human_transforms,
             is_active=pose.is_active,
             frame_range=bounds,
         )
@@ -937,11 +941,66 @@ def _export_keyed_extras(
         )
 
 
+def _upright_travel_frame(armature, rig):
+    if rig.humanoid_basis is None:
+        return armature.matrix_world.to_3x3().is_identity
+    axes = rig.humanoid_basis.to_3x3().normalized()
+    return any(
+        all((axis - target).length <= 1e-5 for axis, target in zip(axes.col, frame.col, strict=True))
+        for frame in (Matrix.Identity(3), Matrix.Rotation(pi / 2, 3, "X"))
+    )
+
+
+def _translation_only_basis(basis):
+    return all(
+        abs(basis[row][column] - (1.0 if row == column else 0.0)) <= 1e-7
+        for row in range(3) for column in range(3)
+    )
+
+
+def _travel_root(hips, rig, calibration, fcurves, action, slot, is_active):
+    """Only consume an unbound, translation-only top bone dedicated to the Hips."""
+    root = hips.parent
+    if not root or root.parent or root.bone.use_connect or root.name in calibration.rig_to_human:
+        return None
+    if not any(bone_channels(root, "location", 3, fcurves)):
+        return None
+    armature = hips.id_data
+    drivers = active_driver_channels(armature.animation_data)
+    if (
+        not root.bone.use_local_location
+        or root.constraints
+        or root.is_in_ik_chain
+        or len(root.children) != 1
+        or any(child.parent_type == "BONE" and child.parent_bone == root.name for child in armature.children)
+        or (is_active and not _translation_only_basis(root.matrix_basis))
+        or armature.parent
+        or not _upright_travel_frame(armature, rig)
+        or _has_armature_object_motion(armature, fcurves.keys() | drivers)
+        or any(pose_bone_from_path(path) == root.name for path, _ in drivers)
+    ):
+        return None
+    location = root.path_from_id("location")
+    if any(path != location and pose_bone_from_path(path) == root.name for path, _ in fcurves):
+        return None
+    bindings = get_clip_property(action, slot, CONFLICTING_BONE_PATHS)
+    if bindings is not None:
+        try:
+            paths = json.loads(bindings)
+        except (ValueError, TypeError, RecursionError):
+            return None
+        if not isinstance(paths, dict) or root.name in paths or f"{rig.armature_name}/{root.name}" in paths:
+            return None
+    return root
+
+
 def _prepare_humanoid_export_pose(
     action,
+    slot,
     armature_obj,
     rig,
     calibration,
+    local_rest,
     fcurves,
     extra,
     translated,
@@ -966,14 +1025,30 @@ def _prepare_humanoid_export_pose(
         include_live_shapekeys=include_live_shapekeys,
     ) or (evaluation_mode == "AUTO" and (bool(scaled) or _has_armature_object_motion(armature_obj, fcurves)))
     motion = human_motion(armature_obj, calibration, fcurves, extra, translated, keyed_export=not visual)
+    hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
+    root = None
+    if evaluation_mode == "AUTO" and hips.bone.use_connect and hips.name not in extra:
+        root = _travel_root(hips, rig, calibration, fcurves, action, slot, is_active)
+        if root and not visual:
+            motion[hips.name].location = bone_channels(root, "location", 3, fcurves)
+            motion[hips.name].location_default = tuple(root.location)
+            local_rest[hips.name] = compose_trs(
+                calibration.bones["Hips"].rest_local_pos, _IDENTITY, (rig.humanoid_unit_scale,) * 3
+            )
+        elif hips.name in motion:
+            motion[hips.name].location = (None,) * 3
+            motion[hips.name].location_default = (0.0, 0.0, 0.0)
     locations = {name for name, moved in motion.items() if any(moved.location)}
+    if visual and root:
+        locations.add(hips.name)
     names = {name for name, moved in motion.items() if any(moved.rotation)} | locations
     if visual:
         names.update(scaled)
     elif scaled:
         (warn or logging.getLogger(__name__).warning)("Mapped bone scale requires visual Humanoid evaluation.")
     pose = _HumanoidExportPose(
-        calibration, extra, translated, names, locations, include_ik_goals, use_tdof, bool(scaled), is_active
+        calibration, extra, translated, names, locations, include_ik_goals, use_tdof, bool(scaled), is_active,
+        travel_root=root.name if root else None,
     )
     return pose, motion, visual, relevant_bones
 
@@ -1029,9 +1104,11 @@ def export_humanoid_clip(
     clip = AnimClipIR(action.name, ClipType.HUMANOID, rate)
     pose, motion, visual, relevant_bones = _prepare_humanoid_export_pose(
         action,
+        metadata_slot,
         armature_obj,
         rig,
         calibration,
+        local_rest,
         fcurves,
         extra,
         translated,
@@ -1162,10 +1239,15 @@ class _HumanoidExportPose:
     use_tdof: bool
     scaled: bool
     is_active: bool
+    travel_root: str | None
 
     @property
     def mapped(self) -> set[str]:
         return set(self.calibration.rig_to_human) - self.extra
+
+    @property
+    def human_transforms(self) -> set[str]:
+        return self.mapped | {self.travel_root} if self.travel_root else self.mapped
 
     def append_visual(
         self, samples: HumanoidSamples, pose: LocalPose, goals: dict[str, tuple[Vec3, Quat]] | None
@@ -1269,7 +1351,7 @@ def _sample_visual_humanoid(
         include_blendshapes,
         frame_start=start,
         fps=fps,
-        exclude=pose.mapped,
+        exclude=pose.human_transforms,
         sample_human=sample,
         set_human_reference=set_reference,
         include_live_shapekeys=include_live_shapekeys,
@@ -1386,7 +1468,7 @@ def _collect_keyed_batches(pose, motion, dependencies, source_groups, fingerprin
             continue
         if kind == "ik_goal" and (not pose.include_ik_goals or human not in calibration.bones):
             continue
-        record = source_groups.get(group)
+        record = None if pose.travel_root and group == "root_t" else source_groups.get(group)
         if record and fingerprints[group] == (record["cal_digest"], record["fc_digest"]):
             tracks.extend(record["tracks"])
             if kind == "ik_goal" and not record["present"]:
@@ -1396,6 +1478,8 @@ def _collect_keyed_batches(pose, motion, dependencies, source_groups, fingerprin
             continue
         rotations = deps & motion.keys() if kind != "tdof" else set()
         locations = deps & motion.keys() if kind != "bone" else set()
+        if pose.travel_root and group != "root_t":
+            locations.discard(calibration.bone_map["Hips"])
         curves = frozenset(c for name in rotations for c in motion[name].rotation if c is not None)
         curves |= frozenset(c for name in locations for c in motion[name].location if c is not None)
         changed_pose = record and record["fc_digest"] != fingerprints[group][1]

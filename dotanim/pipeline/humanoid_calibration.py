@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import cast
 
 import bpy
@@ -34,6 +35,7 @@ LEG_STRETCH_KEY = "unity_anim_leg_stretch"
 ARM_STRETCH_KEY = "unity_anim_arm_stretch"
 AVATAR_DESCRIPTION_KEY = "unity_anim_clip_avatar_description"
 _GROUND_SNAP_HIP_FRACTION = 0.005
+_Z_UP_ORIGIN_MAX_ANKLE_HIP_FRACTION = 0.15
 
 
 class MissingHumanoidHipsError(ValueError):
@@ -145,7 +147,13 @@ def calibrate_rig(
         ground_y = 0.0
     mesh_origin_y = None
     if auto_virtual and description is None and ground_y not in (None, 0.0) and "Head" in mapping:
-        mesh_origin_y = estimate_mesh_origin_y_unity(rig, armature_obj, rest[mapping["Head"]][1][3] - rest_hip_y)
+        allow_z_up = isfinite(rest_hip_y) and rest_hip_y > 0.0 and all(
+            foot in mapping and 0.0 < rest[mapping[foot]][1][3] <= _Z_UP_ORIGIN_MAX_ANKLE_HIP_FRACTION * rest_hip_y
+            for foot in ("LeftFoot", "RightFoot")
+        )
+        mesh_origin_y = estimate_mesh_origin_y_unity(
+            rig, armature_obj, rest[mapping["Head"]][1][3] - rest_hip_y, allow_z_up=allow_z_up
+        )
     calibration = calibrate_humanoid_rig(
         rest,
         mapping,

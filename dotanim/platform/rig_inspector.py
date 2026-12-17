@@ -135,23 +135,48 @@ def estimate_rig_ground_y_unity(rig_info: RigInfo, armature_obj: bpy.types.Objec
     return lowest
 
 
+def _frame_axes(world: Matrix) -> Matrix | None:
+    """Distinguish a valid identity frame from an unsupported Humanoid basis."""
+    if not all(isfinite(value) for row in world for value in row):
+        return None
+    linear = world.to_3x3()
+    if linear.is_identity:
+        return linear
+    return linear.normalized() if _humanoid_basis(world) is not None else None
+
+
+def _world_aligned(axes: Matrix) -> bool:
+    return all((axis - unit).length <= 1e-5 for axis, unit in zip(axes.col, Matrix.Identity(3).col))
+
+
 def _unrotated_chain(obj: bpy.types.Object | None, stop: bpy.types.Object | None = None) -> bool:
     """Allow translation and positive uniform scale, including FBX roundoff."""
     while obj is not None and obj != stop:
-        world = obj.matrix_world
-        if not world.to_3x3().is_identity:
-            basis = _humanoid_basis(world)
-            if basis is None:
+        axes = _frame_axes(obj.matrix_world)
+        if axes is None or not _world_aligned(axes):
+            return False
+        obj = obj.parent
+    return True
+
+
+def _static_chain(
+    obj: bpy.types.Object, *, stop: bpy.types.Object | None = None, action_owner: bpy.types.Object | None = None
+) -> bool:
+    """Do not infer a rest frame from a coincident sample of an animated skin or wrapper."""
+    while obj is not None and obj != stop:
+        if obj.constraints or (obj.parent is not None and obj.parent_type != "OBJECT"):
+            return False
+        if animation := obj.animation_data:
+            if obj != action_owner and (animation.action or animation.nla_tracks):
                 return False
-            axes = basis.to_3x3().normalized()
-            if any((axis - unit).length > 1e-5 for axis, unit in zip(axes.col, Matrix.Identity(3).col)):
+            if any(not driver.data_path.startswith("pose.") for driver in animation.drivers):
                 return False
         obj = obj.parent
     return True
 
 
 def estimate_mesh_origin_y_unity(
-    rig_info: RigInfo, armature_obj: bpy.types.Object, torso_height: float
+    rig_info: RigInfo, armature_obj: bpy.types.Object, torso_height: float, *, allow_z_up: bool = True
 ) -> float | None:
     """Corroborate zero only with independent upright skins coincident with the armature."""
     if not isfinite(torso_height) or torso_height <= 0.0 or not _unrotated_chain(armature_obj):
@@ -161,6 +186,7 @@ def estimate_mesh_origin_y_unity(
     heights = [0.0]
     skins = set()
     lateral = None
+    z_up = None
     for mesh in rig_info.meshes.values():
         if not mesh.data.vertices:
             continue
@@ -182,19 +208,27 @@ def estimate_mesh_origin_y_unity(
             ):
                 continue
         world = mesh.matrix_world
-        basis = _humanoid_basis(world)
-        if len(targets) != 1 or basis is None or not _unrotated_chain(mesh.parent, armature_obj):
+        axes = _frame_axes(world)
+        if len(targets) != 1 or axes is None or not _unrotated_chain(mesh.parent, armature_obj):
             return None
         offset = world.translation - origin
         if not offset.length <= tolerance:
             return None
         heights.append(offset.z)
-        axes = basis.to_3x3().normalized()
-        if axes.col[1].z < 1.0 - 1e-6 or (lateral is not None and lateral.dot(axes.col[0]) < 1.0 - 1e-6):
+        aligned = _world_aligned(axes)
+        if z_up is None:
+            z_up = aligned
+        if aligned != z_up or (aligned and not _static_chain(mesh, stop=armature_obj)):
+            return None
+        if not aligned and axes.col[1].z < 1.0 - 1e-6:
+            return None
+        if lateral is not None and lateral.dot(axes.col[0]) < 1.0 - 1e-6:
             return None
         if lateral is None:
             lateral = axes.col[0].copy()
         skins.add(mesh.data)
+    if z_up and (not allow_z_up or not _static_chain(armature_obj, action_owner=armature_obj)):
+        return None
     return 0.0 if len(skins) >= 2 and max(heights) - min(heights) <= tolerance else None
 
 
