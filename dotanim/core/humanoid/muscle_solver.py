@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Unity humanoid frame solving in parent-local Unity space (WXYZ quaternions)."""
 
+from array import array
 from collections.abc import Callable
 from functools import lru_cache
+from itertools import pairwise
 from math import (
     acos,
     atan2,
@@ -12,6 +14,7 @@ from math import (
     degrees,
     dist,
     hypot,
+    isfinite,
     pi,
     radians,
     remainder,
@@ -20,7 +23,7 @@ from math import (
 )
 from typing import cast
 
-from ..math_utils import Quat, Vec3, cross, divide, dot, quat_conjugate, quat_mul, quat_normalize
+from ..math_utils import Quat, Vec3, cross, divide, dot, quat_conjugate, quat_dot, quat_mul, quat_normalize
 from .body_frame import HUMAN_BONE_DEFAULT_MASS, body_frame
 from .calibration import BoneCalibration, HumanoidCalibration, rotate_vector
 from .human_trait import BONE_MUSCLES, TDOF_BONES, MuscleSpec
@@ -291,8 +294,9 @@ def _forward_kinematics(
     bones: dict[str, BoneCalibration],
     hips_pos: Vec3,
     hips_q: Quat,
+    anchor: str = "Hips",
 ) -> dict[str, tuple[Vec3, Quat]]:
-    world = {"Hips": (hips_pos, hips_q)}
+    world = {anchor: (hips_pos, hips_q)}
     for human, bone in bones.items():
         ancestor = bone.parent_human_bone
         if human == "Hips" or ancestor not in world:
@@ -781,19 +785,19 @@ def solve_humanoid_frame_inverse(
     return _solve_inverse(bone_local_transforms_unity, calib, links, calib.bones, limb_chains(calib, links))
 
 
-def _solve_inverse(
+def _inverse_muscles(
     bone_local_transforms_unity: _Pose,
     calib: HumanoidCalibration,
     links: dict[str, tuple[str, float]],
-    body: dict[str, BoneCalibration],
+    bones: dict[str, BoneCalibration],
     chains: tuple[tuple[str, str, str], ...],
-    previous: dict[str, _LimbSample] | None = None,
-) -> tuple[dict[str, float], Vec3, Quat]:
+    previous: dict[str, _LimbSample] | None,
+) -> dict[str, float]:
     inherited: dict[str, Quat] = {}
     rotations = {}
     discarded = set()
     muscles = {}
-    for human, bone in calib.bones.items():
+    for human, bone in bones.items():
         if human == "Hips" or bone.rig_bone not in bone_local_transforms_unity:
             continue
         position, local = bone_local_transforms_unity[bone.rig_bone]
@@ -846,6 +850,18 @@ def _solve_inverse(
         for spec in BONE_MUSCLES[human]:
             if spec:
                 muscles[spec.name] = values[spec.dof_axis]
+    return muscles
+
+
+def _solve_inverse(
+    bone_local_transforms_unity: _Pose,
+    calib: HumanoidCalibration,
+    links: dict[str, tuple[str, float]],
+    body: dict[str, BoneCalibration],
+    chains: tuple[tuple[str, str, str], ...],
+    previous: dict[str, _LimbSample] | None = None,
+) -> tuple[dict[str, float], Vec3, Quat]:
+    muscles = _inverse_muscles(bone_local_transforms_unity, calib, links, calib.bones, chains, previous)
     hips = calib.bones["Hips"]
     position, rotation = bone_local_transforms_unity.get(hips.rig_bone, (None, hips.rest_local_q))
     parent = calib.hips_parent_q
@@ -870,3 +886,188 @@ def _solve_inverse(
         ),
     )
     return muscles, root_t, quat_normalize(root_q)
+
+
+def _standard_limb_bone(bone: BoneCalibration) -> bool:
+    for axis, spec in enumerate(BONE_MUSCLES[bone.human_bone]):
+        actual = bone.min_deg[axis], bone.max_deg[axis], bone.center_deg[axis], bone.limit_sign[axis]
+        expected = (spec.default_min, spec.default_max, spec.default_center, spec.sign) if spec else (0., 0., 0., 1.)
+        if actual != expected:
+            return False
+    return bone.tpose_local_pos in (None, bone.rest_local_pos)
+
+
+def _angle(first: Quat, second: Quat) -> float:
+    return 2 * acos(min(1., abs(quat_dot(first, second))))
+
+
+class _LimbErrors:
+    """Peak and total FK errors in chain lengths and radians, in the same parent frame."""
+
+    def __init__(self):
+        self.peak = [0.] * 5
+        self.total = [0.] * 5
+
+    def add(self, chain, length, target, decoded):
+        errors = [dist(target[name][0], decoded[name][0]) / length for name in chain[1:]]
+        errors.extend(_angle(target[name][1], decoded[name][1]) for name in chain)
+        for index, error in enumerate(errors):
+            self.peak[index] = max(self.peak[index], error)
+            self.total[index] += error
+
+    def improves(self, original, count):
+        if self.peak[0] > min(.075, original.peak[0] / 2) or self.total[0] > original.total[0] / 2:
+            return False
+        return all(
+            self.peak[index] <= original.peak[index] + 1e-5
+            and self.total[index] <= original.total[index] + count * 1e-5
+            for index in range(1, len(self.peak))
+        )
+
+
+class LimbBranchReview:
+    """Replay only a complete projected limb, never the body or other sampled channels."""
+
+    def __init__(self, calibration, chain, bones):
+        self.calibration = calibration
+        self.chain = chain
+        self.bones = bones
+        self.names = {bone.rig_bone for bone in bones.values()}
+        self.length = sum(hypot(*bones[name].ancestor_offset) for name in chain[1:])
+        self.source = array("d")
+        self.complete = True
+
+    @classmethod
+    def prepare(cls, calibration: HumanoidCalibration, names: set[str]) -> list["LimbBranchReview"]:
+        links = twist_links(calibration)
+        reviews = []
+        for chain in limb_chains(calibration, links, names):
+            upper, lower, end = chain
+            parent = calibration.bones[upper].parent_human_bone
+            if parent not in calibration.bones:
+                continue
+            humans = (parent, *chain) if parent and parent.endswith("Shoulder") else chain
+            bones = {name: calibration.bones[name] for name in humans}
+            if not all(bone.rig_bone in names and _standard_limb_bone(bone) for bone in bones.values()):
+                continue
+            stretch = calibration.arm_stretch if upper.endswith("Arm") else calibration.leg_stretch
+            if stretch != .05 or links[upper][1] != .5 or links[lower][1] != .5:
+                continue
+            review = cls(calibration, chain, bones)
+            if min(hypot(*bones[name].ancestor_offset) for name in (lower, end)) > max(1e-10, .05 * review.length):
+                reviews.append(review)
+        return reviews
+
+    def append(self, pose: _Pose) -> None:
+        if not self.complete:
+            return
+        for bone in self.bones.values():
+            position, rotation = pose.get(bone.rig_bone, (None, ()))
+            stationary = position is None or dist(position, bone.rest_local_pos) <= self.length * 1e-6
+            if len(rotation) != 4 or not stationary:
+                self.complete = False
+                self.source = array("d")
+                return
+            self.source.extend(rotation)
+
+    def _pose(self, index: int) -> _Pose:
+        offset = index * 4 * len(self.bones)
+        pose = {}
+        for bone in self.bones.values():
+            rotation = cast(Quat, tuple(self.source[offset:offset + 4]))
+            if not abs(hypot(*rotation) - 1.) < 1e-5:
+                return {}
+            pose[bone.rig_bone] = None, rotation
+            offset += 4
+        return pose
+
+    def alternative(self, muscles: dict[str, array], count: int) -> dict[str, array]:
+        """A bend sign reversal only triggers inspection; require an actual false pole jump."""
+        upper, lower, end = self.chain
+        stride = 4 * len(self.bones)
+        specs = [spec for name in self.bones for spec in BONE_MUSCLES[name] if spec]
+        if count < 3 or len(self.source) != stride * count:
+            return {}
+        if any(len(muscles.get(spec.name, ())) != count for spec in specs):
+            return {}
+        hinge = BONE_MUSCLES[lower][2]
+        stretch = muscles[hinge.name]
+        jump, edge = max((abs(first - last), index) for index, (first, last) in enumerate(pairwise(stretch)))
+        straight = -hinge.default_center / hinge.default_max
+        if jump * hinge.default_max < 60 or (stretch[edge] - straight) * (stretch[edge + 1] - straight) >= 0:
+            return {}
+        anchor = next(iter(self.bones.values())).parent_human_bone
+        if anchor not in self.calibration.bones:
+            return {}
+        decode = prepare_humanoid_forward(self.calibration, active_bones=self.names, include_root=False)
+
+        def world(pose):
+            return _forward_kinematics(pose, self.bones, _ZERO, _IDENTITY, anchor)
+
+        def playback(values):
+            return world(decode(values, None, None))
+
+        targets, poles = [], []
+        for index in (edge, edge + 1):
+            pose = self._pose(index)
+            values = {spec.name: muscles[spec.name][index] for spec in specs}
+            if not pose or not all(map(isfinite, values.values())):
+                return {}
+            target = world(pose)
+            first = rotate_vector(target[upper][1], self.bones[lower].ancestor_offset)
+            second = rotate_vector(target[lower][1], self.bones[end].ancestor_offset)
+            if abs(dot(first, second)) >= cos(radians(30)) * hypot(*first) * hypot(*second):
+                return {}
+            targets.append(target[lower][0])
+            poles.append(playback(values)[lower][0])
+        if dist(*targets) > .05 * self.length or dist(*poles) < .2 * self.length:
+            return {}
+        return self._compare_paths(muscles, count, specs, world, playback)
+
+    def _compare_paths(self, muscles, count, specs, world, playback):
+        links = twist_links(self.calibration)
+        result = {spec.name: array("d") for spec in specs if spec.bone in self.chain}
+        original, candidate = _LimbErrors(), _LimbErrors()
+        state = {}
+        last_pose = last_trial = None
+        for index in reversed(range(count)):
+            pose = self._pose(index)
+            if not pose or (last_pose and any(_angle(pose[name][1], last_pose[name][1]) > radians(10) for name in pose)):
+                return {}
+            forward = {spec.name: muscles[spec.name][index] for spec in specs}
+            reverse = _inverse_muscles(pose, self.calibration, links, self.bones, (self.chain,), state)
+            if not all(isfinite(value) for value in (*forward.values(), *reverse.values())):
+                return {}
+            for spec in specs:
+                if spec.name not in result:
+                    reverse[spec.name] = forward[spec.name]
+                    continue
+                channel = result[spec.name]
+                value = reverse[spec.name]
+                scale = max(-spec.default_min, spec.default_max)
+                if spec.dof_axis == 0 and abs(value) * scale >= 180:
+                    return {}
+                if channel and abs(value - channel[-1]) * scale > degrees(_ROLL_STEP) + 2:
+                    return {}
+                channel.append(value)
+
+            target = world(pose)
+            trial = playback(reverse)
+            if last_trial and any(_angle(trial[name][1], last_trial[name][1]) > radians(20) for name in self.chain):
+                return {}
+            last_pose, last_trial = pose, trial
+            original.add(self.chain, self.length, target, playback(forward))
+            candidate.add(self.chain, self.length, target, trial)
+        if not candidate.improves(original, count):
+            return {}
+        for name in self.chain[:2]:
+            roll = BONE_MUSCLES[name][0]
+            before, after = (
+                max(abs(first - last) for first, last in pairwise(channels[roll.name]))
+                for channels in (muscles, result)
+            )
+            if (after - before) * roll.default_max > 2:
+                return {}
+        for channel in result.values():
+            channel.reverse()
+        return result

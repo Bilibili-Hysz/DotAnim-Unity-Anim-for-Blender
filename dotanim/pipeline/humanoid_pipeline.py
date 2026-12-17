@@ -1153,6 +1153,10 @@ def export_humanoid_clip(
         use_tdof=use_tdof,
         warn=warn,
     )
+    pose.review_limbs = (
+        human_description is None and auto_tpose is not False and not pose.scaled
+        and rig_profile.peek_calibration_source(armature_obj) in (None, "AUTO_VIRTUAL")
+    )
     extra_options = dict(
         include_armature_prefix=include_armature_prefix,
         include_extra_transforms=include_extra_transforms,
@@ -1273,6 +1277,7 @@ class _HumanoidExportPose:
     scaled: bool
     is_active: bool
     travel_root: str | None
+    review_limbs: bool = False
 
     @property
     def mapped(self) -> set[str]:
@@ -1330,6 +1335,7 @@ def _sample_visual_humanoid(
         pose.include_ik_goals,
         visual=True,
         project_limbs=fold_limb_twist and rebalance_parallel_twist,
+        review_limbs=pose.review_limbs,
         use_tdof=pose.use_tdof,
     )
     links = twist_links(calibration)
@@ -1536,7 +1542,10 @@ def _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps
     grid = ExportGrid.from_knots(sorted(frames), jumps, cubic=batch.cubic, rate=rate, start=start)
     muscles = {calibration.bone_map[g[5:]] for g in batch.groups if g.startswith("bone:")}
     locations = {calibration.bone_map[g[5:]] for g in batch.groups if g.startswith("tdof:")}
-    samples = HumanoidSamples(calibration, muscles, locations, pose.include_ik_goals, groups=batch.groups)
+    samples = HumanoidSamples(
+        calibration, muscles, locations, pose.include_ik_goals, groups=batch.groups,
+        review_limbs=pose.review_limbs and not original_groups and not jumps,
+    )
     local_motion = {name: motion[name] for name in batch.rotation_bones | batch.location_bones}
     for frame in grid.probes:
         samples.append(
@@ -1551,7 +1560,7 @@ def _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps
                 location_bones=batch.location_bones,
             )
         )
-    for track in encode_humanoid_curves(samples, muscles, locations, grid, rate, start):
+    for track in encode_humanoid_curves(samples, muscles, locations, grid, rate, start, emitted_bones=pose.names):
         spec = MUSCLE_BY_NAME.get(track.attribute)
         if spec and (original_groups or calibration.bone_map[spec.bone] not in pose.names):
             original = original_groups.get("bone:" + spec.bone, {}).get("tracks", ())

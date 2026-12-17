@@ -6,6 +6,8 @@ from __future__ import annotations
 from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import pairwise
+from math import isfinite
 from typing import cast
 
 import bpy
@@ -19,7 +21,7 @@ from ..core.humanoid import (
     get_ik_goal_tq,
     posed_humanoid_world,
 )
-from ..core.humanoid.muscle_solver import prepare_humanoid_inverse
+from ..core.humanoid.muscle_solver import LimbBranchReview, prepare_humanoid_inverse
 from ..core.ir import FloatTrack, Keyframe
 from ..core.math_utils import (
     Mat4,
@@ -132,7 +134,7 @@ def _append_components(series: tuple[array, ...], values: tuple[float, ...]) -> 
 
 
 class HumanoidSamples:
-    """Retain solved channels only. Visual sampling discovers the final bindings as it runs."""
+    """Retain solved channels and compact rotation probes for complete projected limbs."""
 
     def __init__(
         self,
@@ -143,6 +145,7 @@ class HumanoidSamples:
         *,
         visual: bool = False,
         project_limbs: bool = True,
+        review_limbs: bool = True,
         use_tdof: bool = True,
         groups: set[str] | None = None,
     ) -> None:
@@ -167,11 +170,19 @@ class HumanoidSamples:
         self._solve = prepare_humanoid_inverse(
             calibration, continuous=True, project_bones=names if project_limbs else set(),
         )
+        self._reviews = []
+        if project_limbs and review_limbs:
+            eligible = names if groups is None else {
+                name for name in names if f"bone:{calibration.rig_to_human.get(name)}" in groups
+            }
+            self._reviews = LimbBranchReview.prepare(calibration, eligible)
         self.rest = self._solve({})[1:] if visual else None
 
     def append(self, local: LocalPose, visual_goals: dict[str, tuple[Vec3, Quat]] | None = None) -> None:
         calibration = self.calibration
         values, root_t, root_q = self._solve(local)
+        for review in self._reviews:
+            review.append(local)
         for name, samples in self.muscles.items():
             samples.append(values[name])
         _append_components(self.translation, root_t)
@@ -195,6 +206,19 @@ class HumanoidSamples:
                     )
                     _append_components(samples, (*position, *rotation))
 
+    def limb_overrides(self, names: set[str], grid: ExportGrid) -> dict[str, array]:
+        if not self._reviews or grid.pre_jump_probe or grid.guard_probe or grid.held_values:
+            return {}
+        if grid.main_len != len(grid.probes) or not all(
+            isfinite(first) and first < last and isfinite(last) for first, last in pairwise(grid.probes)
+        ):
+            return {}
+        overrides = {}
+        for review in self._reviews:
+            if review.names <= names:
+                overrides.update(review.alternative(self.muscles, grid.main_len))
+        return overrides
+
 
 def encode_humanoid_curves(
     samples: HumanoidSamples,
@@ -203,6 +227,8 @@ def encode_humanoid_curves(
     grid: ExportGrid,
     rate: float,
     start: float,
+    *,
+    emitted_bones: set[str] | None = None,
 ) -> list[FloatTrack]:
     if not grid.frames:
         return []
@@ -224,6 +250,7 @@ def encode_humanoid_curves(
         return [track(name, channel) for name, channel in zip(names, keys, strict=True)]
 
     calibration = samples.calibration
+    overrides = samples.limb_overrides(names if emitted_bones is None else names & emitted_bones, grid)
     tracks = []
     for name, values in samples.muscles.items():
         if name in TDOF_CHANNELS:
@@ -233,7 +260,7 @@ def encode_humanoid_curves(
             rig_bone = calibration.bone_map.get(MUSCLE_BY_NAME[name].bone)
             active_bones = names
         if rig_bone in active_bones:
-            tracks.append(encode(name, values))
+            tracks.append(encode(name, overrides.get(name, values)))
     hips = calibration.bone_map["Hips"]
     # An IK or torso constraint can move the HumanPose body center while the Hips stay fixed.
     if hips in locations or samples.root_moved:
