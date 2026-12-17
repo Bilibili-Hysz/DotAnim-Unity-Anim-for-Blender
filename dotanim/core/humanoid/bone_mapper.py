@@ -332,16 +332,19 @@ def _candidate_key(leaf: str, rigify_spine: bool) -> tuple[str, bool, bool] | No
 _Candidates = dict[str, list[tuple[bool, bool, bool, str]]]
 
 
-def _disambiguate_aliases(
-    candidates: _Candidates, parents: dict[str, str | None], mapping: dict[str, str]
-) -> dict[str, str | None]:
-    """Resolve overlapping names against the original candidates before moving any aliases."""
-    keys = set(candidates)
+def _unique_candidates(candidates: _Candidates) -> dict[str, str]:
     unique = {}
     for key, options in candidates.items():
         best = min(options)
         if sum(option[:3] == best[:3] for option in options) == 1:
             unique[key] = best[-1]
+    return unique
+
+
+def _disambiguate_aliases(
+    keys: set[str], unique: dict[str, str], parents: dict[str, str | None], mapping: dict[str, str]
+) -> dict[str, str | None]:
+    """Resolve overlapping names against the original candidates before moving any aliases."""
 
     def chain(names: tuple[str, ...], *, signature: bool = False) -> bool:
         if not all(name in unique for name in names):
@@ -406,6 +409,43 @@ def _disambiguate_aliases(
     return overrides
 
 
+def _resolve_numbered_chest(
+    mapping: dict[str, str],
+    used: set[str],
+    parents: dict[str, str | None],
+    unique: dict[str, str],
+    anatomical: set[str],
+) -> None:
+    """Recover a skipped numbered Chest immediately below the neck and shoulder branch."""
+    anchors = ("Hips", "Spine", "Chest", "Neck", "LeftShoulder", "RightShoulder")
+    if "UpperChest" in mapping or not all(slot in mapping for slot in anchors):
+        return
+    hips, spine, chest, neck, left, right = (mapping[slot] for slot in anchors)
+    if chest != unique.get("chest") or parents.get(spine) != hips:
+        return
+    if any(parents.get(bone) != chest for bone in (neck, left, right)):
+        return
+    middle = parents.get(chest)
+    if middle is None or middle in used or middle not in anatomical or parents.get(middle) != spine:
+        return
+    numbered = [
+        unique[key]
+        for key in _ALIASES["Chest"]
+        if re.fullmatch(r"spine\d+", key) and key in unique and parents.get(unique[key]) == spine
+    ]
+    if numbered != [middle] or not {hips, spine, neck, left, right}.issubset(unique.values()):
+        return
+    visited = set()
+    ancestor = hips
+    while ancestor is not None:
+        if ancestor in visited or ancestor not in parents:
+            return
+        visited.add(ancestor)
+        ancestor = parents[ancestor]
+    mapping.update(Chest=middle, UpperChest=chest)
+    used.add(middle)
+
+
 def _infer_fingers(side, hand, children, mapping, used, fill):
     digits = {digit: tuple(side + digit + joint for joint in _JOINTS) for digit, _ in _DIGITS}
     unlabelled = []
@@ -443,12 +483,8 @@ def _infer_joints(
     used: set[str],
     existing: set[str],
     parents: dict[str, str | None],
-    deform_set: set[str],
+    anatomical: set[str],
 ) -> None:
-    anatomical = {
-        bone for bone in (deform_set & existing if deform_set else existing) if not is_control_or_helper_bone(bone)
-    }
-
     def fill(humans: tuple[str, ...], bones: list[str]) -> None:
         if any(
             mapping[human] != bone if human in mapping else bone in used
@@ -528,7 +564,8 @@ def auto_map_humanoid_bones(
         non_deform = bool(deform_set) and bone not in deform_set
         if not (non_deform and org):
             candidates[key].append((fallback, non_deform, org, bone))
-    overrides = _disambiguate_aliases(candidates, parent_map or {}, mapping)
+    unique = _unique_candidates(candidates)
+    overrides = _disambiguate_aliases(set(candidates), unique, parent_map or {}, mapping)
     moved = [(target, candidates.pop(key, ())) for key, target in overrides.items()]
     for target, options in moved:
         if target is not None:
@@ -549,7 +586,12 @@ def auto_map_humanoid_bones(
             mapping[human] = bone
             used.add(bone)
     if parent_map:
-        _infer_joints(mapping, used, existing, parent_map, deform_set)
+        anatomical = {
+            bone for bone in (deform_set & existing if deform_set else existing) if not is_control_or_helper_bone(bone)
+        }
+        if human_description is None or "Chest" not in human_description.bone_map:
+            _resolve_numbered_chest(mapping, used, parent_map, unique, anatomical)
+        _infer_joints(mapping, used, existing, parent_map, anatomical)
     return mapping
 
 
