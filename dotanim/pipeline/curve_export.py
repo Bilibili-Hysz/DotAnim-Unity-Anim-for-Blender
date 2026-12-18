@@ -20,6 +20,7 @@ from ..core.math_utils import (
     blender_bezier_to_unity_keyframes,
     cubic_bezier_controls,
     ensure_quat_continuity,
+    float32,
     quat_dot,
 )
 from ..platform.action_io import (
@@ -87,23 +88,24 @@ def cycle_boundaries(cycle_start, cycle_end, pre, post, first, last, *, check_co
             time = cycle_start + (cycle + 1) * span
         else:
             time = cycle_end + (cycle - 1) * span
-        if first < time <= last:
+        if first <= time <= last:
             yield time, mode
 
 
-def _projected_jumps(time, cycle_start, cycle_end, pre, post, first, last, *, check_count):
+def projected_jumps(time, cycle_start, cycle_end, pre, post, first, last, *, check_count=check_sample_count):
+    """Yield the time and direction of each exterior copy of a source knot."""
     span = cycle_end - cycle_start
     for cycle, mode in _cycle_indices(cycle_start, cycle_end, pre, post, first, last, check_count):
         reflected = mode in PING_PONG_INFINITY and cycle % 2 == 1
         source = cycle_start + (cycle_end - time) if reflected else time
         projected = source + cycle * span
-        if first < projected <= last:
+        if first <= projected <= last:
             yield projected, reflected
 
 
 def repeated_jump_times(time, cycle_start, cycle_end, pre, post, first, last, *, check_count=check_sample_count):
-    """Project an authored jump onto repeated and reflected cycles in (first, last]."""
-    for projected, _ in _projected_jumps(
+    """Project an authored jump onto repeated and reflected cycles in [first, last]."""
+    for projected, _ in projected_jumps(
         time, cycle_start, cycle_end, pre, post, first, last, check_count=check_count
     ):
         yield projected
@@ -157,10 +159,6 @@ def _before_jump_frame(a: float, b: float) -> float:
     return max(0.5 * (a + b), min(b - 5e-4, _previous_float32(b)))
 
 
-def _float32(value: float) -> float:
-    return unpack("<f", pack("<f", value))[0]
-
-
 def humanoid_sample_frames(
     frames: list[float],
     rate: float,
@@ -173,7 +171,7 @@ def humanoid_sample_frames(
     """Collapse redundant knots only where Unity sees the same clip-relative second."""
     def unity_time(frame):
         try:
-            time = _float32((frame - start) / rate)
+            time = float32((frame - start) / rate)
         except OverflowError:
             time = float("inf")
         if not isfinite(time):
@@ -227,17 +225,17 @@ def humanoid_sample_frames(
 
 def _previous_float32(value: float) -> float:
     (bits,) = unpack("<I", pack("<f", value))
-    previous = 0x80000001 if _float32(value) == 0 else bits + (1 if value < 0 else -1)
+    previous = 0x80000001 if float32(value) == 0 else bits + (1 if value < 0 else -1)
     return unpack("<f", pack("<I", previous))[0]
 
 
 def jump_guard_time(start: float, end: float, rate: float) -> float | None:
     """Place the approach key strictly between its neighbors at Unity's time precision."""
     guard = end - min(1e-3 / rate, 0.05 * (end - start))
-    guard32 = _float32(guard)
-    if guard32 == _float32(end):
+    guard32 = float32(guard)
+    if guard32 == float32(end):
         guard32 = _previous_float32(end)
-    return guard32 if _float32(start) < guard32 else None
+    return guard32 if float32(start) < guard32 else None
 
 
 def _probe_controls(v, one, two, w, x1, x2):
@@ -282,14 +280,17 @@ def _needs_cubic_split(
     jumps: set[float],
     eval_quat: Callable[[float], Quat] | None = None,
 ) -> bool:
-    dt = b - a
-    if dt <= _MIN_BEZIER_SUBDIV_SPAN:
-        return False
     right_end = _before_jump_frame(a, b) if b in jumps else b
     eff_dt = right_end - a
     if eff_dt <= _MIN_BEZIER_SUBDIV_SPAN:
-        return False
-    first, second, q1, q3 = (_float32(a + u * eff_dt) for u in (1 / 3, 2 / 3, 0.25, 0.75))
+        # Even a short LINEAR segment can take the long arc. Stop when
+        # Blender no longer has a distinct representable midpoint.
+        return (
+            eval_quat is not None
+            and float32(a) < float32(a + eff_dt / 2) < float32(right_end)
+            and _needs_quat_split(eval_quat, a, right_end, eff_dt)
+        )
+    first, second, q1, q3 = (float32(a + u * eff_dt) for u in (1 / 3, 2 / 3, 0.25, 0.75))
     x1, x2, x25, x75 = ((f - a) / eff_dt for f in (first, second, q1, q3))
     for curve in curves:
         v, one, two, w = (curve.evaluate(f) for f in (a, first, second, right_end))
@@ -379,6 +380,7 @@ class ExportGrid:
         # BEZIER key doesn't push an otherwise linear action onto the probe path.
         cubic = (
             force_cubic
+            or eval_quat is not None
             or modifier_only
             or any(
                 a.interpolation not in {"LINEAR", "CONSTANT"} for c in curves for a, _ in pairwise(c.keyframe_points)
@@ -403,7 +405,7 @@ class ExportGrid:
                 first, second = grid.probes[3 * i + 1 : 3 * i + 3]
                 before = grid.probes[index]
                 values = (curve.evaluate(f) for f in (begin, first, second, end))
-                fractions = ((_float32(f) - begin) / (end - begin) for f in (first, second, before))
+                fractions = ((float32(f) - begin) / (end - begin) for f in (first, second, before))
                 left_limit[curve] = _sampled_left_limit(*values, *fractions, curve.evaluate(before))
             grid.probes[index] = end
             grid.held_values[index] = left_limit
@@ -472,7 +474,7 @@ class ExportGrid:
             guard = self.guard_probe.get(i)
             tg = jump_guard_time(ta, tb, rate) if guard is not None else None
             first = 3 * i
-            x1, x2 = ((_float32(f) - a) / (b - a) for f in self.probes[first + 1 : first + 3])
+            x1, x2 = ((float32(f) - a) / (b - a) for f in self.probes[first + 1 : first + 3])
             for keys, values in zip(channels, series_list, strict=True):
                 v, one, two, w = values[first : first + 4]
                 endpoint = w
@@ -480,7 +482,7 @@ class ExportGrid:
                     if probe in self.held_values:
                         endpoint = values[probe]
                     else:
-                        x = (_float32(self.probes[probe]) - a) / (b - a)
+                        x = (float32(self.probes[probe]) - a) / (b - a)
                         endpoint = _sampled_left_limit(v, one, two, w, x1, x2, x, values[probe])
                 jumps_here = endpoint != w
                 h1, h2 = _probe_controls(v, one, two, endpoint, x1, x2)
@@ -664,6 +666,7 @@ def sampled_range_grid(
     start: float,
     cycle_bounds: Iterable[float] = (),
     preserve_cycles: bool = False,
+    eval_quat: Callable[[float], Quat] | None = None,
 ) -> ExportGrid:
     """Schedule evaluated samples and repeated holds within the selected bounds."""
     frames = set()
@@ -696,11 +699,11 @@ def sampled_range_grid(
             if left.interpolation != "CONSTANT" or left.co.y == right.co.y:
                 continue
             time = right.co.x
-            if first < time <= last:
+            if first <= time <= last:
                 jumps.add(time)
                 check_sample_count(len(jumps))
             if cycle is not None:
-                for projected, reflected in _projected_jumps(time, *cycle, check_count=check_sample_count):
+                for projected, reflected in projected_jumps(time, *cycle, check_count=check_sample_count):
                     jumps.add(projected)
                     if reflected:
                         reflections.add(projected)
@@ -710,8 +713,8 @@ def sampled_range_grid(
     frames.update((first, last, *jumps, *(t for t in ticks if t < last - 1e-8)))
     check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
     knots = sorted(frames)
-    if jumps:
-        knots = _refine_cubic_frames(list(curves), knots, jumps, jump_intervals_only=True)
+    if jumps or eval_quat is not None:
+        knots = _refine_cubic_frames(list(curves), knots, jumps, eval_quat, jump_intervals_only=eval_quat is None)
     grid = ExportGrid.from_knots(knots, jumps, cubic=True, rate=fps, start=start)
     # Blender evaluates a repeated last key on the left of the seam. Keep the
     # output knot fixed and evaluate the next representable frame on its right.

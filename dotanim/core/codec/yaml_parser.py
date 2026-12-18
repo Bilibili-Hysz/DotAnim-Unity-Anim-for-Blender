@@ -32,6 +32,7 @@ from ..ir import (
 )
 from ..math_utils import (
     UNITY_ROTATION_ORDERS,
+    float32,
     key_weight,
     quat_dot,
     unity_euler_to_quat,
@@ -321,6 +322,13 @@ def _read_track_curve(value, lines, item_indent, track, axes, components, budget
                 for depth, first in sequence(lines, curve_indent)
             )
             _read_keys(rows, axes, components, budget)
+            if any(
+                right.time < left.time or (
+                    float32(right.time) == float32(left.time) and right.value != left.value
+                )
+                for keys in components for left, right in pairwise(keys)
+            ):
+                unsupported[section] = None
         elif curve_key in CURVE_FIELDS:
             _assign(track, CURVE_FIELDS[curve_key], curve_value, lines, curve_indent)
 
@@ -557,7 +565,8 @@ def _keys_match(editor_keys: list[Keyframe], runtime_keys: list[Keyframe], *, to
         if rr.time <= rl.time:
             return False
         if (
-            el.out_slope == rl.out_slope
+            el.time == rl.time and er.time == rr.time
+            and el.out_slope == rl.out_slope
             and er.in_slope == rr.in_slope
             and el.weighted_mode == rl.weighted_mode
             and er.weighted_mode == rr.weighted_mode
@@ -566,11 +575,11 @@ def _keys_match(editor_keys: list[Keyframe], runtime_keys: list[Keyframe], *, to
         ):
             continue
         editor_segment, runtime_segment = [el, er], [rl, rr]
-        for u in (0.25, 0.5, 0.75):
-            editor_value = evaluate_curve(editor_segment, el.time + u * (er.time - el.time))
-            runtime_value = evaluate_curve(runtime_segment, rl.time + u * (rr.time - rl.time))
-            if not abs(editor_value - runtime_value) <= 1e-3:
-                return False
+        for left, right in {(el.time, er.time), (rl.time, rr.time)}:
+            for u in (0, 0.25, 0.5, 0.75, 1):
+                time = left + u * (right - left)
+                if not abs(evaluate_curve(editor_segment, time) - evaluate_curve(runtime_segment, time)) <= tol:
+                    return False
     return True
 
 

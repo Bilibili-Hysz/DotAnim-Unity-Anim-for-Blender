@@ -35,6 +35,7 @@ from ..core.math_utils import (
 )
 from ..platform.action_io import POSE_CHANNEL_DEFAULTS
 from .curve_export import ExportGrid, encode_scalar, encode_vector
+from .curve_infinity import CLAMPED, Infinity
 from .humanoid_calibration import transform_position
 from .track_codec import (
     ROTATION_CHANNELS,
@@ -235,12 +236,13 @@ def encode_humanoid_curves(
     start: float,
     *,
     emitted_bones: set[str] | None = None,
+    infinity: Infinity = CLAMPED,
 ) -> list[FloatTrack]:
     if not grid.frames:
         return []
 
     def track(name: str, keys: list[Keyframe]) -> FloatTrack:
-        return FloatTrack("", name, 95, keys)
+        return FloatTrack("", name, 95, keys, *infinity)
 
     def encode(name: str, values: array) -> FloatTrack:
         keys = encode_scalar(grid, values, rate, start)

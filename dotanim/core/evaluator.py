@@ -5,7 +5,7 @@ from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import replace
 from itertools import pairwise
-from math import copysign, isfinite, isinf, sqrt
+from math import copysign, isfinite, isinf, sqrt, ulp
 from operator import attrgetter
 
 from .ir import Keyframe
@@ -15,6 +15,7 @@ from .math_utils import (
     quat_dot,
     quat_normalize,
     split_bezier,
+    unity_handle,
 )
 
 _key_time = attrgetter("time")
@@ -111,10 +112,15 @@ def bezier_parameter(time: float, outgoing: float, incoming: float) -> float:
 def _wrap_time(time: float, start: float, stop: float, mode: int) -> float:
     span = stop - start
     if mode in CYCLE_INFINITY:
-        return start + (time - start) % span
+        offset = (time - start) % span
+        tol = 8 * max(ulp(time), ulp(start), ulp(stop), ulp(span))
+        if min(offset, span - offset) <= tol:
+            return start
+        return min(stop, start + offset)
     if mode in PING_PONG_INFINITY:
         offset = (time - start) % (2 * span)
-        return start + min(offset, 2 * span - offset)
+        reflected = start + min(offset, 2 * span - offset)
+        return min(stop, max(start, reflected))
     return min(max(time, start), stop)
 
 
@@ -144,6 +150,8 @@ def evaluate_curve(
         return last.value
 
     index = bisect_right(keyframes, time, key=_key_time)
+    if index >= len(keyframes):
+        return last.value
     left, right = keyframes[index - 1], keyframes[index]
     if time == left.time or stepped_interval(left, right):
         return left.value
@@ -212,9 +220,8 @@ def align_keys(keys: list[Keyframe], times: list[float], pre: int, post: int) ->
         width = stop.time - start.time
         before, after = controls[1], controls[2]
         outgoing, incoming = before[0] - start.time, stop.time - after[0]
-        start.out_weight, stop.in_weight = outgoing / width, incoming / width
-        start.out_slope = (before[1] - start.value) / outgoing if outgoing else 0.0
-        stop.in_slope = (stop.value - after[1]) / incoming if incoming else 0.0
+        start.out_weight, start.out_slope = unity_handle(outgoing, before[1] - start.value, width)
+        stop.in_weight, stop.in_slope = unity_handle(incoming, stop.value - after[1], width)
         start.weighted_mode |= 2
         stop.weighted_mode |= 1
     return result

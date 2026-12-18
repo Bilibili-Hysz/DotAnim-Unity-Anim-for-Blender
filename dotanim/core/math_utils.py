@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 from itertools import pairwise
 from math import atan2, cos, degrees, hypot, inf, isfinite, isinf, radians, sin, sqrt
+from struct import pack, unpack
 from typing import cast
 
 from .ir import Keyframe
@@ -286,6 +287,19 @@ def cubic_bezier_controls(start: float, first_third: float, last_third: float, e
     return (start + 3.0 * rise - 1.5 * fall - 7.0 * span / 6.0, end + 3.0 * fall - 1.5 * rise + 7.0 * span / 6.0)
 
 
+def float32(value: float) -> float:
+    return unpack("<f", pack("<f", value))[0]
+
+
+def unity_handle(dx: float, dy: float, span: float) -> tuple[float, float]:
+    """Return weight and slope, retaining the height of vertical Bezier handles."""
+    if dx == 0 and dy:
+        dx = max(1e-6 * span, abs(dy) / float.fromhex("0x1.fffffep127"))
+        if dx > span:
+            raise ValueError("Vertical handle exceeds Unity's finite slope range")
+    return dx / span, dy / dx if dx else 0.0
+
+
 def key_weight(key: Keyframe, side: int) -> float:
     if key.weighted_mode & side:
         return key.in_weight if side == 1 else key.out_weight
@@ -373,9 +387,12 @@ def blender_bezier_to_unity_keyframes(
         before, after = _neighbor_spans(frames, index, 1.0)
         left_width = point.frame - point.handle_left[0]
         right_width = point.handle_right[0] - point.frame
-        left_weight, right_weight = left_width / before, right_width / after
-        in_slope = (point.value - point.handle_left[1]) * fps / (left_width * value_scale) if left_width else 0.0
-        out_slope = (point.handle_right[1] - point.value) * fps / (right_width * value_scale) if right_width else 0.0
+        left_weight, in_slope = unity_handle(
+            left_width / fps, (point.value - point.handle_left[1]) / value_scale, before / fps
+        )
+        right_weight, out_slope = unity_handle(
+            right_width / fps, (point.handle_right[1] - point.value) / value_scale, after / fps
+        )
         if previous is not None:
             if previous.interpolation == "CONSTANT":
                 in_slope = inf

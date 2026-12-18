@@ -7,7 +7,7 @@ from bisect import bisect_right
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-from math import ceil, floor, isfinite, nextafter
+from math import ceil, floor, isfinite, ulp
 from operator import attrgetter
 from struct import pack, unpack
 
@@ -17,6 +17,7 @@ from ..core.evaluator import (
     CYCLE_INFINITY,
     PING_PONG_INFINITY,
     align_keys,
+    curve_value_range,
     evaluate_curve,
     stepped_interval,
 )
@@ -304,6 +305,13 @@ def _sample_import_knots(knots, holds, arches, sample, euler_order, euler_orders
     pending_arches = iter(sorted(arches))
     arch = next(pending_arches, None)
     arch_end = float("-inf")
+
+    # Probe both sides past the wrapping tolerance. Reversed steps change
+    # immediately after the knot, while forward steps change at the knot.
+    def limit(time, adjacent):
+        delta = min(abs(adjacent - time) / 2, 32 * max(ulp(time), ulp(adjacent), ulp(1.0)))
+        return sample(time + (delta if adjacent > time else -delta))
+
     first_frame, _, first_time, _ = knots[0]
     previous = sample(first_time)
     interpolation = "LINEAR" if linear_samples else "BEZIER"
@@ -313,13 +321,24 @@ def _sample_import_knots(knots, holds, arches, sample, euler_order, euler_orders
     }
 
     fit = _pose_segment_fitter(sample, curves, euler_order, euler_orders)
-    for (a, _, ta, _), (b, low, tb, jump) in pairwise(knots):
+    for (a, _, ta, outgoing_jump), (b, low, tb, jump) in pairwise(knots):
+        if outgoing_jump:
+            after = _align_pose(limit(ta, low), previous, euler_order, euler_orders)
+            if any(abs(v - w) > 1e-10 for path in previous
+                   for v, w in zip(previous[path], after[path], strict=True)):
+                # Preserve the exact endpoint of a reversed step or first Loop
+                # period. Hold it only until the next representable guard.
+                guard = _float_frame(a + min(.0005, (b - a) / 4))
+                if a < guard < b:
+                    _append_linear_pose(curves, a, guard, after, previous, held=True)
+                    ta += (low - ta) * (guard - a) / (b - a)
+                    a, previous = guard, after
         while hold_index < len(holds) and holds[hold_index][0] <= ta:
             hold_end = max(hold_end, holds[hold_index][1])
             hold_index += 1
         end = sample(tb)
-        before = sample(nextafter(low, ta)) if jump else end
-        held = ta < hold_end
+        before = limit(low, ta) if jump else end
+        held = ta < hold_end or jump
         while arch is not None and arch[0] <= ta:
             arch_end = max(arch_end, arch[1])
             arch = next(pending_arches, None)
@@ -407,6 +426,22 @@ def write_pose(
     )
 
 
+def _euler_knots(channels):
+    """Bound winding before conversion can alias every orientation probe."""
+    times = set()
+    for keys in channels:
+        for left, right in pairwise(keys):
+            if stepped_interval(left, right):
+                continue
+            low, high = curve_value_range([left, right])
+            excursion = high - low
+            if excursion > 90:
+                count = ceil(excursion / 60)
+                _check_sample_count(len(times) + count)
+                times.update(left.time + (right.time - left.time) * i / count for i in range(1, count))
+    return times
+
+
 def write_transform(
     bag: Channelbag,
     sections: dict[str, tuple[KeyframeChannels, Infinity]],
@@ -420,9 +455,11 @@ def write_transform(
     include_integer_ticks: bool = True,
     linear_samples: bool = False,
     coupled: bool = False,
+    source_euler: KeyframeChannels | None = None,
     axis_modes: dict[str, tuple[Infinity | None, ...]] | None = None,
 ) -> None:
     """Write a transform's position, rotation and scale samples."""
+    winding = _euler_knots(source_euler) if source_euler and not rotation.euler_order else set()
     orders = {rotation.path: rotation.euler_order} if rotation.euler_order else {}
     if (
         not axis_modes
@@ -437,6 +474,7 @@ def write_transform(
             start,
             lambda t: {p: v for p, v in sample(t).items() if p in sections},
             euler_orders=orders,
+            extra_times=winding,
             dense_rate=dense_rate,
             include_integer_ticks=include_integer_ticks,
             linear_samples=linear_samples,
@@ -446,7 +484,7 @@ def write_transform(
         # Coordinate conversion can mix scalar axes with different Unity wrap modes or periods.
         modes = (axis_modes or {}).get(path)
         ranges = {(keys[0].time, keys[-1].time) for keys in channels if keys}
-        times: set[float] = set()
+        times = winding.copy() if path == rotation.path else set()
         jumps: set[float] = set()
         if ranges and (modes or (infinity != CLAMPED and len(ranges) > 1)):
             first = min(clip_bounds[0], *(a for a, _ in ranges))
@@ -486,6 +524,10 @@ def wrapped_knots(
         if len(keys) < 2 or (span := keys[-1].time - keys[0].time) <= 0:
             continue
         a, b = keys[0].time, keys[-1].time
+        steps = {
+            right.time for left, right in pairwise(keys)
+            if stepped_interval(left, right) and left.value != right.value
+        }
         for mode, low, high in (
             (infinity[0], (first - b) / span, -1),
             (infinity[1], 1, (last - a) / span),
@@ -500,15 +542,11 @@ def wrapped_knots(
                     time = a + (b - key.time if mirror else key.time - a) + cycle * span
                     if first <= time <= last:
                         times.add(time)
+                        if key.time in steps:
+                            jumps.add(time)
                 boundary = a + cycle * span
                 if mode in CYCLE_INFINITY and keys[0].value != keys[-1].value:
-                    if cycle == 1:
-                        # The original end key precedes the first post-cycle jump.
-                        guard = b + min(0.001 / rate, span / 4)
-                        if guard < last:
-                            times.add(guard)
-                            jumps.add(guard)
-                    elif first < boundary <= last:
+                    if first <= boundary <= last:
                         jumps.add(boundary)
         if infinity[0] in CYCLE_INFINITY and keys[0].value != keys[-1].value:
             jumps.add(a)

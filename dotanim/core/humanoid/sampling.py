@@ -7,9 +7,19 @@ from math import floor, isfinite
 from operator import attrgetter
 
 from ..evaluator import CONSTANT_INFINITY, evaluate_curve, stepped_interval
-from ..ir import FloatTrack
+from ..ir import AnimClipIR, FloatTrack
 
 _key_time = attrgetter("time")
+
+
+def humanoid_duration(clip: AnimClipIR, tracks) -> float:
+    settings = clip.settings
+    duration = settings.stop_time - settings.start_time
+    if settings.stop_time == 0 and not settings._preserve_zero_stop:
+        spans = [(t.keyframes[0].time, t.keyframes[-1].time) for t in tracks if t.keyframes]
+        if spans:
+            duration = max(end for _, end in spans) - min(start for start, _ in spans)
+    return duration
 
 
 def is_unity_dense_humanoid_track(track: FloatTrack, clip_duration: float, sample_rate: float) -> bool:

@@ -33,12 +33,14 @@ from ..core.codec import (
 from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.evaluator import (
     CYCLE_INFINITY,
+    align_quaternion_keys,
     curve_sample_time,
     evaluate_curve,
-    evaluate_quaternion_channels,
     stepped_interval,
 )
 from ..core.humanoid.human_trait import IK_GOALS
+from ..core.humanoid.sampling import humanoid_duration, is_unity_dense_humanoid_track, sample_human_track
+from ..core.math_utils import ensure_quat_continuity, float32, quat_normalize
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, iter_keyframe_channels
 from ..platform.action_io import (
     action_frame_range,
@@ -343,15 +345,18 @@ _MAX_CROP_KEYS = 1_000_000
 def _crop_probes(times, jumps, precision):
     # Allow for floating-point rounding both when projecting jumps and when wrapping probes back into a cycle.
     for index, time in enumerate(times):
-        if index and time in jumps:
-            step = 8 * max(ulp(time), precision)
-            yield time - min(step, (time - times[index - 1]) / 2)
+        if time in jumps:
+            # Cross the evaluator's eight-ULP seam tolerance on both sides.
+            step = 32 * max(ulp(time), precision)
+            if index:
+                yield time - min(step, (time - times[index - 1]) / 2)
             if index < len(times) - 1:
                 time += min(step, (times[index + 1] - time) / 2)
         yield time
 
 
-def _crop_samples(values, times, out_times, jumps, rate, limit, different):
+def _crop_samples(values, times, out_times, jumps, rate, limit, quaternion):
+    """Plan one guard grid per section, with per-axis step tangents."""
     samples = [next(values)]
     output = [out_times[0]]
     held = []
@@ -359,31 +364,23 @@ def _crop_samples(values, times, out_times, jumps, rate, limit, different):
         value = next(values)
         if time in jumps:
             before, value = value, next(values)
-            if different(before, value):
-                if different(samples[-1], before):
+            axes = [i for i, (a, b) in enumerate(zip(before, value, strict=True)) if abs(a - b) > 1e-12]
+            if axes:
+                if quaternion:
+                    axes = range(4)
+                if any(abs(samples[-1][i] - before[i]) > 1e-12 for i in axes):
                     guard = jump_guard_time(output[-1], out_time, rate)
                     if guard is not None:
                         output.append(guard)
                         samples.append(before)
-                held.append(len(output) - 1)
+                held.append((len(output) - 1, axes))
         output.append(out_time)
         samples.append(value)
         _check_crop_limit(len(output), limit)
-    return output, samples, held
-
-
-def _crop_quaternion(channels, times, out_times, jumps, rate, limit):
-    def different(left, right):
-        return any(abs(a - b) > 1e-12 for a, b in zip(left, right, strict=True))
-
-    precision = max((ulp(key.time) for keys, _, _ in channels for key in keys), default=0.0)
-    probes = _crop_probes(times, jumps, precision)
-    values = iter(evaluate_quaternion_channels(channels, probes))
-    output, samples, held = _crop_samples(values, times, out_times, jumps, rate, limit, different)
     result = tuple(_linear_sampled_keyframes(output, component) for component in zip(*samples, strict=True))
-    for keys in result:
-        for index in held:
-            keys[index].out_slope = keys[index + 1].in_slope = inf
+    for index, axes in held:
+        for axis in axes:
+            result[axis][index].out_slope = result[axis][index + 1].in_slope = inf
     return result
 
 
@@ -428,34 +425,39 @@ def _crop_knots(channels, t_start, t_end, limit):
             extra.update(t for t in (left.time, right.time) if t_start < t < t_end)
             check_count(len(extra))
             if left.value != right.value:
-                if t_start < right.time <= t_end:
+                if t_start <= right.time <= t_end:
                     jumps.add(right.time)
                     check_count(len(jumps))
                 _add_repeated_crop_jumps(jumps, right.time, cycle, check_count)
     return extra, jumps
 
 
-def _crop_scalar(keys, pre, post, times, out_times, jumps, rate, limit):
+def _crop_scalar(keys, pre, post, probes, precision, dense, rate, default):
     if not keys:
-        return []
+        return (default for _ in probes)
+    if dense is not None:
+        source = replace(dense, keyframes=keys)
+        return (sample_human_track(source, time, rate) for time in probes)
     first, last = keys[0].time, keys[-1].time
-    precision = max(ulp(key.time) for key in keys)
 
     def sample(time):
         wrapped = curve_sample_time(time, first, last, pre, post)
-        # Avoid carrying the right-limit probe's epsilon into the first value of a loop.
-        if jumps and abs(wrapped - first) <= 12 * max(ulp(time), precision):
+        if abs(wrapped - first) <= 40 * max(ulp(time), precision):
             return keys[0].value
         return evaluate_curve(keys, wrapped)
 
-    values = (sample(t) for t in _crop_probes(times, jumps, precision))
-    output, samples, held = _crop_samples(
-        values, times, out_times, jumps, rate, limit, lambda a, b: abs(a - b) > 1e-12
-    )
-    sampled = _linear_sampled_keyframes(output, samples)
-    for index in held:
-        sampled[index].out_slope = sampled[index + 1].in_slope = inf
-    offset = times[0] - out_times[0]
+    return (sample(time) for time in probes)
+
+
+def _crop_quaternion(values):
+    rotations = (quat_normalize((w, x, y, z)) for x, y, z, w in values)
+    return ((x, y, z, w) for w, x, y, z in ensure_quat_continuity(rotations))
+
+
+def _mark_crop_holds(sampled, keys, pre, post, offset):
+    if not keys:
+        return
+    first, last = keys[0].time, keys[-1].time
     for left, right in pairwise(sampled):
         # A reflected hold runs backwards, so its left knot can belong to the next interval.
         midpoint = offset + (left.time + right.time) / 2
@@ -463,17 +465,19 @@ def _crop_scalar(keys, pre, post, times, out_times, jumps, rate, limit):
         index = bisect_right(keys, wrapped, key=attrgetter("time"))
         if 0 < index < len(keys) and stepped_interval(keys[index - 1], keys[index]):
             left.out_slope = right.in_slope = inf
-    return sampled
 
 
-def _crop_grid_time(time, grid, rate):
-    # Projection by period and sampling by frame can round the same knot in
-    # opposite directions. A second key there would truncate the jump probes.
-    index = min(round((time - grid[0]) * rate), len(grid) - 1)
-    tick = grid[index]
-    if abs(time - tick) <= 4 * max(ulp(time), ulp(tick), ulp(grid[0])):
-        return tick
-    return time
+def _crop_grid_time(grid, extra, jumps, offset):
+    # Use serialized seconds as knot identities. Retain exact frame ticks for
+    # output and probe the authored jump when the two round to the same tick.
+    ticks = {float32(t - offset): t for t in grid}
+    for time in sorted(extra):
+        ticks.setdefault(float32(time - offset), time)
+    events = {float32(t - offset): t for t in sorted(jumps)}
+    order = sorted(ticks.keys() | events.keys())
+    times = [events[t] if t in events else ticks[t] for t in order]
+    out_times = [ticks.get(t, time) - offset for t, time in zip(order, times, strict=True)]
+    return times, out_times, set(events.values())
 
 
 def _preserve_passthrough(clip, start, end, offset):
@@ -549,6 +553,14 @@ def _sample_crop_clip_range(
     clip: AnimClipIR, t_start: float, t_end: float, *, zero_origin: bool, warn=None
 ) -> None:
     offset = t_start if zero_origin else 0.0
+    dense = {}
+    if clip.clip_type is ClipType.HUMANOID and not clip.use_high_quality_curve:
+        tracks = [track for track in clip.float_tracks if is_humanoid_float_track(track)]
+        duration = humanoid_duration(clip, tracks)
+        dense = {
+            id(track.keyframes): track for track in tracks
+            if is_unity_dense_humanoid_track(track, duration, clip.sample_rate)
+        }
     preserved, unsafe = _preserve_passthrough(clip, t_start, t_end, offset)
     if unsafe:
         message = f"Cannot losslessly crop Unity-owned tracks ({', '.join(unsafe)})."
@@ -560,25 +572,29 @@ def _sample_crop_clip_range(
 
     def sample(channels, *, quaternion=False):
         nonlocal remaining
-        width = len(channels) if quaternion else sum(bool(keys) for keys, _, _ in channels)
-        if not width:
-            return tuple([] for _ in channels)
+        width = len(channels)
         limit = remaining // width
         _check_crop_limit(len(grid), limit)
         extra, jumps = _crop_knots(channels, t_start, t_end, limit)
-        times = grid
-        if extra or jumps:
-            jumps = {_crop_grid_time(t, grid, clip.sample_rate) for t in jumps}
-            times = sorted(jumps.union(grid, (_crop_grid_time(t, grid, clip.sample_rate) for t in extra)))
+        times, out_times, jumps = _crop_grid_time(grid, extra, jumps, offset)
         _check_crop_limit(len(times), limit)
-        out_times = [t - t_start for t in times] if zero_origin else times
+        precision = max((ulp(key.time) for keys, _, _ in channels for key in keys), default=0.0)
+        sources = [keys for keys, _, _ in channels]
         if quaternion:
-            result = _crop_quaternion(channels, times, out_times, jumps, clip.sample_rate, limit)
-        else:
-            result = tuple(
-                _crop_scalar(keys, pre, post, times, out_times, jumps, clip.sample_rate, limit)
-                for keys, pre, post in channels
-            )
+            sources = align_quaternion_keys(sources, [(pre, post) for _, pre, post in channels])
+        components = []
+        for i, (keys, pre, post) in enumerate(channels):
+            probes = _crop_probes(times, jumps, precision)
+            components.append(_crop_scalar(
+                sources[i], pre, post, probes, precision, dense.get(id(keys)), clip.sample_rate, float(i == 3)
+            ))
+        values = zip(*components, strict=True)
+        if quaternion:
+            values = _crop_quaternion(values)
+        result = _crop_samples(values, times, out_times, jumps, clip.sample_rate, limit, quaternion)
+        if not quaternion:
+            for sampled, channel in zip(result, channels, strict=True):
+                _mark_crop_holds(sampled, *channel, offset)
         remaining -= sum(len(keys) for keys in result)
         return result
 

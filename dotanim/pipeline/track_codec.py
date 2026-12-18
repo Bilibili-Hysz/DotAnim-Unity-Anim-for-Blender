@@ -208,15 +208,15 @@ def _wxyz(quat: Quat) -> Quat:
     return quat[3], quat[0], quat[1], quat[2]
 
 
-def align_rotation_keys(channels: KeyframeChannels | None) -> KeyframeChannels | None:
+def align_rotation_keys(channels: KeyframeChannels | None, modes=None) -> KeyframeChannels | None:
     if not channels or not any(channels):
         return None
-    if not channels[0]:
-        return channels
-    times = [key.time for key in channels[0]]
-    if any([key.time for key in channel] != times for channel in channels[1:]):
-        return channels
-    return align_quaternion_keys(channels)
+    return align_quaternion_keys(channels, modes)
+
+
+def _aligned_rotation(track, axis_modes):
+    modes = axis_modes.get("rotation", (None,) * 4)
+    return align_rotation_keys(track.rotation, [mode or track.curve_meta("rotation")[:2] for mode in modes])
 
 
 def _sample_channels(
@@ -377,7 +377,7 @@ def _import_transform(
     linear_samples: bool,
 ) -> None:
     """Write the source transform in pose space, preserving signed local scale."""
-    rotation = align_rotation_keys(track.rotation)
+    rotation = _aligned_rotation(track, axis_modes)
     euler = track.euler if track.euler and any(track.euler) and rotation is None else None
     has_rotation = rotation is not None or euler is not None
     has_position = bool(track.position and any(track.position))
@@ -435,6 +435,7 @@ def _import_transform(
         sample,
         TransformRotation(rotation_path, blender_euler if rot_channel == "rotation_euler" else None),
         clip_bounds,
+        source_euler=euler,
         dense_rate=dense_rate,
         include_integer_ticks=include_integer_ticks,
         linear_samples=linear_samples,
@@ -602,7 +603,7 @@ def _import_object_transform(
     include_integer_ticks: bool,
     linear_samples: bool,
 ) -> None:
-    rotation = align_rotation_keys(track.rotation)
+    rotation = _aligned_rotation(track, axis_modes)
     has_pos = bool(track.position and any(track.position))
     has_rot = rotation is not None or bool(track.euler and any(track.euler))
     has_scale = bool(track.scale and any(track.scale))
@@ -665,6 +666,7 @@ def _import_object_transform(
         sample,
         TransformRotation(rot_channel, blender_euler_order),
         clip_bounds,
+        source_euler=euler,
         dense_rate=dense_rate,
         include_integer_ticks=include_integer_ticks,
         linear_samples=linear_samples,
@@ -1007,7 +1009,6 @@ def _encode_transform_fields(
     rate: float,
     start: float,
     *,
-    convert_rotation: bool,
     frame_range: tuple[float, float] | None,
     sample_cycles: bool,
 ) -> TransformTrack:
@@ -1019,24 +1020,23 @@ def _encode_transform_fields(
             curve_infinity(curve, for_sampling=True) not in (None, CLAMPED) for curve in curves
         ):
             # A single Unity section cannot describe different axis modes or periods.
-            grid = sampled_range_grid(curves, *frame_range, rate, rate, start=start)
+            grid = sampled_range_grid(
+                curves, *frame_range, rate, rate, start=start, eval_quat=evaluate if field == "rotation" else None
+            )
         elif infinity == CLAMPED:
             if shared_grid is None:
                 shared_grid = ExportGrid.from_curves(
                     dict.fromkeys(curve for curves, _ in fields.values() for curve in curves),
-                    eval_quat=fields["rotation"][1] if convert_rotation else None,
-                    force_cubic=convert_rotation,
+                    eval_quat=fields["rotation"][1] if "rotation" in fields else None,
                     rate=rate,
                     start=start,
                     frame_range=frame_range,
                 )
             grid = shared_grid
         else:
-            cubic = convert_rotation and field == "rotation"
             grid = ExportGrid.from_curves(
                 curves,
-                eval_quat=evaluate if cubic else None,
-                force_cubic=cubic,
+                eval_quat=evaluate if field == "rotation" else None,
                 rate=rate,
                 start=start,
                 frame_range=frame_range,
@@ -1068,7 +1068,6 @@ def _export_transform(
     has_pos = any(groups["location"])
     has_rot = any(groups[rotation])
     has_scale = any(groups["scale"])
-    non_quat_rot = rotation != "rotation_quaternion" and has_rot
     relative_rest = pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest)
 
     def evaluate(name: str, frame: float, overrides) -> tuple[float, ...]:
@@ -1099,7 +1098,7 @@ def _export_transform(
     }
     return (
         _encode_transform_fields(
-            path, fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range, sample_cycles=sample_cycles
+            path, fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles
         )
         if fields
         else None
@@ -1128,7 +1127,6 @@ def export_object_transform(
     has_parent_inv = obj.parent is not None and _is_non_identity(mat4_from_bpy(obj.matrix_parent_inverse))
     parent_inv = mat4_from_bpy(obj.matrix_parent_inverse) if has_parent_inv else IDENTITY_MAT4
     write_all = _has_linear_transform(parent_inv)
-    non_quat_rot = has_rot and rot_channel != "rotation_quaternion"
 
     def evaluate(name: str, frame: float, overrides) -> tuple[float, ...]:
         defaults = tuple(getattr(obj, name)) if is_active else POSE_CHANNEL_DEFAULTS[name]
@@ -1168,7 +1166,7 @@ def export_object_transform(
         if enabled
     }
     return _encode_transform_fields(
-        "", fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range, sample_cycles=sample_cycles
+        "", fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles
     )
 
 

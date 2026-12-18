@@ -34,7 +34,7 @@ from ..core.humanoid.muscle_solver import (
     MUSCLE_FOLD_SOURCES, body_frame_bones, limb_chains, limb_requires_projection, prepare_humanoid_forward, twist_links,
 )
 from ..core.humanoid.parallel_twist import resolve_effective_limb_rotations
-from ..core.humanoid.sampling import sample_human_track
+from ..core.humanoid.sampling import humanoid_duration, sample_human_track
 from ..core.humanoid.visual_pose import visual_rotation_quat
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, TransformTrack
 from ..core.math_utils import (
@@ -91,10 +91,12 @@ from .curve_export import (
     ExportGrid,
     check_sample_count,
     curve_frames,
+    cycle_boundaries,
     direct_frame_range,
     encode_scalar,
     encode_scalar_fcurve,
     humanoid_sample_frames,
+    projected_jumps,
     sample_frames,
     warn_fcurve,
 )
@@ -108,7 +110,7 @@ from .curve_import import (
     write_pose,
     write_scalar,
 )
-from .curve_infinity import CLAMPED, Infinity, curve_infinity
+from .curve_infinity import CLAMPED, Infinity, curve_infinity, shared_curve_infinity
 from .generic_pipeline import (
     action_rate,
     orthogonal_quaternion,
@@ -158,13 +160,16 @@ _PoseGrid = tuple[tuple[float, ...], Infinity, frozenset[float]]
 
 
 def _align_humanoid_rotations(tracks: dict[str, FloatTrack]) -> None:
-    prefixes = {name.removesuffix("Q.w") for name in tracks if name.endswith("Q.w")}
+    prefixes = {name[:-2] for name in tracks if name[-3:] in {"Q.x", "Q.y", "Q.z", "Q.w"}}
     for prefix in prefixes:
-        names = tuple(f"{prefix}Q.{axis}" for axis in "xyzw")
-        if all(name in tracks for name in names):
-            aligned = align_rotation_keys(tuple(tracks[name].keyframes for name in names))
-            for name, keys in zip(names, aligned, strict=True):
-                tracks[name] = replace(tracks[name], keyframes=keys)
+        names = tuple(f"{prefix}.{axis}" for axis in "xyzw")
+        axes = [tracks.get(name, FloatTrack("", name, 95)) for name in names]
+        modes = [(axis.pre_infinity, axis.post_infinity) for axis in axes]
+        aligned = align_rotation_keys(tuple(axis.keyframes for axis in axes), modes)
+        if aligned:
+            for axis, keys in zip(axes, aligned, strict=True):
+                if keys:
+                    tracks[axis.attribute] = replace(axis, keyframes=keys)
 
 
 def _driven_bones(tracks: dict[str, FloatTrack], calibration: HumanoidCalibration) -> set[str]:
@@ -352,11 +357,7 @@ def _prepare_humanoid_pose(
 
 
 def _humanoid_dense_rates(clip: AnimClipIR, tracks: dict[str, FloatTrack]) -> dict[str, float]:
-    duration = clip.settings.stop_time - clip.settings.start_time
-    if tracks and (not isfinite(duration) or duration <= 0.0):
-        first = min(key.time for track in tracks.values() for key in track.keyframes)
-        last = max(key.time for track in tracks.values() for key in track.keyframes)
-        duration = last - first
+    duration = humanoid_duration(clip, tracks.values())
     return {
         name: clip.sample_rate
         for name, track in tracks.items()
@@ -784,8 +785,9 @@ def _import_motion_curves(
         channels = tuple(explicit[name].keyframes if name in explicit else [] for name in names)
         if not any(channels):
             continue
-        if prefix == "MotionQ" and all(channels):
-            channels = align_rotation_keys(channels) or channels
+        if prefix == "MotionQ":
+            modes = [(explicit[n].pre_infinity, explicit[n].post_infinity) if n in explicit else CLAMPED for n in names]
+            channels = align_rotation_keys(channels, modes) or channels
         prop = "unity_anim_" + prefix
         if prop not in armature:
             armature[prop] = [float(axis == "w") for axis in axes]
@@ -793,7 +795,7 @@ def _import_motion_curves(
         for index, keys in enumerate(channels):
             if keys:
                 consumed.add(names[index])
-                track = explicit[names[index]]
+                track = explicit.get(names[index], FloatTrack("", names[index], 95))
                 write_scalar(
                     bag,
                     f'["{prop}"]',
@@ -1582,6 +1584,40 @@ class _KeyedBatch:
     cubic: bool = False
 
 
+def _expand_keyed_cycles(curve, knots, steps, bounds, times, jumps):
+    modes = curve_infinity(curve, for_sampling=True)
+    if modes in (None, CLAMPED):
+        return
+    a, b = curve.range()
+    if b <= a:
+        return
+    first, last = bounds
+    cycle = (a, b, *modes, first, last)
+    for time, mode in cycle_boundaries(*cycle):
+        times.add(time)
+        if mode in CYCLE_INFINITY and curve.evaluate(a) != curve.evaluate(b):
+            # Blender holds the authored end at a positive repeat boundary.
+            # Place the transition just after it so an exact frame still survives.
+            if time >= b:
+                if time == last:
+                    continue
+                time += min(0.001, (last - time) / 2, (b - a) / 4)
+            jumps.add(time)
+            times.add(time)
+        check_sample_count(len(times))
+    for knot in knots:
+        for projected, reflected in projected_jumps(knot, *cycle):
+            times.add(projected)
+            if knot in steps:
+                if reflected:
+                    if projected == last:
+                        continue
+                    projected += min(0.001, (last - projected) / 2, (b - a) / 4)
+                    times.add(projected)
+                jumps.add(projected)
+            check_sample_count(len(times))
+
+
 def _keyed_schedule(start, frame_range):
     @cache
     def modifier_frames():
@@ -1623,7 +1659,7 @@ def _keyed_schedule(start, frame_range):
                 check_sample_count(len(knots) + 1)
                 knots.add(a.co.x + span / 2)
                 cubic = True
-        if any(not m.mute and m.type != "CYCLES" for m in curve.modifiers):
+        if curve_infinity(curve, for_sampling=True) is None:
             knots.update(modifier_frames())
         return knots, jumps, cubic
 
@@ -1637,6 +1673,14 @@ def _keyed_schedule(start, frame_range):
             times.update(knots)
             check_sample_count(len(times))
             jumps.update(steps)
+        if curves and any(curve_infinity(c, for_sampling=True) not in (None, CLAMPED) for c in curves):
+            bounds = frame_range or (min(times), max(times))
+            shared = shared_curve_infinity(tuple(curves), for_sampling=True)
+            if shared == CLAMPED or bounds[0] < min(times) or bounds[1] > max(times):
+                times.update(bounds)
+                for curve in curves:
+                    knots, steps, _ = curve_knots(curve)
+                    _expand_keyed_cycles(curve, knots, steps, bounds, times, jumps)
         return (frozenset(times or {start}), frozenset(jumps)), cubic
 
     return schedule
@@ -1711,7 +1755,12 @@ def _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps
                 location_bones=batch.location_bones,
             )
         )
-    for track in encode_humanoid_curves(samples, muscles, locations, grid, rate, start, emitted_bones=pose.names):
+    infinity = shared_curve_infinity(tuple(batch.curves), for_sampling=True)
+    if infinity != CLAMPED and tuple(next(iter(batch.curves)).range()) != (grid.frames[0], grid.frames[-1]):
+        infinity = CLAMPED
+    for track in encode_humanoid_curves(
+        samples, muscles, locations, grid, rate, start, emitted_bones=pose.names, infinity=infinity,
+    ):
         spec = MUSCLE_BY_NAME.get(track.attribute)
         if spec and (original_groups or calibration.bone_map[spec.bone] not in pose.names):
             original = original_groups.get("bone:" + spec.bone, {}).get("tracks", ())
