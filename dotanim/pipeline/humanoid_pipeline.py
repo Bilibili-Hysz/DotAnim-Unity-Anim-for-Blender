@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import cache, lru_cache
@@ -16,7 +16,7 @@ from typing import cast
 import bpy
 from mathutils import Matrix
 
-from ..core.codec.yaml_bindings import is_empty_script_ref, is_humanoid_float_track
+from ..core.codec.yaml_bindings import is_blendshape_float_track, is_empty_script_ref, is_humanoid_float_track
 from ..core.evaluator import CYCLE_INFINITY, PING_PONG_INFINITY, curve_value_range
 from ..core.humanoid import (
     BONE_MUSCLES,
@@ -192,11 +192,35 @@ def _driven_bones(tracks: dict[str, FloatTrack], calibration: HumanoidCalibratio
     return {calibration.bone_map[human] for human in driven if human in calibration.bone_map}
 
 
-def _import_root_level(clip: AnimClipIR, hips) -> float:
+def _is_hips_descendant_bone(rig: RigInfo, hips_name: str, bone_name: str) -> bool:
+    if bone_name == hips_name:
+        return False
+    seen = set()
+    current = bone_name
+    while current is not None:
+        if current in seen or current not in rig.bones:
+            return False
+        seen.add(current)
+        current = rig.bones[current].parent_name
+    return hips_name in seen
+
+
+def _is_blendshape_float_track(track: FloatTrack) -> bool:
+    return track.class_id == 137 and is_blendshape_float_track(track) and not track.is_int_curve
+
+
+def _import_root_level(
+    clip: AnimClipIR,
+    hips,
+    *,
+    rig: RigInfo | None = None,
+    rig_to_human: Mapping[str, str] | None = None,
+) -> float:
     """Unity's baked, original Y offset is in humanScale units.
 
-    Require three unique Animator RootT curves. Hybrid transforms, binding
-    overrides, motion channels and additional offsets are outside this case.
+    Require three unique Animator RootT curves. Allow BlendShapes and transforms
+    resolving to unmapped bones strictly below Hips. Other hybrid tracks, binding
+    overrides, motion channels and additional offsets exclude level decoding.
     Connected hips cannot reproduce an independent local translation in Blender.
     """
     settings = clip.settings
@@ -215,11 +239,23 @@ def _import_root_level(clip: AnimClipIR, hips) -> float:
         or settings.cycle_offset or settings.orientation_offset_y
         or clip.compressed or clip.has_multiple_documents or clip.unsupported_sections
         or clip.has_generic_root_transform or clip.has_motion_float_curves
-        or clip.transform_tracks or clip.bindings or hips.bone.use_connect
+        or clip.bindings or hips.bone.use_connect
     ):
         return 0.0
+    for track in clip.transform_tracks:
+        if rig is None or not track.path:
+            return 0.0
+        bone_name = resolve_bone_name(rig, track.path)
+        if (
+            bone_name is None
+            or (rig_to_human is not None and bone_name in rig_to_human)
+            or not _is_hips_descendant_bone(rig, hips.name, bone_name)
+        ):
+            return 0.0
     seen = set()
     for track in clip.float_tracks:
+        if _is_blendshape_float_track(track):
+            continue
         if (
             track.class_id != 95 or not is_humanoid_float_track(track)
             or track.attribute.startswith(("MotionT.", "MotionQ."))
@@ -596,7 +632,7 @@ def import_humanoid_clip(
     calibration.has_translation_dof |= has_translation_dof
     pose = _prepare_humanoid_pose(clip, calibration, local_rest)
     hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
-    pose.root_level = _import_root_level(clip, hips)
+    pose.root_level = _import_root_level(clip, hips, rig=rig, rig_to_human=calibration.rig_to_human)
     explicit = {
         track.attribute: track for track in clip.float_tracks if track.keyframes and is_humanoid_float_track(track)
     }
