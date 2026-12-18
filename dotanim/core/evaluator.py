@@ -18,9 +18,15 @@ from .math_utils import (
 )
 
 _key_time = attrgetter("time")
+
+# Unity 6000.6.11f1 AnimationCurve serialization and out-of-range Evaluate.
+# Default (3) repeats. Keep the historical mirror for noncanonical 4, which
+# reports ClampForever but repeats in the same probe.
+PING_PONG = 0
+LOOP = 1
 CONSTANT_INFINITY = 2
-CYCLE_INFINITY = frozenset({0, 3})
-PING_PONG_INFINITY = frozenset({1, 4})
+CYCLE_INFINITY = frozenset({LOOP, 3})
+PING_PONG_INFINITY = frozenset({PING_PONG, 4})
 
 
 def stepped_interval(left: Keyframe, right: Keyframe) -> bool:
@@ -113,7 +119,7 @@ def _wrap_time(time: float, start: float, stop: float, mode: int) -> float:
 
 
 def curve_sample_time(time: float, first: float, last: float, pre_infinity: int, post_infinity: int) -> float:
-    """Map a time to the source curve interval using Unity infinity modes."""
+    """Wrap exterior times only. DotAnim samples the authored last key even for loops."""
     if first == last:
         return last
     if time < first:

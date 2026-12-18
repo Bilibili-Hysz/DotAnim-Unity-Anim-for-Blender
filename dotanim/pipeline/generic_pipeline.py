@@ -604,6 +604,7 @@ def sample_visual_export(
                 is_active=is_active,
                 include_live_shapekeys=include_live_shapekeys,
                 frame_range=visual_frame_range,
+                sample_cycles=visual_frame_range is not None,
             )
         )
         clip.float_tracks.extend(
@@ -674,11 +675,13 @@ def export_generic_clip(
     else:
         warn_fcurve(armature_obj, action, warn)
         bounds = direct_frame_range(action, slot, scene, visual_frame_range)
+        sample_cycles = visual_frame_range is not None
         is_active = is_active_action(armature_obj, action, slot)
         if include_extra_transforms:
             fcurves = slot_fcurves(action, slot)
             root_track = export_object_transform(
-                armature_obj, fcurves, rate, frame_start, is_active=is_active, frame_range=bounds
+                armature_obj, fcurves, rate, frame_start, is_active=is_active, frame_range=bounds,
+                sample_cycles=sample_cycles,
             )
             bone_tracks = export_extra_transforms(
                 rig,
@@ -689,6 +692,7 @@ def export_generic_clip(
                 include_armature_prefix,
                 is_active=is_active,
                 frame_range=bounds,
+                sample_cycles=sample_cycles,
             )
             clip.transform_tracks = [root_track, *bone_tracks] if root_track is not None else bone_tracks
         if include_blendshapes:
@@ -700,6 +704,7 @@ def export_generic_clip(
                 is_active=is_active,
                 include_live_shapekeys=include_live_shapekeys,
                 modifier_frame_range=bounds,
+                sample_cycles=sample_cycles,
             )
     restore_clip_metadata(
         action,

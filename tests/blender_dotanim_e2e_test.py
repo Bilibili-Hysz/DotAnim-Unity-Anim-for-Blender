@@ -5578,7 +5578,9 @@ class ClipOperators(unittest.TestCase):
                     *([Keyframe(0, 0), Keyframe(1, 0)] for _ in range(2)))
         scale = tuple([Keyframe(0, 1), Keyframe(2, 1)] for _ in range(3))
         weights = [Keyframe(0, 0, out_slope=80), Keyframe(1, 80, in_slope=80)]
-        for code, quarter in ((0, 0.25), (1, 0.75), (3, 0.25), (4, 0.75)):
+        # Unity 6000.6.11f1 AnimationCurve.Evaluate at a quarter period past the last key.
+        # The noncanonical 4 retains DotAnim's historical mirror behavior.
+        for code, quarter in ((0, 0.75), (1, 0.25), (3, 0.25), (4, 0.75)):
             with self.subTest(code=code):
                 tracks = [TransformTrack(path, position=position, scale=scale,
                                          section_meta={'position': (code, code, 4)}) for path in ('Hips', '')]
@@ -5607,6 +5609,232 @@ class ClipOperators(unittest.TestCase):
                             for time, fraction in checks:
                                 self.assertAlmostEqual(evaluate_curve(track.position[0], time, pre, post), 4. * fraction, places=4)
                                 self.assertAlmostEqual(evaluate_curve(shape.keyframes, time, code, code), 80. * fraction, places=4)
+
+    def make_location_curve(self):
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+
+        self.key_location(self.arm)
+        action = self.arm.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, action)
+        curve, = iter_slot_fcurves(action, active_action_slot(self.arm))
+        return curve
+
+    def test_mixed_cycle_directions_and_source_spelling(self):
+        from dotanim.pipeline.curve_infinity import apply_curve_infinity, curve_infinity
+
+        curve = self.make_location_curve()
+        apply_curve_infinity(curve, (3, 4))
+        modifier, = curve.modifiers
+        self.assertEqual(modifier.name, 'DotAnim Cycles 3/4')
+        self.assertEqual(curve_infinity(curve), (3, 4))
+        curve.modifiers.remove(modifier)
+        for codes, modes in (
+            ((0, 1), ('MIRROR', 'REPEAT')), ((1, 0), ('REPEAT', 'MIRROR')),
+            ((3, 0), ('REPEAT', 'MIRROR')), ((1, 4), ('REPEAT', 'MIRROR')),
+            ((2, 1), ('NONE', 'REPEAT')), ((0, 2), ('MIRROR', 'NONE')),
+        ):
+            with self.subTest(codes=codes):
+                apply_curve_infinity(curve, codes)
+                modifier, = curve.modifiers
+                self.assertEqual((modifier.mode_before, modifier.mode_after), modes)
+                self.assertEqual(modifier.name, f'DotAnim Cycles v2 {codes[0]}/{codes[1]}')
+                self.assertEqual(curve_infinity(curve), codes)
+                modifier.mode_after = 'NONE'
+                self.assertEqual(curve_infinity(curve), (codes[0], 2))
+                curve.modifiers.remove(modifier)
+
+    def test_source_cycle_edits_and_reimport(self):
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+
+        position = tuple([Keyframe(0, 0), Keyframe(1, 1)] for _ in range(3))
+        source = TransformTrack('', position=position, section_meta={'position': (0, 1, 4)})
+        self.import_clip(AnimClipIR('Mixed cycles', ClipType.GENERIC, 24, [source], settings=ClipSettings(stop_time=1)))
+        track, = self.export('FCURVE').transform_tracks
+        self.assertEqual(track.curve_meta('position')[:2], (0, 1))
+        action = self.arm.animation_data.action
+        for curve in iter_slot_fcurves(action, active_action_slot(self.arm)):
+            if curve.data_path == 'location':
+                modifier, = curve.modifiers
+                self.assertEqual(modifier.name, 'DotAnim Cycles v2 0/1')
+                self.assertEqual((modifier.mode_before, modifier.mode_after), ('MIRROR', 'REPEAT'))
+                modifier.mode_after = 'MIRROR'
+        track, = self.export('FCURVE').transform_tracks
+        self.assertEqual(track.curve_meta('position')[:2], (0, 0))
+        path = self.directory / 'input.anim'
+        self.assertEqual(bpy.ops.dotanim.import_clip(filepath=str(path), use_clip_fps=True), {'FINISHED'})
+        track, = self.export('FCURVE').transform_tracks
+        self.assertEqual(track.curve_meta('position')[:2], (0, 1))
+
+    def test_legacy_cycle_labels_preserve_historical_encoding_after_edits(self):
+        from dotanim.pipeline.curve_infinity import curve_infinity
+
+        curve = self.make_location_curve()
+        modifier = curve.modifiers.new('CYCLES')
+        for pre, post in ((3, 4), (0, 4), (3, 1)):
+            with self.subTest(pre=pre, post=post):
+                modifier.name = f'DotAnim Cycles {pre}/{post}'
+                modifier.mode_before, modifier.mode_after = 'REPEAT', 'MIRROR'
+                self.assertEqual(curve_infinity(curve), (pre, post))
+                track, = self.export('FCURVE').transform_tracks
+                self.assertEqual(track.curve_meta('position')[:2], (pre, post))
+                modifier.mode_after = 'NONE'
+                self.assertEqual(curve_infinity(curve), (pre, 2))
+                modifier.mode_before, modifier.mode_after = 'NONE', 'MIRROR'
+                self.assertEqual(curve_infinity(curve), (2, post))
+                modifier.mode_before = 'MIRROR'
+                self.assertEqual(curve_infinity(curve), (1, post))
+                modifier.mode_after = 'REPEAT'
+                self.assertEqual(curve_infinity(curve), (1, 0))
+                track, = self.export('FCURVE').transform_tracks
+                self.assertEqual(track.curve_meta('position')[:2], (1, 0))
+                self.assertEqual(modifier.name, f'DotAnim Cycles {pre}/{post}')
+
+    def test_unmarked_cycles_keep_historical_encoding(self):
+        # Older imports and artist-authored Cycles look identical. Reimporting
+        # the original source supplies the v2 label needed for canonical edits.
+        curve = self.make_location_curve()
+        modifier = curve.modifiers.new('CYCLES')
+        name = modifier.name
+        for modes, codes in (
+            (('REPEAT', 'REPEAT'), (0, 0)), (('MIRROR', 'MIRROR'), (1, 1)),
+            (('REPEAT', 'MIRROR'), (0, 1)), (('MIRROR', 'REPEAT'), (1, 0)),
+        ):
+            with self.subTest(modes=modes):
+                modifier.mode_before, modifier.mode_after = modes
+                track, = self.export('FCURVE').transform_tracks
+                self.assertEqual(track.curve_meta('position')[:2], codes)
+                self.assertEqual((modifier.mode_before, modifier.mode_after), modes)
+                self.assertEqual(modifier.name, name)
+        for name in ('Artist', 'DotAnim Cycles v2 0/1.001', 'DotAnim Cycles v2 0/9', 'DotAnim Cycles v3 0/1'):
+            with self.subTest(name=name):
+                modifier.name = name
+                modifier.mode_before, modifier.mode_after = 'MIRROR', 'REPEAT'
+                track, = self.export('FCURVE').transform_tracks
+                self.assertEqual(track.curve_meta('position')[:2], (1, 0))
+                self.assertEqual(modifier.name, name)
+
+    def test_shape_crop_samples_blender_cycles_and_full_export_preserves_codes(self):
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+
+        face, smile = self.make_face()
+        weights = [Keyframe(.125, 0, out_slope=100), Keyframe(1.125, 100, in_slope=100)]
+        shape = FloatTrack(face.name, 'blendShape.Smile', 137, weights, 0, 1)
+        self.import_clip(AnimClipIR('Shape cycles', ClipType.GENERIC, 60, float_tracks=[shape],
+                                    settings=ClipSettings(stop_time=1.5)))
+        action = self.arm.animation_data.action
+        keys = face.data.shape_keys
+        curve, = iter_slot_fcurves(keys.animation_data.action, active_action_slot(keys))
+        modifier, = curve.modifiers
+        self.assertEqual(modifier.name, 'DotAnim Cycles v2 0/1')
+
+        def export(name, frame_range=None, mode='AUTO'):
+            target = self.directory / name
+            options = ExportOptions(frame_range=frame_range, evaluation_mode=mode, preserve_imported_paths=True)
+            export_anim_file(action, self.arm, target, scene=self.scene, options=options, update_source_link=False)
+            clip = parse_anim_file(target)
+            self.assertEqual(clip.sample_rate, 60)
+            track, = clip.float_tracks
+            return track
+
+        for label, before, after, codes in (
+            ('DotAnim Cycles v2 0/1', 'MIRROR', 'REPEAT', (0, 1)),
+            ('DotAnim Cycles v2 0/1', 'REPEAT', 'MIRROR', (1, 0)),
+            ('Cycles', 'REPEAT', 'REPEAT', (0, 0)),
+            ('Cycles', 'MIRROR', 'MIRROR', (1, 1)),
+            ('DotAnim Cycles 3/1', 'REPEAT', 'MIRROR', (3, 1)),
+            ('DotAnim Cycles 4/0', 'MIRROR', 'REPEAT', (4, 0)),
+        ):
+            with self.subTest(label=label, codes=codes):
+                modifier.name = label
+                modifier.mode_before, modifier.mode_after = before, after
+                self.scene.frame_set(1)
+                pre = smile.value
+                self.scene.frame_set(83, subframe=.5)  # 1.375 s, a quarter period past the last key.
+                post = smile.value
+                self.assertAlmostEqual(pre, .875 if before == 'REPEAT' else .125, places=5)
+                self.assertAlmostEqual(post, .25 if after == 'REPEAT' else .75, places=5)
+                for mode in ('AUTO', 'DEPSGRAPH'):
+                    cropped = export('crop.anim', (1, 91), mode)
+                    self.assertEqual((cropped.pre_infinity, cropped.post_infinity), (2, 2))
+                    self.assertEqual(len(cropped.keyframes), 93 + (before == 'REPEAT') + (after == 'REPEAT'))
+                    for time, expected in ((.125, 0.), (1.125, 0. if after == 'REPEAT' else 100.)):
+                        self.assertEqual(evaluate_curve(cropped.keyframes, time), expected)
+                    if before == 'REPEAT':
+                        self.assertGreater(evaluate_curve(cropped.keyframes, .125 - 1e-5), 99.9)
+                    if after == 'REPEAT':
+                        self.assertGreater(evaluate_curve(cropped.keyframes, 1.125 - 1e-5), 99.9)
+                    self.assertAlmostEqual(evaluate_curve(cropped.keyframes, 0.), 100 * pre, places=3)
+                    self.assertAlmostEqual(evaluate_curve(cropped.keyframes, 1.375), 100 * post, places=3)
+
+                full = export('full.anim')
+                self.assertEqual((full.pre_infinity, full.post_infinity), codes)
+                self.assertEqual([(k.time, k.value) for k in full.keyframes], [(.125, 0.), (1.125, 100.)])
+                self.assertEqual(modifier.name, label)
+
+    def test_visual_range_preserves_subframe_cycle_turns_and_jumps(self):
+        from math import inf
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+
+        position = tuple([Keyframe(.125, 0, out_slope=1), Keyframe(1.125, 1, in_slope=1)] for _ in range(3))
+        track = TransformTrack('', position=position, pre_infinity=0, post_infinity=1)
+        self.import_clip(AnimClipIR('Visual cycles', ClipType.GENERIC, 60, [track]))
+        action = self.arm.animation_data.action
+        target = self.directory / 'visual-crop.anim'
+        for pre, post in ((0, 1), (1, 0)):
+            with self.subTest(pre=pre, post=post):
+                for curve in iter_slot_fcurves(action, active_action_slot(self.arm)):
+                    if curve.data_path == 'location':
+                        modifier, = curve.modifiers
+                        modifier.mode_before = 'REPEAT' if pre else 'MIRROR'
+                        modifier.mode_after = 'REPEAT' if post else 'MIRROR'
+                options = ExportOptions(evaluation_mode='DEPSGRAPH', frame_range=(1, 91))
+                export_anim_file(action, self.arm, target, options=options, update_source_link=False)
+                result, = parse_anim_file(target).transform_tracks
+                axis = result.position[0]
+                for time, expected in ((0., .875 if pre else .125), (.125, 0.),
+                                       (1.125, 0. if post else 1.), (1.375, .25 if post else .75)):
+                    self.assertAlmostEqual(evaluate_curve(axis, time), expected, places=5)
+                seam = 1.125 if post else .125
+                self.assertGreater(evaluate_curve(axis, seam - 1e-5), .999)
+                self.assertEqual(next(key.in_slope for key in axis if key.time == seam), inf)
+
+    def test_sampled_grid_projects_reflected_holds_and_loop_endpoints(self):
+        from math import inf
+        from dotanim.pipeline.curve_export import encode_scalar, sampled_range_grid
+
+        curve = self.make_location_curve()
+        curve.keyframe_points.insert(2.5, 2.)
+        for point in curve.keyframe_points:
+            point.interpolation = 'CONSTANT'
+        modifier = curve.modifiers.new('CYCLES')
+        modifier.mode_before = 'MIRROR'
+        modifier.mode_after = 'REPEAT'
+        grid = sampled_range_grid([curve], -4., 9., 60., 60., start=0.)
+        keys = encode_scalar(grid, [curve.evaluate(frame) for frame in grid.probes], 60., 0.)
+        for frame, before, after in ((-.5, 2., 0.), (2.5, 0., 2.), (5., 2., 0.), (6.5, 0., 2.), (9., 2., 0.)):
+            with self.subTest(frame=frame):
+                self.assertEqual(evaluate_curve(keys, (frame - .01) / 60), before)
+                self.assertEqual(evaluate_curve(keys, frame / 60), after)
+                self.assertEqual(next(key.in_slope for key in keys if key.time == frame / 60), inf)
+
+    def test_crop_samples_mixed_axis_cycles_with_identical_export_codes(self):
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+
+        position = tuple([Keyframe(0, 0, out_slope=1), Keyframe(1, 1, in_slope=1)] for _ in range(3))
+        source = TransformTrack('', position=position, pre_infinity=0, post_infinity=0)
+        self.import_clip(AnimClipIR('Mixed axes', ClipType.GENERIC, 60, [source]))
+        action = self.arm.animation_data.action
+        for curve in iter_slot_fcurves(action, active_action_slot(self.arm)):
+            if curve.data_path == 'location' and curve.array_index == 0:
+                modifier, = curve.modifiers
+                modifier.name = 'Cycles'
+                modifier.mode_before = modifier.mode_after = 'REPEAT'
+        options = ExportOptions(evaluation_mode='FCURVE', frame_range=(1, 91))
+        result = export_anim_file(action, self.arm, self.directory / 'axes.anim', options=options,
+                                  update_source_link=False)
+        track, = result.clip.transform_tracks
+        for axis, expected in zip(track.position, (.25, .75, .75), strict=True):
+            self.assertAlmostEqual(evaluate_curve(axis, 1.25), expected, places=4)
 
     def test_staggered_transform_channels_sample_their_own_intervals(self):
         x = [Keyframe(0, 0, out_slope=4), Keyframe(1, 4, in_slope=4)]

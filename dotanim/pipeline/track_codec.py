@@ -72,7 +72,7 @@ from ..platform.rig_inspector import (
     shared_shape_keys,
 )
 from .clip_metadata import BLENDSHAPE_FROM_UNITY, TRANSFORM_FLOAT_ATTRS
-from .curve_export import ExportGrid, encode_curve, encode_scalar_fcurve, quat_to_xyzw
+from .curve_export import ExportGrid, encode_curve, encode_scalar_fcurve, quat_to_xyzw, sampled_range_grid
 from .curve_import import (
     KeyframeChannels,
     PoseChannels,
@@ -1009,12 +1009,18 @@ def _encode_transform_fields(
     *,
     convert_rotation: bool,
     frame_range: tuple[float, float] | None,
+    sample_cycles: bool,
 ) -> TransformTrack:
     track = TransformTrack(path)
     shared_grid = None
     for field, (curves, evaluate) in fields.items():
-        infinity = shared_curve_infinity(curves)
-        if infinity == CLAMPED:
+        infinity = shared_curve_infinity(curves, for_sampling=sample_cycles)
+        if sample_cycles and frame_range is not None and infinity == CLAMPED and any(
+            curve_infinity(curve, for_sampling=True) not in (None, CLAMPED) for curve in curves
+        ):
+            # A single Unity section cannot describe different axis modes or periods.
+            grid = sampled_range_grid(curves, *frame_range, rate, rate, start=start)
+        elif infinity == CLAMPED:
             if shared_grid is None:
                 shared_grid = ExportGrid.from_curves(
                     dict.fromkeys(curve for curves, _ in fields.values() for curve in curves),
@@ -1053,6 +1059,7 @@ def _export_transform(
     frame_range: tuple[float, float] | None,
     *,
     is_active: bool,
+    sample_cycles: bool,
 ) -> TransformTrack | None:
     rotation = rotation_channel(pose_bone)
     groups = {
@@ -1091,7 +1098,9 @@ def _export_transform(
         if enabled
     }
     return (
-        _encode_transform_fields(path, fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range)
+        _encode_transform_fields(
+            path, fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range, sample_cycles=sample_cycles
+        )
         if fields
         else None
     )
@@ -1105,6 +1114,7 @@ def export_object_transform(
     *,
     is_active: bool = True,
     frame_range: tuple[float, float] | None = None,
+    sample_cycles: bool = False,
 ) -> TransformTrack | None:
     rot_channel = rotation_channel(obj)
     active_names = ("location", rot_channel, "scale")
@@ -1157,7 +1167,9 @@ def export_object_transform(
         )
         if enabled
     }
-    return _encode_transform_fields("", fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range)
+    return _encode_transform_fields(
+        "", fields, rate, start, convert_rotation=non_quat_rot, frame_range=frame_range, sample_cycles=sample_cycles
+    )
 
 
 def export_extra_transforms(
@@ -1171,6 +1183,7 @@ def export_extra_transforms(
     is_active: bool = True,
     exclude: set[str] | None = None,
     frame_range: tuple[float, float] | None = None,
+    sample_cycles: bool = False,
 ) -> list[TransformTrack]:
     tracks = []
     for bone in rig.bones.values():
@@ -1187,6 +1200,7 @@ def export_extra_transforms(
             path,
             frame_range,
             is_active=is_active,
+            sample_cycles=sample_cycles,
         )
         if track is not None:
             tracks.append(track)
@@ -1204,6 +1218,7 @@ def export_blendshapes(
     include_live_shapekeys: bool = True,
     frame_range: tuple[float, float] | None = None,
     modifier_frame_range: tuple[float, float] | None = None,
+    sample_cycles: bool = False,
 ) -> list[FloatTrack]:
     tracks = []
     represented = set()
@@ -1231,7 +1246,7 @@ def export_blendshapes(
                 )
                 if keyframes:
                     unity_path = unity_paths.get(path, mesh.name)
-                    infinity = curve_infinity(curve) or CLAMPED
+                    infinity = curve_infinity(curve, for_sampling=sample_cycles) or CLAMPED
                     tracks.append(FloatTrack(unity_path, f"blendShape.{block.name}", 137, keyframes, *infinity))
     return tracks
 

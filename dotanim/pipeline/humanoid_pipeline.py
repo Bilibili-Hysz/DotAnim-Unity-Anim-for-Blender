@@ -942,6 +942,7 @@ def _encode_motion_tracks(
     *,
     modifier_frame_range: tuple[float, float],
     source_groups: dict,
+    sample_cycles: bool = False,
 ) -> tuple[list[FloatTrack], set[str]]:
     tracks = []
     encoded = set()
@@ -971,7 +972,7 @@ def _encode_motion_tracks(
                     humanoid_motion=True,
                     modifier_frame_range=modifier_frame_range,
                 )
-                infinity = curve_infinity(curve) or CLAMPED
+                infinity = curve_infinity(curve, for_sampling=sample_cycles) or CLAMPED
             else:
                 continue
             encoded.add(attribute)
@@ -1018,6 +1019,7 @@ def _export_keyed_extras(
     frame_start,
     bounds,
     *,
+    sample_cycles,
     include_extra_transforms,
     include_armature_prefix,
     include_blendshapes,
@@ -1034,6 +1036,7 @@ def _export_keyed_extras(
             exclude=pose.human_transforms,
             is_active=pose.is_active,
             frame_range=bounds,
+            sample_cycles=sample_cycles,
         )
     if include_blendshapes:
         clip.float_tracks.extend(
@@ -1045,6 +1048,7 @@ def _export_keyed_extras(
                 is_active=pose.is_active,
                 include_live_shapekeys=include_live_shapekeys,
                 modifier_frame_range=bounds,
+                sample_cycles=sample_cycles,
             )
         )
 
@@ -1327,6 +1331,7 @@ def export_humanoid_clip(
             rate,
             frame_start,
             bounds,
+            sample_cycles=visual_frame_range is not None,
             **extra_options,
         )
     clip.float_tracks[:0] = human_tracks
@@ -1340,6 +1345,7 @@ def export_humanoid_clip(
         frame_range=visual_frame_range if visual else None,
         modifier_frame_range=bounds,
         source_groups=source_groups,
+        sample_cycles=visual_frame_range is not None,
     )
     clip.float_tracks.extend(motion_tracks)
     restore_clip_metadata(

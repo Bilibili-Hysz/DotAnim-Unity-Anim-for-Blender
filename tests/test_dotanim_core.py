@@ -1015,10 +1015,35 @@ class CoreRoundTrips(unittest.TestCase):
 
     def test_curve_infinity(self):
         keys = [Keyframe(0, 0, out_slope=4), Keyframe(1, 4, in_slope=4)]
-        for mode, expected in ((0, (3, 1)), (1, (1, 3)), (2, (0, 4)), (3, (3, 1)), (4, (1, 3))):
+        # Unity 6000.6.11f1 AnimationCurve.Evaluate wraps 0 as PingPong and 1 as Loop.
+        # Code 4 is a compatibility expectation. SampleAnimation clamps this probe.
+        for mode, expected in ((0, (1, 3)), (1, (3, 1)), (2, (0, 4)), (3, (3, 1)), (4, (1, 3))):
             with self.subTest(mode=mode):
                 self.assertAlmostEqual(evaluate_curve(keys, -0.25, pre_infinity=mode), expected[0])
                 self.assertAlmostEqual(evaluate_curve(keys, 1.25, post_infinity=mode), expected[1])
+
+    def test_mixed_curve_infinity_on_offset_ramp(self):
+        keys = [Keyframe(.125, 0, out_slope=1), Keyframe(1.125, 1, in_slope=1)]
+        for pre, post, before, after in ((0, 1, .125, .25), (1, 0, .875, .75), (2, 1, 0, .25), (0, 2, .125, 1)):
+            with self.subTest(pre=pre, post=post):
+                self.assertAlmostEqual(evaluate_curve(keys, 0, pre, post), before)
+                self.assertAlmostEqual(evaluate_curve(keys, .375, pre, post), .25)
+                self.assertAlmostEqual(evaluate_curve(keys, 1.375, pre, post), after)
+
+    def test_raw_infinity_codes_survive_yaml_round_trip(self):
+        for pre, post in ((0, 1), (1, 0), (3, 0), (1, 4), (4, 3), (2, 2)):
+            with self.subTest(pre=pre, post=post):
+                fields = f'      m_PreInfinity: {pre}\n      m_PostInfinity: {post}\n'
+                clip = parse_anim_text(
+                    'AnimationClip:\n  m_FloatCurves:\n  - curve:\n'
+                    '      m_Curve:\n      - time: 0\n        value: 0\n      - time: 1\n        value: 1\n'
+                    f'{fields}    path: Mesh\n    attribute: blendShape.Smile\n    classID: 137\n'
+                )
+                text = write_anim_text(clip)
+                self.assertIn(fields, text)
+                track, = parse_anim_text(text).float_tracks
+                self.assertEqual((track.pre_infinity, track.post_infinity), (pre, post))
+                self.assertEqual([(key.time, key.value) for key in track.keyframes], [(0, 0), (1, 1)])
 
     def test_write_anim_file_keeps_destination_on_serialization_error(self):
         with TemporaryDirectory() as tmp:

@@ -13,7 +13,7 @@ from struct import pack, unpack
 
 import bpy
 
-from ..core.evaluator import CYCLE_INFINITY
+from ..core.evaluator import CYCLE_INFINITY, PING_PONG_INFINITY
 from ..core.ir import Keyframe
 from ..core.math_utils import (
     Quat,
@@ -30,7 +30,7 @@ from ..platform.action_io import (
 )
 from .clip_metadata import clip_timing_range
 from .curve_import import KeyframeChannels
-from .curve_infinity import curve_infinity
+from .curve_infinity import CLAMPED, curve_infinity
 
 _MAX_EXPORT_SAMPLES = 100_000
 
@@ -63,21 +63,50 @@ def curve_frames(curve: bpy.types.FCurve) -> set[float]:
     return {point.co[0] for point in points}
 
 
-def repeated_jump_times(time, cycle_start, cycle_end, pre, post, first, last):
-    """Project an authored jump onto repeated cycles in (first, last]."""
+def _cycle_indices(cycle_start, cycle_end, pre, post, first, last, check_count):
+    """Visit only exterior copies touching the range. Copy zero is the source."""
     span = cycle_end - cycle_start
-    if span <= 0 or (pre not in CYCLE_INFINITY and post not in CYCLE_INFINITY):
+    if span <= 0 or (pre, post) == CLAMPED:
         return
-    earliest = floor((first - time) / span) + 1
-    latest = floor((last - time) / span)
-    for start, end in (
-        (earliest, min(-1, latest)) if pre in CYCLE_INFINITY else (0, -1),
-        (max(1, earliest), latest) if post in CYCLE_INFINITY else (0, -1),
+    check_count((last - first) / span)
+    earliest = floor((first - cycle_start) / span) - 1
+    latest = ceil((last - cycle_start) / span)
+    if pre in CYCLE_INFINITY or pre in PING_PONG_INFINITY:
+        for cycle in range(earliest, min(0, latest + 1)):
+            yield cycle, pre
+    if post in CYCLE_INFINITY or post in PING_PONG_INFINITY:
+        for cycle in range(max(1, earliest), latest + 1):
+            yield cycle, post
+
+
+def cycle_boundaries(cycle_start, cycle_end, pre, post, first, last, *, check_count=check_sample_count):
+    """Include the edge of each exterior copy facing the source interval."""
+    span = cycle_end - cycle_start
+    for cycle, mode in _cycle_indices(cycle_start, cycle_end, pre, post, first, last, check_count):
+        if cycle < 0:
+            time = cycle_start + (cycle + 1) * span
+        else:
+            time = cycle_end + (cycle - 1) * span
+        if first < time <= last:
+            yield time, mode
+
+
+def _projected_jumps(time, cycle_start, cycle_end, pre, post, first, last, *, check_count):
+    span = cycle_end - cycle_start
+    for cycle, mode in _cycle_indices(cycle_start, cycle_end, pre, post, first, last, check_count):
+        reflected = mode in PING_PONG_INFINITY and cycle % 2 == 1
+        source = cycle_start + (cycle_end - time) if reflected else time
+        projected = source + cycle * span
+        if first < projected <= last:
+            yield projected, reflected
+
+
+def repeated_jump_times(time, cycle_start, cycle_end, pre, post, first, last, *, check_count=check_sample_count):
+    """Project an authored jump onto repeated and reflected cycles in (first, last]."""
+    for projected, _ in _projected_jumps(
+        time, cycle_start, cycle_end, pre, post, first, last, check_count=check_count
     ):
-        for cycle in range(start, end + 1):
-            projected = time + cycle * span
-            if first < projected <= last:
-                yield projected
+        yield projected
 
 
 def _linear_keys(frames: list[float], values: tuple[float, ...], rate: float, start: float) -> list[Keyframe]:
@@ -613,7 +642,6 @@ def visual_grid(
     frame_range: tuple[float, float] | None = None,
 ) -> ExportGrid:
     ranges = [curve.range() for curve in curves if curve.keyframe_points or curve.sampled_points]
-    frames = set()
     if frame_range is not None:
         first, last = frame_range
     elif ranges:
@@ -621,29 +649,79 @@ def visual_grid(
         last = max(end for _, end in ranges)
     else:
         first, last = scene.frame_start, scene.frame_end
+    return sampled_range_grid(
+        curves, first, last, fps, rate, start=start, cycle_bounds=cycle_bounds, preserve_cycles=frame_range is None
+    )
+
+
+def sampled_range_grid(
+    curves: Sequence[bpy.types.FCurve],
+    first: float,
+    last: float,
+    fps: float,
+    rate: float,
+    *,
+    start: float,
+    cycle_bounds: Iterable[float] = (),
+    preserve_cycles: bool = False,
+) -> ExportGrid:
+    """Schedule evaluated samples and repeated holds within the selected bounds."""
+    frames = set()
     intervals = (last - first) * rate / fps
     check_sample_count(3 * intervals + 1)
     count = ceil(intervals)
     ticks = (first + i * fps / rate for i in range(count))
     jumps = set()
+    seams = set()
+    reflections = set()
     for curve in curves:
-        infinity = curve_infinity(curve)
+        infinity = curve_infinity(curve, for_sampling=True)
+        cycle = None
+        if infinity not in (None, CLAMPED):
+            cycle_start, cycle_end = curve.range()
+            cycle = (cycle_start, cycle_end, *infinity, first, last)
+            points = curve.keyframe_points or curve.sampled_points
+            for time, mode in cycle_boundaries(*cycle):
+                if time < last:
+                    frames.add(time)
+                    check_sample_count(len(frames))
+                if mode in CYCLE_INFINITY and points and points[0].co.y != points[-1].co.y:
+                    if preserve_cycles and time == cycle_end:
+                        continue
+                    jumps.add(time)
+                    if time >= cycle_end and (time < last or time > cycle_end):
+                        seams.add(time)
+                    check_sample_count(len(jumps))
         for left, right in pairwise(curve.keyframe_points):
             if left.interpolation != "CONSTANT" or left.co.y == right.co.y:
                 continue
             time = right.co.x
             if first < time <= last:
                 jumps.add(time)
-            if infinity is not None and any(mode in CYCLE_INFINITY for mode in infinity):
-                for projected in repeated_jump_times(time, *curve.range(), *infinity, first, last):
+                check_sample_count(len(jumps))
+            if cycle is not None:
+                for projected, reflected in _projected_jumps(time, *cycle, check_count=check_sample_count):
                     jumps.add(projected)
+                    if reflected:
+                        reflections.add(projected)
                     check_sample_count(len(jumps))
-        check_sample_count(len(jumps))
     frames.update(t for curve in curves for t in curve_frames(curve) if first <= t <= last)
     frames.update(t for t in cycle_bounds if first <= t <= last)
     frames.update((first, last, *jumps, *(t for t in ticks if t < last - 1e-8)))
     check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
     knots = sorted(frames)
     if jumps:
-        knots = _refine_cubic_frames(curves, knots, jumps, jump_intervals_only=True)
-    return ExportGrid.from_knots(knots, jumps, cubic=True, rate=fps, start=start)
+        knots = _refine_cubic_frames(list(curves), knots, jumps, jump_intervals_only=True)
+    grid = ExportGrid.from_knots(knots, jumps, cubic=True, rate=fps, start=start)
+    # Blender evaluates a repeated last key on the left of the seam. Keep the
+    # output knot fixed and evaluate the next representable frame on its right.
+    for index, frame in enumerate(knots):
+        if frame in seams or (frame in reflections and frame < last):
+            after = -_previous_float32(-frame)
+            if frame in reflections:
+                # Cross Blender's snap tolerance on backwards CONSTANT intervals.
+                after = max(after, frame + 5e-4)
+            if frame < last:
+                after = min(after, frame + (knots[index + 1] - frame) / 4)
+            grid.probes[3 * index] = after
+    return grid
