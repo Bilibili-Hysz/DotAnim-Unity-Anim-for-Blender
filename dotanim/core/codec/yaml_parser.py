@@ -109,6 +109,11 @@ _EDITOR_TRANSFORMS = {
         )
     },
 }
+_TRANSFORM_AXES = {
+    f"{prefix}.{axis}": (field, index)
+    for prefix, (field, axes) in _EDITOR_TRANSFORMS.items()
+    for index, axis in enumerate(axes)
+}
 MAX_TRACKS = 20_000
 MAX_KEYFRAMES = 5_000_000
 MAX_EVENTS = 50_000
@@ -814,10 +819,20 @@ def _read_events(key, value, lines, indent, clip, budget, unsupported):
             continue
         event = AnimEvent()
         for field, scalar in mapping(lines, event_indent, first):
-            if field == "data" and is_block_scalar(scalar):
+            if field not in EVENT_FIELDS:
+                continue
+            if is_block_scalar(scalar):
                 unsupported[key] = None
-            elif field in EVENT_FIELDS:
-                _assign(event, EVENT_FIELDS[field], scalar, lines, event_indent)
+                continue
+            _assign(event, EVENT_FIELDS[field], scalar, lines, event_indent)
+            if (
+                lines.current and lines.current[0] > event_indent
+                and plain_scalar(scalar) and not scalar.startswith(('"', "'", "{", "["))
+            ):
+                # A plain scalar can fold subsequent indented lines into its value.
+                unsupported[key] = None
+                while lines.current and lines.current[0] > event_indent:
+                    lines.advance()
         clip.events.append(event)
 
 
@@ -875,9 +890,19 @@ def _restore_binding_metadata(clip: AnimClipIR, bindings: list[ClipBinding], uns
 def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy):
     clip.transform_tracks.extend(transforms.values())
     populated = {}
+    scalar_axes = set()
     for track in clip.float_tracks:
-        if track.keyframes and populated.setdefault(_float_identity(track), track) != track:
+        if not track.keyframes:
+            continue
+        if populated.setdefault(_float_identity(track), track) != track:
             unsupported["m_FloatCurves"] = None
+        if track.class_id == 4 and track.attribute in _TRANSFORM_AXES:
+            field, index = _TRANSFORM_AXES[track.attribute]
+            axis = (track.path, field, index)
+            channels = getattr(transforms.get(track.path), field, None)
+            if axis in scalar_axes or (channels and channels[index]):
+                unsupported["m_FloatCurves"] = None
+            scalar_axes.add(axis)
     _restore_binding_metadata(clip, bindings, unsupported)
     _finalize_editor_backing(clip, editor_bindings, transforms, unsupported)
     clip.unsupported_sections = tuple(unsupported)

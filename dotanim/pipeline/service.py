@@ -671,11 +671,16 @@ def check_copy_loss(action, slot, warnings, *, overwriting, skipped_template=SKI
     return invalid
 
 
-def _detached_shape_channels(action, armature, scene):
-    if not object_slot_count(action):
-        return []  # KEY-only Actions already resolve their individual export slot.
-    targets = (action, *companion_actions(action)) if supports_slotted_actions() else (action,)
-    slots = [(target, slot) for target in targets for slot in iter_action_slots(target) if slot.target_id_type == "KEY"]
+def _detached_shape_channels(action, armature, scene, binding_slot=None):
+    slotted = supports_slotted_actions()
+    has_objects = slotted and object_slot_count(action) > 0
+    if slotted and not has_objects and binding_slot is not None and binding_slot.target_id_type == "KEY":
+        slots = [(action, binding_slot)]
+    else:
+        targets = (action, *companion_actions(action)) if has_objects else (action,)
+        slots = [
+            (target, slot) for target in targets for slot in iter_action_slots(target) if slot.target_id_type == "KEY"
+        ]
     if not slots:
         return []
     bindings = index_slot_bindings(bpy.data.shape_keys)
@@ -695,7 +700,7 @@ def _detached_shape_channels(action, armature, scene):
             other_slots.update(rig_key_action_slots(action, other_meshes, bindings=bindings))
     missing = []
     for target, slot in slots:
-        if slot in other_slots:
+        if slot in other_slots and slot not in resolved:
             continue
         for curve in iter_slot_fcurves(target, slot):
             path = curve.data_path
@@ -706,7 +711,9 @@ def _detached_shape_channels(action, armature, scene):
 
 
 def _build_export_clip(action, armature, slot, clip_type, options, clip_options, warnings, *, overwrites_source):
-    if options.include_blendshapes and (missing := _detached_shape_channels(action, armature, clip_options["scene"])):
+    if options.include_blendshapes and (
+        missing := _detached_shape_channels(action, armature, clip_options["scene"], binding_slot=slot)
+    ):
         message = f"Detached or unresolved ShapeKey curves ({', '.join(missing)})."
         if overwrites_source:
             raise ValueError(message + " Cannot overwrite the destination.")

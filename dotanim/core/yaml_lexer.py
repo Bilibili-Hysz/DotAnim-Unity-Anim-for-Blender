@@ -64,6 +64,7 @@ RAW_REFERENCE_FIELDS = {"additive_reference_pose_clip", "object_reference_parame
 _COMMENT = re.compile(r"(?<!\S)#")
 _FLOW_TOKEN = re.compile(r"""(?<=[\s{\[,:?])(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')|(?<!\S)#.*|[{}]""")
 _FLOW_QUOTED = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')"""
+_QUOTED_KEY = re.compile(rf"({_FLOW_QUOTED})\s*:")
 _FLOW_TOKENS = re.compile(rf"{_FLOW_QUOTED}|[\[\]{{}},]")
 _FLOW_COMMENTS = re.compile(rf"({_FLOW_QUOTED})|(?<!\S)\#[^\n]*")
 _DOUBLE_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"\s*(?:#.*)?\Z')
@@ -250,7 +251,12 @@ def mapping(lines: Lines, indent: int, first: str = "") -> Iterator[tuple[str, s
             lines.advance()
             if depth != indent or content.startswith("-"):
                 continue
-        key, _, value = content.partition(":")
+        if content.startswith(('"', "'")) and (quoted := _QUOTED_KEY.match(content)):
+            key = parse_string(quoted[1])
+            value = content[quoted.end() :]
+        else:
+            key, _, value = content.partition(":")
+            key = key.strip()
         value = value.lstrip()
         if value.startswith("{"):
             value, depth = _flow_line(value, 0)

@@ -682,6 +682,7 @@ def _scalar_float_transform_tracks(
     exclude: set[str],
     consumed_floats: set[int] | None,
     claim: Callable[[str, FloatTrack], bool],
+    by_bone: dict[str, TransformTrack],
 ) -> list[tuple[str, TransformTrack, dict[str, tuple[Infinity | None, ...]]]]:
     by_path: dict[tuple[str, str], dict[str, dict[int, FloatTrack]]] = {}
     for track in clip.float_tracks:
@@ -691,7 +692,13 @@ def _scalar_float_transform_tracks(
         if name is None or name in exclude or not claim(name, track):
             continue
         field, index = TRANSFORM_FLOAT_ATTRS[track.attribute]
-        by_path.setdefault((name, track.path), {}).setdefault(field, {})[index] = track
+        channels = getattr(by_bone.get(name), field, None)
+        if channels and channels[index]:
+            continue
+        axes = by_path.setdefault((name, track.path), {}).setdefault(field, {})
+        if index in axes:
+            continue
+        axes[index] = track
         if consumed_floats is not None:
             consumed_floats.add(id(track))
     tracks = []
@@ -724,7 +731,7 @@ def _merge_transform_tracks(base: TransformTrack, overlay: TransformTrack) -> Tr
             continue
         previous = getattr(base, field)
         if previous and any(previous):
-            incoming = tuple(new or old for old, new in zip(previous, incoming, strict=True))
+            incoming = tuple(old or new for old, new in zip(previous, incoming, strict=True))
         else:
             merged.section_meta[field] = overlay.curve_meta(field)
             if field == "euler":
@@ -774,7 +781,7 @@ def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floa
             bind(name, track)
     differing_modes = {}
     for name, track, modes in _scalar_float_transform_tracks(
-        clip, rig, import_root_object, exclude, consumed_floats, claim
+        clip, rig, import_root_object, exclude, consumed_floats, claim, by_bone
     ):
         bind(name, track)
         bound = by_bone[name]

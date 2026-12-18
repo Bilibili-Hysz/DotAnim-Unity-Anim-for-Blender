@@ -1,5 +1,12 @@
 # DotAnim changelog
 
+## 1.7.3
+
+- Align Humanoid body orientation, center-of-mass landmarks, `humanScale`, and ground estimation with Unity playback across standard, high-heel/boot, raised, and non-upright or yaw-rotated rest skeletons, ignoring hidden, disabled, foreign-armature, and non-foot prop meshes.
+- Improve Humanoid solving and continuity: fold unmapped Shoulder (`Left/RightShoulder` + `Sholder` alias) and Spine-only (`Chest` + `UpperChest`) muscles matching Unity, handle straight-elbow single-segment twist splits, smooth elbow/knee bend continuity across twist boundaries, preserve connected-Hips root travel and reversible `m_Level` BlendShape / unmapped-child transforms, and harden finger token matching and duplicate-bone disambiguation.
+- Harden curve and codec fidelity: match Unity `PingPong`/`Loop` wrap codes and cycle boundaries during range crops, decode Unity `m_UseHighQualityCurve: 0` Streamed vs. Dense Humanoid tracks faithfully, align staggered quaternion hemispheres, subdivide large linear quaternion and multi-turn Euler rotations, and preserve vertical Bézier handles and keyed Humanoid cycles.
+- Strengthen data safety: block destructive source overwrites when opaque tracks, duplicate Transform bindings, detached facial ShapeKey channels, unrepresentable key components, or removed Humanoid bone mappings cannot be preserved reliably, and re-solve coupled limb edits (such as wrist roll changes) cleanly out of Exact Source passthrough.
+
 ## 1.7.2
 
 - Fix Humanoid export on rotated and uniformly scaled armatures. Improve virtual T-pose alignment, hand orientation, ground estimation and root travel on fresh rigs. Existing Avatar calibration and manual snapshots take precedence.
