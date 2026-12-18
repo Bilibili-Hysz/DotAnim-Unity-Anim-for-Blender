@@ -100,6 +100,7 @@ from .parallel_twist import (
     rebalance_parallel_distal_twist,
     resolve_effective_limb_rotations,
 )
+from .sampling import is_unity_dense_humanoid_track
 from .silhouette_layout import (
     HUD_ASPECT_RATIO,
     HUD_FOOTER_TOP,

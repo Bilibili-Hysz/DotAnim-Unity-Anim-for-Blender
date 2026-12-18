@@ -27,6 +27,7 @@ from ..core.humanoid import (
     HumanDescription,
     HumanoidCalibration,
     is_humanoid_root,
+    is_unity_dense_humanoid_track,
 )
 from ..core.humanoid.calibration import rotate_vector
 from ..core.humanoid.muscle_solver import body_frame_bones, limb_chains, prepare_humanoid_forward, twist_links
@@ -348,6 +349,19 @@ def _prepare_humanoid_pose(
     return _HumanoidPoseImport(calibration, local_rest, driven, translations, tracks)
 
 
+def _humanoid_dense_rates(clip: AnimClipIR, tracks: dict[str, FloatTrack]) -> dict[str, float]:
+    duration = clip.settings.stop_time - clip.settings.start_time
+    if tracks and (not isfinite(duration) or duration <= 0.0):
+        first = min(key.time for track in tracks.values() for key in track.keyframes)
+        last = max(key.time for track in tracks.values() for key in track.keyframes)
+        duration = last - first
+    return {
+        name: clip.sample_rate
+        for name, track in tracks.items()
+        if is_unity_dense_humanoid_track(track, duration, clip.sample_rate)
+    }
+
+
 def _humanoid_source_groups(
     pose_import: _HumanoidPoseImport,
     rate: float,
@@ -447,13 +461,13 @@ def _humanoid_pose_formatter(paths, bones, inverse_rest):
 
 
 def _humanoid_group_sampler(
-    solve, names, track_items, includes_hips, body_frames, body_frame_limit, format_pose
+    solve, names, track_items, track_dense_rates, includes_hips, body_frames, body_frame_limit, format_pose
 ):
     @lru_cache(maxsize=64)
     def sample_group(time: float) -> PoseChannels:
         if time in body_frames and all(name in body_frames[time] for name in names):
             return format_pose(body_frames[time], names)
-        values = {name: sample_human_track(track, time) for name, track in track_items}
+        values = {name: sample_human_track(track, time, track_dense_rates.get(name)) for name, track in track_items}
         solved = solve(values)
         if includes_hips and len(body_frames) < body_frame_limit:
             body_frames[time] = solved
@@ -462,7 +476,7 @@ def _humanoid_group_sampler(
     return sample_group
 
 
-def _write_humanoid_source_groups(pose_import, bag, rate, start, format_pose, euler_orders):
+def _write_humanoid_source_groups(pose_import, bag, rate, start, track_dense_rates, format_pose, euler_orders):
     calibration = pose_import.calibration
     groups, hips_solve_bones, parent_twist = _humanoid_source_groups(pose_import, rate)
     hips_rig = calibration.bone_map["Hips"]
@@ -477,6 +491,7 @@ def _write_humanoid_source_groups(pose_import, bag, rate, start, format_pose, eu
     ):
         includes_hips = hips_rig in names
         track_items = tuple((name, pose_import.tracks[name]) for name in sorted(group_tracks))
+        group_dense_rate = next((track_dense_rates[name] for name in group_tracks if name in track_dense_rates), None)
         solve_bones = set(names)
         if includes_hips:
             solve_bones.update(hips_solve_bones)
@@ -495,6 +510,7 @@ def _write_humanoid_source_groups(pose_import, bag, rate, start, format_pose, eu
             _humanoid_pose_solver(calibration, solve_bones, group_tracks, pose_import.root_level),
             names,
             track_items,
+            track_dense_rates,
             includes_hips,
             body_frames,
             body_frame_limit,
@@ -506,6 +522,7 @@ def _write_humanoid_source_groups(pose_import, bag, rate, start, format_pose, eu
             rate,
             start,
             sample_group,
+            dense_rate=group_dense_rate,
             euler_orders=euler_orders,
             include_integer_ticks=False,
             extra_times=times,
@@ -515,7 +532,8 @@ def _write_humanoid_source_groups(pose_import, bag, rate, start, format_pose, eu
 
 
 def _write_humanoid_sampled_pose(
-    pose_import, bag, rate, start, dense_rate, names, format_pose, euler_orders, *, exact_source, linear_samples
+    pose_import, bag, rate, start, dense_rate, track_dense_rates, names, format_pose, euler_orders,
+    *, exact_source, linear_samples,
 ):
     solve = _humanoid_pose_solver(
         pose_import.calibration, pose_import.outputs, pose_import.tracks, pose_import.root_level,
@@ -527,7 +545,7 @@ def _write_humanoid_sampled_pose(
             name: (
                 editable_value(track.keyframes, time, track.pre_infinity, track.post_infinity, rate)
                 if linear_samples
-                else sample_human_track(track, time, dense_rate)
+                else sample_human_track(track, time, dense_rate if dense_rate is not None else track_dense_rates.get(name))
             )
             for name, track in pose_import.tracks.items()
         }
@@ -539,7 +557,7 @@ def _write_humanoid_sampled_pose(
         rate,
         start,
         sample_pose,
-        dense_rate=dense_rate,
+        dense_rate=dense_rate if dense_rate is not None else next(iter(track_dense_rates.values()), None),
         euler_orders=euler_orders,
         include_integer_ticks=not exact_source,
         linear_samples=linear_samples,
@@ -553,6 +571,7 @@ def _import_humanoid_curves(
     rate: float,
     start: float,
     dense_rate: float | None,
+    track_dense_rates: dict[str, float],
     *,
     assign: bool,
     rotation_mode: str | None,
@@ -567,7 +586,7 @@ def _import_humanoid_curves(
     paths, euler_orders = _humanoid_import_paths(pose_import, armature_obj, assign=assign, rotation_mode=rotation_mode)
     format_pose = _humanoid_pose_formatter(paths, bones, inverse_rest)
     if exact_source and dense_rate is None:
-        _write_humanoid_source_groups(pose_import, bag, rate, start, format_pose, euler_orders)
+        _write_humanoid_source_groups(pose_import, bag, rate, start, track_dense_rates, format_pose, euler_orders)
     else:
         _write_humanoid_sampled_pose(
             pose_import,
@@ -575,6 +594,7 @@ def _import_humanoid_curves(
             rate,
             start,
             dense_rate,
+            track_dense_rates,
             tuple(paths),
             format_pose,
             euler_orders,
@@ -631,6 +651,9 @@ def import_humanoid_clip(
     )
     calibration.has_translation_dof |= has_translation_dof
     pose = _prepare_humanoid_pose(clip, calibration, local_rest)
+    track_dense_rates: dict[str, float] = {}
+    if dense_rate is None and not linear_samples and not clip.use_high_quality_curve:
+        track_dense_rates = _humanoid_dense_rates(clip, pose.tracks)
     hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
     pose.root_level = _import_root_level(clip, hips, rig=rig, rig_to_human=calibration.rig_to_human)
     explicit = {
@@ -651,9 +674,6 @@ def import_humanoid_clip(
             if assign:
                 bindings[armature_obj] = slot
             consumed = _import_motion_curves(armature_obj, bag, explicit, rate, frame_start, rollback, dense_rate)
-            scalar_dense_rate = dense_rate
-            if dense_rate is None and not exact_source and not linear_samples and not clip.use_high_quality_curve:
-                dense_rate = clip.sample_rate
             _import_humanoid_curves(
                 pose,
                 armature_obj,
@@ -661,6 +681,7 @@ def import_humanoid_clip(
                 rate,
                 frame_start,
                 dense_rate,
+                track_dense_rates,
                 assign=assign,
                 rotation_mode=rotation_mode,
                 exact_source=exact_source,
@@ -703,7 +724,7 @@ def import_humanoid_clip(
                 scene=scene,
                 outgoing_action=armature_obj.animation_data.action if armature_obj.animation_data else None,
                 consumed_floats=consumed_floats,
-                dense_rate=scalar_dense_rate,
+                dense_rate=dense_rate,
             )
         # Binding resets unkeyed pose components. Fingerprint the live defaults after that reset.
         if exact_source and dense_rate is None and not linear_samples:

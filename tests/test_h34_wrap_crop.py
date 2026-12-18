@@ -14,7 +14,7 @@ from dotanim.core.ir import AnimClipIR, FloatTrack, Keyframe, TransformTrack
 
 
 def load_pipeline():
-    if 'bpy' in sys.modules:
+    if hasattr(sys.modules.get('bpy'), 'types'):
         from dotanim.pipeline import curve_export, service
         return curve_export, service
 

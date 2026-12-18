@@ -205,12 +205,12 @@ def _import_frame_knots(source, jumps, rate, start, dense_rate, include_integer_
                 _float_frame(start + first * rate), _float_frame(start + last * rate), reserved=len(grid)
             )
         )
-    # A serialized n/fps and an integer frame can coincide at Blender's
+    # A serialized n/fps and a generated tick can coincide at Blender's
     # precision. Keep both sides of merged source knots for exact jump limits.
     knots = []
     for raw_frame, t in sorted(grid):
         frame = _float_frame(raw_frame)
-        merge_tolerance = max(1e-5, abs(frame) * 1e-7) if include_integer_ticks else 0.0
+        merge_tolerance = max(1e-5, abs(frame) * 1e-7) if include_integer_ticks or dense_rate is not None else 0.0
         if knots and frame - knots[-1][0] <= merge_tolerance:
             prev, low, _, jump = knots.pop()
             knots.append((frame if frame.is_integer() else prev, low, t, jump or t in jumps))
