@@ -9,7 +9,7 @@ from math import isfinite
 from typing import cast
 
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 from ..core.math_utils import Mat4
 
@@ -122,15 +122,24 @@ def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene |
     )
 
 
-def estimate_rig_ground_y_unity(rig_info: RigInfo, armature_obj: bpy.types.Object) -> float | None:
+def estimate_rig_ground_y_unity(
+    rig_info: RigInfo,
+    armature_obj: bpy.types.Object,
+    *,
+    up_axis_blender: tuple[float, float, float] = (0.0, 0.0, 1.0),
+) -> float | None:
     """Find the lowest rest vertex in the origin-relative Humanoid frame."""
     world = armature_obj.matrix_world
     to_rig = Matrix.Translation(-world.translation) if rig_info.humanoid_basis is not None else world.inverted_safe()
+    up = None if up_axis_blender == (0.0, 0.0, 1.0) else Vector(up_axis_blender)
     lowest = None
     for mesh in rig_info.meshes.values():
         if mesh.data.vertices:
             to_humanoid = to_rig @ mesh.matrix_world
-            height = min((to_humanoid @ vertex.co).z for vertex in mesh.data.vertices)
+            if up is None:
+                height = min((to_humanoid @ vertex.co).z for vertex in mesh.data.vertices)
+            else:
+                height = min(up.dot(to_humanoid @ vertex.co) for vertex in mesh.data.vertices)
             lowest = height if lowest is None else min(lowest, height)
     return lowest
 

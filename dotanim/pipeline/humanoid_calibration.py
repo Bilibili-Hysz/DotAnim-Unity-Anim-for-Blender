@@ -16,14 +16,18 @@ from ..core.humanoid import (
     SkeletonBonePose,
     auto_map_humanoid_bones,
     calibrate_humanoid_rig,
+    rest_upright_alignment,
 )
+from ..core.humanoid.calibration import rotate_vector
 from ..core.math_utils import (
     Mat4,
     Vec3,
     blender_mat4_to_unity,
     mat4_inv_trs,
     mat4_mul,
+    quat_conjugate,
     quat_dot,
+    unity_pos_to_blender,
 )
 from ..platform.namespace import rig_options, stored_rig_options
 from ..platform.rig_inspector import RigInfo, estimate_mesh_origin_y_unity, estimate_rig_ground_y_unity
@@ -141,12 +145,21 @@ def calibrate_rig(
         human in mapping and (limit := description.limits.get(human)) and limit.length > 0.0
         for human in ("LeftFoot", "RightFoot")
     )
-    ground_y = None if has_foot_height else estimate_rig_ground_y_unity(rig, armature_obj)
-    rest_hip_y = rest[mapping["Hips"]][1][3]
+    align_q = None
+    if snapshot is None and not (description and description.skeleton):
+        align_q = rest_upright_alignment(rest, mapping)
+    hips = rest[mapping["Hips"]]
+    rest_hip_y = hips[1][3]
+    up_blender = (0.0, 0.0, 1.0)
+    if align_q is not None:
+        up_unity = rotate_vector(quat_conjugate(align_q), (0.0, 1.0, 0.0))
+        up_blender = unity_pos_to_blender(up_unity)
+        rest_hip_y = rotate_vector(align_q, (hips[0][3], hips[1][3], hips[2][3]))[1]
+    ground_y = None if has_foot_height else estimate_rig_ground_y_unity(rig, armature_obj, up_axis_blender=up_blender)
     if ground_y is not None and rest_hip_y > 0.0 and abs(ground_y) <= _GROUND_SNAP_HIP_FRACTION * rest_hip_y:
         ground_y = 0.0
     mesh_origin_y = None
-    if auto_virtual and description is None and ground_y not in (None, 0.0) and "Head" in mapping:
+    if align_q is None and auto_virtual and description is None and ground_y not in (None, 0.0) and "Head" in mapping:
         allow_z_up = isfinite(rest_hip_y) and rest_hip_y > 0.0 and all(
             foot in mapping and 0.0 < rest[mapping[foot]][1][3] <= _Z_UP_ORIGIN_MAX_ANKLE_HIP_FRACTION * rest_hip_y
             for foot in ("LeftFoot", "RightFoot")

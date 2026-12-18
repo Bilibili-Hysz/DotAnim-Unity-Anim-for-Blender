@@ -4,7 +4,8 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
-from math import atan2, cos, hypot, isfinite, radians, sin
+from itertools import product
+from math import atan2, cos, hypot, isfinite, radians, sin, sqrt
 from typing import cast
 
 from ..math_utils import (
@@ -35,6 +36,26 @@ from .human_trait import (
 )
 
 _IDENTITY: Quat = (1.0, 0.0, 0.0, 0.0)
+_BODY_LANDMARKS = ("LeftUpperArm", "RightUpperArm", "LeftUpperLeg", "RightUpperLeg", "Hips")
+_UPRIGHT_MIN_Y = cos(radians(45.0))
+# Proper cube rotations, one representative per quaternion pair (WXYZ).
+_QUARTER_TURN = sqrt(0.5)
+_SIGNED_COMPONENTS = (_QUARTER_TURN, -_QUARTER_TURN)
+_CUBE_ROTATIONS: tuple[Quat, ...] = (
+    _IDENTITY,
+    (0.0, 1.0, 0.0, 0.0),
+    (0.0, 0.0, 1.0, 0.0),
+    (0.0, 0.0, 0.0, 1.0),
+    # Quarter turns about face normals and half turns about opposite edges.
+    *((_QUARTER_TURN, s, 0.0, 0.0) for s in _SIGNED_COMPONENTS),
+    *((_QUARTER_TURN, 0.0, s, 0.0) for s in _SIGNED_COMPONENTS),
+    *((_QUARTER_TURN, 0.0, 0.0, s) for s in _SIGNED_COMPONENTS),
+    *((0.0, _QUARTER_TURN, s, 0.0) for s in _SIGNED_COMPONENTS),
+    *((0.0, _QUARTER_TURN, 0.0, s) for s in _SIGNED_COMPONENTS),
+    *((0.0, 0.0, _QUARTER_TURN, s) for s in _SIGNED_COMPONENTS),
+    # Third turns about opposite vertices.
+    *((0.5, x, y, z) for x, y, z in product((0.5, -0.5), repeat=3)),
+)
 
 
 @dataclass(slots=True)
@@ -93,6 +114,29 @@ def _relative(parent: Quat, child: Quat) -> Quat:
 
 def rotate_vector(rotation: Quat, vector: Vec3) -> Vec3:
     return quat_mul(quat_mul(rotation, (0.0, *vector)), quat_conjugate(rotation))[1:]
+
+
+def rest_upright_alignment(rest_world_mats_unity: Mapping[str, Mat4], bone_map: Mapping[str, str]) -> Quat | None:
+    """Undo a discrete world-axis change while retaining the body's natural tilt."""
+    positions = {}
+    for human in _BODY_LANDMARKS:
+        if human not in bone_map or bone_map[human] not in rest_world_mats_unity:
+            return None
+        matrix = rest_world_mats_unity[bone_map[human]]
+        positions[human] = (matrix[0][3], matrix[1][3], matrix[2][3])
+    q_rest = body_orientation(positions)
+    if q_rest is None:
+        return None
+    rest_up = rotate_vector(q_rest, (0.0, 1.0, 0.0))
+    if rest_up[1] >= _UPRIGHT_MIN_Y:
+        return None
+    align_q = max(_CUBE_ROTATIONS, key=lambda q: abs(quat_dot(quat_mul(q, q_rest), _IDENTITY)))
+    return align_q if rotate_vector(align_q, rest_up)[1] >= _UPRIGHT_MIN_Y else None
+
+
+def _rotate_rest(rest: Mapping[str, Mat4], align_q: Quat) -> dict[str, Mat4]:
+    align_mat = compose_trs((0.0, 0.0, 0.0), align_q, (1.0, 1.0, 1.0))
+    return {name: mat4_mul(align_mat, matrix) for name, matrix in rest.items()}
 
 
 def _aim(source: Vec3, target: Vec3, normal: Vec3) -> Quat:
@@ -753,12 +797,11 @@ def _virtual_body_reference(
     if not REQUIRED_HUMAN_BONES.issubset(connected):
         return bind.body_rest_q, None
 
-    landmarks = ("LeftUpperArm", "RightUpperArm", "LeftUpperLeg", "RightUpperLeg", "Hips")
-    original = {human: cast(Vec3, tuple(row[3] for row in rest[bind.bone_map[human]][:3])) for human in landmarks}
+    original = {human: cast(Vec3, tuple(row[3] for row in rest[bind.bone_map[human]][:3])) for human in _BODY_LANDMARKS}
     if body_orientation(original) is None:
         return bind.body_rest_q, None
 
-    names = HUMAN_BONE_DEFAULT_MASS if measure_scale else landmarks
+    names = HUMAN_BONE_DEFAULT_MASS if measure_scale else _BODY_LANDMARKS
     targets = [bind.bone_map[human] for human in names if human in bind.bone_map]
     pose = _pose_geometry(rest, parents, bind, {}, targets=targets)
     joints = {bind.rig_to_human[name]: cast(Vec3, tuple(row[3] for row in matrix[:3])) for name, matrix in pose.items()}
@@ -811,6 +854,10 @@ def estimate_tpose_world_mats_unity(
 ) -> dict[str, Mat4]:
     """Compose estimated T-pose locals; an explicit tolerance overrides anatomical arm fitting."""
     parents = _parents(bone_map, parent_map)
+    if not (human_description and human_description.skeleton):
+        align_q = rest_upright_alignment(rest_world_mats_unity, bone_map)
+        if align_q is not None:
+            rest_world_mats_unity = _rotate_rest(rest_world_mats_unity, align_q)
     fitted = _fit_rig(
         rest_world_mats_unity,
         bone_map,
@@ -819,6 +866,36 @@ def estimate_tpose_world_mats_unity(
         aim_tolerance_deg=aim_tolerance_deg,
     )
     return _pose_geometry(rest_world_mats_unity, parents, fitted, {})
+
+
+def _set_tpose_local(bone: BoneCalibration, local: Mat4) -> None:
+    position, bone.tpose_local_q, _ = decompose_trs(local)
+    moved = hypot(*(a - b for a, b in zip(position, bone.rest_local_pos, strict=True))) > 1e-7
+    bone.tpose_local_pos = position if moved else None
+
+
+def _restore_hips_anchor(
+    bind: HumanoidCalibration,
+    rest: Mapping[str, Mat4],
+    aligned_rest: Mapping[str, Mat4],
+    parents: Mapping[str, str | None],
+) -> None:
+    """Keep the upright reference relative to the actual, unposed rig parent."""
+    hips = bind.bone_map["Hips"]
+    parent = parents.get(hips)
+    bind.hips_tpose_q = bind.hips_rest_rot_unity
+    bind.hips_rest_pos_unity, bind.hips_rest_rot_unity, _ = decompose_trs(rest[hips])
+    if parent is not None:
+        bind.hips_parent_pos, bind.hips_parent_q, _ = decompose_trs(rest[parent])
+        inverse = mat4_inv_trs(rest[parent])
+        actual_local = mat4_mul(inverse, rest[hips])
+        tpose_local = mat4_mul(inverse, aligned_rest[hips])
+    else:
+        bind.hips_parent_pos, bind.hips_parent_q = (0.0, 0.0, 0.0), _IDENTITY
+        actual_local, tpose_local = rest[hips], aligned_rest[hips]
+    bone = bind.bones["Hips"]
+    bone.rest_local_pos, bone.rest_local_q, _ = decompose_trs(actual_local)
+    _set_tpose_local(bone, tpose_local)
 
 
 def calibrate_humanoid_rig(
@@ -842,6 +919,13 @@ def calibrate_humanoid_rig(
     """
     rest = rest_world_mats_unity
     parents = _parents(bone_map, parent_map)
+    align_q = None
+    if tpose_world_mats_unity is None and not (human_description and human_description.skeleton):
+        align_q = rest_upright_alignment(rest, bone_map)
+        if align_q is not None:
+            rest = _rotate_rest(rest, align_q)
+            if end_sites_unity is not None:
+                end_sites_unity = {name: rotate_vector(align_q, tip) for name, tip in end_sites_unity.items()}
     estimate_scale = False
     snapshot_mesh_ground = None
     if ground_y_unity is None and mesh_ground_y_unity is not None:
@@ -894,6 +978,8 @@ def calibrate_humanoid_rig(
             bind.bones[foot].axis_length > 0.0 for foot in ("LeftFoot", "RightFoot")
         ):
             bind.human_scale = height - ground_y_unity
+    if align_q is not None:
+        _restore_hips_anchor(bind, rest_world_mats_unity, rest, parents)
     if not tpose_world_mats_unity:
         return bind
     pose = _pose_geometry(rest, parents, bind, tpose_world_mats_unity)
@@ -917,9 +1003,7 @@ def calibrate_humanoid_rig(
             ancestor = bone_map[bone.parent_human_bone]
             effective_parent = mat4_mul(pose[ancestor], mat4_mul(mat4_inv_trs(rest[ancestor]), rest[parent]))
         local = mat4_mul(mat4_inv_trs(effective_parent), pose[name]) if effective_parent else pose[name]
-        position, bone.tpose_local_q, _ = decompose_trs(local)
-        if hypot(*(first - second for first, second in zip(position, bone.rest_local_pos, strict=True))) > 1e-7:
-            bone.tpose_local_pos = position
+        _set_tpose_local(bone, local)
         reference = fitted.bones[human]
         bone.post_q = bone.neutral_frame_q = reference.post_q
         bone.pre_q = quat_mul(bone.tpose_local_q, bone.neutral_frame_q)

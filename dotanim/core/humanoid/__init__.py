@@ -57,6 +57,7 @@ from .calibration import (
     HumanoidCalibration,
     calibrate_humanoid_rig,
     estimate_tpose_world_mats_unity,
+    rest_upright_alignment,
 )
 from .human_template import (
     parse_human_template_file,
