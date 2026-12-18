@@ -131,13 +131,18 @@ def _normalized_script(script: str) -> str:
 
 
 def _merged_bindings(clip: AnimClipIR) -> Iterator[ClipBinding]:
-    saved = {binding_key(binding): binding for binding in clip.bindings}
+    saved = {}
+    conflicts = []
+    for binding in clip.bindings:
+        if saved.setdefault(binding_key(binding), binding) != binding:
+            conflicts.append(binding)
     derived = chain(transform_clip_bindings(clip.transform_tracks), map(float_clip_binding, clip.float_tracks))
     for binding in derived:
         binding = replace(binding, script=_normalized_script(binding.script))
         original = saved.pop(binding_key(binding), None)
         yield replace(original, is_int_curve=binding.is_int_curve or original.is_int_curve) if original else binding
     yield from saved.values()
+    yield from conflicts
 
 
 def _emit_bindings(target: TextIO, clip: AnimClipIR, version: int) -> None:

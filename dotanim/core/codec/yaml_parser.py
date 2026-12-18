@@ -325,9 +325,14 @@ def _read_track_curve(value, lines, item_indent, track, axes, components, budget
             _assign(track, CURVE_FIELDS[curve_key], curve_value, lines, curve_indent)
 
 
-def _merge_transform(track, transforms, attribute, components):
+def _merge_transform(track, transforms, attribute, components, section, unsupported):
     merged = transforms.setdefault(track.path, track)
     sec_meta = (track.pre_infinity, track.post_infinity, track.rotation_order)
+    previous = getattr(merged, attribute)
+    if previous is not None:
+        if previous != components or merged.curve_meta(attribute) != sec_meta:
+            unsupported[section] = None
+        return
     if merged is not track:
         if attribute == "euler" and merged.rotation_order != track.rotation_order:
             prev_base = (merged.pre_infinity, merged.post_infinity, merged.rotation_order)
@@ -373,7 +378,7 @@ def _read_tracks(
                 track.script = "{fileID: 0}"
             clip.float_tracks.append(track)
         else:
-            _merge_transform(track, transforms, attribute, components)
+            _merge_transform(track, transforms, attribute, components, section, unsupported)
 
 
 _FloatIdentity = tuple[str, str, int, tuple[str, ...]]
@@ -834,10 +839,13 @@ def _record_editor_bindings(key, value, lines, indent, budget, unsupported, edit
         editor_bindings.setdefault(key, []).extend(bindings)
 
 
-def _restore_binding_metadata(clip: AnimClipIR, bindings: list[ClipBinding]) -> None:
+def _restore_binding_metadata(clip: AnimClipIR, bindings: list[ClipBinding], unsupported) -> None:
     if not bindings:
         return
-    by_key = {binding_key(binding): binding for binding in bindings}
+    by_key = {}
+    for binding in bindings:
+        if by_key.setdefault(binding_key(binding), binding) != binding:
+            unsupported["m_ClipBindingConstant"] = None
     defaults = {binding_key(binding): binding.custom_type for binding in transform_clip_bindings(clip.transform_tracks)}
     for track in clip.float_tracks:
         derived = float_clip_binding(track)
@@ -857,7 +865,11 @@ def _restore_binding_metadata(clip: AnimClipIR, bindings: list[ClipBinding]) -> 
 
 def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy):
     clip.transform_tracks.extend(transforms.values())
-    _restore_binding_metadata(clip, bindings)
+    populated = {}
+    for track in clip.float_tracks:
+        if track.keyframes and populated.setdefault(_float_identity(track), track) != track:
+            unsupported["m_FloatCurves"] = None
+    _restore_binding_metadata(clip, bindings, unsupported)
     _finalize_editor_backing(clip, editor_bindings, transforms, unsupported)
     clip.unsupported_sections = tuple(unsupported)
     if legacy:

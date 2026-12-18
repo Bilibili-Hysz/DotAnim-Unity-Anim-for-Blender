@@ -6399,10 +6399,18 @@ class ClipOperators(unittest.TestCase):
 
         def export(mode, *, zero=True, evaluation='FCURVE'):
             target = self.directory / 'range.anim'
-            result = export_anim_file(action, self.arm, target, scene=scene, options=ExportOptions(
+            options = ExportOptions(
                 frame_range_mode=mode, zero_origin=zero, evaluation_mode=evaluation, clip_type=kind.name,
                 include_armature_prefix=False, include_ik_goals=False,
-            ))
+            )
+            if mode != 'ACTION':
+                original = target.read_bytes()
+                with self.assertRaisesRegex(ValueError, 'Accessory/weight'):
+                    export_anim_file(action, self.arm, target, scene=scene, options=options)
+                self.assertEqual(target.read_bytes(), original)
+                target = self.directory / f'{evaluation}-{mode}-{scene.use_preview_range}-{zero}.anim'
+            result = export_anim_file(action, self.arm, target, scene=scene, options=options,
+                                      update_source_link=mode == 'ACTION')
             return parse_anim_file(target), result.warnings
 
         human = kind == ClipType.HUMANOID
@@ -6430,7 +6438,8 @@ class ClipOperators(unittest.TestCase):
                 self.arm.animation_data.action = action
                 clip, warnings = export(mode, zero=zero, evaluation=evaluation)
                 fallback = 'Preview Range is disabled. Exporting the Scene Range.'
-                self.assertEqual(tuple(map(str, warnings)), (fallback,) if mode == 'PREVIEW' and not preview else ())
+                self.assertIn('Accessory/weight', warnings[-1])
+                self.assertEqual(tuple(map(str, warnings[:-1])), (fallback,) if mode == 'PREVIEW' and not preview else ())
                 origin = first if zero else 1
                 self.assertAlmostEqual(clip.settings.start_time, (first - origin) / 30)
                 self.assertAlmostEqual(clip.settings.stop_time, (last - origin) / 30)

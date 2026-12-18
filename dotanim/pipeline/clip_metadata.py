@@ -28,6 +28,7 @@ from ..core.codec.yaml_bindings import (
     is_blendshape_float_track,
     is_empty_script_ref,
     is_humanoid_float_track,
+    script_binding_key,
     transform_clip_bindings,
 )
 from ..core.codec.yaml_writer import is_valid_object_reference
@@ -261,6 +262,18 @@ def _skipped_sections(skipped) -> tuple[str, ...]:
     if isinstance(skipped, (tuple, list)) and all(isinstance(value, str) for value in skipped):
         return tuple(skipped)
     return (SKIPPED_SECTIONS_KEY,)
+
+
+def linked_source_paths(action):
+    """Include legacy and unassigned slot links even when the Action has multiple owners."""
+    records = as_mapping(action.get(SLOT_BINDINGS)).values()
+    for record in (action, *map(as_mapping, records)):
+        for key in (SOURCE_PATH_KEY, LEGACY_SOURCE_PATH_KEY):
+            if path := _anim_source_path(record.get(key)):
+                yield path
+    for slot in iter_action_slots(action):
+        if path := get_source_path(action, slot):
+            yield path
 
 
 def legacy_lossy_sources(action):
@@ -729,12 +742,15 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
         if existing is None:
             clip.transform_tracks.append(track)
             by_path[track.path] = track
+            for field in ("position", "scale", "rotation", "euler"):
+                if any(getattr(track, field) or ()):
+                    clip.passthrough_sections.append((track, field))
         else:
-            _restore_transform_channels(existing, track)
+            _restore_transform_channels(clip, existing, track)
     return path_changes
 
 
-def _restore_transform_channels(existing, track):
+def _restore_transform_channels(clip, existing, track):
     fields = ("position", "scale")
     if not (any(existing.rotation or ()) or any(existing.euler or ())):
         fields += ("rotation", "euler")
@@ -742,6 +758,7 @@ def _restore_transform_channels(existing, track):
         channel = getattr(track, field)
         if any(channel or ()) and not any(getattr(existing, field) or ()):
             setattr(existing, field, channel)
+            clip.passthrough_sections.append((existing, field))
             existing.section_meta[field] = track.curve_meta(field)
             if field == "euler":
                 existing.rotation_order = track.rotation_order
@@ -759,15 +776,14 @@ def _restore_floats(
     goal_source_rate,
 ):
     def binding(track):
-        script = "{fileID: 0}" if is_empty_script_ref(track.script) else track.script
-        return track.path, track.attribute, track.class_id, script
+        return track.path, track.attribute, track.class_id, script_binding_key(track.script)
 
     existing = {binding(t) for t in clip.float_tracks}
     for track in _stored_tracks(action, PASSTHROUGH_FLOATS, slot, clip):
         key = binding(track)
-        if key in existing or (
-            not include_transforms and track.class_id == 4 and track.attribute in TRANSFORM_FLOAT_ATTRS
-        ):
+        if key in existing and (is_blendshape_float_track(track) or is_humanoid_float_track(track)):
+            continue
+        if not include_transforms and track.class_id == 4 and track.attribute in TRANSFORM_FLOAT_ATTRS:
             continue
         if not include_blendshapes and is_blendshape_float_track(track):
             continue
@@ -783,8 +799,12 @@ def _restore_floats(
                         point.time *= factor
                         point.in_slope /= factor
                         point.out_slope /= factor
-        existing.add(key)
+        clip.passthrough_sections.append((track, "keyframes"))
         clip.float_tracks.append(track)
+    populated = {}
+    for track in clip.float_tracks:
+        if track.keyframes and populated.setdefault(binding(track), track) != track:
+            _mark_malformed(clip, "m_FloatCurves")
 
 
 def _numeric_vector(value, width):
@@ -888,6 +908,10 @@ def _apply_binding_metadata(clip, path_changes):
         replace(binding, path=path_changes[key]) if (key := binding_key(binding)) in path_changes else binding
         for binding in clip.bindings
     )
+    saved = {}
+    for binding in clip.bindings:
+        if saved.setdefault(binding_key(binding), binding) != binding:
+            _mark_malformed(clip, "m_ClipBindingConstant")
     integer_bindings = {binding_key(binding) for binding in clip.bindings if binding.is_int_curve}
     if integer_bindings:
         for track in clip.float_tracks:

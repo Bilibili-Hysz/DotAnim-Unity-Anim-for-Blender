@@ -170,6 +170,10 @@ class AnimClipIR:
     bindings: tuple[ClipBinding, ...] = ()
     object_hide_flags: int = 0
     missing_sample_rate: bool = field(default=False, compare=False)
+    # Export-only ownership. A restored transform can share a path with authored sections.
+    passthrough_sections: list[tuple[FloatTrack | TransformTrack, str]] = field(
+        default_factory=list, compare=False, repr=False
+    )
 
     @property
     def overwrite_blockers(self) -> tuple[str, ...]:

@@ -31,7 +31,7 @@ from ..core.humanoid import (
 )
 from ..core.humanoid.calibration import rotate_vector
 from ..core.humanoid.muscle_solver import (
-    MUSCLE_FOLD_SOURCES, body_frame_bones, limb_chains, prepare_humanoid_forward, twist_links,
+    MUSCLE_FOLD_SOURCES, body_frame_bones, limb_chains, limb_requires_projection, prepare_humanoid_forward, twist_links,
 )
 from ..core.humanoid.parallel_twist import resolve_effective_limb_rotations
 from ..core.humanoid.sampling import sample_human_track
@@ -134,6 +134,7 @@ from .source_fidelity import (
     humanoid_dependencies,
     inspect_source_fidelity,
     load_humanoid_source_fidelity,
+    location_digest,
     motion_curve_digest,
 )
 from .track_codec import (
@@ -1301,7 +1302,11 @@ def export_humanoid_clip(
     )
     source_groups = {}
     suppressed_goals = set()
-    snapshot = None
+    snapshot = load_humanoid_source_fidelity(action, metadata_slot)
+    if snapshot:
+        removed = _removed_mappings(snapshot["groups"], calibration)
+        if removed:
+            clip.unsupported_sections += (f"removed Humanoid bone mappings ({', '.join(removed)})",)
     grid = None
     visual_motion: _VisualMotion = {}
     if visual:
@@ -1326,7 +1331,6 @@ def export_humanoid_clip(
         _restore_solved_root_level(human_tracks, root_level)
     else:
         warn_fcurve(armature_obj, action, warn, relevant_bones=relevant_bones)
-        snapshot = load_humanoid_source_fidelity(action, metadata_slot)
         if snapshot and abs(snapshot["rate"] - rate) <= 1e-9 and abs(snapshot["frame_start"] - frame_start) <= 1e-9:
             source_groups = snapshot["groups"]
         human_tracks, suppressed_goals = _sample_keyed_humanoid(
@@ -1638,7 +1642,9 @@ def _keyed_schedule(start, frame_range):
     return schedule
 
 
-def _collect_keyed_batches(pose, motion, dependencies, source_groups, fingerprints, schedule, *, use_tdof):
+def _collect_keyed_batches(
+    pose, motion, dependencies, source_groups, fingerprints, schedule, *, use_tdof, projected=(),
+):
     calibration = pose.calibration
     tracks = []
     batches = {}
@@ -1650,7 +1656,7 @@ def _collect_keyed_batches(pose, motion, dependencies, source_groups, fingerprin
         if kind == "ik_goal" and (not pose.include_ik_goals or human not in calibration.bones):
             continue
         record = None if pose.travel_root and group == "root_t" else source_groups.get(group)
-        if record and fingerprints[group] == (record["cal_digest"], record["fc_digest"]):
+        if group not in projected and record and fingerprints[group] == (record["cal_digest"], record["fc_digest"]):
             tracks.extend(record["tracks"])
             if kind == "ik_goal" and not record["present"]:
                 suppressed_goals.add(human)
@@ -1664,7 +1670,7 @@ def _collect_keyed_batches(pose, motion, dependencies, source_groups, fingerprin
         curves = frozenset(c for name in rotations for c in motion[name].rotation if c is not None)
         curves |= frozenset(c for name in locations for c in motion[name].location if c is not None)
         changed_pose = record and record["fc_digest"] != fingerprints[group][1]
-        if not curves and not changed_pose:
+        if not curves and not changed_pose and group not in projected:
             continue
         if kind == "bone" and not any(BONE_MUSCLES.get(human, ())):
             continue
@@ -1716,6 +1722,50 @@ def _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps
         yield track
 
 
+def _removed_mappings(groups, calibration):
+    folded = {source for target, source in MUSCLE_FOLD_SOURCES.items() if target in calibration.bones}
+    removed = set()
+    for group, record in groups.items():
+        kind, _, human = group.partition(":")
+        if kind in {"bone", "tdof"} and record["present"] and human not in calibration.bones:
+            if kind != "bone" or human not in folded:
+                removed.add(human)
+    return sorted(removed)
+
+
+def _restore_connected_travel(armature, pose, motion, fcurves, record, fingerprint):
+    if not record or not record["present"] or pose.travel_root or record["cal_digest"] != fingerprint[0]:
+        return
+    name = pose.calibration.bone_map["Hips"]
+    if name not in motion or any(motion[name].location):
+        return
+    hips = armature.pose.bones[name]
+    if not hips.bone.use_connect:
+        return
+    # Older v1 snapshots have only the combined body digest. Their imported
+    # three-axis location curves still carry the body translation in AUTO.
+    curves = bone_channels(hips, "location", 3, fcurves)
+    if not all(curves) or ("location_digest" in record and location_digest(hips, fcurves) != record["location_digest"]):
+        return
+    motion[name].location = curves
+    pose.locations.add(name)
+    pose.names.add(name)
+
+
+def _needs_limb_solve(armature, pose, motion, chain, names, links, schedule, rate, start):
+    limb = {name: motion[name] for name in names}
+    curves = frozenset(c for moved in limb.values() for c in moved.rotation if c is not None)
+    (frames, jumps), cubic = schedule(curves)
+    grid = ExportGrid.from_knots(sorted(frames), jumps, cubic=cubic, rate=rate, start=start, humanoid_curves=curves)
+    for frame in grid.probes:
+        local = sample_local_pose(
+            armature, limb, pose.calibration, {}, frame, is_active=pose.is_active, location_bones=set(),
+        )
+        if limb_requires_projection(local, pose.calibration, links, chain):
+            return True
+    return False
+
+
 def _sample_keyed_humanoid(
     armature,
     pose,
@@ -1733,8 +1783,26 @@ def _sample_keyed_humanoid(
 ) -> tuple[list[FloatTrack], set[str]]:
     calibration = pose.calibration
     dependencies = humanoid_dependencies(calibration)
-    fingerprints = group_fingerprints(armature, calibration, fcurves, dependencies) if source_groups else {}
-    for chain, names in _coupled_limbs(calibration, twist_links(calibration), set(motion)):
+    fingerprints = {}
+    if source_groups:
+        fingerprints = group_fingerprints(armature, calibration, fcurves, dependencies, is_active=pose.is_active)
+        _restore_connected_travel(
+            armature, pose, motion, fcurves, source_groups.get("root_t"), fingerprints["root_t"],
+        )
+    schedule = _keyed_schedule(start, frame_range)
+    links = twist_links(calibration)
+    projected = set()
+    for chain, names in _coupled_limbs(calibration, links, set(motion)):
+        matched = set()
+        for human in chain:
+            group = "bone:" + human
+            record = source_groups.get(group)
+            if record and fingerprints[group] == (record["cal_digest"], record["fc_digest"]):
+                matched.add(group)
+        if matched and len(matched) < len(chain) and _needs_limb_solve(
+            armature, pose, motion, chain, names, links, schedule, rate, start,
+        ):
+            projected.update("bone:" + human for human in chain[-3:])
         for human in chain:
             if human.endswith("Shoulder") and (not pose.is_active or any(motion[calibration.bone_map[human]].rotation)):
                 continue
@@ -1745,8 +1813,9 @@ def _sample_keyed_humanoid(
         dependencies,
         source_groups,
         fingerprints,
-        _keyed_schedule(start, frame_range),
+        schedule,
         use_tdof=use_tdof,
+        projected=projected,
     )
     for (frames, jumps), batch in batches.items():
         solved = list(

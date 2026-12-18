@@ -29,6 +29,7 @@ from ..core.humanoid import (
 from ..core.humanoid.muscle_solver import MUSCLE_FOLD_SOURCES, twist_links
 from ..core.ir import FloatTrack, Keyframe
 from ..platform.action_io import (
+    POSE_CHANNEL_DEFAULTS,
     curve_modifier_state,
     iter_action_slots,
     slot_binding_key,
@@ -193,16 +194,19 @@ def _curve_digest(curve):
     return digest.hexdigest()
 
 
-def _bone_digest(armature, name, fcurves, curve_digest, *, rotation=True, location=True):
+def _bone_digest(armature, name, fcurves, curve_digest, *, rotation=True, location=True, is_active: bool = True):
     bone = armature.pose.bones[name]
     props = ([rotation_channel(bone)] if rotation else []) + (["location"] if location else [])
     # Neutral unanimated scale retains the digest of flat Actions saved before scale tracking.
-    if tuple(bone.scale) != (1.0, 1.0, 1.0) or any((bone.path_from_id("scale"), i) in fcurves for i in range(3)):
+    if (is_active and tuple(bone.scale) != POSE_CHANNEL_DEFAULTS["scale"]) or any(
+        (bone.path_from_id("scale"), i) in fcurves for i in range(3)
+    ):
         props.append("scale")
     components = []
     for prop in props:
         path = bone.path_from_id(prop)
-        for index, value in enumerate(getattr(bone, prop)):
+        defaults = getattr(bone, prop) if is_active else POSE_CHANNEL_DEFAULTS[prop]
+        for index, value in enumerate(defaults):
             curve = fcurves.get((path, index))
             components.append(curve_digest(curve) if curve is not None else value)
     return sha256(_bytes((name, bone.rotation_mode, props, components))).hexdigest()
@@ -212,13 +216,15 @@ def _group_digest(deps, bone_digest):
     return sha256("".join(bone_digest(name) for name in sorted(deps)).encode("ascii")).hexdigest()
 
 
-def group_fingerprints(armature, calibration, fcurves, dependencies):
+def group_fingerprints(armature, calibration, fcurves, dependencies, is_active: bool = True):
     # Overlapping body and IK groups share the expensive bulk RNA reads for this invocation only.
     curve_digest = cache(_curve_digest)
 
     @cache
     def bone_digest(name, rotation, location):
-        return _bone_digest(armature, name, fcurves, curve_digest, rotation=rotation, location=location)
+        return _bone_digest(
+            armature, name, fcurves, curve_digest, rotation=rotation, location=location, is_active=is_active
+        )
 
     @cache
     def cal_digest(deps, root):
@@ -256,6 +262,12 @@ def _source_group(attribute, calibration):
     if attribute.startswith("MotionT."):
         return attribute
     return None
+
+
+def location_digest(bone, fcurves):
+    path = bone.path_from_id("location")
+    curves = (fcurves.get((path, index)) for index in range(3))
+    return sha256(_bytes(tuple(_curve_digest(c) if c is not None else None for c in curves))).hexdigest()
 
 
 def motion_curve_digest(group, fcurves):
@@ -389,6 +401,9 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
             record["keyframes"] = [_KEY_FIELDS(key) for key in track.keyframes]
             groups[group]["tracks"].append(record)
             groups[group]["present"] = True
+    if groups["root_t"]["present"]:
+        hips = armature.pose.bones[calibration.bone_map["Hips"]]
+        groups["root_t"]["location_digest"] = location_digest(hips, fcurves)
     raw = json.dumps(dict(version=1, rate=rate, frame_start=frame_start, groups=groups), separators=(",", ":")).encode(
         "ascii"
     )

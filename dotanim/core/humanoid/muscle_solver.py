@@ -813,14 +813,7 @@ def solve_humanoid_frame_inverse(
     return _solve_inverse(bone_local_transforms_unity, calib, links, calib.bones, limb_chains(calib, links))
 
 
-def _inverse_muscles(
-    bone_local_transforms_unity: _Pose,
-    calib: HumanoidCalibration,
-    links: dict[str, tuple[str, float]],
-    bones: dict[str, BoneCalibration],
-    chains: tuple[tuple[str, str, str], ...],
-    previous: dict[str, _LimbSample] | None,
-) -> dict[str, float]:
+def _encode_local_muscles(bone_local_transforms_unity, calib, links, bones):
     inherited: dict[str, Quat] = {}
     rotations = {}
     discarded = set()
@@ -853,14 +846,38 @@ def _inverse_muscles(
         rotations[human] = values
         if child:
             inherited[child] = _carry(bone, _carry_frame(bone, calib.bones[child]), share, values[0])
+    return muscles, rotations, discarded
+
+
+def _outside_centered_range(calib, rotations, upper, lower):
+    return any(
+        bone.center_deg[0] and abs(_roll_angle(bone, rotations[bone.human_bone]) + _roll_center(bone)) > pi
+        for bone in (calib.bones[upper], calib.bones[lower])
+    )
+
+
+def limb_requires_projection(local: _Pose, calib: HumanoidCalibration, links, chain) -> bool:
+    """Test the inverse solver's residual after removing inherited twist."""
+    bones = {name: calib.bones[name] for name in chain}
+    _, rotations, discarded = _encode_local_muscles(local, calib, links, bones)
+    upper, lower, _ = chain[-3:]
+    return bool(discarded) or _outside_centered_range(calib, rotations, upper, lower)
+
+
+def _inverse_muscles(
+    bone_local_transforms_unity: _Pose,
+    calib: HumanoidCalibration,
+    links: dict[str, tuple[str, float]],
+    bones: dict[str, BoneCalibration],
+    chains: tuple[tuple[str, str, str], ...],
+    previous: dict[str, _LimbSample] | None,
+) -> dict[str, float]:
+    muscles, rotations, discarded = _encode_local_muscles(bone_local_transforms_unity, calib, links, bones)
     for upper, lower, end in chains:
         if upper not in rotations or lower not in rotations or end not in rotations:
             continue
         parent = calib.bones[upper].parent_human_bone
-        outside_centered_range = any(
-            bone.center_deg[0] and abs(_roll_angle(bone, rotations[bone.human_bone]) + _roll_center(bone)) > pi
-            for bone in (calib.bones[upper], calib.bones[lower])
-        )
+        outside_centered_range = _outside_centered_range(calib, rotations, upper, lower)
         if outside_centered_range or not discarded.isdisjoint((parent, upper, lower, end)):
             _project_limb(
                 calib.bones[upper], calib.bones[lower], calib.bones[end], links[upper][1], links[lower][1],

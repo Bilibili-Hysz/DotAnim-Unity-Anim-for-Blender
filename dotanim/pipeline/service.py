@@ -45,9 +45,12 @@ from ..platform.action_io import (
     active_action_slot,
     authored_key_count,
     collect_action_channel_summary,
+    companion_actions,
     find_action_slot,
+    find_key_action_slot,
     index_slot_bindings,
     iter_action_slots,
+    iter_slot_fcurves,
     object_slot_count,
     rig_key_action_slots,
     supports_slotted_actions,
@@ -85,6 +88,7 @@ from .clip_metadata import (
     get_sync_stamp,
     is_copied_or_renamed_action,
     is_derived_action,
+    linked_source_paths,
     lossy_sources,
     read_clip_metadata_schema_version,
     read_clip_yaml_version,
@@ -472,20 +476,55 @@ def _crop_grid_time(time, grid, rate):
     return time
 
 
-def _crop_transform_tracks(clip, sample):
+def _preserve_passthrough(clip, start, end, offset):
+    preserved = set()
+    unsafe = []
+    for track, field in clip.passthrough_sections:
+        if isinstance(track, FloatTrack):
+            channels = (track.keyframes,)
+            infinity = track.pre_infinity, track.post_infinity
+            label = track.attribute
+        else:
+            channels = getattr(track, field)
+            infinity = track.curve_meta(field)[:2]
+            label = field
+        # Vector components share one Unity knot grid. Only collapse a constant
+        # section as a whole, and never infer constancy from endpoint values alone.
+        contained = infinity == CLAMPED and all(start <= k.time <= end for keys in channels for k in keys)
+        if not contained:
+            constant = all(
+                a.value == b.value and (stepped_interval(a, b) or a.out_slope == b.in_slope == 0)
+                for keys in channels for a, b in pairwise(keys)
+            )
+            if not constant:
+                unsafe.append(f"{track.path}/{label}")
+                continue
+        for keys in channels:
+            if keys and not contained:
+                keys[:] = [replace(keys[0], time=start - offset)]
+            elif offset:
+                for key in keys:
+                    key.time -= offset
+        preserved.add((id(track), field))
+    return preserved, unsafe
+
+
+def _crop_transform_tracks(clip, sample, preserved):
     for track in clip.transform_tracks:
         for field in ("position", "euler", "scale", "rotation"):
             channels = getattr(track, field)
-            if channels is None or not any(channels):
+            if channels is None or not any(channels) or (id(track), field) in preserved:
                 continue
             pre, post, order = track.curve_meta(field)
             setattr(track, field, sample([(keys, pre, post) for keys in channels], quaternion=field == "rotation"))
             track.section_meta[field] = (2, 2, order)
 
 
-def _crop_float_tracks(clip, sample):
+def _crop_float_tracks(clip, sample, preserved):
     groups = {}
     for track in clip.float_tracks:
+        if (id(track), "keyframes") in preserved:
+            continue
         prefix, _, axis = track.attribute.rpartition(".")
         if is_humanoid_float_track(track) and prefix in _HUMANOID_QUATERNIONS and axis in ("x", "y", "z", "w"):
             groups.setdefault((prefix, track.class_id), {})[axis] = track
@@ -506,7 +545,16 @@ def _crop_float_tracks(clip, sample):
             track.pre_infinity = track.post_infinity = 2
 
 
-def _sample_crop_clip_range(clip: AnimClipIR, t_start: float, t_end: float, *, zero_origin: bool) -> None:
+def _sample_crop_clip_range(
+    clip: AnimClipIR, t_start: float, t_end: float, *, zero_origin: bool, warn=None
+) -> None:
+    offset = t_start if zero_origin else 0.0
+    preserved, unsafe = _preserve_passthrough(clip, t_start, t_end, offset)
+    if unsafe:
+        message = f"Cannot losslessly crop Unity-owned tracks ({', '.join(unsafe)})."
+        if warn is None:
+            raise ValueError(message)
+        warn(message + " The copy resamples these curves.")
     grid = _sample_times(t_start, t_end, clip.sample_rate)
     remaining = _MAX_CROP_KEYS
 
@@ -534,10 +582,9 @@ def _sample_crop_clip_range(clip: AnimClipIR, t_start: float, t_end: float, *, z
         remaining -= sum(len(keys) for keys in result)
         return result
 
-    _crop_transform_tracks(clip, sample)
-    _crop_float_tracks(clip, sample)
+    _crop_transform_tracks(clip, sample, preserved)
+    _crop_float_tracks(clip, sample, preserved)
 
-    offset = t_start if zero_origin else 0.0
     clip.events = [
         replace(event, time=min(t_end, max(t_start, event.time)) - offset)
         for event in clip.events
@@ -608,7 +655,46 @@ def check_copy_loss(action, slot, warnings, *, overwriting, skipped_template=SKI
     return invalid
 
 
+def _detached_shape_channels(action, armature, scene):
+    if not object_slot_count(action):
+        return []  # KEY-only Actions already resolve their individual export slot.
+    targets = (action, *companion_actions(action)) if supports_slotted_actions() else (action,)
+    slots = [(target, slot) for target in targets for slot in iter_action_slots(target) if slot.target_id_type == "KEY"]
+    if not slots:
+        return []
+    bindings = index_slot_bindings(bpy.data.shape_keys)
+    meshes = inspect_armature(armature, scene=scene).meshes.values()
+    resolved = {}
+    for mesh in meshes:
+        keys = mesh.data.shape_keys
+        if keys is not None:
+            _, slot = find_key_action_slot(action, keys, bindings=bindings)
+            if slot is not None:
+                resolved[slot] = {block.path_from_id("value") for block in keys.key_blocks}
+    other_slots = set()
+    # A face-only rig can own KEY slots without an OBJECT slot on this clip.
+    for other in getattr(scene, "objects", ()):
+        if other != armature and other.type == "ARMATURE":
+            other_meshes = inspect_armature(other, scene=scene).meshes.values()
+            other_slots.update(rig_key_action_slots(action, other_meshes, bindings=bindings))
+    missing = []
+    for target, slot in slots:
+        if slot in other_slots:
+            continue
+        for curve in iter_slot_fcurves(target, slot):
+            path = curve.data_path
+            if path.startswith("key_blocks[") and path.endswith("].value") and not curve.is_empty:
+                if path not in resolved.get(slot, ()):
+                    missing.append(f"{slot.name_display} / {path}")
+    return missing
+
+
 def _build_export_clip(action, armature, slot, clip_type, options, clip_options, warnings, *, overwrites_source):
+    if options.include_blendshapes and (missing := _detached_shape_channels(action, armature, clip_options["scene"])):
+        message = f"Detached or unresolved ShapeKey curves ({', '.join(missing)})."
+        if overwrites_source:
+            raise ValueError(message + " Cannot overwrite the destination.")
+        warnings.append(message + " The copy omits these curves.")
     frame_range = options.frame_range
     if frame_range is None:
         frame_range = _resolve_export_frame_range(options.frame_range_mode, clip_options["scene"], warnings.append)
@@ -632,7 +718,7 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
     if clip.unsupported_sections:
         if overwrites_source:
             _require_lossless_destination(clip.unsupported_sections)
-        warnings.append(f"Skipped malformed clip metadata in {', '.join(clip.unsupported_sections)}")
+        warnings.append(f"The copy has unsupported sections ({', '.join(clip.unsupported_sections)}).")
     if options.loop_mode in {"ON", "OFF"}:
         clip.settings.loop_time = options.loop_mode == "ON"
     if frame_range is not None:
@@ -642,6 +728,7 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
             (first - origin) / clip.sample_rate,
             (last - origin) / clip.sample_rate,
             zero_origin=options.zero_origin,
+            warn=None if overwrites_source else warnings.append,
         )
     return clip
 
@@ -956,9 +1043,18 @@ def batch_export_actions(
     report_warnings: Callable[[tuple[str, ...]], None] | None = None,
 ) -> BatchExportResult:
     """Export each Action to a unique filename in the chosen directory."""
+    actions = list(actions)
     try:
         used = {entry.stem.casefold() for entry in target_dir.iterdir() if entry.suffix.casefold() == ".anim"}
-    except OSError as error:
+        directory = target_dir.resolve()
+        for action in actions:
+            sources = set(linked_source_paths(action))
+            sources.update(source for source, _ in lossy_sources(action))
+            for source in sources:
+                path = source.resolve()
+                if path.parent == directory:
+                    used.add(path.stem.casefold())
+    except (OSError, ValueError, RuntimeError) as error:
         return BatchExportResult((), tuple((action.name, str(error)) for action in actions), ())
     options = replace(options, include_live_shapekeys=False)
     exported, failed, messages = [], [], []

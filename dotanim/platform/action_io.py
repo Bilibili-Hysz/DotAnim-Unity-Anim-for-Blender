@@ -919,18 +919,31 @@ def find_legacy_companion_key_action(
         for slot in companion.slots:
             if slot.target_id_type == "KEY" and _slot_available_to(companion, slot, keys, bindings=bindings):
                 candidates.append((name, companion, slot, _recorded_key_owner(companion, slot)))
-    for _, companion, slot, owner in candidates:
-        if owner == keys:
-            return companion, slot
+    recorded = [(target, slot) for _, target, slot, owner in candidates if owner == keys]
+    if recorded:
+        return recorded[0] if len(recorded) == 1 else None
+    named = []
     matches = []
     for name, companion, slot, owner in candidates:
         if owner is not None:
             continue
-        if name == keys.name or find_action_slot(companion, keys, "KEY", bindings=bindings) == slot:
-            return companion, slot
-        if bpy.data.shape_keys.get(name) is None and _slot_paths_resolve(companion, slot, keys):
+        # A surviving owner name is stronger evidence than matching RNA paths.
+        named_owner = bpy.data.shape_keys.get(name) or bpy.data.shape_keys.get(slot.name_display)
+        if named_owner == keys:
+            named.append((companion, slot))
+        elif named_owner is None and _slot_paths_resolve(companion, slot, keys):
             matches.append((companion, slot))
-    return matches[0] if len(matches) == 1 else None
+    if named:
+        return named[0] if len(named) == 1 else None
+    if len(matches) != 1:
+        return None
+    companion, slot = matches[0]
+    # A unique candidate for this Key can still match another Key with the same Smile path.
+    for other in bpy.data.shape_keys:
+        if other != keys and _slot_available_to(companion, slot, other, bindings=bindings):
+            if _slot_paths_resolve(companion, slot, other):
+                return None
+    return companion, slot
 
 
 def find_key_action_slot(
