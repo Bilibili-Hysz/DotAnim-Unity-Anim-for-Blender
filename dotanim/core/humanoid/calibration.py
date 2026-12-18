@@ -371,7 +371,20 @@ class _RigFit:
         self.visiting: set[str] = set()
         self.avatar_deltas: dict[str, Quat] = {}
         self.skeleton = human_description.skeleton if human_description and auto_tpose else {}
+        self.heading = self._heading() if auto_tpose and not self.skeleton else _IDENTITY
         self.aligned_meta_positions: dict[str, Vec3] | None = None
+
+    def _heading(self) -> Quat:
+        if not all(name in self.bone_map for name in _BODY_LANDMARKS):
+            return _IDENTITY
+        body = body_orientation({name: self.positions[self.bone_map[name]] for name in _BODY_LANDMARKS})
+        if body is None or rotate_vector(body, (0.0, 1.0, 0.0))[1] < _UPRIGHT_MIN_Y:
+            return _IDENTITY
+        x, _, z = rotate_vector(body, (0.0, 0.0, 1.0))
+        yaw = atan2(x, z)
+        if abs(yaw) <= 1e-6:
+            return _IDENTITY
+        return cos(yaw / 2), 0.0, sin(yaw / 2), 0.0
 
     def _meta_positions(self) -> dict[str, Vec3]:
         if self.aligned_meta_positions is None:
@@ -465,6 +478,9 @@ class _RigFit:
     ) -> tuple[Quat, Quat, Quat, Vec3 | None]:
         delta = parent_delta
         direction, normal = CANONICAL_TPOSE_AXES[human]
+        if self.heading != _IDENTITY:
+            direction = rotate_vector(self.heading, direction)
+            normal = rotate_vector(self.heading, normal)
         virtual_aim = self.auto_tpose and not compatible_pose and human in _TPOSE_AIM_BONES
         meta = self._meta_positions() if virtual_aim and self.skeleton else None
         aim, meta_aim = self._child_directions(human, meta)
@@ -476,7 +492,7 @@ class _RigFit:
             )
             if (length := hypot(*offset)) > 1e-10:
                 aim = tip_aim = divide(offset, length)
-        if human in FINGER_BONES and compatible_pose:
+        if compatible_pose:
             avatar_local = _relative(self.avatar_deltas.get(parent, _IDENTITY), self.avatar_deltas[rig])
             delta = quat_mul(parent_delta, avatar_local)
         arm_aim = None
@@ -499,9 +515,9 @@ class _RigFit:
             aligned = rotate_vector(parent_delta, arm_aim)
             delta = quat_mul(_arm_swing(aligned, direction, normal, _ARM_TOLERANCE_DEG[human]), parent_delta)
         elif compatible_pose and human in _TPOSE_LIMB_BONES and aim:
-            aligned = rotate_vector(parent_delta, aim)
+            aligned = rotate_vector(delta, aim)
             if dot(aligned, direction) < cos(radians(self.aim_tolerance_deg)):
-                delta = quat_mul(_aim(aligned, direction, normal), parent_delta)
+                delta = quat_mul(_aim(aligned, direction, normal), delta)
         elif virtual_aim and aim and not (tip_aim and human in FINGER_BONES):
             aligned = rotate_vector(parent_delta, aim)
             target_dir = meta_aim or direction
@@ -567,6 +583,8 @@ class _RigFit:
             ancestor_offset = rotate_vector(quat_conjugate(ancestor_world), offset)
         if "Thumb" in human and human.endswith("Proximal"):
             canonical = _frame((-1.0 if human.startswith("Left") else 1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+            if self.heading != _IDENTITY:
+                canonical = quat_mul(self.heading, canonical)
         if human in ("Chest", "Spine", "Neck", "UpperChest"):
             canonical = muscle_frame
         if human in FINGER_BONES and not compatible_pose and meta_aim is None:
@@ -635,7 +653,7 @@ def _fit_rig(
         dict(bone_map),
         inverse_map,
         bones,
-        max(0.05, center[1] - ground) if min(center[1], position[1]) > ground else 1.0,
+        center[1] - ground if min(center[1], position[1]) > ground else 1.0,
         position,
         rest_world[hips],
         "UpperChest" in bones,

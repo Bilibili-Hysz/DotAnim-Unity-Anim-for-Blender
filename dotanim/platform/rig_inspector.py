@@ -68,14 +68,18 @@ def _humanoid_basis(world: Matrix) -> Matrix | None:
     return linear.to_4x4()
 
 
-def mesh_armatures(obj: bpy.types.Object) -> set[bpy.types.Object]:
-    """Read the mesh's armature modifiers and parent chain."""
-    rigs = {mod.object for mod in obj.modifiers if mod.type == "ARMATURE" and mod.object is not None}
+def _armature_parents(obj: bpy.types.Object) -> Iterable[bpy.types.Object]:
     parent = obj.parent
     while parent is not None:
         if parent.type == "ARMATURE":
-            rigs.add(parent)
+            yield parent
         parent = parent.parent
+
+
+def mesh_armatures(obj: bpy.types.Object) -> set[bpy.types.Object]:
+    """Read the mesh's armature modifiers and parent chain."""
+    rigs = {mod.object for mod in obj.modifiers if mod.type == "ARMATURE" and mod.object is not None}
+    rigs.update(_armature_parents(obj))
     return rigs
 
 
@@ -122,6 +126,21 @@ def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene |
     )
 
 
+def _ground_meshes(rig_info: RigInfo, armature_obj: bpy.types.Object) -> list[bpy.types.Object]:
+    skinned = []
+    parented = []
+    for mesh in rig_info.meshes.values():
+        if not mesh.data.vertices or not mesh.visible_get():
+            continue
+        active = [mod for mod in mesh.modifiers if mod.type == "ARMATURE" and mod.show_viewport and mod.object]
+        if any(mod.object == armature_obj and mod.use_vertex_groups for mod in active):
+            skinned.append(mesh)
+        elif not active and armature_obj in _armature_parents(mesh):
+            # With all skins off, visible parented geometry still supplies the rest minimum.
+            parented.append(mesh)
+    return skinned or parented
+
+
 def estimate_rig_ground_y_unity(
     rig_info: RigInfo,
     armature_obj: bpy.types.Object,
@@ -133,9 +152,10 @@ def estimate_rig_ground_y_unity(
     world = armature_obj.matrix_world
     to_rig = Matrix.Translation(-world.translation) if rig_info.humanoid_basis is not None else world.inverted_safe()
     up = None if up_axis_blender == (0.0, 0.0, 1.0) else Vector(up_axis_blender)
-    foot_set = frozenset(foot_bones)
+    foot_set = {name for name in foot_bones if name in rig_info.bones and rig_info.bones[name].use_deform}
     all_lowest = foot_lowest = None
-    for mesh in rig_info.meshes.values():
+    meshes = _ground_meshes(rig_info, armature_obj) if foot_bones else rig_info.meshes.values()
+    for mesh in meshes:
         if not mesh.data.vertices:
             continue
         to_humanoid = to_rig @ mesh.matrix_world

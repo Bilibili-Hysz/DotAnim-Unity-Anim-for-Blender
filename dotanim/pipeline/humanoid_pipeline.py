@@ -31,7 +31,8 @@ from ..core.humanoid import (
 )
 from ..core.humanoid.calibration import rotate_vector
 from ..core.humanoid.muscle_solver import (
-    MUSCLE_FOLD_SOURCES, body_frame_bones, limb_chains, limb_requires_projection, prepare_humanoid_forward, twist_links,
+    body_frame_bones, folded_muscle_sources, limb_chains, limb_requires_projection, muscle_fold_target,
+    prepare_humanoid_forward, twist_links,
 )
 from ..core.humanoid.parallel_twist import resolve_effective_limb_rotations
 from ..core.humanoid.sampling import humanoid_duration, sample_human_track
@@ -174,8 +175,8 @@ def _align_humanoid_rotations(tracks: dict[str, FloatTrack]) -> None:
 
 def _driven_bones(tracks: dict[str, FloatTrack], calibration: HumanoidCalibration) -> set[str]:
     driven = {MUSCLE_BY_NAME[name].bone for name in tracks.keys() & MUSCLE_BY_NAME.keys()}
-    for target, source in MUSCLE_FOLD_SOURCES.items():
-        if source in driven and source not in calibration.bones and target in calibration.bones:
+    for source in tuple(driven):
+        if target := muscle_fold_target(source, calibration.bones):
             driven.add(target)
     if driven.intersection(("Spine", "Chest", "UpperChest", "LeftShoulder", "RightShoulder")) or any(
         name in tracks for name in ROOT_Q
@@ -341,11 +342,8 @@ def _prepare_humanoid_pose(
         translations.add(hips)
     include_root = hips in driven or hips in translations
     humans = {calibration.rig_to_human[name] for name in driven}
-    humans.update(
-        source
-        for target, source in MUSCLE_FOLD_SOURCES.items()
-        if target in humans and source not in calibration.bones
-    )
+    for target in tuple(humans):
+        humans.update(folded_muscle_sources(target, calibration.bones))
     tracks = {
         name: track
         for name, track in tracks.items()
@@ -377,12 +375,12 @@ def _humanoid_source_groups(
     by_human: dict[str, set[str]] = {}
     for name in tracks:
         muscle = MUSCLE_BY_NAME.get(name)
-        human = muscle.bone if muscle else TDOF_CHANNELS.get(name)
+        if muscle:
+            human = muscle_fold_target(muscle.bone, calibration.bones) or muscle.bone
+        else:
+            human = TDOF_CHANNELS.get(name)
         if human is not None:
             by_human.setdefault(human, set()).add(name)
-    for target, source in MUSCLE_FOLD_SOURCES.items():
-        if source not in calibration.bones:
-            by_human.setdefault(target, set()).update(by_human.get(source, ()))
     for child, source in parent_twist.items():
         twist = BONE_MUSCLES[source][0]
         if twist and twist.name in tracks:
@@ -1772,12 +1770,11 @@ def _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps
 
 
 def _removed_mappings(groups, calibration):
-    folded = {source for target, source in MUSCLE_FOLD_SOURCES.items() if target in calibration.bones}
     removed = set()
     for group, record in groups.items():
         kind, _, human = group.partition(":")
         if kind in {"bone", "tdof"} and record["present"] and human not in calibration.bones:
-            if kind != "bone" or human not in folded:
+            if kind != "bone" or not muscle_fold_target(human, calibration.bones):
                 removed.add(human)
     return sorted(removed)
 

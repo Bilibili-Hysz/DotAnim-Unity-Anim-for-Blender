@@ -4,7 +4,6 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from math import (
-    acos,
     atan2,
     copysign,
     cos,
@@ -21,13 +20,13 @@ from ..math_utils import Quat, quat_conjugate, quat_dot, quat_mul, quat_normaliz
 from .calibration import BoneCalibration, HumanoidCalibration, rotate_vector
 from .human_trait import BONE_MUSCLES
 from .muscle_solver import (
-    angle_deg_to_muscle,
     bone_local_quat_to_muscles,
     dof_angles_to_muscle_quat,
     muscle_quat_to_dof_angles,
     muscle_to_angle_deg,
     posed_humanoid_world,
     prepare_humanoid_inverse,
+    propagated_twist_muscle,
     solve_humanoid_frame_forward,
     twist_links,
 )
@@ -147,30 +146,6 @@ def _parent_frame(bone: BoneCalibration, world: Mapping[str, Quat], fallback: Ca
     return fallback(bone.human_bone) if fallback else _IDENTITY
 
 
-def _hinge_muscle(upper: BoneCalibration, lower: BoneCalibration, local: Quat, share: float) -> float:
-    """Recover the public inverse's fully propagated upper twist from the elbow hinge."""
-    cosine, sine = _roll_terms(local, upper, lower, share)
-
-    def hinge(a: Quat, b: Quat) -> float:
-        return a[0] * b[2] - a[1] * b[3]
-
-    # Unwinding the upper roll must give a lower swing about Z alone. Its
-    # inactive Y vanishes when wy-xz = 0. Expand that quadratic in the two
-    # half-angle terms to constant + even*cos(angle) + odd*sin(angle) = 0.
-    cc, ss = hinge(cosine, cosine), hinge(sine, sine)
-    even = cc - ss
-    odd = -hinge(cosine, sine) - hinge(sine, cosine)
-    amplitude = hypot(even, odd)
-    if amplitude < 1e-12:
-        return 0.0
-    phase = atan2(odd, even)
-    offset = acos(max(-1.0, min(1.0, -(cc + ss) / amplitude)))
-    angle = min(remainder(phase + offset, tau), remainder(phase - offset, tau), key=abs)
-    return angle_deg_to_muscle(
-        degrees(angle) * upper.limit_sign[0], upper.min_deg[0], upper.max_deg[0], upper.center_deg[0]
-    )
-
-
 def _zero_upper_share_forearm(
     upper: BoneCalibration,
     lower: BoneCalibration,
@@ -193,7 +168,8 @@ def _zero_upper_share_forearm(
         angle = 0.0
         for _ in range(4):
             local = _relative(parent_frame, candidate)
-            muscle = _hinge_muscle(upper, lower, local, share)
+            hand_local = _relative(quat_mul(candidate, hand.parent_rest_offset_q), wrist)
+            muscle = propagated_twist_muscle(upper, lower, local, share, (hand, hand_local))
             carry = _carry_rotation(upper, lower, 0.0, muscle)
             residual, update = _forearm_update(quat_mul(quat_conjugate(carry), local), lower, share, roll - angle)
             if abs(residual) <= _ANGLE_EPS:
@@ -214,7 +190,8 @@ def _zero_upper_share_forearm(
     # to break equal-magnitude root ties. Each adjustment is 0.00001 degrees.
     epsilon = radians(0.00001)
     local = _relative(parent_frame, primary)
-    muscle = _hinge_muscle(upper, lower, local, share)
+    hand_local = _relative(quat_mul(primary, hand.parent_rest_offset_q), wrist)
+    muscle = propagated_twist_muscle(upper, lower, local, share, (hand, hand_local))
     carry = _carry_rotation(upper, lower, 0.0, muscle)
     hinge_frame = quat_mul(carry, _neutral_axes(lower, share))
     bend = (cos(0.5 * epsilon), 0.0, 0.0, sin(0.5 * epsilon))
@@ -249,7 +226,8 @@ def resolve_effective_limb_rotations(
         distal = calibration.bones[child]
         if parent in serial:
             chain = quat_mul(quat_conjugate(primary), serial[parent])
-            effective[parent] = fold_limb_twist_quats(primary, chain, distal.parent_rest_offset_q)
+            axis = rotate_vector(calibration.bones[parent].post_q, (1.0, 0.0, 0.0))
+            effective[parent] = fold_limb_twist_quats(primary, chain, distal.parent_rest_offset_q, axis=axis)
             continue
         if not rebalance_parallel_twist or child not in _HANDS or child not in effective or share <= 0.0:
             continue

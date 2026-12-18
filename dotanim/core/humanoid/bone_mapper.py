@@ -459,19 +459,19 @@ def _infer_fingers(side, hand, children, mapping, used, fill):
         if len(set(chain)) != 3 or hand in chain:
             continue
         anchored = [digit for digit, joints in digits.items() if any(mapping.get(joint) in chain for joint in joints)]
+        tokens = {
+            token.casefold().rstrip("0123456789")
+            for bone in chain for token in _NAME_BOUNDARIES.split(_bone_leaf(bone))
+        }
         hints = anchored or [
             digit
             for digit, jp in _DIGITS
-            if any(
-                digit.casefold() in _alias_key(bone)
-                or jp in bone
-                or (digit == "Little" and "pinky" in _alias_key(bone))
-                for bone in chain
-            )
+            if digit.casefold() in tokens or (digit == "Little" and "pinky" in tokens)
+            or any(jp in bone for bone in chain)
         ]
         if len(hints) == 1:
             fill(digits[hints[0]], chain)
-        elif not hints and not used.intersection(chain):
+        elif not hints and not used.intersection(chain) and tokens.isdisjoint({"spring", "string", "earring"}):
             unlabelled.append(chain)
     remaining = [joints for joints in digits.values() if not any(joint in mapping for joint in joints)]
     if len(unlabelled) == len(remaining) == 1:
@@ -531,6 +531,24 @@ def _infer_joints(
         _infer_fingers(side, hand, children, mapping, used, fill)
 
 
+def _mapped_ancestor(human, mapping):
+    ancestor = HUMAN_BONE_PARENTS.get(human)
+    while ancestor and ancestor not in mapping:
+        ancestor = HUMAN_BONE_PARENTS[ancestor]
+    return ancestor
+
+
+def _descends_from(bone, ancestor, parents):
+    visited = {bone}
+    parent = parents.get(bone)
+    while parent and parent not in visited:
+        if parent == ancestor:
+            return True
+        visited.add(parent)
+        parent = parents.get(parent)
+    return False
+
+
 def auto_map_humanoid_bones(
     bone_names: Iterable[str],
     *,
@@ -573,10 +591,15 @@ def auto_map_humanoid_bones(
     for human, aliases in _ALIASES.items():
         if human in mapping:
             continue
-        # Prefer primary keys, deform bones, non-ORG bones, then alias order.
-        # Exact human names win ties, followed by case-folded and original bone names.
+        # Preserve alias priority. Among duplicate names prefer mapped ancestry
+        # before breaking ties by exact spelling and lexical order.
+        ancestor = _mapped_ancestor(human, mapping) if parent_map else None
         options = [
-            (fallback, non_deform, org, index, bone.casefold() != human.casefold(), bone.casefold(), bone)
+            (
+                fallback, non_deform, org, index,
+                bool(ancestor) and not _descends_from(bone, mapping[ancestor], parent_map),
+                bone.casefold() != human.casefold(), bone.casefold(), bone,
+            )
             for index, alias in enumerate(aliases)
             for fallback, non_deform, org, bone in candidates.get(alias, ())
             if bone not in used
@@ -678,21 +701,13 @@ def validate_bone_map(
     invalid.extend(DuplicateBoneBinding(human, bone) for human, bone in known.items() if counts[bone] > 1)
     if parent_map is not None:
         for human, bone in bone_map.items():
-            ancestor = HUMAN_BONE_PARENTS.get(human)
-            while ancestor and ancestor not in bone_map:
-                ancestor = HUMAN_BONE_PARENTS[ancestor]
-            if ancestor:
-                parent = parent_map.get(bone)
-                visited = {bone}
-                while parent and parent not in visited and parent != bone_map[ancestor]:
-                    visited.add(parent)
-                    parent = parent_map.get(parent)
-                if parent != bone_map[ancestor] or parent in visited:
-                    invalid.append(
-                        BoneHierarchyIssue(
-                            human, f"{human} ({bone}) must descend from {ancestor} ({bone_map[ancestor]})"
-                        )
+            ancestor = _mapped_ancestor(human, bone_map)
+            if ancestor and not _descends_from(bone, bone_map[ancestor], parent_map):
+                invalid.append(
+                    BoneHierarchyIssue(
+                        human, f"{human} ({bone}) must descend from {ancestor} ({bone_map[ancestor]})"
                     )
+                )
     return missing, invalid
 
 

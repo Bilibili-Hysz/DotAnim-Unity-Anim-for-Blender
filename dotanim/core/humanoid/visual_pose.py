@@ -76,8 +76,15 @@ def compose_visual_chain_quats(local_rotations: Iterable[Quat]) -> Quat:
     return quat_normalize(result)
 
 
-def fold_limb_twist_quats(primary: Quat, helper_pose: Quat, helper_rest: Quat, *, fold_limb_twist: bool = True) -> Quat:
-    """Fold a composed helper chain into the limb, cancelling its calibrated rest offset."""
+def fold_limb_twist_quats(
+    primary: Quat, helper_pose: Quat, helper_rest: Quat, *, axis: Vec3 = (1.0, 0.0, 0.0), fold_limb_twist: bool = True,
+) -> Quat:
+    """Remove helper rest rotation and keep only twist about the primary's local unit axis."""
     if not fold_limb_twist:
         return primary
-    return compose_visual_chain_quats((primary, helper_pose, quat_conjugate(helper_rest)))
+    delta = quat_mul(helper_pose, quat_conjugate(helper_rest))
+    axial = dot(delta[1:], axis)
+    if hypot(delta[0], axial) < 1e-12:
+        return primary
+    twist = (delta[0], axis[0] * axial, axis[1] * axial, axis[2] * axial)
+    return quat_normalize(quat_mul(primary, twist))

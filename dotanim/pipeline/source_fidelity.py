@@ -26,7 +26,7 @@ from ..core.humanoid import (
     BoneCalibration,
     HumanoidCalibration,
 )
-from ..core.humanoid.muscle_solver import MUSCLE_FOLD_SOURCES, twist_links
+from ..core.humanoid.muscle_solver import folded_muscle_sources, muscle_fold_target, twist_links
 from ..core.ir import FloatTrack, Keyframe
 from ..platform.action_io import (
     POSE_CHANNEL_DEFAULTS,
@@ -40,7 +40,6 @@ from .clip_metadata import IK_GOAL_ATTRS, MOTION_CHANNELS
 from .track_codec import rotation_channel
 
 SOURCE_FIDELITY_KEY = "dotanim_source_fidelity"
-_FOLD_TARGETS = {source: target for target, source in MUSCLE_FOLD_SOURCES.items()}
 _MAX_SOURCE_FIDELITY_BYTES = 4 * 1024 * 1024
 _MAX_SOURCE_FIDELITY_EXPANDED_BYTES = 16 * 1024 * 1024
 _MAX_SOURCE_FIDELITY_KEYS = 200_000
@@ -152,12 +151,15 @@ def calibration_group_digest(
         parent = calibration.bones.get(bone.parent_human_bone)
         # TDOF uses the parent's post frame.
         parent_frame = parent.post_q if parent and human in TDOF_BONES else None
-        folded = MUSCLE_FOLD_SOURCES.get(human)
-        fold_flag = folded in calibration.bones
+        folded = folded_muscle_sources(human, calibration.bones)
+        # Preserve the v1 presence bits for Chest and Head, and False for an ordinary Spine.
+        fold_flag = human in ("Chest", "Head") and not folded
+        if human == "Spine" and folded:
+            fold_flag = folded
         if human.endswith("UpperArm"):
             # The parent is already hashed. Record only deviations from that shoulder mapping
             # so existing snapshots keep their original False bit on standard arm chains.
-            fold_flag = fold_flag != (bone.parent_human_bone == folded)
+            fold_flag = (not folded) != (bone.parent_human_bone == human.removesuffix("UpperArm") + "Shoulder")
         records.append((name, human, _BONE_FIELDS(bone), parent_frame, fold_flag, links.get(human)))
     return sha256(
         _bytes((_GLOBAL_FIELDS(calibration), _ROOT_FIELDS(calibration) if include_root_frame else None, records))
@@ -245,9 +247,7 @@ def group_fingerprints(armature, calibration, fcurves, dependencies, is_active: 
 
 def _source_group(attribute, calibration):
     if muscle := MUSCLE_BY_NAME.get(attribute):
-        human = muscle.bone
-        if human not in calibration.bones:
-            human = _FOLD_TARGETS.get(human)
+        human = muscle_fold_target(muscle.bone, calibration.bones) or muscle.bone
         return "bone:" + human if human in calibration.bones else None
     if attribute in TDOF_CHANNELS:
         return "tdof:" + TDOF_CHANNELS[attribute]

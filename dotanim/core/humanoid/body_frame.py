@@ -100,12 +100,18 @@ def body_orientation(positions: dict[str, Vec3]) -> Quat | None:
     )
     up = cast(Vec3, tuple(left[axis] + right[axis] - hip_l[axis] - hip_r[axis] for axis in range(3)))
     across = cast(Vec3, tuple(right[axis] - left[axis] + hip_r[axis] - hip_l[axis] for axis in range(3)))
-    forward = cross(across, up)
-    up_length, forward_length = hypot(*up), hypot(*forward)
-    if not (up_length >= 1e-10 and forward_length >= 1e-10):
+    up_length, width = hypot(*up), hypot(*across)
+    if not min(up_length, width) > 1e-10 * max(up_length, width):
         return None
-    up, forward = divide(up, up_length), divide(forward, forward_length)
-    return mat3_to_quat(cast(tuple[Vec3, Vec3, Vec3], tuple(zip(cross(up, forward), up, forward, strict=True))))
+    unit_up = divide(up, up_length)
+    angular = cross(divide(across, width), unit_up)
+    if not hypot(*angular) >= 1e-10:
+        return None
+    # Retain the original rounding of the frame stored in v1 calibration digests.
+    forward = cross(across, up)
+    forward = divide(forward, hypot(*forward))
+    axes = zip(cross(unit_up, forward), unit_up, forward, strict=True)
+    return mat3_to_quat(cast(tuple[Vec3, Vec3, Vec3], tuple(axes)))
 
 
 def body_frame(positions: dict[str, Vec3]) -> tuple[Vec3, Quat]:

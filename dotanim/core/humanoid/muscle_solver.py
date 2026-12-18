@@ -2,7 +2,7 @@
 """Unity humanoid frame solving in parent-local Unity space (WXYZ quaternions)."""
 
 from array import array
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from functools import lru_cache
 from itertools import pairwise
 from math import (
@@ -19,6 +19,7 @@ from math import (
     radians,
     remainder,
     sin,
+    tan,
     tanh,
 )
 from typing import cast
@@ -32,14 +33,14 @@ from .human_trait import BONE_MUSCLES, TDOF_BONES, MuscleSpec
 
 _IDENTITY: Quat = (1.0, 0.0, 0.0, 0.0)
 _ZERO: Vec3 = (0.0, 0.0, 0.0)
-_FOLD_SOURCES = {"Chest": "UpperChest", "Head": "Neck"}
-_SHOULDER_FOLD_SOURCES: dict[str, tuple[str, tuple[float, float, float]]] = {
-    "LeftUpperArm": ("LeftShoulder", (0.0, 0.28125, 0.15)),
-    "RightUpperArm": ("RightShoulder", (0.0, 0.28125, 0.15)),
+_FOLD_TARGETS = {
+    "Chest": ("Spine",),
+    "UpperChest": ("Chest", "Spine"),
+    "Neck": ("Head",),
+    "LeftShoulder": ("LeftUpperArm",),
+    "RightShoulder": ("RightUpperArm",),
 }
-MUSCLE_FOLD_SOURCES = _FOLD_SOURCES | {
-    target: source for target, (source, _) in _SHOULDER_FOLD_SOURCES.items()
-}
+_SHOULDER_WEIGHTS = (0.0, 0.28125, 0.15)
 _TRANSLATION_CHANNELS = {human: tuple(f"{human}TDOF.{axis}" for axis in "xyz") for human in TDOF_BONES}
 _TWIST_PAIRS = tuple(
     (side + source, side + child, attribute)
@@ -52,6 +53,20 @@ _TWIST_PAIRS = tuple(
     )
 )
 _Pose = dict[str, tuple[Vec3 | None, Quat]]
+
+
+def muscle_fold_target(source_human: str, mapped_bones: Collection[str]) -> str | None:
+    """Find the nearest mapped recipient of an absent muscle group."""
+    if source_human in mapped_bones:
+        return None
+    return next((name for name in _FOLD_TARGETS.get(source_human, ()) if name in mapped_bones), None)
+
+
+def folded_muscle_sources(target_human: str, mapped_bones: Collection[str]) -> tuple[str, ...]:
+    return tuple(
+        source for source, targets in _FOLD_TARGETS.items()
+        if target_human in targets and muscle_fold_target(source, mapped_bones) == target_human
+    )
 
 
 def muscle_to_angle_deg(value: float, min_deg: float, max_deg: float, center_deg: float = 0.0) -> float:
@@ -68,19 +83,22 @@ def angle_deg_to_muscle(angle_deg: float, min_deg: float, max_deg: float, center
 
 _THRESHOLD = 170.0
 _SPAN = 9.9
+_TANGENT = tan(radians(_THRESHOLD) / 2)
+_SLOPE = radians(0.5) * (1.0 + _TANGENT ** 2)
 
 
-def _soft_saturate_deg(angle: float) -> float:
+def _swing_coordinate(angle: float) -> float:
+    # Continue tan(angle/2) along its tangent line before the pole. Only
+    # the joint radius is bounded, so neither component clips independently.
     if abs(angle) <= _THRESHOLD:
-        return angle
-    return copysign(_THRESHOLD + _SPAN * tanh((abs(angle) - _THRESHOLD) / _SPAN), angle)
+        return tan(radians(angle) / 2)
+    return copysign(_TANGENT + (abs(angle) - _THRESHOLD) * _SLOPE, angle)
 
 
-def _soft_unsaturate_deg(angle: float) -> float:
-    if abs(angle) <= _THRESHOLD:
-        return angle
-    ratio = min(1.0 - 1e-12, (abs(angle) - _THRESHOLD) / _SPAN)
-    return copysign(_THRESHOLD + _SPAN * atanh(ratio), angle)
+def _swing_angle(coordinate: float) -> float:
+    if abs(coordinate) <= _TANGENT:
+        return degrees(2 * atan2(coordinate, 1.0))
+    return copysign(_THRESHOLD + (abs(coordinate) - _TANGENT) / _SLOPE, coordinate)
 
 
 def _twist_half_angle(angle: float) -> float:
@@ -91,7 +109,16 @@ def _twist_half_angle(angle: float) -> float:
 def dof_angles_to_muscle_quat(rx_deg: float, ry_deg: float, rz_deg: float) -> Quat:
     """Compose a homogeneous, softly bounded YZ swing with longitudinal X twist."""
     half = _twist_half_angle(rx_deg)
-    half_y, half_z = radians(_soft_saturate_deg(ry_deg)) / 2, radians(_soft_saturate_deg(rz_deg)) / 2
+    if hypot(ry_deg, rz_deg) > _THRESHOLD:
+        y, z = _swing_coordinate(ry_deg), _swing_coordinate(rz_deg)
+        radius = hypot(y, z)
+        if radius > _TANGENT:
+            angle = _THRESHOLD + _SPAN * tanh((radius - _TANGENT) / (_SPAN * _SLOPE))
+            scale = tan(radians(angle) / 2) / radius
+            y, z = y * scale, z * scale
+        swing = quat_normalize((1.0, 0.0, y, z))
+        return quat_mul(swing, (cos(half), sin(half), 0.0, 0.0))
+    half_y, half_z = radians(ry_deg) / 2, radians(rz_deg) / 2
     cos_y, cos_z = cos(half_y), cos(half_z)
     swing = quat_normalize((cos_y * cos_z, 0.0, sin(half_y) * cos_z, cos_y * sin(half_z)))
     return quat_mul(swing, (cos(half), sin(half), 0.0, 0.0))
@@ -105,11 +132,14 @@ def muscle_quat_to_dof_angles(q: Quat) -> Vec3:
     half = atan2(twist, scalar) if scalar or twist else 0.0
     swing = quat_mul((scalar, twist, swing_y, swing_z), (cos(half), -sin(half), 0.0, 0.0))
     real = hypot(scalar, twist)
-    return (
-        degrees(2 * half),
-        _soft_unsaturate_deg(degrees(2 * atan2(swing[2], real))),
-        _soft_unsaturate_deg(degrees(2 * atan2(swing[3], real))),
-    )
+    y, z = swing[2:]
+    radius = hypot(y, z)
+    if radius > _TANGENT * real:
+        angle = degrees(2 * atan2(radius, real))
+        ratio = min(1.0 - 1e-12, (angle - _THRESHOLD) / _SPAN)
+        scale = (_TANGENT + _SPAN * _SLOPE * atanh(ratio)) / radius
+        return degrees(2 * half), _swing_angle(y * scale), _swing_angle(z * scale)
+    return degrees(2 * half), degrees(2 * atan2(y, real)), degrees(2 * atan2(z, real))
 
 
 @lru_cache(maxsize=256)
@@ -244,18 +274,39 @@ def _carry(bone: BoneCalibration, frame: Quat, share: float, value: float) -> Qu
     return quat_mul(quat_mul(frame, (cos(half), sin(half), 0.0, 0.0)), quat_conjugate(frame))
 
 
-def _child_twist(bone: BoneCalibration, child: BoneCalibration, local: Quat, child_share: float) -> float:
+def propagated_twist_muscle(
+    bone: BoneCalibration, child: BoneCalibration, local: Quat, child_share: float,
+    terminal: tuple[BoneCalibration, Quat] | None = None,
+) -> float:
     """Recover a fully propagated twist from the child's inactive DOF, preferring the principal solution."""
     hinge = BONE_MUSCLES[child.human_bone][0] is not None and child_share != 0.0
-    angle = min(_child_rolls(bone, child, local, child_share, hinge), key=abs)
+    angle = min(_child_rolls(bone, child, local, child_share, hinge, terminal=terminal), key=abs)
     return angle_deg_to_muscle(
         degrees(remainder(angle, 2 * pi)) * bone.limit_sign[0], bone.min_deg[0], bone.max_deg[0], bone.center_deg[0]
     )
 
 
+def _straight_upper_roll(
+    child: BoneCalibration, share: float, excursion: Quat, terminal: tuple[BoneCalibration, Quat], fallback: float,
+) -> float:
+    # Physical roll is upper + share * lower. The terminal's local carry
+    # measures total minus physical, independent of hand swing.
+    end, end_local = terminal
+    (carry,) = _child_rolls(child, end, end_local, 1.0, False, float("nan"))
+    if not isfinite(carry):
+        return fallback
+    physical = 2 * atan2(excursion[1], excursion[0])
+    lower = remainder(carry, 2 * pi) / (1.0 - share) - _roll_center(child)
+    # Retain parallel allocation for an isolated wrist edit that would
+    # require an out-of-range counter-twist on a resting forearm.
+    if abs(excursion[1]) <= 1e-12 and not child.min_deg[0] <= degrees(lower) * child.limit_sign[0] <= child.max_deg[0]:
+        return fallback
+    return remainder(physical - share * lower, 2 * pi)
+
+
 def _child_rolls(
     bone: BoneCalibration, child: BoneCalibration, local: Quat, child_share: float, solve_hinge: bool,
-    fallback: float = 0.0,
+    fallback: float = 0.0, terminal: tuple[BoneCalibration, Quat] | None = None,
 ) -> tuple[float, ...]:
     """Remove axial roll until the child has zero swing Y (hinge) or zero twist (end)."""
     frame = _carry_frame(bone, child)
@@ -278,6 +329,8 @@ def _child_rolls(
         odd = -hinge(cosine, sine) - hinge(sine, cosine)
         amplitude = hypot(even, odd)
         if amplitude < 1e-12:
+            if terminal and child_share < 1.0 and dist(axis, rotate_vector(after, (1.0, 0.0, 0.0))) < 1e-6:
+                return (_straight_upper_roll(child, child_share, cosine, terminal, fallback),)
             return (fallback,)
         phase = atan2(odd, even)
         offset = acos(min(1.0, max(-1.0, -constant / amplitude)))
@@ -356,7 +409,7 @@ def _translation_frame(bone: BoneCalibration, calib: HumanoidCalibration) -> Qua
 
 
 _Specs = tuple[MuscleSpec | None, ...]
-_BoneInputs = tuple[_Specs, _Specs, tuple[_Specs, Vec3] | None, Quat, str, float, Quat, tuple[str, ...], Quat | None]
+_BoneInputs = tuple[_Specs, tuple[_Specs, ...], Quat, str, float, Quat, tuple[str, ...], Quat | None]
 
 
 def _bone_inputs(
@@ -368,17 +421,12 @@ def _bone_inputs(
 ) -> _BoneInputs:
     child, share = link
     specs = BONE_MUSCLES[human]
-    source = _FOLD_SOURCES.get(human)
-    folded = BONE_MUSCLES[source] if source and source not in calib.bones else ()
-    shoulder_fold = None
-    shoulder = _SHOULDER_FOLD_SOURCES.get(human)
-    if shoulder and shoulder[0] not in calib.bones:
-        shoulder_fold = BONE_MUSCLES[shoulder[0]], shoulder[1]
+    folded = tuple(BONE_MUSCLES[source] for source in folded_muscle_sources(human, calib.bones))
     neutral = _neutral(bone, share)
     carry_frame = _carry_frame(bone, calib.bones[child]) if child else _IDENTITY
     channels = _TRANSLATION_CHANNELS.get(human, ())
     translation_frame = _translation_frame(bone, calib) if channels and precompute_translation else None
-    return specs, folded, shoulder_fold, neutral, child, share, carry_frame, channels, translation_frame
+    return specs, folded, neutral, child, share, carry_frame, channels, translation_frame
 
 
 def _decode_bone(
@@ -390,7 +438,7 @@ def _decode_bone(
     inherited: dict[str, Quat],
     clamp_to_limits: bool,
 ) -> tuple[Vec3 | None, Quat]:
-    specs, folded, shoulder_fold, neutral, child, share, carry_frame, channels, translation_frame = inputs
+    specs, folded, neutral, child, share, carry_frame, channels, translation_frame = inputs
     twist, swing_y, swing_z = specs
     values = (
         muscles.get(twist.name, 0.0) if twist else 0.0,
@@ -399,23 +447,20 @@ def _decode_bone(
     )
     if folded:
         combined = list(values)
-        for axis, spec in enumerate(folded):
-            if spec:
-                excursion = muscle_to_angle_deg(muscles.get(spec.name, 0.0), spec.default_min, spec.default_max)
+        if human.endswith("UpperArm"):
+            # Shoulder swings combine before choosing the arm's asymmetric limits.
+            for axis, spec in enumerate(folded[0]):
+                if spec:
+                    combined[axis] += muscles.get(spec.name, 0.0) * _SHOULDER_WEIGHTS[axis]
+        else:
+            for axis, sources in enumerate(zip(*folded, strict=True)):
                 limits = bone.min_deg[axis], bone.max_deg[axis]
-                combined[axis] = angle_deg_to_muscle(
-                    muscle_to_angle_deg(values[axis], *limits) + excursion * spec.sign * bone.limit_sign[axis],
-                    *limits,
-                )
-        values = cast(Vec3, tuple(combined))
-    if shoulder_fold:
-        # Unity combines normalized swings before choosing the arm's asymmetric angle limits.
-        shoulder_specs, weights = shoulder_fold
-        combined = list(values)
-        for axis in (1, 2):
-            spec, weight = shoulder_specs[axis], weights[axis]
-            if spec and weight:
-                combined[axis] += muscles.get(spec.name, 0.0) * weight
+                angle = muscle_to_angle_deg(values[axis], *limits)
+                for spec in sources:
+                    if spec:
+                        excursion = muscle_to_angle_deg(muscles.get(spec.name, 0.0), spec.default_min, spec.default_max)
+                        angle += excursion * spec.sign * bone.limit_sign[axis]
+                combined[axis] = angle_deg_to_muscle(angle, *limits)
         values = cast(Vec3, tuple(combined))
     if clamp_to_limits:
         values = cast(Vec3, tuple(max(-1.0, min(1.0, value)) for value in values))
@@ -534,7 +579,7 @@ def _reach(lower: BoneCalibration, end: BoneCalibration, upper_q: Quat, lower_q:
 
 def _limb_error(
     lower: BoneCalibration, end: BoneCalibration, target: tuple[Quat, Quat, Quat],
-    upper_q: Quat, lower_q: Quat, end_q: Quat,
+    upper_q: Quat, lower_q: Quat, end_q: Quat, score_lower: bool,
 ) -> tuple[float, float]:
     """Compare joint locations and terminal orientation in the upper parent's frame."""
     pole = dist(rotate_vector(upper_q, lower.ancestor_offset), rotate_vector(target[0], lower.ancestor_offset))
@@ -542,7 +587,10 @@ def _limb_error(
     goal_wrist = _reach(lower, end, target[0], target[1])
     delta = quat_mul(quat_conjugate(end_q), target[2])
     length = hypot(*lower.ancestor_offset) + hypot(*end.ancestor_offset)
-    return dist(wrist, goal_wrist) + length * hypot(*delta[1:]), pole
+    rotation_error = hypot(*delta[1:])
+    if score_lower:
+        rotation_error += hypot(*quat_mul(quat_conjugate(lower_q), target[1])[1:])
+    return dist(wrist, goal_wrist) + length * rotation_error, pole
 
 
 _LimbSample = tuple[float, float, Vec3, Vec3]
@@ -664,7 +712,8 @@ def _project_limb(
     upper_q, lower_frame = _limb_joint(_IDENTITY, upper, lower, upper_share, values[upper_name])
     lower_q, end_frame = _limb_joint(lower_frame, lower, end, lower_share, values[lower_name])
     end_q = quat_mul(end_frame, muscles_to_bone_local_quat(end_name, values[end_name], end))
-    baseline = _limb_error(lower, end, target, upper_q, lower_q, end_q)
+    split_roll = not upper_share and 0.0 < lower_share < 1.0
+    baseline = _limb_error(lower, end, target, upper_q, lower_q, end_q, split_roll)
     if branch_hint is None and not outside_centered_range and sum(baseline) < 1e-10:
         return
 
@@ -679,7 +728,8 @@ def _project_limb(
         authored = remainder(2 * atan2(dot(relative[1:], axis), relative[0]), 2 * pi)
     authored = min(pi, max(-pi, authored + center)) - center
     reference, last = prior[:2] if prior else (authored, 0.0)
-    branches = _child_rolls(upper, lower, local, lower_share, True, reference)
+    terminal_pose = (end, transforms[end.rig_bone][1]) if split_roll else None
+    branches = _child_rolls(upper, lower, local, lower_share, True, reference, terminal_pose)
     if not upper_share and lower_share and not lost_upper:
         for branch in branches:
             proximal = _roll_values(upper, remainder(branch + center, 2 * pi) - center, swing)
@@ -764,7 +814,7 @@ def _project_limb(
         local = quat_mul(quat_conjugate(end_frame), end_target)
         terminal = _terminal_swing(end, local, prior)
         end_q = quat_mul(end_frame, muscles_to_bone_local_quat(end_name, terminal, end))
-        error, pole = _limb_error(lower, end, target, upper_q, lower_q, end_q)
+        error, pole = _limb_error(lower, end, target, upper_q, lower_q, end_q, split_roll)
         tolerance = length * 1e-6
         if error > baseline[0] + tolerance:
             continue
@@ -841,7 +891,11 @@ def _encode_local_muscles(bone_local_transforms_unity, calib, links, bones):
             discarded.add(human)
         if child and share == 0.0 and calib.bone_map[child] in bone_local_transforms_unity:
             child_rotation = bone_local_transforms_unity[calib.bone_map[child]][1]
-            twist = _child_twist(bone, calib.bones[child], child_rotation, links.get(child, ("", 1.0))[1])
+            end, child_share = links.get(child, ("", 1.0))
+            terminal = None
+            if end and child_share < 1.0 and calib.bone_map[end] in bone_local_transforms_unity:
+                terminal = calib.bones[end], bone_local_transforms_unity[calib.bone_map[end]][1]
+            twist = propagated_twist_muscle(bone, calib.bones[child], child_rotation, child_share, terminal)
             values = twist, values[1], values[2]
         rotations[human] = values
         if child:
