@@ -33,6 +33,13 @@ from .human_trait import BONE_MUSCLES, TDOF_BONES, MuscleSpec
 _IDENTITY: Quat = (1.0, 0.0, 0.0, 0.0)
 _ZERO: Vec3 = (0.0, 0.0, 0.0)
 _FOLD_SOURCES = {"Chest": "UpperChest", "Head": "Neck"}
+_SHOULDER_FOLD_SOURCES: dict[str, tuple[str, tuple[float, float, float]]] = {
+    "LeftUpperArm": ("LeftShoulder", (0.0, 0.28125, 0.15)),
+    "RightUpperArm": ("RightShoulder", (0.0, 0.28125, 0.15)),
+}
+MUSCLE_FOLD_SOURCES = _FOLD_SOURCES | {
+    target: source for target, (source, _) in _SHOULDER_FOLD_SOURCES.items()
+}
 _TRANSLATION_CHANNELS = {human: tuple(f"{human}TDOF.{axis}" for axis in "xyz") for human in TDOF_BONES}
 _TWIST_PAIRS = tuple(
     (side + source, side + child, attribute)
@@ -349,7 +356,7 @@ def _translation_frame(bone: BoneCalibration, calib: HumanoidCalibration) -> Qua
 
 
 _Specs = tuple[MuscleSpec | None, ...]
-_BoneInputs = tuple[_Specs, _Specs, Quat, str, float, Quat, tuple[str, ...], Quat | None]
+_BoneInputs = tuple[_Specs, _Specs, tuple[_Specs, Vec3] | None, Quat, str, float, Quat, tuple[str, ...], Quat | None]
 
 
 def _bone_inputs(
@@ -363,11 +370,15 @@ def _bone_inputs(
     specs = BONE_MUSCLES[human]
     source = _FOLD_SOURCES.get(human)
     folded = BONE_MUSCLES[source] if source and source not in calib.bones else ()
+    shoulder_fold = None
+    shoulder = _SHOULDER_FOLD_SOURCES.get(human)
+    if shoulder and shoulder[0] not in calib.bones:
+        shoulder_fold = BONE_MUSCLES[shoulder[0]], shoulder[1]
     neutral = _neutral(bone, share)
     carry_frame = _carry_frame(bone, calib.bones[child]) if child else _IDENTITY
     channels = _TRANSLATION_CHANNELS.get(human, ())
     translation_frame = _translation_frame(bone, calib) if channels and precompute_translation else None
-    return specs, folded, neutral, child, share, carry_frame, channels, translation_frame
+    return specs, folded, shoulder_fold, neutral, child, share, carry_frame, channels, translation_frame
 
 
 def _decode_bone(
@@ -379,7 +390,7 @@ def _decode_bone(
     inherited: dict[str, Quat],
     clamp_to_limits: bool,
 ) -> tuple[Vec3 | None, Quat]:
-    specs, folded, neutral, child, share, carry_frame, channels, translation_frame = inputs
+    specs, folded, shoulder_fold, neutral, child, share, carry_frame, channels, translation_frame = inputs
     twist, swing_y, swing_z = specs
     values = (
         muscles.get(twist.name, 0.0) if twist else 0.0,
@@ -396,6 +407,15 @@ def _decode_bone(
                     muscle_to_angle_deg(values[axis], *limits) + excursion * spec.sign * bone.limit_sign[axis],
                     *limits,
                 )
+        values = cast(Vec3, tuple(combined))
+    if shoulder_fold:
+        # Unity combines normalized swings before choosing the arm's asymmetric angle limits.
+        shoulder_specs, weights = shoulder_fold
+        combined = list(values)
+        for axis in (1, 2):
+            spec, weight = shoulder_specs[axis], weights[axis]
+            if spec and weight:
+                combined[axis] += muscles.get(spec.name, 0.0) * weight
         values = cast(Vec3, tuple(combined))
     if clamp_to_limits:
         values = cast(Vec3, tuple(max(-1.0, min(1.0, value)) for value in values))
@@ -788,7 +808,7 @@ def solve_humanoid_frame_inverse(
     bone_local_transforms_unity: _Pose,
     calib: HumanoidCalibration,
 ) -> tuple[dict[str, float], Vec3, Quat]:
-    """Recover mapped channels; absent UpperChest/Neck channels are folded into Chest/Head."""
+    """Recover mapped channels with folded motion retained on each target bone."""
     links = twist_links(calib)
     return _solve_inverse(bone_local_transforms_unity, calib, links, calib.bones, limb_chains(calib, links))
 

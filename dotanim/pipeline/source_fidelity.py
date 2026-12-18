@@ -26,7 +26,7 @@ from ..core.humanoid import (
     BoneCalibration,
     HumanoidCalibration,
 )
-from ..core.humanoid.muscle_solver import twist_links
+from ..core.humanoid.muscle_solver import MUSCLE_FOLD_SOURCES, twist_links
 from ..core.ir import FloatTrack, Keyframe
 from ..platform.action_io import (
     curve_modifier_state,
@@ -39,6 +39,7 @@ from .clip_metadata import IK_GOAL_ATTRS, MOTION_CHANNELS
 from .track_codec import rotation_channel
 
 SOURCE_FIDELITY_KEY = "dotanim_source_fidelity"
+_FOLD_TARGETS = {source: target for target, source in MUSCLE_FOLD_SOURCES.items()}
 _MAX_SOURCE_FIDELITY_BYTES = 4 * 1024 * 1024
 _MAX_SOURCE_FIDELITY_EXPANDED_BYTES = 16 * 1024 * 1024
 _MAX_SOURCE_FIDELITY_KEYS = 200_000
@@ -148,10 +149,15 @@ def calibration_group_digest(
         human = calibration.rig_to_human[name]
         bone = calibration.bones[human]
         parent = calibration.bones.get(bone.parent_human_bone)
-        # TDOF uses the parent's post frame. Chest and Head may contain folded source tracks.
+        # TDOF uses the parent's post frame.
         parent_frame = parent.post_q if parent and human in TDOF_BONES else None
-        folded = {"Chest": "UpperChest", "Head": "Neck"}.get(human)
-        records.append((name, human, _BONE_FIELDS(bone), parent_frame, folded in calibration.bones, links.get(human)))
+        folded = MUSCLE_FOLD_SOURCES.get(human)
+        fold_flag = folded in calibration.bones
+        if human.endswith("UpperArm"):
+            # The parent is already hashed. Record only deviations from that shoulder mapping
+            # so existing snapshots keep their original False bit on standard arm chains.
+            fold_flag = fold_flag != (bone.parent_human_bone == folded)
+        records.append((name, human, _BONE_FIELDS(bone), parent_frame, fold_flag, links.get(human)))
     return sha256(
         _bytes((_GLOBAL_FIELDS(calibration), _ROOT_FIELDS(calibration) if include_root_frame else None, records))
     ).hexdigest()
@@ -235,7 +241,7 @@ def _source_group(attribute, calibration):
     if muscle := MUSCLE_BY_NAME.get(attribute):
         human = muscle.bone
         if human not in calibration.bones:
-            human = {"UpperChest": "Chest", "Neck": "Head"}.get(human)
+            human = _FOLD_TARGETS.get(human)
         return "bone:" + human if human in calibration.bones else None
     if attribute in TDOF_CHANNELS:
         return "tdof:" + TDOF_CHANNELS[attribute]

@@ -30,7 +30,9 @@ from ..core.humanoid import (
     is_unity_dense_humanoid_track,
 )
 from ..core.humanoid.calibration import rotate_vector
-from ..core.humanoid.muscle_solver import body_frame_bones, limb_chains, prepare_humanoid_forward, twist_links
+from ..core.humanoid.muscle_solver import (
+    MUSCLE_FOLD_SOURCES, body_frame_bones, limb_chains, prepare_humanoid_forward, twist_links,
+)
 from ..core.humanoid.parallel_twist import resolve_effective_limb_rotations
 from ..core.humanoid.sampling import sample_human_track
 from ..core.humanoid.visual_pose import visual_rotation_quat
@@ -166,10 +168,9 @@ def _align_humanoid_rotations(tracks: dict[str, FloatTrack]) -> None:
 
 def _driven_bones(tracks: dict[str, FloatTrack], calibration: HumanoidCalibration) -> set[str]:
     driven = {MUSCLE_BY_NAME[name].bone for name in tracks.keys() & MUSCLE_BY_NAME.keys()}
-    if "UpperChest" in driven and not calibration.has_upper_chest:
-        driven.add("Chest")
-    if "Neck" in driven and not calibration.has_neck:
-        driven.add("Head")
+    for target, source in MUSCLE_FOLD_SOURCES.items():
+        if source in driven and source not in calibration.bones and target in calibration.bones:
+            driven.add(target)
     if driven.intersection(("Spine", "Chest", "UpperChest", "LeftShoulder", "RightShoulder")) or any(
         name in tracks for name in ROOT_Q
     ):
@@ -336,7 +337,7 @@ def _prepare_humanoid_pose(
     humans = {calibration.rig_to_human[name] for name in driven}
     humans.update(
         source
-        for target, source in (("Chest", "UpperChest"), ("Head", "Neck"))
+        for target, source in MUSCLE_FOLD_SOURCES.items()
         if target in humans and source not in calibration.bones
     )
     tracks = {
@@ -377,7 +378,7 @@ def _humanoid_source_groups(
         human = muscle.bone if muscle else TDOF_CHANNELS.get(name)
         if human is not None:
             by_human.setdefault(human, set()).add(name)
-    for target, source in (("Chest", "UpperChest"), ("Head", "Neck")):
+    for target, source in MUSCLE_FOLD_SOURCES.items():
         if source not in calibration.bones:
             by_human.setdefault(target, set()).update(by_human.get(source, ()))
     for child, source in parent_twist.items():

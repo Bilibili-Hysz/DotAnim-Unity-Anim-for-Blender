@@ -244,7 +244,7 @@ def _aliases() -> dict[str, tuple[str, ...]]:
         names[human].append(alias)
     for side, short, east_asian_side in _SIDES:
         for joint, latin, localized in (
-            ("Shoulder", ("Clavicle", "Collar", "Collarbone"), ("肩",)),
+            ("Shoulder", ("Clavicle", "Collar", "Collarbone", "Sholder"), ("肩",)),
             ("UpperArm", ("Arm", "ArmUpper", "Humerus", "ShldrBend"), ("腕", "臂", "上臂", "大臂")),
             ("LowerArm", ("ForeArm", "Elbow", "ArmLower", "Radius", "ForearmBend"), ("ひじ", "肘", "前臂", "小臂")),
             ("Hand", ("Wrist", "Palm"), ("手首", "手", "手腕")),
