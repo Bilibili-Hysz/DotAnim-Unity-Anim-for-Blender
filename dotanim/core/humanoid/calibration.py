@@ -781,7 +781,7 @@ def _plausible_mesh_origin(rest: Mapping[str, Mat4], bone_map: Mapping[str, str]
         toes = bone_map.get(side + "Toes")
         if toes is not None:
             toe = rest[toes][1][3]
-            if not -0.02 * hip <= toe <= min(ankle, 0.07 * hip) or 0.0 < toe < -mesh_ground:
+            if not -0.02 * hip <= toe <= min(ankle, 0.10 * hip) or 0.0 < toe < -mesh_ground:
                 return False
     return True
 

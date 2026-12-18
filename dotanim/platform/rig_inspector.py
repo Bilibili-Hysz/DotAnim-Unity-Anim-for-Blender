@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from math import isfinite
 from typing import cast
@@ -127,21 +127,29 @@ def estimate_rig_ground_y_unity(
     armature_obj: bpy.types.Object,
     *,
     up_axis_blender: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    foot_bones: Collection[str] = (),
 ) -> float | None:
-    """Find the lowest rest vertex in the origin-relative Humanoid frame."""
+    """Prefer foot-weighted rest vertices, falling back to the whole rig's minimum height."""
     world = armature_obj.matrix_world
     to_rig = Matrix.Translation(-world.translation) if rig_info.humanoid_basis is not None else world.inverted_safe()
     up = None if up_axis_blender == (0.0, 0.0, 1.0) else Vector(up_axis_blender)
-    lowest = None
+    foot_set = frozenset(foot_bones)
+    all_lowest = foot_lowest = None
     for mesh in rig_info.meshes.values():
-        if mesh.data.vertices:
-            to_humanoid = to_rig @ mesh.matrix_world
-            if up is None:
-                height = min((to_humanoid @ vertex.co).z for vertex in mesh.data.vertices)
-            else:
-                height = min(up.dot(to_humanoid @ vertex.co) for vertex in mesh.data.vertices)
-            lowest = height if lowest is None else min(lowest, height)
-    return lowest
+        if not mesh.data.vertices:
+            continue
+        to_humanoid = to_rig @ mesh.matrix_world
+        foot_groups = {group.index for group in mesh.vertex_groups if group.name in foot_set} if foot_set else set()
+        for vertex in mesh.data.vertices:
+            point = to_humanoid @ vertex.co
+            height = point.z if up is None else up.dot(point)
+            if all_lowest is None or height < all_lowest:
+                all_lowest = height
+            if not foot_groups or (foot_lowest is not None and height >= foot_lowest):
+                continue
+            if any(item.group in foot_groups and item.weight > 0.0 for item in vertex.groups):
+                foot_lowest = height
+    return foot_lowest if foot_lowest is not None else all_lowest
 
 
 def _frame_axes(world: Matrix) -> Matrix | None:
