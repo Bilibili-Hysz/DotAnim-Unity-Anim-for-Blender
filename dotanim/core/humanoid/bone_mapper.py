@@ -61,7 +61,17 @@ _HELPER_SEGMENTS = frozenset(
         "helper",
         "driver",
         "mech",
+        "vb",
+        "interaction",
+        "out",
+        "in",
+        "bicep",
+        "tricep",
         "pec",
+        "lat",
+        "deltoid",
+        "fwd",
+        "bck",
         "scap",
         "weapon",
         "prop",
@@ -162,7 +172,6 @@ def _is_helper_leaf(leaf: str) -> bool:
         or not _HELPER_SEGMENTS.isdisjoint(segments)
         or _COMPOUND_HELPER.search(stripped) is not None
         or _RIGIFY_SPLIT.fullmatch(folded) is not None
-        or ("clavicle" in segments and "out" in segments)
         or _MMD_HELPER.search(compact) is not None
         or (_MMD_TIP.search(compact) is not None and _MMD_TOE.search(compact) is None)
     )
@@ -205,7 +214,7 @@ def _numbered_fingers(digit: str, index: int, side: str, short: str, east_asian_
 def _aliases() -> dict[str, tuple[str, ...]]:
     names = {human: [human] for human in HUMAN_BONES}
     names["Hips"] += ["Pelvis", "下半身", "Lower Body", "Hip", "腰", "Waist", "センター", "Center", "Centre", "root.x"]
-    names["Spine"] += ["上半身", "Upper Body", "Spine0", "Spine01", "AbdomenLower"]
+    names["Spine"] += ["上半身", "Upper Body", "Spine0", "Spine01", "AbdomenLower", "Stomach"]
     names["Chest"] += [
         "Spine1",
         "上半身2",
@@ -317,8 +326,12 @@ def _candidate_key(leaf: str, rigify_spine: bool) -> tuple[str, bool, bool] | No
         return _alias_key(human), False, False
     if split := _RIGIFY_SPLIT.fullmatch(folded):
         return _alias_key(split[1]), True, False
-    if _NECK_TWIST.fullmatch(folded):
+    # Preserve Character Creator's neck fallback, excluding UE corrective names.
+    if _NECK_TWIST.fullmatch(folded) and not folded.startswith("neck_twist_"):
         return key, True, False
+    # Only the VRM spelling is eligible for the contextual thumb rule below.
+    if folded in ("leftthumbmetacarpal", "rightthumbmetacarpal"):
+        return folded, False, False
     # Generic rigs can name their hand Palm. Rigify's DEF-palm bones are metacarpals.
     if key in _PALM_KEYS and not folded.startswith((*_CONTROL_PREFIXES, "def-", "def_", "def.")):
         return key, True, False
@@ -365,7 +378,7 @@ def _disambiguate_aliases(
     if numbered and (soma or chain(torso)) and mapping.get("Chest") != unique["chest"]:
         overrides.update(spine1="spine", spine2="chest", chest="upperchest")
 
-    for side, short, _ in _SIDES:
+    for side, short, east_asian_side in _SIDES:
         upper_leg = side + "UpperLeg"
         leg_keys = set(map(_alias_key, _sided("Leg", side, short)))
         knee_keys = set(map(_alias_key, _sided("Knee", side, short)))
@@ -381,10 +394,25 @@ def _disambiguate_aliases(
             ):
                 overrides[leg] = _alias_key(upper_leg)
 
+        thumb = prefix + "thumb"
+        metacarpal = thumb + "metacarpal"
+        proximal = thumb + "proximal"
+        intermediate = thumb + "intermediate"
+        distal = thumb + "distal"
+        if intermediate not in keys and chain((metacarpal, proximal, distal), signature=True):
+            overrides[metacarpal] = proximal
+            overrides[proximal] = intermediate
+
         *zero_based, fourth = _THUMB_KEYS[side]
         if all(keys & forms for forms in zero_based) and not keys & fourth:
             for joint, forms in zip(_JOINTS, zero_based, strict=True):
                 overrides.update(dict.fromkeys(forms, _alias_key(side + "Thumb" + joint)))
+        elif keys & fourth:
+            # Existing PMX aliases use 0..2. Shift only a complete 1..3 chain.
+            japanese = [set(map(_alias_key, _localized(f"親指{i}", short, east_asian_side))) for i in range(4)]
+            if keys.isdisjoint(japanese[0]) and all(keys & forms for forms in japanese[1:]):
+                for joint, forms in zip(_JOINTS, japanese[1:], strict=True):
+                    overrides.update(dict.fromkeys(keys & forms, _alias_key(side + "Thumb" + joint)))
 
         if not soma:
             continue

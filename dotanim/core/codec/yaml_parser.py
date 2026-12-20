@@ -10,13 +10,13 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from io import BufferedReader, BytesIO, RawIOBase, StringIO, TextIOWrapper
+from io import BufferedReader, BytesIO, RawIOBase, TextIOWrapper
 from itertools import pairwise
 from math import inf, isfinite, isinf, remainder
 from os import SEEK_END, PathLike, fstat
 from pathlib import Path
 from stat import S_ISREG
-from typing import BinaryIO
+from typing import BinaryIO, TextIO
 from warnings import warn
 
 from ..evaluator import curve_value_range, evaluate_curve, evaluate_quaternion_channels
@@ -237,33 +237,123 @@ def _assign(
     setattr(target, attribute, value)
 
 
-def _read_keys(rows, axes: str, components: tuple[list[Keyframe], ...], budget: _DecodeBudget) -> None:
-    for row in rows:
-        budget.take("keyframes", len(components), MAX_KEYFRAMES)
-        fields = dict(row)
+def _key_pattern(axes: str) -> re.Pattern[str]:
+    number = r"(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+
+    def field(token: str) -> str:
         if not axes:
-            components[0].append(_scalar_key(fields))
-            continue
-        if "time" not in fields or "value" not in fields:
-            raise ValueError("Unity keyframes require time and value")
-        time = validate_key_time(parse_float(fields["time"]))
-        tangent = _int(fields.get("tangentMode", "0"))
-        weighted = _int(fields.get("weightedMode", "0"))
-        numbers = []
-        for index, key in enumerate(_KEY_NUMBERS):
-            if key not in fields:
-                values = ((0.0 if index < 3 else 1.0 / 3.0),) * len(axes)
-            elif key in ("inSlope", "outSlope"):
-                values = _vector_slopes(fields[key], axes)
-            elif fields[key].startswith("{"):
-                values = parse_vector(fields[key], axes)
+            return token
+        return r"\{" + ", ".join(f"{axis}: {token}" for axis in axes) + r"\}"
+
+    component = field(number)
+    default = field(r"0\.3333333333333333")
+    # Require a visible dedent. Even after outWeight there might be another
+    # field overriding an earlier one, possibly after a comment or blank line.
+    return re.compile(
+        "      - serializedVersion: 3\n"
+        f"        time: {number}\n"
+        f"        value: {component}\n"
+        f"        inSlope: {component}\n"
+        f"        outSlope: {component}\n"
+        "(?:        tangentMode: 0\n        weightedMode: 0\n"
+        f"        inWeight: {default}\n        outWeight: {default}\n"
+        "|        tangentMode: (-?[0-9]{1,10})\n        weightedMode: (-?[0-9]{1,10})\n"
+        f"        inWeight: {component}\n        outWeight: {component}\n)"
+        r"(?= {0,7}[^ #\r\n])"
+    )
+
+
+_KEY_PATTERNS = {axes: _key_pattern(axes) for axes in ("", "xyz", "xyzw")}
+
+
+def _read_standard_keys(lines: Lines, axes: str, components: tuple[list[Keyframe], ...], budget: _DecodeBudget) -> None:
+    rows = lines.match_rows(_KEY_PATTERNS[axes])
+    if not axes:
+        append = components[0].append
+        for row in rows:
+            budget.take("keyframes", 1, MAX_KEYFRAMES)
+            value = float(row[2])
+            in_slope = _parse_slope(row[3])
+            out_slope = _parse_slope(row[4])
+            if row[5] is None:
+                in_weight = out_weight = 1.0 / 3.0
+                tangent = weighted = 0
             else:
-                values = (parse_float(fields[key]),) * len(axes)
-            numbers.append(values)
-        for channel, values in zip(components, zip(*numbers, strict=True), strict=True):
-            value, in_slope, out_slope, in_weight, out_weight = values
-            validate_key_numbers(*values)
+                in_weight, out_weight = float(row[7]), float(row[8])
+                tangent, weighted = int(row[5]), int(row[6])
+            validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
+            time = validate_key_time(float(row[1]))
+            append(Keyframe(time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight))
+        return
+
+    width = len(axes)
+    # Group 1 is time, then three vectors, two modes, and two weight vectors.
+    mode = 2 + 3 * width
+    weights = mode + 2
+    for row in rows:
+        budget.take("keyframes", width, MAX_KEYFRAMES)
+        time = validate_key_time(float(row[1]))
+        default = row[mode] is None
+        tangent = 0 if default else int(row[mode])
+        weighted = 0 if default else int(row[mode + 1])
+        for index, channel in enumerate(components):
+            value = float(row[2 + index])
+            in_slope = _parse_slope(row[2 + width + index])
+            out_slope = _parse_slope(row[2 + 2 * width + index])
+            in_weight = 1.0 / 3.0 if default else float(row[weights + index])
+            out_weight = 1.0 / 3.0 if default else float(row[weights + width + index])
+            validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
             channel.append(Keyframe(time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight))
+
+
+def _read_keys(
+    lines: Lines,
+    indent: int,
+    axes: str,
+    components: tuple[list[Keyframe], ...],
+    budget: _DecodeBudget,
+    *,
+    editor: bool = False,
+) -> None:
+    standard_indent = indent == 6 and lines.current is not None and lines.current[0] == 6
+    if standard_indent:
+        _read_standard_keys(lines, axes, components, budget)
+        if lines.current is None or lines.current[0] != 6:
+            return
+    for depth, first in sequence(lines, indent):
+        budget.take("keyframes", len(components), MAX_KEYFRAMES)
+        row = flow_mapping(first) if first.startswith("{") else mapping(lines, depth, first)
+        if editor:
+            components[0].append(_editor_key(row))
+        elif axes:
+            _vector_key(dict(row), axes, components)
+        else:
+            components[0].append(_scalar_key(dict(row)))
+        if standard_indent:
+            _read_standard_keys(lines, axes, components, budget)
+
+
+def _vector_key(fields: dict[str, str], axes: str, components: tuple[list[Keyframe], ...]) -> None:
+    if "time" not in fields or "value" not in fields:
+        raise ValueError("Unity keyframes require time and value")
+    time = validate_key_time(parse_float(fields["time"]))
+    tangent = _int(fields.get("tangentMode", "0"))
+    weighted = _int(fields.get("weightedMode", "0"))
+    numbers = []
+    for index, key in enumerate(_KEY_NUMBERS):
+        if key not in fields:
+            values = ((0.0 if index < 3 else 1.0 / 3.0),) * len(axes)
+        elif key in ("inSlope", "outSlope"):
+            values = _vector_slopes(fields[key], axes)
+        elif fields[key].startswith("{"):
+            values = parse_vector(fields[key], axes)
+        else:
+            values = (parse_float(fields[key]),) * len(axes)
+        numbers.append(values)
+    for channel, values in zip(components, zip(*numbers, strict=True), strict=True):
+        value, in_slope, out_slope, in_weight, out_weight = values
+        validate_key_numbers(*values)
+        channel.append(Keyframe(time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight))
 
 
 def _scalar_key(fields: dict[str, str]) -> Keyframe:
@@ -322,11 +412,7 @@ def _read_track_curve(value, lines, item_indent, track, axes, components, budget
                 if _unsupported_flow_row(flow):
                     unsupported[section] = None
                 continue
-            rows = (
-                flow_mapping(first) if first.startswith("{") else mapping(lines, depth, first)
-                for depth, first in sequence(lines, curve_indent)
-            )
-            _read_keys(rows, axes, components, budget)
+            _read_keys(lines, curve_indent, axes, components, budget)
             if any(
                 right.time < left.time or (
                     float32(right.time) == float32(left.time) and right.value != left.value
@@ -486,15 +572,11 @@ def _read_editor_curve(track: _EditorCurve, value: str, lines: Lines, indent: in
         curve_fields.add(field)
         if field == "m_Curve":
             if plain_scalar(scalar):
-                rows = (flow_mapping(item) for item in _flow_sequence(scalar, lines, depth))
+                for item in _flow_sequence(scalar, lines, depth):
+                    budget.take("keyframes", 1, MAX_KEYFRAMES)
+                    track.keyframes.append(_editor_key(flow_mapping(item)))
             else:
-                rows = (
-                    flow_mapping(first) if first.startswith("{") else mapping(lines, key_depth, first)
-                    for key_depth, first in sequence(lines, depth)
-                )
-            for row in rows:
-                budget.take("keyframes", 1, MAX_KEYFRAMES)
-                track.keyframes.append(_editor_key(row))
+                _read_keys(lines, depth, "", (track.keyframes,), budget, editor=True)
             if not track.keyframes and not plain_scalar(scalar):
                 raise ValueError("Expected a Unity YAML keyframe sequence")
         elif field in CURVE_FIELDS:
@@ -954,8 +1036,11 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
     return _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy)
 
 
-def _parse_lines(source: Iterable[str]) -> AnimClipIR:
-    lines = Lines(source)
+def _parse_lines(source: str | TextIO) -> AnimClipIR:
+    if isinstance(source, str):
+        lines = Lines((source,))
+    else:
+        lines = Lines(iter(lambda: "".join(source.readlines(64 * 1024)), ""))
     documents = 0
     anchor = None
     serialized = False
@@ -995,7 +1080,10 @@ def _parse_lines(source: Iterable[str]) -> AnimClipIR:
 
 def parse_anim_text(text: str) -> AnimClipIR:
     """Parse the first AnimationClip document in Unity YAML text."""
-    return _parse_lines(StringIO(text.removeprefix("\ufeff"), newline=None))
+    text = text.removeprefix("\ufeff")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _parse_lines(text)
 
 
 def _check_size(size: int, limit: int) -> None:

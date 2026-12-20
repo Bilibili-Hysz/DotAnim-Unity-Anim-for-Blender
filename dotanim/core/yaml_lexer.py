@@ -3,7 +3,7 @@
 
 import re
 from collections.abc import Iterable, Iterator
-from math import inf, nan
+from math import inf, isfinite, nan
 from os import PathLike
 from pathlib import Path
 from stat import S_ISREG
@@ -224,21 +224,47 @@ def parse_float(text: str) -> float:
 
 
 class Lines:
-    """One line of lookahead for Unity's block mappings and sequences."""
+    """One line of lookahead over individual lines or chunks ending on line boundaries."""
 
     def __init__(self, lines: Iterable[str]) -> None:
-        self._lines = iter(lines)
+        self._chunks = iter(lines)
+        self._chunk = ""
+        self._start = self._next = 0
         self.current: tuple[int, str] | None = None
         self.advance()
 
     def advance(self) -> None:
         """Read the next non-comment, non-blank line."""
-        for raw in self._lines:
+        while True:
+            while self._next >= len(self._chunk):
+                chunk = next(self._chunks, None)
+                if chunk is None:
+                    self.current = None
+                    return
+                self._chunk = chunk
+                self._next = 0
+            self._start = self._next
+            newline = self._chunk.find("\n", self._start)
+            self._next = len(self._chunk) if newline == -1 else newline + 1
+            raw = self._chunk[self._start : self._next]
             content = raw.lstrip(" ")
             if content and content[0] not in "#\r\n":
                 self.current = (len(raw) - len(content), content.rstrip())
                 return
-        self.current = None
+
+    def match_rows(self, pattern: re.Pattern[str]) -> Iterator[re.Match[str]]:
+        """Consume complete consecutive rows, leaving the first unmatched line current."""
+        if self.current is None:
+            return
+        start = self._start
+        while match := pattern.match(self._chunk, start):
+            if match.end() == start:
+                break
+            start = match.end()
+            yield match
+        if start != self._start:
+            self._next = start
+            self.advance()
 
 
 def mapping(lines: Lines, indent: int, first: str = "") -> Iterator[tuple[str, str]]:
@@ -381,12 +407,19 @@ def format_scalar(value: str | float | int | bool) -> str:
         return '"' + "".join(escaped) + '"'
     if isinstance(value, int):
         return str(int(value))
-    if value == 0:
+    return format_float(value)
+
+
+def format_float(value: float) -> str:
+    """Format a numeric curve component with Unity's zero and infinity spellings."""
+    if type(value) is not float and isinstance(value, int):
+        return str(int(value))
+    if value == 0.0:
         return "0"
-    if value == inf:
-        return "Infinity"
-    if value == -inf:
-        return "-Infinity"
+    if value == 1.0 / 3.0:
+        return "0.3333333333333333"
+    if isfinite(value):
+        return repr(value).removesuffix(".0")
     if value != value:
         return "NaN"
-    return repr(value).removesuffix(".0")
+    return "Infinity" if value > 0 else "-Infinity"

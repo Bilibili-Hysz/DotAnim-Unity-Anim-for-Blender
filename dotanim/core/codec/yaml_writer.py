@@ -3,8 +3,9 @@
 
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
+from functools import lru_cache
 from io import StringIO
 from itertools import chain
 from pathlib import Path
@@ -27,6 +28,7 @@ from ..yaml_lexer import (
     RAW_REFERENCE_FIELDS,
     SETTINGS_FIELDS,
     TRANSFORM_SECTIONS,
+    format_float,
     format_scalar,
 )
 from .yaml_bindings import (
@@ -36,15 +38,35 @@ from .yaml_bindings import (
 )
 from .yaml_parser import parse_anim_file, validate_key_numbers, validate_key_time
 
+_DEFAULT_WEIGHTS = f"        inWeight: {format_float(1 / 3)}\n        outWeight: {format_float(1 / 3)}\n"
+
 
 def _vector(axes: str, values: tuple[float, ...]) -> str:
     return "{" + ", ".join(f"{axis}: {format_scalar(value)}" for axis, value in zip(axes, values, strict=True)) + "}"
 
 
-def _curve_value(keys: tuple[Keyframe, ...], axes: str, field: str) -> str:
-    if axes:
-        return _vector(axes, tuple(getattr(key, field) for key in keys))
-    return format_scalar(getattr(keys[0], field))
+def _xyz(x: float, y: float, z: float) -> str:
+    return f"{{x: {format_float(x)}, y: {format_float(y)}, z: {format_float(z)}}}"
+
+
+def _xyzw(x: float, y: float, z: float, w: float) -> str:
+    return f"{{x: {format_float(x)}, y: {format_float(y)}, z: {format_float(z)}, w: {format_float(w)}}}"
+
+
+def _vector_rows(channels: tuple[list[Keyframe], ...], path: str) -> Iterator[tuple[Keyframe, ...]]:
+    for keys in zip(*channels, strict=True):
+        first = keys[0]
+        for key in keys:
+            validate_key_time(key.time)
+            validate_key_numbers(key.value, key.in_slope, key.out_slope, key.in_weight, key.out_weight)
+        for key in keys[1:]:
+            if (
+                key.time != first.time
+                or key.tangent_mode != first.tangent_mode
+                or key.weighted_mode != first.weighted_mode
+            ):
+                raise ValueError(f"Unity vector curve at {path!r} requires matching key times and tangent modes")
+        yield keys
 
 
 def _emit_curve(
@@ -52,6 +74,7 @@ def _emit_curve(
     track: FloatTrack | TransformTrack,
     channels: tuple[list[Keyframe], ...],
     axes: str,
+    format_time: Callable[[float], str],
     component: str = "",
 ) -> None:
     if len(channels) != (len(axes) or 1):
@@ -60,29 +83,53 @@ def _emit_curve(
         raise ValueError(f"Unity vector curve at {track.path!r} requires equal component key counts")
     target.write("      serializedVersion: 2\n")
     target.write("      m_Curve:\n" if channels[0] else "      m_Curve: []\n")
-    for keys in zip(*channels, strict=True):
-        first = keys[0]
-        for key in keys:
+    write = target.write
+    if not axes:
+        for key in channels[0]:
             validate_key_time(key.time)
             validate_key_numbers(key.value, key.in_slope, key.out_slope, key.in_weight, key.out_weight)
-        if axes and any(
-            key.time != first.time
-            or key.tangent_mode != first.tangent_mode
-            or key.weighted_mode != first.weighted_mode
-            for key in keys[1:]
-        ):
-            raise ValueError(f"Unity vector curve at {track.path!r} requires matching key times and tangent modes")
-        target.write(
-            f"      - serializedVersion: 3\n"
-            f"        time: {format_scalar(first.time)}\n"
-            f"        value: {_curve_value(keys, axes, 'value')}\n"
-            f"        inSlope: {_curve_value(keys, axes, 'in_slope')}\n"
-            f"        outSlope: {_curve_value(keys, axes, 'out_slope')}\n"
-            f"        tangentMode: {first.tangent_mode}\n"
-            f"        weightedMode: {first.weighted_mode}\n"
-            f"        inWeight: {_curve_value(keys, axes, 'in_weight')}\n"
-            f"        outWeight: {_curve_value(keys, axes, 'out_weight')}\n"
-        )
+            weights = _DEFAULT_WEIGHTS
+            if key.in_weight != 1 / 3 or key.out_weight != 1 / 3:
+                weights = (
+                    f"        inWeight: {format_float(key.in_weight)}\n"
+                    f"        outWeight: {format_float(key.out_weight)}\n"
+                )
+            write(
+                "      - serializedVersion: 3\n"
+                f"        time: {format_time(key.time)}\n"
+                f"        value: {format_float(key.value)}\n"
+                f"        inSlope: {format_float(key.in_slope)}\n"
+                f"        outSlope: {format_float(key.out_slope)}\n"
+                f"        tangentMode: {key.tangent_mode}\n"
+                f"        weightedMode: {key.weighted_mode}\n"
+                f"{weights}"
+            )
+    elif axes == "xyz":
+        for x, y, z in _vector_rows(channels, track.path):
+            write(
+                "      - serializedVersion: 3\n"
+                f"        time: {format_time(x.time)}\n"
+                f"        value: {_xyz(x.value, y.value, z.value)}\n"
+                f"        inSlope: {_xyz(x.in_slope, y.in_slope, z.in_slope)}\n"
+                f"        outSlope: {_xyz(x.out_slope, y.out_slope, z.out_slope)}\n"
+                f"        tangentMode: {x.tangent_mode}\n"
+                f"        weightedMode: {x.weighted_mode}\n"
+                f"        inWeight: {_xyz(x.in_weight, y.in_weight, z.in_weight)}\n"
+                f"        outWeight: {_xyz(x.out_weight, y.out_weight, z.out_weight)}\n"
+            )
+    else:
+        for x, y, z, w in _vector_rows(channels, track.path):
+            write(
+                "      - serializedVersion: 3\n"
+                f"        time: {format_time(x.time)}\n"
+                f"        value: {_xyzw(x.value, y.value, z.value, w.value)}\n"
+                f"        inSlope: {_xyzw(x.in_slope, y.in_slope, z.in_slope, w.in_slope)}\n"
+                f"        outSlope: {_xyzw(x.out_slope, y.out_slope, z.out_slope, w.out_slope)}\n"
+                f"        tangentMode: {x.tangent_mode}\n"
+                f"        weightedMode: {x.weighted_mode}\n"
+                f"        inWeight: {_xyzw(x.in_weight, y.in_weight, z.in_weight, w.in_weight)}\n"
+                f"        outWeight: {_xyzw(x.out_weight, y.out_weight, z.out_weight, w.out_weight)}\n"
+            )
     if isinstance(track, TransformTrack) and component:
         meta = track.curve_meta(component)
         for field, val in zip(CURVE_FIELDS, meta, strict=True):
@@ -212,6 +259,8 @@ def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> No
     emit_clip_field("m_Compressed")
     emit_clip_field("m_UseHighQualityCurve")
 
+    # Baked channels commonly share a sampling grid. Bound reuse to this export.
+    format_time = lru_cache(maxsize=4096, typed=True)(format_float)
     for section, (field, axes) in TRANSFORM_SECTIONS.items():
         tracks = [
             (track, channels) for track in clip.transform_tracks if (channels := getattr(track, field)) is not None
@@ -219,7 +268,7 @@ def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> No
         target.write(f"  {section}:\n" if tracks else f"  {section}: []\n")
         for track, channels in tracks:
             target.write("  - curve:\n")
-            _emit_curve(target, track, channels, axes, field)
+            _emit_curve(target, track, channels, axes, format_time, field)
             target.write(f"    path: {format_scalar(track.path)}\n")
             include_key_times(channels[0])
         if section == "m_RotationCurves":
@@ -229,7 +278,7 @@ def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> No
     float_wrapper = "  - serializedVersion: 2\n    curve:\n" if version >= 7 else "  - curve:\n"
     for track in clip.float_tracks:
         target.write(float_wrapper)
-        _emit_curve(target, track, (track.keyframes,), "")
+        _emit_curve(target, track, (track.keyframes,), "", format_time)
         target.write(
             f"    attribute: {format_scalar(track.attribute)}\n    path: {format_scalar(track.path)}\n"
             f"    classID: {track.class_id}\n    script: {_normalized_script(track.script)}\n"
