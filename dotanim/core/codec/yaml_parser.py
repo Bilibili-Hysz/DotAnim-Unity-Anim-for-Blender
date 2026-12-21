@@ -9,7 +9,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from io import BufferedReader, BytesIO, RawIOBase, TextIOWrapper
 from itertools import pairwise
 from math import inf, isfinite, isinf, remainder
@@ -691,7 +691,10 @@ def _baked_euler_angles(curves: list[list[Keyframe]], index: int, time: float, o
     angles = []
     for i, (a, b, delta) in enumerate(zip(left, right, alternate if flip else deltas, strict=True)):
         slope = -b.in_slope if flip and i == middle else b.in_slope
-        angles.append(evaluate_curve([a, replace(b, value=a.value + delta, in_slope=slope)], time))
+        end = Keyframe(
+            b.time, a.value + delta, slope, b.out_slope, b.tangent_mode, b.weighted_mode, b.in_weight, b.out_weight,
+        )
+        angles.append(evaluate_curve([a, end], time))
     return angles
 
 

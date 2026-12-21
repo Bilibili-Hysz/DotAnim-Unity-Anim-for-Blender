@@ -112,10 +112,12 @@ def _append_import_segment(
     a = left.frame
     width = (b - a) / 3.0
     h1, h2 = handles
-    right = BezierPoint(b, value, (b, value), (b, value))
-    if held and max(abs(x - left.value) for x in (h1, h2, before)) < 1e-12:
+    left.interpolation = "BEZIER"
+    point = b, value
+    handle_left = point
+    if held and max(abs(h1 - left.value), abs(h2 - left.value), abs(before - left.value)) < 1e-12:
         left.interpolation = "CONSTANT"
-    elif abs(before - value) > 1e-10:
+    elif before != value and abs(before - value) > 1e-10:
         # One component contains smooth motion AND a jump. Keep the cubic up
         # to a guard key, then hold for the last fraction of a Blender frame.
         guard = _float_frame(b - min(0.0005, (b - a) / 4.0))
@@ -128,16 +130,17 @@ def _append_import_segment(
             left.interpolation = "CONSTANT"
     else:
         left.handle_right = (a + width, h1)
-        right.handle_left = (b - width, h2)
-    points.append(right)
+        handle_left = (b - width, h2)
+    points.append(BezierPoint(b, value, handle_left, point))
 
 
 def _align_pose(
     pose: PoseChannels, reference: PoseChannels, euler_order: str, euler_orders: dict[str, str] | None
 ) -> PoseChannels:
     for path, values in pose.items():
-        if path.endswith("rotation_quaternion") and quat_dot(reference[path], values) < 0.0:
-            pose[path] = tuple(-v for v in values)
+        if path.endswith("rotation_quaternion"):
+            if quat_dot(reference[path], values) < 0.0:
+                pose[path] = -values[0], -values[1], -values[2], -values[3]
         elif path.endswith("rotation_euler"):
             ref = reference[path]
             if max(abs(a - b) for a, b in zip(values, ref, strict=True)) > 1.5:
@@ -264,7 +267,8 @@ def _pose_segment_fitter(sample, curves, euler_order, euler_orders):
         mid = _align_pose(sample(ta + dt / 2.0), one, euler_order, euler_orders)
         two = _align_pose(sample(tb - dt / 3.0), mid, euler_order, euler_orders)
         _align_pose(before, two, euler_order, euler_orders)
-        _align_pose(end, before, euler_order, euler_orders)
+        if end is not before:
+            _align_pose(end, before, euler_order, euler_orders)
         middle = (a + b) / 2.0
         can_split = depth < 8 and _float_frame(a) < _float_frame(middle) < _float_frame(b)
         # Quaternion normalization, IK and weighted handles can make pose channels non-cubic.
@@ -292,9 +296,9 @@ def _pose_segment_fitter(sample, curves, euler_order, euler_orders):
             fit(middle, b, tm, tb, mid, end, before, held, depth + 1)
             return
         for path, components in curves.items():
+            handles, limits, values = controls[path], before[path], end[path]
             for i, points in enumerate(components):
-                points[-1].interpolation = "BEZIER"
-                _append_import_segment(points, b, controls[path][i], before[path][i], end[path][i], held)
+                _append_import_segment(points, b, handles[i], limits[i], values[i], held)
 
     return fit
 

@@ -35,11 +35,11 @@ from ..core.evaluator import (
     CYCLE_INFINITY,
     align_quaternion_keys,
     curve_sample_time,
-    evaluate_curve,
+    prepare_curve_evaluator,
     stepped_interval,
 )
 from ..core.humanoid.human_trait import IK_GOALS
-from ..core.humanoid.sampling import humanoid_duration, is_unity_dense_humanoid_track, sample_human_track
+from ..core.humanoid.sampling import humanoid_duration, is_unity_dense_humanoid_track, prepare_human_track
 from ..core.math_utils import ensure_quat_continuity, float32, quat_normalize
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, iter_keyframe_channels
 from ..platform.action_io import (
@@ -113,7 +113,7 @@ from .options import (
     ImportOptions,
     ImportResult,
 )
-from .source_fidelity import inspect_source_fidelity
+from .source_fidelity import encode_source_snapshot, inspect_source_fidelity
 
 _UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED_FILENAME = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])", re.IGNORECASE)
@@ -130,6 +130,7 @@ _PARSED_CLIP_CACHE: OrderedDict[
 def clear_parsed_clip_cache() -> None:
     """Release parsed clips from the current session."""
     _PARSED_CLIP_CACHE.clear()
+    encode_source_snapshot.cache_clear()
 
 
 def _unsupported_sections_warning(clip: AnimClipIR, path: Path) -> str | None:
@@ -194,7 +195,13 @@ def _load_clip(path: Path, *, max_bytes: int | None):
         ):
             _PARSED_CLIP_CACHE.popitem(last=False)
     # Keyframe fields are scalar. Copy dense channels without recursively visiting every number.
-    channels = {id(keys): [replace(key) for key in keys] for keys in iter_keyframe_channels(clip)}
+    channels = {
+        id(keys): [
+            Keyframe(k.time, k.value, k.in_slope, k.out_slope, k.tangent_mode, k.weighted_mode, k.in_weight, k.out_weight)
+            for k in keys
+        ]
+        for keys in iter_keyframe_channels(clip)
+    }
     return copy.deepcopy(clip, channels), stamp
 
 
@@ -437,14 +444,16 @@ def _crop_scalar(keys, pre, post, probes, precision, dense, rate, default):
         return (default for _ in probes)
     if dense is not None:
         source = replace(dense, keyframes=keys)
-        return (sample_human_track(source, time, rate) for time in probes)
+        return map(prepare_human_track(source, rate), probes)
     first, last = keys[0].time, keys[-1].time
+
+    at = prepare_curve_evaluator(keys)
 
     def sample(time):
         wrapped = curve_sample_time(time, first, last, pre, post)
         if abs(wrapped - first) <= 40 * max(ulp(time), precision):
             return keys[0].value
-        return evaluate_curve(keys, wrapped)
+        return at(wrapped)
 
     return (sample(time) for time in probes)
 
@@ -505,7 +514,11 @@ def _preserve_passthrough(clip, start, end, offset):
                 continue
         for keys in channels:
             if keys and not contained:
-                keys[:] = [replace(keys[0], time=start - offset)]
+                key = keys[0]
+                keys[:] = [Keyframe(
+                    start - offset, key.value, key.in_slope, key.out_slope, key.tangent_mode,
+                    key.weighted_mode, key.in_weight, key.out_weight,
+                )]
             elif offset:
                 for key in keys:
                     key.time -= offset

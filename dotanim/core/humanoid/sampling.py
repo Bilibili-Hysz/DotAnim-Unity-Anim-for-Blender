@@ -2,11 +2,12 @@
 """Unity Humanoid scalar sampling before muscle-to-pose conversion."""
 
 from bisect import bisect_right
+from collections.abc import Callable
 from itertools import pairwise
 from math import floor, isfinite
 from operator import attrgetter
 
-from ..evaluator import CONSTANT_INFINITY, evaluate_curve, stepped_interval
+from ..evaluator import CONSTANT_INFINITY, evaluate_curve, prepare_curve_evaluator, stepped_interval
 from ..ir import AnimClipIR, FloatTrack
 
 _key_time = attrgetter("time")
@@ -42,6 +43,36 @@ def is_unity_dense_humanoid_track(track: FloatTrack, clip_duration: float, sampl
         if not isfinite(tick) or abs(tick - round(tick)) > 1e-3:
             return False
     return True
+
+
+def prepare_human_track(track: FloatTrack, dense_rate: float | None = None) -> Callable[[float], float]:
+    """Bind the curve cursor and reuse the dense cell across adaptive pose probes."""
+    keys = track.keyframes
+    at = prepare_curve_evaluator(keys, track.pre_infinity, track.post_infinity)
+    if not dense_rate or dense_rate <= 0.0:
+        return at
+    jumps = [right.time for left, right in pairwise(keys) if stepped_interval(left, right)]
+    cell = None
+    stepped = False
+    first = last = 0.0
+
+    def sample(time: float) -> float:
+        nonlocal cell, stepped, first, last
+        frame = time * dense_rate
+        start = floor(frame)
+        if cell != start:
+            left, right = start / dense_rate, (start + 1) / dense_rate
+            index = bisect_right(jumps, left) if jumps else 0
+            stepped = index < len(jumps) and jumps[index] <= right
+            if not stepped:
+                first, last = at(left), at(right)
+            cell = start
+        if stepped:
+            return at(time)
+        fraction = frame - start
+        return first + fraction * (last - first) if fraction else first
+
+    return sample
 
 
 def sample_human_track(track: FloatTrack, time: float, dense_rate: float | None = None) -> float:

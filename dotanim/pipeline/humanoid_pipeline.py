@@ -11,7 +11,6 @@ from dataclasses import dataclass, field, replace
 from functools import cache, lru_cache
 from itertools import pairwise
 from math import ceil, isfinite, pi
-from typing import cast
 
 import bpy
 from mathutils import Matrix
@@ -35,7 +34,7 @@ from ..core.humanoid.muscle_solver import (
     prepare_humanoid_forward, twist_links,
 )
 from ..core.humanoid.parallel_twist import resolve_effective_limb_rotations
-from ..core.humanoid.sampling import humanoid_duration, sample_human_track
+from ..core.humanoid.sampling import humanoid_duration, prepare_human_track
 from ..core.humanoid.visual_pose import visual_rotation_quat
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, TransformTrack
 from ..core.math_utils import (
@@ -58,6 +57,7 @@ from ..platform.action_io import (
     ensure_armature_pose,
     ensure_slot_channelbag,
     is_active_action,
+    keyframe_samples,
     object_slot_for_export,
     pose_bone_from_path,
     slot_binding_key,
@@ -128,7 +128,7 @@ from .humanoid_samples import (
     LocalPose,
     encode_humanoid_curves,
     human_motion,
-    sample_local_pose,
+    prepare_local_pose_sampler,
 )
 from .source_fidelity import (
     SOURCE_FIDELITY_KEY,
@@ -307,12 +307,17 @@ def _humanoid_pose_solver(
     has_rotation = include_root and any(name in tracks for name in ROOT_Q)
 
     def sample(values: dict[str, float]) -> LocalPose:
-        root_t = cast(Vec3, tuple(values.get(name, 0.0) for name in ROOT_T)) if has_translation else None
+        root_t = None
+        if has_translation:
+            root_t = values.get("RootT.x", 0.0), values.get("RootT.y", 0.0), values.get("RootT.z", 0.0)
         if root_t is not None and root_level:
             root_t = root_t[0], root_t[1] - root_level, root_t[2]
         root_q = None
         if has_rotation:
-            root_q = cast(Quat, tuple(values.get(f"RootQ.{axis}", float(axis == "w")) for axis in "wxyz"))
+            root_q = (
+                values.get("RootQ.w", 1.0), values.get("RootQ.x", 0.0),
+                values.get("RootQ.y", 0.0), values.get("RootQ.z", 0.0),
+            )
         return solve(values, root_t, root_q)
 
     return sample
@@ -445,34 +450,44 @@ def _humanoid_import_paths(pose_import, armature_obj, *, assign, rotation_mode):
 
 
 def _humanoid_pose_formatter(paths, bones, inverse_rest):
-    def format_pose(solved: LocalPose, names: Sequence[str]) -> PoseChannels:
-        pose: PoseChannels = {}
+    def bind(names: Sequence[str]):
+        bindings = []
         for name in names:
-            rotation_path, location_path, channel, order = paths[name]
-            rest_q = bones[name].rest_local_q
-            position, quat = solved.get(name, (None, rest_q))
-            if rotation_path is not None:
-                delta = quat_normalize(quat_mul(quat_conjugate(rest_q), quat))
-                pose[rotation_path] = rotation_from_quat(unity_quat_to_blender(delta), channel, order)
-            if position is not None:
-                pose[location_path] = unity_pos_to_blender(transform_position(inverse_rest[name], position))
-        return pose
+            rest = bones[name].rest_local_q
+            bindings.append((name, *paths[name], (None, rest), quat_conjugate(rest), inverse_rest[name]))
 
-    return format_pose
+        def format_pose(solved: LocalPose) -> PoseChannels:
+            pose: PoseChannels = {}
+            for name, rotation_path, location_path, channel, order, default, inverse_q, matrix in bindings:
+                position, quat = solved.get(name, default)
+                if rotation_path is not None:
+                    delta = unity_quat_to_blender(quat_normalize(quat_mul(inverse_q, quat)))
+                    pose[rotation_path] = delta if channel == "rotation_quaternion" else rotation_from_quat(delta, channel, order)
+                if position is not None:
+                    pose[location_path] = unity_pos_to_blender(transform_position(matrix, position))
+            return pose
+
+        return format_pose
+
+    return bind
 
 
 def _humanoid_group_sampler(
     solve, names, track_items, track_dense_rates, includes_hips, body_frames, body_frame_limit, format_pose
 ):
+    format_group = format_pose(names)
+    samplers = [(name, prepare_human_track(track, track_dense_rates.get(name))) for name, track in track_items]
+
     @lru_cache(maxsize=64)
     def sample_group(time: float) -> PoseChannels:
-        if time in body_frames and all(name in body_frames[time] for name in names):
-            return format_pose(body_frames[time], names)
-        values = {name: sample_human_track(track, time, track_dense_rates.get(name)) for name, track in track_items}
+        cached = body_frames.get(time)
+        if cached is not None and all(name in cached for name in names):
+            return format_group(cached)
+        values = {name: sample(time) for name, sample in samplers}
         solved = solve(values)
         if includes_hips and len(body_frames) < body_frame_limit:
             body_frames[time] = solved
-        return format_pose(solved, names)
+        return format_group(solved)
 
     return sample_group
 
@@ -540,17 +555,22 @@ def _write_humanoid_sampled_pose(
         pose_import.calibration, pose_import.outputs, pose_import.tracks, pose_import.root_level,
     )
 
+    format_group = format_pose(names)
+    samplers = [] if linear_samples else [
+        (name, prepare_human_track(track, dense_rate if dense_rate is not None else track_dense_rates.get(name)))
+        for name, track in pose_import.tracks.items()
+    ]
+
     @lru_cache(maxsize=1024)
     def sample_pose(time: float) -> PoseChannels:
-        values = {
-            name: (
-                editable_value(track.keyframes, time, track.pre_infinity, track.post_infinity, rate)
-                if linear_samples
-                else sample_human_track(track, time, dense_rate if dense_rate is not None else track_dense_rates.get(name))
-            )
-            for name, track in pose_import.tracks.items()
-        }
-        return format_pose(solve(values), names)
+        if linear_samples:
+            values = {
+                name: editable_value(track.keyframes, time, track.pre_infinity, track.post_infinity, rate)
+                for name, track in pose_import.tracks.items()
+            }
+        else:
+            values = {name: sample(time) for name, sample in samplers}
+        return format_group(solve(values))
 
     write_pose(
         bag,
@@ -1623,7 +1643,8 @@ def _keyed_schedule(start, frame_range):
 
     @cache
     def curve_knots(curve):
-        knots = curve_frames(curve)
+        samples = list(keyframe_samples(curve)) if len(curve.keyframe_points) > 1 else []
+        knots = {row[0] for row in samples} if samples else curve_frames(curve)
         jumps = set()
         cubic = False
         path = curve.data_path
@@ -1631,31 +1652,31 @@ def _keyed_schedule(start, frame_range):
             path.endswith("].rotation_axis_angle") and curve.array_index == 0
         )
         quaternion = path.endswith("].rotation_quaternion")
-        for a, b in pairwise(curve.keyframe_points):
-            if a.interpolation == "CONSTANT":
-                if a.co.y != b.co.y:
-                    jumps.add(b.co.x)
+        for (a, left, mode), (b, right, _) in pairwise(samples):
+            if mode == "CONSTANT":
+                if left != right:
+                    jumps.add(b)
                 continue
-            cubic |= a.interpolation != "LINEAR"
+            cubic |= mode != "LINEAR"
             if not (angular or quaternion):
                 continue
-            span = b.co.x - a.co.x
+            span = b - a
             if span <= 0:
                 continue
-            delta = abs(b.co.y - a.co.y)
-            if angular and a.interpolation != "LINEAR":
-                values = (a.co.y, *(curve.evaluate(a.co.x + span * u) for u in (0.25, 0.5, 0.75)), b.co.y)
-                delta = max(delta, sum(abs(right - left) for left, right in pairwise(values)))
+            delta = abs(right - left)
+            if angular and mode != "LINEAR":
+                values = (left, *(curve.evaluate(a + span * u) for u in (0.25, 0.5, 0.75)), right)
+                delta = max(delta, sum(abs(y - x) for x, y in pairwise(values)))
             if angular and delta > pi / 3:
                 # Intermediate poses preserve winding when the endpoints have the same orientation.
                 segments = delta / (pi / 4)
                 check_sample_count(len(knots) + segments)
                 steps = ceil(segments)
-                knots.update(a.co.x + span * step / steps for step in range(1, steps))
+                knots.update(a + span * step / steps for step in range(1, steps))
                 cubic = True
             elif quaternion and delta > 0.5:
                 check_sample_count(len(knots) + 1)
-                knots.add(a.co.x + span / 2)
+                knots.add(a + span / 2)
                 cubic = True
         if curve_infinity(curve, for_sampling=True) is None:
             knots.update(modifier_frames())
@@ -1740,19 +1761,12 @@ def _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps
         review_limbs=pose.review_limbs and not original_groups and not jumps,
     )
     local_motion = {name: motion[name] for name in batch.rotation_bones | batch.location_bones}
+    extract_pose = prepare_local_pose_sampler(
+        armature, local_motion, calibration, local_rest, is_active=pose.is_active,
+        rotation_bones=batch.rotation_bones, location_bones=batch.location_bones,
+    )
     for frame in grid.probes:
-        samples.append(
-            sample_local_pose(
-                armature,
-                local_motion,
-                calibration,
-                local_rest,
-                frame,
-                is_active=pose.is_active,
-                rotation_bones=batch.rotation_bones,
-                location_bones=batch.location_bones,
-            )
-        )
+        samples.append(extract_pose(frame))
     infinity = shared_curve_infinity(tuple(batch.curves), for_sampling=True)
     if infinity != CLAMPED and tuple(next(iter(batch.curves)).range()) != (grid.frames[0], grid.frames[-1]):
         infinity = CLAMPED
@@ -1803,10 +1817,11 @@ def _needs_limb_solve(armature, pose, motion, chain, names, links, schedule, rat
     curves = frozenset(c for moved in limb.values() for c in moved.rotation if c is not None)
     (frames, jumps), cubic = schedule(curves)
     grid = ExportGrid.from_knots(sorted(frames), jumps, cubic=cubic, rate=rate, start=start, humanoid_curves=curves)
+    extract_pose = prepare_local_pose_sampler(
+        armature, limb, pose.calibration, {}, is_active=pose.is_active, location_bones=set(),
+    )
     for frame in grid.probes:
-        local = sample_local_pose(
-            armature, limb, pose.calibration, {}, frame, is_active=pose.is_active, location_bones=set(),
-        )
+        local = extract_pose(frame)
         if limb_requires_projection(local, pose.calibration, links, chain):
             return True
     return False

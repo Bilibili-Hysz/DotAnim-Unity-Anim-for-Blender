@@ -113,7 +113,18 @@ def _relative(parent: Quat, child: Quat) -> Quat:
 
 
 def rotate_vector(rotation: Quat, vector: Vec3) -> Vec3:
-    return quat_mul(quat_mul(rotation, (0.0, *vector)), quat_conjugate(rotation))[1:]
+    # Expand q * (0, v) * conjugate(q), including the scale of non-unit q.
+    w, x, y, z = rotation
+    vx, vy, vz = vector
+    scalar = -x * vx - y * vy - z * vz
+    rx = w * vx + y * vz - z * vy
+    ry = w * vy - x * vz + z * vx
+    rz = w * vz + x * vy - y * vx
+    return (
+        -scalar * x + rx * w - ry * z + rz * y,
+        -scalar * y + rx * z + ry * w - rz * x,
+        -scalar * z - rx * y + ry * x + rz * w,
+    )
 
 
 def rest_upright_alignment(rest_world_mats_unity: Mapping[str, Mat4], bone_map: Mapping[str, str]) -> Quat | None:

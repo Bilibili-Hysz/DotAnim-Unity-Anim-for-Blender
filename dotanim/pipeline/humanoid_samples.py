@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from math import isfinite
@@ -104,21 +104,68 @@ def sample_local_pose(
     rotation_bones: set[str] | None = None,
     location_bones: set[str] | None = None,
 ) -> dict[str, tuple[Vec3 | None, Quat]]:
-    local = {}
+    sample = prepare_local_pose_sampler(
+        armature_obj, motion, calibration, local_rest, is_active=is_active,
+        rotation_bones=rotation_bones, location_bones=location_bones,
+    )
+    return sample(frame)
+
+
+def prepare_local_pose_sampler(
+    armature_obj: bpy.types.Object,
+    motion: dict[str, BoneMotion],
+    calibration: HumanoidCalibration,
+    local_rest: dict[str, Mat4],
+    *,
+    is_active: bool,
+    rotation_bones: set[str] | None = None,
+    location_bones: set[str] | None = None,
+) -> Callable[[float], LocalPose]:
+    """Resolve the fixed bone selection, defaults and channels once per export grid."""
+    bindings = []
     for name, moved in motion.items():
-        rotation = calibration.bones[calibration.rig_to_human[name]].rest_local_q
+        rest = calibration.bones[calibration.rig_to_human[name]].rest_local_q
+        rotation = None
+        quaternion = None
         if rotation_bones is None or name in rotation_bones:
-            defaults = moved.rotation_default if is_active else POSE_CHANNEL_DEFAULTS[moved.rotation_mode]
-            values = evaluate_channels(moved.rotation, defaults, frame)
-            quat = basis_rotation(armature_obj.pose.bones[name], moved.rotation_mode, values)
-            rotation = quat_normalize(quat_mul(rotation, blender_quat_to_unity(quat)))
-        local_position = None
-        if any(moved.location) if location_bones is None else name in location_bones:
+            if moved.rotation_mode == "rotation_quaternion" and all(moved.rotation):
+                quaternion = tuple(curve.evaluate for curve in moved.rotation)
+            else:
+                defaults = moved.rotation_default if is_active else POSE_CHANNEL_DEFAULTS[moved.rotation_mode]
+                rotation = armature_obj.pose.bones[name], moved.rotation_mode, moved.rotation, defaults
+        location = fixed_position = None
+        has_location = any(moved.location)
+        include_location = has_location if location_bones is None else name in location_bones
+        if include_location:
             defaults = moved.location_default if is_active else POSE_CHANNEL_DEFAULTS["location"]
-            position = cast(Vec3, evaluate_channels(moved.location, defaults, frame))
-            local_position = transform_position(local_rest[name], blender_pos_to_unity(position))
-        local[name] = local_position, rotation
-    return local
+            if has_location:
+                location = local_rest[name], moved.location, defaults
+            else:
+                fixed_position = transform_position(local_rest[name], blender_pos_to_unity(defaults))
+        bindings.append((name, rest, quaternion, rotation, location, fixed_position))
+
+    def extract_pose(frame: float) -> LocalPose:
+        local = {}
+        for name, rest, quaternion, rotation, location, fixed_position in bindings:
+            if quaternion:
+                w, x, y, z = quaternion
+                quat = quat_normalize((w(frame), x(frame), y(frame), z(frame)))
+                local_q = quat_normalize(quat_mul(rest, blender_quat_to_unity(quat)))
+            elif rotation:
+                bone, mode, curves, defaults = rotation
+                quat = basis_rotation(bone, mode, evaluate_channels(curves, defaults, frame))
+                local_q = quat_normalize(quat_mul(rest, blender_quat_to_unity(quat)))
+            else:
+                local_q = rest
+            local_position = fixed_position
+            if location:
+                matrix, curves, defaults = location
+                position = cast(Vec3, evaluate_channels(curves, defaults, frame))
+                local_position = transform_position(matrix, blender_pos_to_unity(position))
+            local[name] = local_position, local_q
+        return local
+
+    return extract_pose
 
 
 def _moving_human_bones(calibration: HumanoidCalibration, names: set[str]) -> set[str]:
@@ -164,6 +211,13 @@ class HumanoidSamples:
             for human in IK_GOALS
             if include_ik_goals and (human in moving if groups is None else f"ik_goal:{human}" in groups)
         }
+        ancestors = set()
+        for goal in self.goals:
+            human = goal
+            while human in calibration.bones and human not in ancestors:
+                ancestors.add(human)
+                human = calibration.bones[human].parent_human_bone
+        self.goal_bones = {h: b for h, b in calibration.bones.items() if h in ancestors}
         self.translation = tuple(array("d") for _ in ROOT_T)
         self.rotation = tuple(array("d") for _ in ROOT_Q)
         self.root_moved = groups is not None and "root_t" in groups
@@ -193,7 +247,9 @@ class HumanoidSamples:
             self.root_moved |= any(abs(a - b) > 1e-5 for a, b in zip(root_t, rest_t, strict=True))
             self.root_turned |= 1.0 - abs(quat_dot(root_q, rest_q)) > 1e-11
         if self.goals:
-            world = visual_goals if visual_goals is not None else posed_humanoid_world(local, calibration)
+            world = visual_goals if visual_goals is not None else posed_humanoid_world(
+                local, calibration, bones=self.goal_bones,
+            )
             center = cast(Vec3, tuple(component * calibration.human_scale for component in root_t))
             for human, samples in self.goals.items():
                 if human in world:
@@ -244,10 +300,6 @@ def encode_humanoid_curves(
     def track(name: str, keys: list[Keyframe]) -> FloatTrack:
         return FloatTrack("", name, 95, keys, *infinity)
 
-    def encode(name: str, values: array) -> FloatTrack:
-        keys = encode_scalar(grid, values, rate, start)
-        return track(name, keys)
-
     def vector(
         names: Sequence[str],
         channels: tuple[array, ...],
@@ -259,7 +311,7 @@ def encode_humanoid_curves(
 
     calibration = samples.calibration
     overrides = samples.limb_overrides(names if emitted_bones is None else names & emitted_bones, grid)
-    tracks = []
+    selected = {}
     for name, values in samples.muscles.items():
         if name in TDOF_CHANNELS:
             rig_bone = calibration.bone_map.get(TDOF_CHANNELS[name])
@@ -268,7 +320,13 @@ def encode_humanoid_curves(
             rig_bone = calibration.bone_map.get(MUSCLE_BY_NAME[name].bone)
             active_bones = names
         if rig_bone in active_bones:
-            tracks.append(encode(name, overrides.get(name, values)))
+            selected[name] = overrides.get(name, values)
+    # Every muscle in a batch has the same probe times and jump guards.
+    if len(selected) == 1:
+        channels = (encode_scalar(grid, next(iter(selected.values())), rate, start),)
+    else:
+        channels = grid.keys_group(selected.values(), rate, start) if selected else ()
+    tracks = [track(name, keys) for name, keys in zip(selected, channels, strict=True)]
     hips = calibration.bone_map["Hips"]
     # An IK or torso constraint can move the HumanPose body center while the Hips stay fixed.
     if hips in locations or samples.root_moved:

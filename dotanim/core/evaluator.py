@@ -2,8 +2,7 @@
 """Evaluate Unity scalar animation curves without Blender."""
 
 from bisect import bisect_right
-from collections.abc import Iterator
-from dataclasses import replace
+from collections.abc import Callable, Iterable, Iterator
 from itertools import pairwise
 from math import copysign, isfinite, isinf, sqrt, ulp
 from operator import attrgetter
@@ -152,7 +151,10 @@ def evaluate_curve(
     index = bisect_right(keyframes, time, key=_key_time)
     if index >= len(keyframes):
         return last.value
-    left, right = keyframes[index - 1], keyframes[index]
+    return _interval_value(keyframes[index - 1], keyframes[index], time)
+
+
+def _interval_value(left: Keyframe, right: Keyframe, time: float) -> float:
     if time == left.time or stepped_interval(left, right):
         return left.value
     span = right.time - left.time
@@ -179,6 +181,49 @@ def evaluate_curve(
     )
 
 
+def prepare_curve_evaluator(
+    keys: list[Keyframe], pre_infinity: int = CONSTANT_INFINITY, post_infinity: int = CONSTANT_INFINITY,
+) -> Callable[[float], float]:
+    """Keep a right-biased cursor for successive probes of a fixed curve."""
+    if not keys:
+        return lambda time: 0.0
+    first, last = keys[0].time, keys[-1].time
+    if first == last:
+        value = keys[-1].value
+        return lambda time: value
+    index = 1
+
+    def sample(time: float) -> float:
+        nonlocal index
+        if time < first:
+            time = _wrap_time(time, first, last, pre_infinity)
+        elif time > last:
+            time = _wrap_time(time, first, last, post_infinity)
+        if not time < last:  # Like bisect_right, NaN falls past the last key.
+            return keys[-1].value
+        # Adaptive probes revisit the preceding interval. Large backwards
+        # jumps (including loop boundaries) can seek directly to a new run.
+        if time < keys[index - 1].time:
+            index -= 1
+            if time < keys[index - 1].time:
+                index = bisect_right(keys, time, hi=index, key=_key_time)
+        else:
+            while keys[index].time <= time:
+                index += 1
+        return _interval_value(keys[index - 1], keys[index], time)
+
+    return sample
+
+
+def evaluate_curve_at_times(
+    keys: list[Keyframe], times: Iterable[float], *, pre_infinity: int = CONSTANT_INFINITY,
+    post_infinity: int = CONSTANT_INFINITY,
+) -> list[float]:
+    """Evaluate in input order with a linear scan on sorted, in-range times."""
+    sample = prepare_curve_evaluator(keys, pre_infinity, post_infinity)
+    return [sample(time) for time in times]
+
+
 def align_keys(keys: list[Keyframe], times: list[float], pre: int, post: int) -> list[Keyframe]:
     """Subdivide weighted cubic segments at the requested ordered knot times."""
     if [key.time for key in keys] == times:
@@ -188,7 +233,11 @@ def align_keys(keys: list[Keyframe], times: list[float], pre: int, post: int) ->
     for time in times:
         index = bisect_right(key_times, time)
         if index and key_times[index - 1] == time:
-            result.append(replace(keys[index - 1]))
+            key = keys[index - 1]
+            result.append(Keyframe(
+                key.time, key.value, key.in_slope, key.out_slope, key.tangent_mode,
+                key.weighted_mode, key.in_weight, key.out_weight,
+            ))
         else:
             result.append(Keyframe(time, evaluate_curve(keys, time, pre, post)))
     for start, stop in pairwise(result):
@@ -234,11 +283,12 @@ def align_quaternion_keys(channels, infinity=None):
     flips = set()
     zero_knots = set()
     previous = None
+    samplers = [
+        prepare_curve_evaluator(keys, pre, post) if keys else None
+        for keys, (pre, post) in zip(channels, modes, strict=True)
+    ]
     for time in times:
-        values = tuple(
-            evaluate_curve(keys, time, pre, post) if keys else float(i == 3)
-            for i, (keys, (pre, post)) in enumerate(zip(channels, modes, strict=True))
-        )
+        values = tuple(sample(time) if sample else float(i == 3) for i, sample in enumerate(samplers))
         # Staggered components can give a zero vector between antipodal source
         # keys. Only an actual orientation can establish a hemisphere.
         if not any(values):
@@ -264,7 +314,10 @@ def align_quaternion_keys(channels, infinity=None):
         )
         aligned.append(
             [
-                replace(key, value=-key.value, in_slope=-key.in_slope, out_slope=-key.out_slope)
+                Keyframe(
+                    key.time, -key.value, -key.in_slope, -key.out_slope, key.tangent_mode,
+                    key.weighted_mode, key.in_weight, key.out_weight,
+                )
                 if key.time in flips
                 else key
                 for key in subdivided
@@ -277,11 +330,12 @@ def evaluate_quaternion_channels(channels, times):
     """Evaluate four XYZW curves together, returning continuous unit XYZW samples."""
     modes = [(pre, post) for _, pre, post in channels]
     curves = align_quaternion_keys([keys for keys, _, _ in channels], modes)
+    samplers = [
+        prepare_curve_evaluator(keys, pre, post) if keys else None
+        for keys, (pre, post) in zip(curves, modes, strict=True)
+    ]
     samples = []
     for time in times:
-        x, y, z, w = (
-            evaluate_curve(keys, time, pre, post) if keys else float(i == 3)
-            for i, (keys, (pre, post)) in enumerate(zip(curves, modes, strict=True))
-        )
+        x, y, z, w = (sample(time) if sample else float(i == 3) for i, sample in enumerate(samplers))
         samples.append(quat_normalize((w, x, y, z)))
     return [(x, y, z, w) for w, x, y, z in ensure_quat_continuity(samples)]

@@ -290,13 +290,31 @@ def _reset_fcurve(channelbag: Channelbag, data_path: str, index: int, count: int
     return fcurve
 
 
+def keyframe_samples(curve: bpy.types.FCurve) -> Iterator[tuple[float, float, str]]:
+    """Read only knot coordinates and interpolation for export scheduling."""
+    keys = curve.keyframe_points
+    if not keys:
+        return
+    if not hasattr(keys, "foreach_get"):
+        for key in keys:
+            yield key.co[0], key.co[1], key.interpolation
+        return
+    coordinates = array("f", [0.0]) * (2 * len(keys))
+    modes = array("i", [0]) * len(keys)
+    keys.foreach_get("co", coordinates)
+    keys.foreach_get("interpolation", modes)
+    names = _KEY_ENUM_NAMES["interpolation"]
+    for i, mode in enumerate(modes):
+        yield coordinates[2 * i], coordinates[2 * i + 1], names[mode]
+
+
 def _set_bezier_points(keys, points: list[BezierPoint]) -> None:
-    keys.foreach_set("co", array("f", (value for point in points for value in (point.frame, point.value))))
+    keys.foreach_set("co", array("f", [v for point in points for v in (point.frame, point.value)]))
     for name in _BEZIER_ENUMS:
         items = _KEY_ENUMS[name]
-        keys.foreach_set(name, array("i", (items[getattr(point, name)] for point in points)))
-    for name in ("handle_left", "handle_right"):
-        keys.foreach_set(name, array("f", (value for point in points for value in getattr(point, name))))
+        keys.foreach_set(name, array("i", [items[getattr(point, name)] for point in points]))
+    keys.foreach_set("handle_left", array("f", [v for point in points for v in point.handle_left]))
+    keys.foreach_set("handle_right", array("f", [v for point in points for v in point.handle_right]))
 
 
 def write_fcurve_bezier_bulk(

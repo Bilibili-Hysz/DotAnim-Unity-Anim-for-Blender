@@ -514,8 +514,9 @@ def commit_file_with_backup(
             _temporary(destination.parent) as temporary,
         ):
             temporary.write_bytes(payload_bytes)
-            replacement.replace(temporary, sha256(payload_bytes).hexdigest(), backup, limit)
-        stamp = capture_sync_stamp_from_bytes(destination, payload_bytes, destination.stat())
+            digest = sha256(payload_bytes).hexdigest()
+            replacement.replace(temporary, digest, backup, limit)
+        stamp = SyncStamp(canonical_path_str(destination), destination.stat().st_mtime_ns, len(payload_bytes), digest)
         return CommitResult(stamp, backup)
 
 

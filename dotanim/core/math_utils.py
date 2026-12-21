@@ -2,10 +2,8 @@
 """Unity and Blender coordinate, rotation, and curve conversion math."""
 
 from dataclasses import dataclass
-from itertools import pairwise
 from math import atan2, cos, degrees, hypot, inf, isfinite, isinf, radians, sin, sqrt
 from struct import pack, unpack
-from typing import cast
 
 from .ir import Keyframe
 
@@ -24,8 +22,13 @@ _Controls = tuple[_Point, _Point, _Point, _Point]
 
 def quat_normalize(q: Quat) -> Quat:
     """Normalize a WXYZ quaternion, using identity for a zero quaternion."""
-    length = hypot(*q)
-    return cast(Quat, tuple(value / length for value in q)) if length else _IDENTITY_QUAT
+    w, x, y, z = q
+    length = hypot(w, x, y, z)
+    if not length:
+        return _IDENTITY_QUAT
+    # Preserve component rounding for calibration digests and near-singular
+    # limb solves. A rounded reciprocal changes exported subframe tangents.
+    return w / length, x / length, y / length, z / length
 
 
 def quat_conjugate(q: Quat) -> Quat:
@@ -48,54 +51,55 @@ def quat_mul(a: Quat, b: Quat) -> Quat:
 
 def quat_dot(a: Quat, b: Quat) -> float:
     """Return the four-dimensional dot product."""
-    return sum(left * right for left, right in zip(a, b, strict=True))
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
 
 
 def quat_to_mat3(q: Quat) -> _Mat3:
     """Convert a WXYZ quaternion to a row-major rotation matrix."""
-    scalar, axis_x, axis_y, axis_z = quat_normalize(q)
+    w, x, y, z = quat_normalize(q)
+    xx, yy, zz = x**2, y**2, z**2
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
     return (
-        (
-            1 - 2 * (axis_y**2 + axis_z**2),
-            2 * (axis_x * axis_y - axis_z * scalar),
-            2 * (axis_x * axis_z + axis_y * scalar),
-        ),
-        (
-            2 * (axis_x * axis_y + axis_z * scalar),
-            1 - 2 * (axis_x**2 + axis_z**2),
-            2 * (axis_y * axis_z - axis_x * scalar),
-        ),
-        (
-            2 * (axis_x * axis_z - axis_y * scalar),
-            2 * (axis_y * axis_z + axis_x * scalar),
-            1 - 2 * (axis_x**2 + axis_y**2),
-        ),
+        (1 - 2 * (yy + zz), 2 * (xy - wz), 2 * (xz + wy)),
+        (2 * (xy + wz), 1 - 2 * (xx + zz), 2 * (yz - wx)),
+        (2 * (xz - wy), 2 * (yz + wx), 1 - 2 * (xx + yy)),
     )
 
 
 def mat3_to_quat(m: _Mat3) -> Quat:
     """Convert a proper rotation matrix to a unit WXYZ quaternion."""
-    diag_x, diag_y, diag_z = (m[index][index] for index in range(3))
-    trace = diag_x + diag_y + diag_z
+    (xx, xy, xz), (yx, yy, yz), (zx, zy, zz) = m
+    trace = xx + yy + zz
     if trace > 0:
-        factor = 2 * sqrt(1 + trace)
-        result = (factor / 4, (m[2][1] - m[1][2]) / factor, (m[0][2] - m[2][0]) / factor, (m[1][0] - m[0][1]) / factor)
+        f = 2 * sqrt(1 + trace)
+        result = (f / 4, (zy - yz) / f, (xz - zx) / f, (yx - xy) / f)
+    elif xx >= yy and xx >= zz:
+        f = 2 * sqrt(1 + xx - yy - zz)
+        result = ((zy - yz) / f, f / 4, (xy + yx) / f, (xz + zx) / f)
+    elif yy >= zz:
+        f = 2 * sqrt(1 + yy - zz - xx)
+        result = ((xz - zx) / f, (yx + xy) / f, f / 4, (yz + zy) / f)
     else:
-        axis = max(range(3), key=lambda index: m[index][index])
-        second, third = (axis + 1) % 3, (axis + 2) % 3
-        factor = 2 * sqrt(1 + m[axis][axis] - m[second][second] - m[third][third])
-        vector = [0.0, 0.0, 0.0]
-        vector[axis] = factor / 4
-        vector[second] = (m[axis][second] + m[second][axis]) / factor
-        vector[third] = (m[axis][third] + m[third][axis]) / factor
-        result = ((m[third][second] - m[second][third]) / factor, *vector)
-    return quat_normalize(cast(Quat, result))
+        f = 2 * sqrt(1 + zz - xx - yy)
+        result = ((yx - xy) / f, (zx + xz) / f, (zy + yz) / f, f / 4)
+    return quat_normalize(result)
+
+
+def _mul_row(row: Quat, b: Mat4) -> Quat:
+    x, y, z, w = row
+    first, second, third, fourth = b
+    return (
+        sum((x * first[0], y * second[0], z * third[0], w * fourth[0])),
+        sum((x * first[1], y * second[1], z * third[1], w * fourth[1])),
+        sum((x * first[2], y * second[2], z * third[2], w * fourth[2])),
+        sum((x * first[3], y * second[3], z * third[3], w * fourth[3])),
+    )
 
 
 def mat4_mul(a: Mat4, b: Mat4) -> Mat4:
     """Multiply two row-major 4×4 matrices."""
-    columns = tuple(zip(*b, strict=True))
-    return cast(Mat4, tuple(tuple(quat_dot(row, column) for column in columns) for row in a))
+    return _mul_row(a[0], b), _mul_row(a[1], b), _mul_row(a[2], b), _mul_row(a[3], b)
 
 
 def cross(left: Vec3, right: Vec3) -> Vec3:
@@ -107,7 +111,7 @@ def cross(left: Vec3, right: Vec3) -> Vec3:
 
 
 def dot(left: Vec3, right: Vec3) -> float:
-    return sum(first * second for first, second in zip(left, right, strict=True))
+    return sum((left[0] * right[0], left[1] * right[1], left[2] * right[2]))
 
 
 def divide(vector: Vec3, divisor: float) -> Vec3:
@@ -115,56 +119,64 @@ def divide(vector: Vec3, divisor: float) -> Vec3:
 
 
 def _linear_columns(m: Mat4) -> _Mat3:
-    return cast(_Mat3, tuple(zip(*(row[:3] for row in m[:3]), strict=True)))
+    a, b, c, _ = m
+    return (a[0], b[0], c[0]), (a[1], b[1], c[1]), (a[2], b[2], c[2])
 
 
 def mat4_inv_trs(m: Mat4) -> Mat4:
     """Invert a nonsingular affine transform, including nonuniform scale."""
     first, second, third = _linear_columns(m)
-    cofactor_rows = (cross(second, third), cross(third, first), cross(first, second))
-    determinant = dot(first, cofactor_rows[0])
+    first_row = cross(second, third)
+    determinant = dot(first, first_row)
     if determinant == 0:
         raise ValueError("Cannot invert a singular transform")
     position = (m[0][3], m[1][3], m[2][3])
-    inverse_rows = tuple(divide(row, determinant) for row in cofactor_rows)
-    rows = tuple((*row, -dot(row, position)) for row in inverse_rows)
-    return cast(Mat4, (*rows, _AFFINE_ROW))
+    a = divide(first_row, determinant)
+    b = divide(cross(third, first), determinant)
+    c = divide(cross(first, second), determinant)
+    return (*a, -dot(a, position)), (*b, -dot(b, position)), (*c, -dot(c, position)), _AFFINE_ROW
 
 
 def compose_trs(pos: Vec3, quat: Quat, scale: Vec3) -> Mat4:
     """Compose translation, rotation, and local-axis scale into a matrix."""
-    rows = tuple(
-        (row[0] * scale[0], row[1] * scale[1], row[2] * scale[2], location)
-        for row, location in zip(quat_to_mat3(quat), pos, strict=True)
+    a, b, c = quat_to_mat3(quat)
+    x, y, z = scale
+    return (
+        (a[0] * x, a[1] * y, a[2] * z, pos[0]),
+        (b[0] * x, b[1] * y, b[2] * z, pos[1]),
+        (c[0] * x, c[1] * y, c[2] * z, pos[2]),
+        _AFFINE_ROW,
     )
-    return cast(Mat4, (*rows, _AFFINE_ROW))
+
+
+_CARDINALS: _Mat3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
 
 
 def decompose_trs(m: Mat4) -> tuple[Vec3, Quat, Vec3]:
     """Decompose a shear-free affine matrix, putting any reflection on X."""
     position = (m[0][3], m[1][3], m[2][3])
-    columns = _linear_columns(m)
-    scales = [hypot(*column) for column in columns]
-    present = [axis for axis, scale in enumerate(scales) if scale]
-    if not present:
-        return position, _IDENTITY_QUAT, (0.0, 0.0, 0.0)
-    if dot(columns[0], cross(columns[1], columns[2])) < 0:
-        scales[0] = -scales[0]
-    axes = [
-        (divide(column, scale) if scale else (0.0, 0.0, 0.0)) for column, scale in zip(columns, scales, strict=True)
-    ]
-    if len(present) == 1:
-        axis = present[0]
-        cardinal = min(range(3), key=lambda index: abs(axes[axis][index]))
-        unit = cast(Vec3, tuple(float(index == cardinal) for index in range(3)))
-        perpendicular = cross(axes[axis], unit)
-        axes[(axis + 1) % 3] = divide(perpendicular, hypot(*perpendicular))
-        present.append((axis + 1) % 3)
-    if len(present) == 2:
+    a, b, c = _linear_columns(m)
+    sx, sy, sz = hypot(*a), hypot(*b), hypot(*c)
+    if dot(a, cross(b, c)) < 0:
+        sx = -sx
+    if sx and sy and sz:
+        x, y, z = divide(a, sx), divide(b, sy), divide(c, sz)
+    else:
+        axes = [divide(a, sx) if sx else a, divide(b, sy) if sy else b, divide(c, sz) if sz else c]
+        present = [i for i, scale in enumerate((sx, sy, sz)) if scale]
+        if not present:
+            return position, _IDENTITY_QUAT, (0.0, 0.0, 0.0)
+        if len(present) == 1:
+            axis = present[0]
+            cardinal = min(range(3), key=lambda index: abs(axes[axis][index]))
+            perpendicular = cross(axes[axis], _CARDINALS[cardinal])
+            axes[(axis + 1) % 3] = divide(perpendicular, hypot(*perpendicular))
+            present.append((axis + 1) % 3)
         missing = 3 - sum(present)
         axes[missing] = cross(axes[(missing + 1) % 3], axes[(missing + 2) % 3])
-    rotation = cast(_Mat3, tuple(zip(*axes, strict=True)))
-    return position, mat3_to_quat(rotation), cast(Vec3, tuple(scales))
+        x, y, z = axes
+    rotation = (x[0], y[0], z[0]), (x[1], y[1], z[1]), (x[2], y[2], z[2])
+    return position, mat3_to_quat(rotation), (sx, sy, sz)
 
 
 UNITY_ROTATION_ORDERS: tuple[str, ...] = ("XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZYX")
@@ -174,7 +186,7 @@ def unity_euler_to_quat(x_deg: float, y_deg: float, z_deg: float, rotation_order
     """Convert Unity Euler angles in degrees to a WXYZ quaternion using m_RotationOrder."""
     if not 0 <= rotation_order < len(UNITY_ROTATION_ORDERS):
         raise ValueError(f"Unsupported Unity Euler rotation_order: {rotation_order}")
-    half_x, half_y, half_z = (radians(angle) / 2 for angle in (x_deg, y_deg, z_deg))
+    half_x, half_y, half_z = radians(x_deg) / 2, radians(y_deg) / 2, radians(z_deg) / 2
     axes = {
         "X": (cos(half_x), sin(half_x), 0.0, 0.0),
         "Y": (cos(half_y), 0.0, sin(half_y), 0.0),
@@ -259,7 +271,7 @@ def ensure_quat_continuity(quats: list[Quat]) -> list[Quat]:
     result: list[Quat] = []
     for quat in quats:
         if result and quat_dot(result[-1], quat) < 0:
-            quat = cast(Quat, tuple(-value for value in quat))
+            quat = -quat[0], -quat[1], -quat[2], -quat[3]
         result.append(quat)
     return result
 
@@ -323,7 +335,8 @@ def split_bezier(controls: _Controls, fraction: float) -> tuple[_Controls, _Cont
     def mix(left: _Point, right: _Point) -> _Point:
         return left[0] + (right[0] - left[0]) * fraction, left[1] + (right[1] - left[1]) * fraction
 
-    outer_left, middle, outer_right = (mix(left, right) for left, right in pairwise(controls))
+    a, b, c, d = controls
+    outer_left, middle, outer_right = mix(a, b), mix(b, c), mix(c, d)
     inner_left, inner_right = mix(outer_left, middle), mix(middle, outer_right)
     center = mix(inner_left, inner_right)
     return (controls[0], outer_left, inner_left, center), (center, inner_right, outer_right, controls[3])

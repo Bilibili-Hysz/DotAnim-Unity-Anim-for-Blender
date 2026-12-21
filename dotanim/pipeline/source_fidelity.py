@@ -10,7 +10,7 @@ import zlib
 from array import array
 from collections import OrderedDict
 from dataclasses import dataclass, fields
-from functools import cache
+from functools import cache, lru_cache
 from hashlib import sha256
 from math import isfinite
 from operator import attrgetter
@@ -294,7 +294,8 @@ class SourceFidelityStatus:
 
 
 _SIZE_KEY = "dotanim_source_fidelity_sizes"
-_snapshot_validation: OrderedDict[tuple[int, str], tuple[bytes | None, SourceFidelityStatus]] = OrderedDict()
+# A fresh capture has a validated digest but no live inspection status yet.
+_snapshot_validation: OrderedDict[tuple[int, str], tuple[bytes | None, SourceFidelityStatus | None]] = OrderedDict()
 
 
 def clear_snapshot_validation_cache() -> None:
@@ -313,13 +314,20 @@ def _snapshot_encoded(action, slot):
     return None if has_multiple_object_slots(action) else encoded
 
 
+def _remember_validation(key, digest, status):
+    _snapshot_validation[key] = digest, status
+    _snapshot_validation.move_to_end(key)
+    if len(_snapshot_validation) > 128:
+        _snapshot_validation.popitem(last=False)
+
+
 def inspect_source_fidelity(action, slot, *, is_dirty=False, cached_only: bool = False) -> SourceFidelityStatus:
     key = action.session_uid, slot_binding_key(action, slot)
     entry = _snapshot_validation.get(key)
     if cached_only:
         if SOURCE_FIDELITY_KEY not in action:
             return SourceFidelityStatus("NONE")
-        status = entry[1] if entry is not None else SourceFidelityStatus("UNCHECKED")
+        status = entry[1] if entry and entry[1] else SourceFidelityStatus("UNCHECKED")
     else:
         encoded = _snapshot_encoded(action, slot)
         live = encoded if isinstance(encoded, str) else ""
@@ -332,14 +340,11 @@ def inspect_source_fidelity(action, slot, *, is_dirty=False, cached_only: bool =
         else:
             digest = sha256(live.encode("utf-8", errors="surrogatepass")).digest()
             if entry is not None and entry[0] == digest:
-                status = entry[1]
+                status = entry[1] or SourceFidelityStatus("ACTIVE", size)
             else:
                 state = "ACTIVE" if _load_snapshot(encoded) is not None else "INVALID"
                 status = SourceFidelityStatus(state, size)
-        _snapshot_validation[key] = digest, status
-        _snapshot_validation.move_to_end(key)
-        if len(_snapshot_validation) > 128:
-            _snapshot_validation.popitem(last=False)
+        _remember_validation(key, digest, status)
     return SourceFidelityStatus("PARTIAL", status.size_bytes) if status.state == "ACTIVE" and is_dirty else status
 
 
@@ -373,6 +378,15 @@ def clear_source_fidelity(action, slot=None, *, clear_all=False) -> bool:
     return True
 
 
+@lru_cache(maxsize=1)
+def encode_source_snapshot(raw: bytes) -> bytes | None:
+    """Reuse compression for a byte-identical reimport, including all live fingerprints."""
+    header = _CHECKSUM_PREFIX + sha256(raw).hexdigest().encode("ascii") + _CHECKSUM_END
+    compressor = zlib.compressobj(level=6)
+    payload = compressor.compress(header) + compressor.compress(memoryview(raw)[1:]) + compressor.flush()
+    return base64.b85encode(payload) if len(payload) <= _MAX_SOURCE_FIDELITY_BYTES else None
+
+
 def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, fcurves, *, rate, frame_start) -> None:
     if (
         slot is None
@@ -404,20 +418,17 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
     if groups["root_t"]["present"]:
         hips = armature.pose.bones[calibration.bone_map["Hips"]]
         groups["root_t"]["location_digest"] = location_digest(hips, fcurves)
-    raw = json.dumps(dict(version=1, rate=rate, frame_start=frame_start, groups=groups), separators=(",", ":")).encode(
-        "ascii"
-    )
+    data = dict(version=1, rate=rate, frame_start=frame_start, groups=groups)
+    raw = json.dumps(data, separators=(",", ":")).encode("ascii")
     if len(raw) + _CHECKSUM_HEADER_SIZE - 1 > _MAX_SOURCE_FIDELITY_EXPANDED_BYTES:
         clear_source_fidelity(action, slot)
         return
-    header = _CHECKSUM_PREFIX + sha256(raw).hexdigest().encode("ascii") + _CHECKSUM_END
-    compressor = zlib.compressobj(level=6)
-    payload = compressor.compress(header) + compressor.compress(memoryview(raw)[1:]) + compressor.flush()
-    if len(payload) > _MAX_SOURCE_FIDELITY_BYTES:
+    encoded_bytes = encode_source_snapshot(raw)
+    if encoded_bytes is None:
         clear_source_fidelity(action, slot)
         return
     owner, handle = _storage(action, slot)
-    encoded = base64.b85encode(payload).decode("ascii")
+    encoded = encoded_bytes.decode("ascii")
     if handle:
         if not hasattr(owner.get(SOURCE_FIDELITY_KEY), "keys"):
             owner[SOURCE_FIDELITY_KEY] = {}
@@ -426,7 +437,13 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
         slots[handle] = encoded
     else:
         owner[SOURCE_FIDELITY_KEY] = encoded
-    _snapshot_validation.pop((action.session_uid, handle), None)
+    # Validate the records before discarding them. The next live inspection
+    # checks the stored bytes against this digest, so edits still force a full
+    # decode. Loading a snapshot for export always verifies the payload.
+    key = action.session_uid, handle
+    _snapshot_validation.pop(key, None)
+    if _snapshot_records(data, captured=True) is not None:
+        _remember_validation(key, sha256(encoded_bytes).digest(), None)
 
 
 def _verified_payload(payload):
@@ -455,6 +472,11 @@ def _decode_snapshot(raw):
         data = json.loads(raw)
     except RecursionError as error:
         raise ValueError("Invalid snapshot nesting") from error
+    return _snapshot_records(data, captured=False)
+
+
+def _snapshot_records(data, *, captured):
+    row_type = tuple if captured else list
     if not isinstance(data, dict) or data["version"] != 1 or not isinstance(data["groups"], dict):
         return None
     if not all(
@@ -482,14 +504,17 @@ def _decode_snapshot(raw):
             total_keys += len(track.keyframes)
             if total_keys > _MAX_SOURCE_FIDELITY_KEYS:
                 return None
-            if not all(
-                isinstance(k, list) and len(k) == 8 and all(isinstance(v, (float, int)) for v in k)
-                for k in track.keyframes
-            ):
-                return None
-            track.keyframes = [Keyframe(*k) for k in track.keyframes]
-            tracks.append(track)
-        group["tracks"] = tracks
+            for key in track.keyframes:
+                if not isinstance(key, row_type) or len(key) != 8:
+                    return None
+                for value in key:
+                    if not isinstance(value, (float, int)):
+                        return None
+            if not captured:
+                track.keyframes = [Keyframe(*k) for k in track.keyframes]
+                tracks.append(track)
+        if not captured:
+            group["tracks"] = tracks
     return data
 
 

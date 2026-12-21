@@ -35,6 +35,9 @@ COMPLETE_BODY_BONES = frozenset(HUMAN_BONE_DEFAULT_MASS) - {"UpperChest", "LeftT
 
 
 def _avg(*points: Vec3) -> Vec3:
+    if len(points) == 2:
+        a, b = points
+        return (a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2
     return cast(Vec3, tuple(sum(axis) / len(points) for axis in zip(*points, strict=True)))
 
 
