@@ -7,6 +7,7 @@ if "ir" in locals():
     import importlib
 
     ir = importlib.reload(ir)
+    hierarchy = importlib.reload(hierarchy)
     math_utils = importlib.reload(math_utils)
     evaluator = importlib.reload(evaluator)
     yaml_lexer = importlib.reload(yaml_lexer)
@@ -15,6 +16,7 @@ if "ir" in locals():
 else:
     from . import (
         ir,
+        hierarchy,
         math_utils,
         evaluator,
         yaml_lexer,
@@ -22,6 +24,13 @@ else:
         codec,
     )
 
+from .hierarchy import HierarchyNode, build_hierarchy_index, normalize_unity_path, resolve_hierarchy_node
+from .math_utils import (
+    CAMERA_LOCAL_OFFSET_MAT4,
+    CAMERA_LOCAL_OFFSET_QUAT,
+    blender_local_trs_to_unity,
+    unity_local_trs_to_blender,
+)
 from .ir import (
     AnimClipIR,
     AnimEvent,
@@ -34,6 +43,14 @@ from .ir import (
 )
 
 __all__ = [
+    "HierarchyNode",
+    "build_hierarchy_index",
+    "normalize_unity_path",
+    "resolve_hierarchy_node",
+    "CAMERA_LOCAL_OFFSET_MAT4",
+    "CAMERA_LOCAL_OFFSET_QUAT",
+    "blender_local_trs_to_unity",
+    "unity_local_trs_to_blender",
     "AnimClipIR",
     "AnimEvent",
     "ClipBounds",

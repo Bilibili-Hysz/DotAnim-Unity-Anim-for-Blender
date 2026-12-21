@@ -19,6 +19,7 @@ from ..platform.i18n_catalog import CONTEXT
 from ..platform.session_state import cache_revision
 from ..state import rig_profile
 from .common import (
+    active_anim_target,
     active_armature,
     active_clip_binding,
     label_joined,
@@ -41,7 +42,7 @@ def _probe_auto_map_count(rig, signature) -> int:
 
 
 def picker_binding(context, *, bind_action=True):
-    rig = active_armature(context)
+    rig = active_anim_target(context)
     action, slot = active_clip_binding(context, rig) if bind_action else (None, None)
     scene = getattr(context, "scene", None)
     return (
@@ -55,7 +56,7 @@ def picker_binding(context, *, bind_action=True):
 def revalidate_picker(operator, context, *, bind_action=True):
     binding = getattr(operator, "_picker_binding", None)
     if binding is not None and binding != picker_binding(context, bind_action=bind_action):
-        operator.report({"WARNING"}, "The armature or Action changed; reopen the file picker")
+        operator.report({"WARNING"}, "The target or Action changed. Reopen the file picker.")
         return False
     return True
 
@@ -226,6 +227,8 @@ class ImportFilePicker(FilePicker):
             split.label(text=name, text_ctxt=CONTEXT)
             label_joined(split, values, translate=translate)
         rig = active_armature(context)
+        if preview.clip_type == "Humanoid" and rig is None:
+            self.layout.label(text="Humanoid clips require an Armature object", text_ctxt=CONTEXT, icon="ERROR")
         if preview.clip_type == "Humanoid" and rig is not None:
             bindings = rig_profile.peek_stored_bone_map(rig)
             bones = rig.data.edit_bones if rig.mode == "EDIT" else rig.data.bones

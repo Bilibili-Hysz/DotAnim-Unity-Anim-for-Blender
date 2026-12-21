@@ -21,10 +21,11 @@ from ..platform.action_io import (
 )
 from ..platform.backup_store import has_backup
 from ..platform.i18n_catalog import CONTEXT
-from ..platform.rig_inspector import inspect_armature
+from ..platform.rig_inspector import inspect_anim_target, inspect_armature
 from ..platform.session_state import bump_cache_revision, mark_action_dirty
 from .common import (
     activate_object,
+    active_anim_target,
     active_armature,
     active_clip_binding,
     focus_rig_bone,
@@ -42,14 +43,14 @@ class _ClipCommand:
 
     @classmethod
     def poll(cls, context):
-        if active_armature(context) is None:
-            cls.poll_message_set("Select an armature")
+        if active_anim_target(context) is None:
+            cls.poll_message_set("Select an animation target")
             return False
         return True
 
     def execute(self, context):
         try:
-            self.run(context, prepare_rig(active_armature(context)))
+            self.run(context, prepare_rig(active_anim_target(context)))
         except (AttributeError, OSError, ValueError, OverflowError, RuntimeError) as error:
             self.report({"WARNING"}, str(error))
             return {"CANCELLED"}
@@ -65,7 +66,7 @@ class _ClipRowCommand(_ClipCommand):
         uid = getattr(self, "action_uid", "")
         rig_uid = getattr(self, "rig_uid", "")
         if rig_uid and rig_uid != str(rig.session_uid):
-            raise ValueError("The armature changed; select the clip again")
+            raise ValueError("The target changed. Select the clip again.")
         if uid:
             action = next((item for item in bpy.data.actions if str(item.session_uid) == uid), None)
             if action is None:
@@ -95,7 +96,7 @@ def _mesh_keys(context, name):
 class DOTANIM_OT_switch_clip(_ClipRowCommand, bpy.types.Operator):
     bl_idname = "dotanim.switch_clip"
     bl_label = "DotAnim: Switch Clip"
-    bl_description = "Assign the selected Action to the active armature"
+    bl_description = "Assign the selected Action to the active object"
     sync_scene_range: bpy.props.BoolProperty(
         name="Sync Scene Range", translation_context=CONTEXT, default=False, options={"SKIP_SAVE"}
     )
@@ -113,7 +114,7 @@ class DOTANIM_OT_refresh_clip_summary(_ClipCommand, bpy.types.Operator):
     bl_options = set()
 
     def execute(self, context):
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         bump_cache_revision()
         clear_inspector_cache()
         refresh_clip_list_cache(rig, scene=context.scene)
@@ -135,10 +136,10 @@ class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
     def poll(cls, context):
         if not super().poll(context):
             return False
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         action = rig_action(rig)
         if action is None:
-            cls.poll_message_set("Assign an Action to the armature")
+            cls.poll_message_set("Assign an Action to the target")
             return False
         slot = active_action_slot(rig)
         if slot is None and hasattr(action, "slots"):
@@ -171,10 +172,10 @@ class DOTANIM_OT_delete_clip(_ClipRowCommand, bpy.types.Operator):
 
     def invoke(self, context, event):
         try:
-            rig = prepare_rig(active_armature(context))
+            rig = prepare_rig(active_anim_target(context))
             action = self.row_action(rig)
             scene = getattr(context, "scene", None)
-            meshes = inspect_armature(rig, scene=scene).meshes.values()
+            meshes = inspect_anim_target(rig, scene=scene).meshes.values()
             self._other_users = clip_switcher.other_clip_users(action, rig, meshes, scene=scene)
             self.action_name = action.name
             self.action_uid, self.rig_uid = str(action.session_uid), str(rig.session_uid)
@@ -229,13 +230,16 @@ class DOTANIM_OT_sync_scene_range(_ClipCommand, bpy.types.Operator):
 
     def run(self, context, rig):
         action, _ = active_clip_binding(context, rig)
-        meshes = inspect_armature(rig, scene=context.scene).meshes.values()
+        inspect = inspect_armature if rig.type == "ARMATURE" else inspect_anim_target
+        meshes = inspect(rig, scene=context.scene).meshes.values()
         if action is None:
             action = live_facial_action(context, rig, meshes)
         if action is None:
             raise ValueError("Choose an existing Action")
         slot = active_action_slot(rig) if rig_action(rig) == action else None
-        bounds = action_frame_range(action, object_slot=slot, key_slots=rig_key_action_slots(action, meshes))
+        bounds = action_frame_range(action) if rig.type != "ARMATURE" else action_frame_range(
+            action, object_slot=slot, key_slots=rig_key_action_slots(action, meshes)
+        )
         if bounds is None:
             raise ValueError("The Action has no frame range")
         set_scene_frame_range(context.scene, floor(bounds[0]), ceil(bounds[1]))
@@ -295,6 +299,10 @@ class DOTANIM_OT_focus_animated_bone(_ClipCommand, bpy.types.Operator):
     bl_description = "Reveal and select the animated bone on the active rig"
     bone_name: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
+    @classmethod
+    def poll(cls, context):
+        return active_armature(context) is not None
+
     def run(self, context, rig):
         focus_rig_bone(context, rig, self.bone_name)
 
@@ -321,6 +329,10 @@ class DOTANIM_OT_reset_neutral_pose(_ClipCommand, bpy.types.Operator):
     bl_label = "DotAnim: Reset Neutral Pose"
     bl_description = "Reset the active rig to its neutral pose"
 
+    @classmethod
+    def poll(cls, context):
+        return active_armature(context) is not None
+
     def run(self, context, rig):
         clip_switcher.reset_rig_neutral(rig, scene=context.scene)
 
@@ -333,7 +345,7 @@ class DOTANIM_OT_reveal_clip_folder(bpy.types.Operator):
 
     @staticmethod
     def _folder(context, *, cached_only: bool = False):
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         action, slot = active_clip_binding(context, rig)
         target = get_source_path(action, slot, cached_only=cached_only) if action is not None else None
         return target.parent if target is not None else None

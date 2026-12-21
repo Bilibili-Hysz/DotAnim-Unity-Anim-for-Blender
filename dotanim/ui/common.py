@@ -27,7 +27,7 @@ from ..platform.action_io import (
 from ..platform.clip_properties import SLOT_BINDINGS, as_mapping, key_slot_count
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import WEBSITE
-from ..platform.rig_inspector import mesh_armatures
+from ..platform.rig_inspector import SUPPORTED_OBJECT_TYPES, mesh_armatures
 from ..platform.session_state import cache_revision
 
 
@@ -37,6 +37,15 @@ def active_armature(context: bpy.types.Context) -> bpy.types.Object | None:
     while obj is not None and obj.type != "ARMATURE":
         obj = obj.parent
     return obj if obj is not None or active is None else active.find_armature()
+
+
+def active_anim_target(context: bpy.types.Context) -> bpy.types.Object | None:
+    """Keep character meshes on their rig and use standalone objects as prefab roots."""
+    rig = active_armature(context)
+    if rig is not None:
+        return rig
+    obj = getattr(context, "active_object", None)
+    return obj if obj is not None and obj.type in SUPPORTED_OBJECT_TYPES else None
 
 
 def active_bone(rig: bpy.types.Object) -> bpy.types.EditBone | bpy.types.PoseBone | None:
@@ -99,6 +108,12 @@ def active_clip_binding(context, rig):
     """Read the live clip binding for export controls without inspecting curves or walking the scene."""
     action, slot = rig_action(rig), active_action_slot(rig)
     if rig is None or slot is not None:
+        return action, slot
+    if rig.type != "ARMATURE":
+        if action is None and rig.type == "MESH" and (keys := rig.data.shape_keys) is not None:
+            animation = keys.animation_data
+            if animation and animation.action:
+                return animation.action, active_action_slot(keys)
         return action, slot
     if not supports_slotted_actions():
         actions = {target for target, _ in _live_key_bindings(context, rig)}
@@ -189,7 +204,7 @@ def transform_export_label(clip_type: ClipType) -> str:
 def accepts_rig_drop(context: bpy.types.Context) -> bool:
     """Accept a dropped file in a 3D View with an active rig."""
     in_view = any(getattr(getattr(context, name, None), "type", None) == "VIEW_3D" for name in ("area", "space_data"))
-    return in_view and active_armature(context) is not None
+    return in_view and active_anim_target(context) is not None
 
 
 def label_multiline(

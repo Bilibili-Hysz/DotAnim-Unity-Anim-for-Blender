@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from typing import cast
 
 import bpy
 from mathutils import Matrix, Vector
 
+from ..core.hierarchy import HierarchyNode, build_hierarchy_index, resolve_hierarchy_node
 from ..core.math_utils import Mat4
+
+SUPPORTED_OBJECT_TYPES = frozenset({"ARMATURE", "EMPTY", "MESH", "CAMERA", "LIGHT"})
 
 
 def save_pose_matrices(
@@ -47,6 +50,13 @@ class RigInfo:
     path_to_bone: dict[str, str]
     meshes: dict[str, bpy.types.Object]
     humanoid_basis: Matrix | None = None
+    objects: dict[str, bpy.types.Object] = field(default_factory=dict)
+    nodes: dict[str, HierarchyNode] = field(default_factory=dict)
+    leaves: dict[str, HierarchyNode | None] = field(default_factory=dict)
+
+    def object_path(self, path: str) -> str | None:
+        node = resolve_hierarchy_node(path, self.nodes, self.leaves)
+        return node.path if node is not None else None
 
     @property
     def humanoid_unit_scale(self) -> float:
@@ -83,18 +93,55 @@ def mesh_armatures(obj: bpy.types.Object) -> set[bpy.types.Object]:
     return rigs
 
 
+def inspect_anim_target(root: bpy.types.Object, *, scene: bpy.types.Scene | None = None) -> RigInfo:
+    """Collect scene-linked objects in parent-first order relative to the selected root."""
+    if root.type == "ARMATURE":
+        return inspect_armature(root, scene=scene)
+    if root.type not in SUPPORTED_OBJECT_TYPES:
+        raise ValueError("Select an animation target")
+    scene = scene or bpy.context.scene
+    rig = RigInfo(root.name, {}, {}, {})
+    nodes = []
+    pending = [(root, "", None)]
+    while pending:
+        obj, path, parent_path = pending.pop()
+        if scene.objects.get(obj.name) != obj:
+            continue
+        rig.objects[path] = obj
+        is_mesh = obj.type == "MESH"
+        if is_mesh:
+            rig.meshes[obj.name] = obj
+        nodes.append(HierarchyNode(
+            obj.name, path, parent_path, obj.type == "CAMERA", is_mesh, is_mesh and obj.data.shape_keys is not None
+        ))
+        for child in reversed(obj.children):
+            pending.append((child, f"{path}/{child.name}" if path else child.name, path))
+    rig.nodes, rig.leaves = build_hierarchy_index(nodes)
+    if "" not in rig.objects:
+        raise ValueError("Select an animation target")
+    return rig
+
+
 def shared_shape_keys(keys, armature, scene) -> set[bpy.types.Key]:
     """Find read-only ShapeKeys and those used outside this rig or scene."""
     scene = scene if scene is not None else getattr(bpy.context, "scene", None)
     if not keys:
         return set()
     read_only = {key for key in keys if not getattr(key, "is_editable", key.library is None)}
+
+    def outside_target(obj):
+        if armature.type == "ARMATURE":
+            return mesh_armatures(obj) != {armature}
+        while obj is not None and obj != armature:
+            obj = obj.parent
+        return obj is None
+
     return read_only | {
         key
         for obj in bpy.data.objects
         if obj.type == "MESH"
         and (key := obj.data.shape_keys) in keys
-        and (obj.users_scene != (scene,) or mesh_armatures(obj) != {armature})
+        and (obj.users_scene != (scene,) or outside_target(obj))
     }
 
 
@@ -283,6 +330,9 @@ def resolve_bone_name(rig_info: RigInfo, unity_path: str) -> str | None:
 
 def resolve_mesh_object(rig_info: RigInfo, unity_path: str, *, shape_key: str | None = None) -> bpy.types.Object | None:
     """Prefer the bound mesh, then an unambiguous ShapeKey owner or matching leaf."""
+    if rig_info.objects:
+        obj = rig_info.objects.get(rig_info.object_path(unity_path))
+        return obj if obj is not None and obj.type == "MESH" else None
     leaf = unity_path.rsplit("/", 1)[-1]
     if unity_path:
         exact = rig_info.meshes.get(unity_path) or rig_info.meshes.get(leaf)

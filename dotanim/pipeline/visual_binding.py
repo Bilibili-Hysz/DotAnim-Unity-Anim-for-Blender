@@ -219,6 +219,10 @@ def _sampling_view_layer(scene: bpy.types.Scene, armature: bpy.types.Object) -> 
     context = bpy.context
     view_layer = context.view_layer if scene == context.scene else None
     if view_layer is None or armature.name not in view_layer.objects:
+        # Newly linked prefab objects may still be pending view-layer synchronization.
+        if armature.type != "ARMATURE" and armature.name in scene.objects:
+            for layer in scene.view_layers:
+                layer.update()
         view_layer = next((layer for layer in scene.view_layers if armature.name in layer.objects), None)
     if view_layer is None:
         raise ValueError("The armature pose is unavailable in the active view layer")
@@ -232,7 +236,8 @@ def _restore_shape_values(snapshot):
 
 
 def _snapshot_rig_state(restore, view_layer, armature, bindings):
-    poses = _snapshot_pose((armature, *(armature.pose.bones if armature.pose else ())))
+    children = [owner for owner in bindings if isinstance(owner, bpy.types.Object) and owner != armature]
+    poses = _snapshot_pose((armature, *children, *(armature.pose.bones if armature.pose else ())))
     key_datablocks = {owner for owner in bindings if isinstance(owner, bpy.types.Key)}
     restore.callback(view_layer.update)
     restore.callback(_restore_pose, poses)

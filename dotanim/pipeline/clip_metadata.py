@@ -46,7 +46,7 @@ from ..core.ir import (
     is_valid_document_file_id,
     iter_keyframe_channels,
 )
-from ..platform.action_io import iter_action_slots, iter_slot_fcurves
+from ..platform.action_io import is_hierarchy_action, iter_action_slots, iter_slot_fcurves
 from ..platform.backup_store import SyncStamp
 from ..platform.clip_properties import (
     BINDING_METADATA,
@@ -118,6 +118,19 @@ TRANSFORM_FLOAT_ATTRS: dict[str, tuple[str, int]] = {
 }
 
 
+def validate_target(root: bpy.types.Object, clip_type: ClipType) -> None:
+    if getattr(root, "type", "ARMATURE") != "ARMATURE" and clip_type is ClipType.HUMANOID:
+        raise ValueError("Humanoid clips require an Armature object")
+
+
+def is_component_track(track: FloatTrack) -> bool:
+    return not (is_blendshape_float_track(track) or (track.class_id == 4 and track.attribute in TRANSFORM_FLOAT_ATTRS))
+
+
+def protected_components(clip: AnimClipIR) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(track.attribute for track in clip.float_tracks if is_component_track(track)))
+
+
 # The dotanim_studio_is_* keys protect originals when opening .blend files from other editions.
 def is_derived_action(action):
     return (
@@ -135,8 +148,15 @@ def is_derived_action(action):
     )
 
 
+def _allow_legacy_metadata(action, slot, cached_only):
+    # Hierarchy imports have scoped metadata. Avoid scanning descendant slots during panel redraws.
+    if cached_only and slot is not None and hasattr(action, "slots") and is_hierarchy_action(action):
+        return False
+    return not has_multiple_object_slots(action, cached_only=cached_only)
+
+
 def get_source_path(action: bpy.types.Action, slot=None, *, cached_only=False) -> Path | None:
-    allow_legacy = not has_multiple_object_slots(action, cached_only=cached_only)
+    allow_legacy = _allow_legacy_metadata(action, slot, cached_only)
     raw = get_binding_property(action, slot, SOURCE_PATH_KEY, allow_legacy=allow_legacy, cached_only=cached_only)
     if raw is None and allow_legacy:
         raw = get_binding_property(action, slot, LEGACY_SOURCE_PATH_KEY, cached_only=cached_only)
@@ -426,7 +446,7 @@ def export_clip_type(
                     slot,
                     CLIP_TYPE_KEY,
                     cached_only=True,
-                    allow_legacy=not has_multiple_object_slots(action, cached_only=True),
+                    allow_legacy=_allow_legacy_metadata(action, slot, True),
                 )
             else:
                 raw_type = get_clip_property(action, slot, CLIP_TYPE_KEY, raw_type)

@@ -21,6 +21,7 @@ from ..platform.session_state import action_sync_status
 from ..state.rig_settings import HUD_TAB_ITEMS
 from ..state.session_notice import get_notice
 from .common import (
+    active_anim_target,
     active_armature,
     active_clip_binding,
     bone_in_region,
@@ -203,15 +204,15 @@ def _frame_range_text(bounds):
     )
 
 
-def _draw_advanced(layout, settings, clip_type):
+def _draw_advanced(layout, settings, clip_type, *, is_rig=True):
     advanced = _foldout(layout, settings, "show_export_advanced", "Advanced")
-    humanoid = clip_type is ClipType.HUMANOID
+    humanoid = is_rig and clip_type is ClipType.HUMANOID
     if not settings.show_export_advanced:
         tags = []
         if settings.export_yaml_version != "V7":
             tags.append(settings.export_yaml_version.lower())
         for enabled, label in (
-            (settings.export_include_armature_prefix, "No Prefix"),
+            (not is_rig or settings.export_include_armature_prefix, "No Prefix"),
             (settings.export_include_extra_transforms, "No Transforms"),
             (settings.export_include_blendshapes, "No BlendShapes"),
             (not humanoid or settings.include_ik_goals, "No IK Goals"),
@@ -225,8 +226,9 @@ def _draw_advanced(layout, settings, clip_type):
     box = layout.box()
     box.prop(settings, "export_yaml_version")
     box.prop(settings, "export_include_extra_transforms", text=transform_export_label(clip_type), text_ctxt=CONTEXT)
-    for name in ("export_include_blendshapes", "export_include_armature_prefix"):
-        box.prop(settings, name)
+    box.prop(settings, "export_include_blendshapes")
+    if is_rig:
+        box.prop(settings, "export_include_armature_prefix")
     if humanoid:
         for name in ("include_ik_goals", "has_translation_dof"):
             box.prop(settings, name)
@@ -277,22 +279,30 @@ class DOTANIM_PT_main(bpy.types.Panel):
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         if rig is None:
-            layout.label(text_ctxt=CONTEXT, text="Select an armature", icon="ARMATURE_DATA")
+            label = "Select an armature" if context.active_object is None else "Select an animation target"
+            layout.label(text_ctxt=CONTEXT, text=label, icon="OBJECT_DATA")
             _draw_notice(layout, context)
             return
         settings = rig_options(rig) if rig.is_property_set(RIG_PROPERTY) else None
         action, slot = active_clip_binding(context, rig)
         # Use cached_only=True for constant-time clip, sync, and backup reads without disk I/O or F-Curve scans.
-        clip_type = export_clip_type(action, settings, slot=slot, cached_only=True)
+        is_rig = rig.type == "ARMATURE"
+        selection = "export_clip_type" if is_rig else "object_clip_type"
+        override = getattr(settings, selection, "AUTO")
+        clip_type = export_clip_type(action, settings, slot=slot, override=override, cached_only=True)
         kind = bpy.app.translations.pgettext_iface(clip_type.value.title(), CONTEXT)
-        if settings is None or settings.export_clip_type == "AUTO":
+        if override == "AUTO":
             kind = bpy.app.translations.pgettext_iface("Auto → {type}", CONTEXT).format(type=kind)
         summary = layout.box().column(align=True)
+        label = "Rig: {name} · {type}" if is_rig else "{name} · {type} · {kind}"
+        target_type = bpy.types.Object.bl_rna.properties["type"].enum_items[rig.type].name
         summary.label(
-            text=bpy.app.translations.pgettext_iface("Rig: {name} · {type}", CONTEXT).format(name=rig.name, type=kind),
-            icon="ARMATURE_DATA",
+            text=bpy.app.translations.pgettext_iface(label, CONTEXT).format(
+                name=rig.name, type=kind if is_rig else bpy.app.translations.pgettext_iface(target_type), kind=kind,
+            ),
+            icon="ARMATURE_DATA" if is_rig else "OBJECT_DATA",
             translate=False,
         )
         if action:
@@ -339,12 +349,12 @@ class DOTANIM_PT_main(bpy.types.Panel):
             row.prop(settings, name)
         exports = layout.box()
         exports.label(text="Export", text_ctxt=CONTEXT)
-        for name in ("export_clip_type", "export_evaluation_mode", "export_loop_mode"):
+        for name in (selection, "export_evaluation_mode", "export_loop_mode"):
             exports.prop(settings, name)
         exports.prop(settings, "export_frame_range_mode")
         if settings.export_frame_range_mode != "ACTION":
             exports.prop(settings, "export_zero_origin")
-        _draw_advanced(exports, settings, clip_type)
+        _draw_advanced(exports, settings, clip_type, is_rig=is_rig)
         _draw_notice(layout, context)
 
 
@@ -355,7 +365,7 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
         layout.prop(self, "filter_name", text="", icon="VIEWZOOM")
 
     def filter_items(self, context, data, propname):
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         actions = getattr(data, propname)
         if rig is None:
             return [0] * len(actions), []
@@ -364,7 +374,7 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
         return [self.bitflag_filter_item if show else 0 for show in mask], []
 
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index, flt_flag):
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         if rig is None:
             return
         row = layout.row(align=True)
@@ -470,10 +480,10 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return active_armature(context) is not None
+        return active_anim_target(context) is not None
 
     def draw(self, context):
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         layout = self.layout
         settings = _editable_settings(layout, rig)
         if settings is None:
@@ -487,7 +497,8 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
         sync_range.enabled = action is not None
         sync_range.operator("dotanim.sync_scene_range", text="", icon="PREVIEW_RANGE")
         commands.operator("dotanim.refresh_clip_summary", text="Refresh", text_ctxt=CONTEXT, icon="FILE_REFRESH")
-        row.operator("dotanim.reset_neutral_pose", text="Neutral", text_ctxt=CONTEXT)
+        if rig.type == "ARMATURE":
+            row.operator("dotanim.reset_neutral_pose", text="Neutral", text_ctxt=CONTEXT)
         row.operator("dotanim.batch_export_clips", text="Export All…", text_ctxt=CONTEXT)
         delete = row.row(align=True)
         delete.enabled = action is not None
@@ -538,6 +549,15 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
             )
             row.operator("dotanim.clear_source_snapshot", text="Clear", text_ctxt=CONTEXT)
         if summary is None:
+            return
+        if rig.type != "ARMATURE":
+            for label, count in (
+                ("{count} BlendShapes", len(summary.blendshapes)),
+                ("{count} events", len(summary.events)),
+            ):
+                if count:
+                    text = bpy.app.translations.pgettext_iface(label, CONTEXT).format(count=count)
+                    layout.label(text=text, translate=False)
             return
         _draw_armature(layout, settings, summary.rig)
         _draw_blendshapes(layout, settings, summary)

@@ -6,6 +6,15 @@ CONTEXT = "DotAnim"
 
 TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
     "zh_HANS": {
+        ("DotAnim", "Select an animation target"): "请选择动画目标",
+        ("*", "Select an animation target"): "请选择动画目标",
+        ("DotAnim", "Assign an Action to the target"): "请为目标指定动作",
+        ("*", "Assign an Action to the target"): "请为目标指定动作",
+        ("DotAnim", "Select an animation target and a Unity .anim export path"): "请选择动画目标和 Unity .anim 导出路径",
+        ("*", "Select an animation target and a Unity .anim export path"): "请选择动画目标和 Unity .anim 导出路径",
+        ("DotAnim", "Humanoid clips require an Armature object"): "人形片段需要骨架物体",
+        ("*", "Humanoid clips require an Armature object"): "人形片段需要骨架物体",
+        ("DotAnim", "{name} · {type} · {kind}"): "{name} · {type} · {kind}",
         ("DotAnim", "Animation keyframe values must be finite"): "动画关键帧的值必须为有限值",
         ("DotAnim", "Animation sample rate must be a positive finite number"): "动画采样率必须为有限正数",
         (
@@ -151,8 +160,8 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "*",
             "Confirm the linked export destination for this Blender session",
         ): "请确认本次 Blender 会话的链接导出目标",
-        ("*", "The armature or Action changed; reopen the file picker"): "骨架或动作已更改，请重新打开文件选择器",
-        ("*", "The armature changed; select the clip again"): "骨架已更改，请重新选择动画剪辑",
+        ("*", "The target or Action changed. Reopen the file picker."): "物体或动作已更改，请重新打开文件选择器",
+        ("*", "The target changed. Select the clip again."): "物体已更改，请重新选择动画剪辑",
         ("DotAnim", "More presets may be available in the file browser"): "文件浏览器中可能还有更多预设",
         (
             "*",
@@ -164,8 +173,7 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "*",
             "Apply the saved T-pose snapshot to preview it on the active rig",
         ): "将保存的 T 姿势快照应用到当前骨架进行预览",
-        ("*", "Assign an Action to the armature"): "为骨架指定动作",
-        ("*", "Assign the selected Action to the active armature"): "将选中的动作指定给活动骨架",
+        ("*", "Assign the selected Action to the active object"): "将选中的动作指定给活动物体",
         ("*", "Automatically detect and save Humanoid bone bindings when the active armature has no mapping"): (
             "当活动骨架没有映射时，自动检测并保存 Humanoid 骨骼绑定"
         ),
@@ -220,7 +228,7 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "将片段列表中显示的所有动作以 Unity .anim 格式导出到选定文件夹"
         ),
         ("*", "Export mapped bone rotations as Unity muscle curves"): "将已映射骨骼的旋转导出为 Unity 肌肉曲线",
-        ("*", "Export the active armature's Action as a Unity .anim."): "将活动骨架的动作导出为 Unity .anim。",
+        ("*", "Export the active object’s Action as a Unity .anim."): "将活动物体的动作导出为 Unity .anim。",
         ("*", "Export the full Action range"): "导出完整的动作范围",
         ("*", "Export the preview range or fall back to the scene range"): "导出预览范围，未启用时使用场景范围",
         ("*", "Export the scene start and end frames"): "导出场景起始帧至结束帧",
@@ -228,7 +236,7 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "*",
             "Fit the scene range to the imported clip, for example frames 1–61",
         ): "将场景帧范围设为导入片段的范围，例如第 1–61 帧",
-        ("*", "Import a Unity .anim as an Action on the active armature."): "将 Unity .anim 作为动作导入活动骨架。",
+        ("*", "Import a Unity .anim as an Action on the active object."): "将 Unity .anim 作为动作导入活动物体。",
         (
             "*",
             "Import avatar bindings before importing any clips dropped with them.",
@@ -287,14 +295,12 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "Reveal and select the mapped bone, entering Pose Mode when needed.",
         ): "显示并选择已映射骨骼，必要时进入姿势模式。",
         ("*", "Save the active rig's Humanoid mapping as JSON."): "将活动骨架的人形映射保存为 JSON。",
-        ("*", "Save these frame settings as defaults on this armature"): "将这些帧设置保存为此骨架的默认设置",
+        ("*", "Save these frame settings as defaults on this object"): "将这些帧设置保存为此物体的默认设置",
         ("*", "Select Unity .anim files and a finite start frame"): "选择 Unity .anim 文件并设置有限的起始帧",
         ("*", "Select a Unity .anim file to import"): "选择要导入的 Unity .anim 文件",
         ("*", "Select a mapping file"): "选择映射文件",
         ("*", "Select an Action slot"): "请选择动作槽",
         ("*", "Select an armature"): "选择一个骨架",
-        ("*", "Select an armature and a Unity .anim export path"): "选择骨架及 Unity .anim 导出路径",
-        ("*", "Select an armature to export"): "选择要导出的骨架",
         ("*", "Select or bind a joint in the 2D Humanoid map."): "在 2D 人形骨骼图中选择或绑定关节。",
         ("*", "Select the mesh and make its specified ShapeKey active"): "选中网格并激活指定的形态键",
         ("*", "Set the scene start and end frames to the active Action range"): "将场景起止帧设为当前动作的帧范围",
@@ -793,6 +799,15 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "zh_HANT": {
+        ("DotAnim", "Select an animation target"): "請選擇動畫目標",
+        ("*", "Select an animation target"): "請選擇動畫目標",
+        ("DotAnim", "Assign an Action to the target"): "請為目標指定動作",
+        ("*", "Assign an Action to the target"): "請為目標指定動作",
+        ("DotAnim", "Select an animation target and a Unity .anim export path"): "請選擇動畫目標和 Unity .anim 匯出路徑",
+        ("*", "Select an animation target and a Unity .anim export path"): "請選擇動畫目標和 Unity .anim 匯出路徑",
+        ("DotAnim", "Humanoid clips require an Armature object"): "人形片段需要骨架物件",
+        ("*", "Humanoid clips require an Armature object"): "人形片段需要骨架物件",
+        ("DotAnim", "{name} · {type} · {kind}"): "{name} · {type} · {kind}",
         ("DotAnim", "Animation keyframe values must be finite"): "動畫關鍵影格的值必須為有限值",
         ("DotAnim", "Animation sample rate must be a positive finite number"): "動畫取樣率必須為有限正數",
         (
@@ -932,8 +947,8 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "*",
             "Confirm the linked export destination for this Blender session",
         ): "請確認本次 Blender 工作階段的連結匯出目的地",
-        ("*", "The armature or Action changed; reopen the file picker"): "骨架或動作已變更，請重新開啟檔案選擇器",
-        ("*", "The armature changed; select the clip again"): "骨架已變更，請重新選取動畫片段",
+        ("*", "The target or Action changed. Reopen the file picker."): "物件或動作已變更，請重新開啟檔案選擇器",
+        ("*", "The target changed. Select the clip again."): "物件已變更，請重新選取動畫片段",
         ("DotAnim", "More presets may be available in the file browser"): "檔案瀏覽器中可能還有其他預設",
         (
             "*",
@@ -945,8 +960,7 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "*",
             "Apply the saved T-pose snapshot to preview it on the active rig",
         ): "將儲存的 T 姿勢快照套用至目前骨架以供預覽",
-        ("*", "Assign an Action to the armature"): "為骨架指定動作",
-        ("*", "Assign the selected Action to the active armature"): "將選取的動作指定給作用中骨架",
+        ("*", "Assign the selected Action to the active object"): "將選取的動作指定給作用中物件",
         ("*", "Automatically detect and save Humanoid bone bindings when the active armature has no mapping"): (
             "當作用中骨架沒有對應時，自動偵測並儲存 Humanoid 骨骼綁定"
         ),
@@ -1000,7 +1014,7 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "將剪輯清單中顯示的所有動作以 Unity .anim 格式匯出到選定的資料夾"
         ),
         ("*", "Export mapped bone rotations as Unity muscle curves"): "將已對應骨骼的旋轉匯出為 Unity 肌肉曲線",
-        ("*", "Export the active armature's Action as a Unity .anim."): "將作用中骨架的動作匯出為 Unity .anim。",
+        ("*", "Export the active object’s Action as a Unity .anim."): "將作用中物件的動作匯出為 Unity .anim。",
         ("*", "Export the full Action range"): "匯出完整的動作範圍",
         ("*", "Export the preview range or fall back to the scene range"): "匯出預覽範圍，未啟用時使用場景範圍",
         ("*", "Export the scene start and end frames"): "匯出場景起始影格至結束影格",
@@ -1008,7 +1022,7 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "*",
             "Fit the scene range to the imported clip, for example frames 1–61",
         ): "將場景影格範圍設為匯入剪輯的範圍，例如第 1–61 格",
-        ("*", "Import a Unity .anim as an Action on the active armature."): "將 Unity .anim 作為動作匯入作用中骨架。",
+        ("*", "Import a Unity .anim as an Action on the active object."): "將 Unity .anim 作為動作匯入作用中物件。",
         (
             "*",
             "Import avatar bindings before importing any clips dropped with them.",
@@ -1067,14 +1081,12 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "Reveal and select the mapped bone, entering Pose Mode when needed.",
         ): "顯示並選取已對應骨骼，必要時進入姿勢模式。",
         ("*", "Save the active rig's Humanoid mapping as JSON."): "將作用中骨架的人形對應儲存為 JSON。",
-        ("*", "Save these frame settings as defaults on this armature"): "將這些影格設定儲存為此骨架的預設值",
+        ("*", "Save these frame settings as defaults on this object"): "將這些影格設定儲存為此物件的預設值",
         ("*", "Select Unity .anim files and a finite start frame"): "選取 Unity .anim 檔案並設定有限的起始影格",
         ("*", "Select a Unity .anim file to import"): "選取要匯入的 Unity .anim 檔案",
         ("*", "Select a mapping file"): "選取對應檔案",
         ("*", "Select an Action slot"): "請選擇動作槽",
         ("*", "Select an armature"): "選取一個骨架",
-        ("*", "Select an armature and a Unity .anim export path"): "選取骨架及 Unity .anim 匯出路徑",
-        ("*", "Select an armature to export"): "選取要匯出的骨架",
         ("*", "Select or bind a joint in the 2D Humanoid map."): "在 2D 人形骨骼圖中選取或綁定關節。",
         ("*", "Select the mesh and make its specified ShapeKey active"): "選取網格並啟用指定的形態鍵",
         ("*", "Set the scene start and end frames to the active Action range"): "將場景起訖影格設為目前動作的影格範圍",
@@ -1579,6 +1591,15 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "ja_JP": {
+        ("DotAnim", "Select an animation target"): "アニメーションの対象を選択してください",
+        ("*", "Select an animation target"): "アニメーションの対象を選択してください",
+        ("DotAnim", "Assign an Action to the target"): "対象にアクションを割り当ててください",
+        ("*", "Assign an Action to the target"): "対象にアクションを割り当ててください",
+        ("DotAnim", "Select an animation target and a Unity .anim export path"): "アニメーションの対象と Unity .anim の出力先を選択してください",
+        ("*", "Select an animation target and a Unity .anim export path"): "アニメーションの対象と Unity .anim の出力先を選択してください",
+        ("DotAnim", "Humanoid clips require an Armature object"): "ヒューマノイドクリップにはアーマチュアオブジェクトが必要です",
+        ("*", "Humanoid clips require an Armature object"): "ヒューマノイドクリップにはアーマチュアオブジェクトが必要です",
+        ("DotAnim", "{name} · {type} · {kind}"): "{name} · {type} · {kind}",
         (
             "DotAnim",
             "Animation keyframe values must be finite",
@@ -1776,12 +1797,12 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ): "現在の Blender セッションで使用するリンク先を確認してください",
         (
             "*",
-            "The armature or Action changed; reopen the file picker",
-        ): "アーマチュアまたはアクションが変わりました。ファイルブラウザーを開き直してください",
+            "The target or Action changed. Reopen the file picker.",
+        ): "オブジェクトまたはアクションが変わりました。ファイルブラウザーを開き直してください",
         (
             "*",
-            "The armature changed; select the clip again",
-        ): "アーマチュアが変わりました。クリップを選び直してください",
+            "The target changed. Select the clip again.",
+        ): "オブジェクトが変わりました。クリップを選び直してください",
         (
             "DotAnim",
             "More presets may be available in the file browser",
@@ -1798,11 +1819,10 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("*", "Apply the saved T-pose snapshot to preview it on the active rig"): (
             "保存した T ポーズのスナップショットを現在のリグに適用してプレビューします"
         ),
-        ("*", "Assign an Action to the armature"): "アーマチュアにアクションを割り当ててください",
         (
             "*",
-            "Assign the selected Action to the active armature",
-        ): "選択したアクションをアクティブなアーマチュアに割り当てます",
+            "Assign the selected Action to the active object",
+        ): "選択したアクションをアクティブなオブジェクトに割り当てます",
         ("*", "Automatically detect and save Humanoid bone bindings when the active armature has no mapping"): (
             "アクティブなアーマチュアに割り当てがない場合、Humanoid ボーンの割り当てを自動検出して保存します"
         ),
@@ -1873,8 +1893,8 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ): "割り当て済みボーンの回転を Unity マッスルカーブとして出力",
         (
             "*",
-            "Export the active armature's Action as a Unity .anim.",
-        ): "アクティブなアーマチュアのアクションを Unity .anim に出力します。",
+            "Export the active object’s Action as a Unity .anim.",
+        ): "アクティブなオブジェクトのアクションを Unity .anim に出力します。",
         ("*", "Export the full Action range"): "アクションの全範囲をエクスポートします",
         (
             "*",
@@ -1884,8 +1904,8 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("*", "Fit the scene range to the imported clip, for example frames 1–61"): (
             "シーンの範囲をインポートしたクリップに合わせます。例：1～61 フレーム"
         ),
-        ("*", "Import a Unity .anim as an Action on the active armature."): (
-            "Unity の .anim をアクティブなアーマチュアのアクションとしてインポートします。"
+        ("*", "Import a Unity .anim as an Action on the active object."): (
+            "Unity の .anim をアクティブなオブジェクトのアクションとしてインポートします。"
         ),
         ("*", "Import avatar bindings before importing any clips dropped with them."): (
             "同時にドロップしたクリップより先に Avatar の割り当てを読み込みます。"
@@ -1967,8 +1987,8 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ): "アクティブリグのヒューマノイドマッピングを JSON で保存します。",
         (
             "*",
-            "Save these frame settings as defaults on this armature",
-        ): "このフレーム設定をアーマチュアの既定値として保存します",
+            "Save these frame settings as defaults on this object",
+        ): "このフレーム設定をオブジェクトの既定値として保存します",
         (
             "*",
             "Select Unity .anim files and a finite start frame",
@@ -1977,11 +1997,6 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("*", "Select a mapping file"): "マッピングファイルを選択してください",
         ("*", "Select an Action slot"): "アクションスロットを選択してください",
         ("*", "Select an armature"): "アーマチュアを選択",
-        (
-            "*",
-            "Select an armature and a Unity .anim export path",
-        ): "アーマチュアと Unity .anim の出力先を指定してください",
-        ("*", "Select an armature to export"): "出力するアーマチュアを選択してください",
         (
             "*",
             "Select or bind a joint in the 2D Humanoid map.",

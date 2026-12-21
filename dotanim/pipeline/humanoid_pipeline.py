@@ -86,6 +86,7 @@ from .clip_metadata import (
     read_decoded_root_level,
     restore_clip_metadata,
     store_clip_metadata,
+    validate_target,
 )
 from .clip_switcher import import_action_bindings
 from .curve_export import (
@@ -655,6 +656,7 @@ def import_humanoid_clip(
     """Import one Action, optionally returning inferred bindings for the caller to save."""
     if clip.clip_type is not ClipType.HUMANOID:
         raise ValueError("Expected a Humanoid clip")
+    validate_target(armature_obj, clip.clip_type)
     rate = clip.sample_rate if fps is None else fps
     validate_rate(rate)
     validate_import_timing(clip, rate, frame_start)
@@ -1261,6 +1263,7 @@ def export_humanoid_clip(
     binding_slot=None,
 ) -> AnimClipIR:
     """Export an Action as a Unity Humanoid clip."""
+    validate_target(armature_obj, ClipType.HUMANOID)
     scene = scene or bpy.context.scene
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj, scene=scene)

@@ -51,6 +51,7 @@ from ..state.rig_profile import (
 )
 from . import support
 from .common import (
+    active_anim_target,
     active_armature,
     active_bone,
     bone_in_region,
@@ -120,6 +121,19 @@ class DOTANIM_OT_initialize_rig(_EditableMappingCommand, bpy.types.Operator):
     bl_label = "Initialize Rig Settings"
     bl_description = __doc__
     bl_translation_context = CONTEXT
+
+    @classmethod
+    def poll(cls, context):
+        if active_armature(context) is not None:
+            return super().poll(context)
+        target = active_anim_target(context)
+        return target is not None and target.is_editable
+
+    def execute(self, context):
+        if active_armature(context) is not None:
+            return super().execute(context)
+        self.run(prepare_rig(active_anim_target(context)), context)
+        return {"FINISHED"}
 
     def run(self, armature, context):
         if not armature.is_editable:

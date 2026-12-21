@@ -21,6 +21,8 @@ SUPPORTS_SLOTTED_ACTIONS = hasattr(bpy.types.Action, "slots")
 if not SUPPORTS_SLOTTED_ACTIONS:
     # Blender can expose RNA properties on instances and in bl_rna only.
     SUPPORTS_SLOTTED_ACTIONS = "slots" in getattr(getattr(bpy.types.Action, "bl_rna", None), "properties", ())
+_LEGACY_OBJECT_ACTIONS = "dotanim_child_actions"
+_HIERARCHY_SLOTS = "dotanim_hierarchy_slots"
 _LEGACY_KEY_ACTIONS = "unity_anim_legacy_key_actions"
 _LEGACY_COMPANION_FLAG = "_dotanim_companion_only"
 _KEY_OWNER = "_dotanim_key_owner"
@@ -94,6 +96,8 @@ def iter_action_slots(action: bpy.types.Action) -> Iterator[ActionSlot]:
         yield _flat_slot(action)
         for name, target in _companion_items(action):
             yield _LegacyActionSlot(target, "KEY", name)
+        for name, target in _companion_items(action, _LEGACY_OBJECT_ACTIONS):
+            yield _LegacyActionSlot(target, "OBJECT", name)
 
 
 def iter_slot_channelbags(action: bpy.types.Action, slot: ActionSlot | None) -> Iterator[Channelbag]:
@@ -202,14 +206,75 @@ def object_slot_count(action) -> int:
     return sum(slot.target_id_type == "OBJECT" for slot in action.slots)
 
 
-def _companion_items(action):
-    companions = action.get(_LEGACY_KEY_ACTIONS)
+def _companion_items(action, key=_LEGACY_KEY_ACTIONS):
+    companions = action.get(key)
     if callable(items := getattr(companions, "items", None)):
         yield from ((name, target) for name, target in items() if isinstance(target, bpy.types.Action))
 
 
 def companion_actions(action):
-    return tuple(target for _, target in _companion_items(action))
+    return tuple(
+        target for key in (_LEGACY_KEY_ACTIONS, _LEGACY_OBJECT_ACTIONS) for _, target in _companion_items(action, key)
+    )
+
+
+def is_hierarchy_action(action: bpy.types.Action) -> bool:
+    return _HIERARCHY_SLOTS in action
+
+
+def ensure_hierarchy_slot(action, obj, path):
+    """Create one OBJECT binding, keeping flat child Actions owned by the primary clip."""
+    target = action
+    if path and not SUPPORTS_SLOTTED_ACTIONS:
+        if _LEGACY_OBJECT_ACTIONS not in action:
+            action[_LEGACY_OBJECT_ACTIONS] = {}
+        target = bpy.data.actions.new(f"{action.name} [{path}]")
+        action[_LEGACY_OBJECT_ACTIONS][obj.name] = target
+        target[_LEGACY_COMPANION_FLAG] = True
+    slot, bag = ensure_slot_channelbag(target, "OBJECT", obj.name)
+    if _HIERARCHY_SLOTS not in action:
+        action[_HIERARCHY_SLOTS] = {}
+    key = str(slot.handle) if SUPPORTS_SLOTTED_ACTIONS else obj.name
+    action[_HIERARCHY_SLOTS][key] = path
+    return slot, bag
+
+
+def hierarchy_bindings(action, objects, root_slot, *, include_live=False):
+    """Match actual owners first, then recorded relative paths or named slots, never a lone unrelated slot."""
+    bindings = {objects[""]: (action, root_slot)}
+    paths = action.get(_HIERARCHY_SLOTS, {})
+    named = {}
+    recorded = {}
+    for target, slot in _action_bindings(action):
+        if slot.target_id_type != "OBJECT" or slot == root_slot:
+            continue
+        bound = target if SUPPORTS_SLOTTED_ACTIONS else slot.target
+        named[slot.name_display] = bound, slot
+        key = str(slot.handle) if SUPPORTS_SLOTTED_ACTIONS and target == action else bound.get(LEGACY_SLOT_NAME)
+        if key and (path := paths.get(key)):
+            recorded[path] = bound, slot
+    for path, obj in objects.items():
+        if not path:
+            continue
+        binding = recorded.get(path) or named.get(obj.name)
+        live = obj.animation_data.action if obj.animation_data else None
+        if live is not None and (slot := active_action_slot(obj)) is not None:
+            if live == action or (binding and binding[0] == live) or (include_live and not binding):
+                binding = live, slot
+        if binding:
+            bindings[obj] = binding
+    return bindings
+
+
+def missing_hierarchy_paths(action, bindings):
+    """Identify removed objects or slots before an overwrite can discard imported motion."""
+    paths = action.get(_HIERARCHY_SLOTS, {})
+    resolved = set()
+    for target, slot in bindings.values():
+        if slot is not None:
+            key = str(slot.handle) if SUPPORTS_SLOTTED_ACTIONS and target == action else target.get(LEGACY_SLOT_NAME)
+            resolved.add(key)
+    return [path for key, path in paths.items() if path and key not in resolved]
 
 
 def slot_metadata_owner(action: bpy.types.Action, slot: ActionSlot) -> tuple[bpy.types.Action, str]:
@@ -542,7 +607,7 @@ def staged_import_action(name: str, armature: bpy.types.Object, rollback: ExitSt
     """Stage Action creation and rotation edits on the caller's rollback stack."""
     action = create_slotted_action(name)
     rollback.callback(remove_action_and_unused_companions, action)
-    for target in (armature, *armature.pose.bones):
+    for target in (armature, *(armature.pose.bones if armature.pose else ())):
         rollback.callback(_restore_rotation_mode, target, target.rotation_mode)
     return action
 
@@ -629,9 +694,10 @@ def other_action_users(
     meshes: Iterable[bpy.types.Object] = (),
     *,
     local_keys: Iterable[bpy.types.Key] = (),
+    local_objects: Iterable[bpy.types.Object] = (),
 ) -> tuple[str, ...]:
     """List datablocks that reference the clip beyond this rig's local bindings."""
-    rig_owners = {armature, *local_keys}
+    rig_owners = {armature, *local_keys, *local_objects}
     rig_owners.update(keys for mesh in meshes if mesh.data and (keys := mesh.data.shape_keys) is not None)
     targets = _clip_actions(action)
     user_map = bpy.data.user_map(subset=targets)
@@ -820,7 +886,11 @@ def remove_clip_nla_strips(
 
 def action_owns_key_binding(action: bpy.types.Action, keys: bpy.types.Key) -> bool:
     """Check whether a Key is actively bound to this clip or one of its companions."""
-    animation = keys.animation_data
+    return action_owns_binding(action, keys)
+
+
+def action_owns_binding(action: bpy.types.Action, owner: bpy.types.ID) -> bool:
+    animation = owner.animation_data
     live = animation.action if animation is not None else None
     return live is not None and (live == action or live in companion_actions(action))
 
@@ -1097,7 +1167,7 @@ def action_channel_signature(
     include_key_values: bool = True,
 ) -> tuple[int, ...]:
     """Track authored edits for an object binding and its faces, or for a single facial binding."""
-    if not SUPPORTS_SLOTTED_ACTIONS:
+    if not SUPPORTS_SLOTTED_ACTIONS or is_hierarchy_action(action):
         object_slot = None
     slots, curves, points, muted = 0, 0, 0, 0
     bounds = None
@@ -1207,7 +1277,7 @@ def collect_action_channel_summary(
             root = True
         elif (match := _BONE_PATH.fullmatch(path)) and (tag := _TRANSFORM_TAGS.get(match[2])):
             name = bpy.utils.unescape_identifier(match[1])
-            if name in armature.data.bones:
+            if armature.type == "ARMATURE" and name in armature.data.bones:
                 bones.setdefault(name, set()).add(tag)
                 count += len(curve.keyframe_points)
     shapes = []

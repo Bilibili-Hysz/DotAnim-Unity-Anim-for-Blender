@@ -13,6 +13,7 @@ from mathutils import Matrix
 from ..platform.action_io import (
     POSE_CHANNEL_DEFAULTS,
     action_frame_range,
+    action_owns_binding,
     action_owns_key_binding,
     action_slot_animated_bone_components,
     action_slot_keys_animated,
@@ -22,6 +23,7 @@ from ..platform.action_io import (
     clear_action_binding,
     ensure_armature_pose,
     find_key_action_slot,
+    hierarchy_bindings,
     is_companion_action,
     iter_action_slots,
     object_slot_for_export,
@@ -36,10 +38,10 @@ from ..platform.action_io import (
 )
 from ..platform.backup_store import has_backup
 from ..platform.namespace import rig_options
-from ..platform.rig_inspector import inspect_armature, shared_shape_keys
+from ..platform.rig_inspector import inspect_anim_target, inspect_armature, shared_shape_keys
 from ..platform.session_state import bump_cache_revision
 from .clip_inspector import clear_inspector_cache, refresh_clip_list_cache
-from .clip_metadata import get_source_path
+from .clip_metadata import export_clip_type, get_source_path, validate_target
 
 
 def _reset_pose_channels(armature, animated, rollback=None):
@@ -67,7 +69,8 @@ def _deletion_keys(meshes, armature, scene, *, force_remove_shared=False) -> tup
 
 def other_clip_users(action, armature, meshes, *, scene=None) -> tuple[str, ...]:
     """List clip users outside the rig bindings that deletion can detach locally."""
-    return other_action_users(action, armature, local_keys=_deletion_keys(meshes, armature, scene))
+    objects = inspect_anim_target(armature, scene=scene).objects.values() if armature.type != "ARMATURE" else ()
+    return other_action_users(action, armature, local_keys=_deletion_keys(meshes, armature, scene), local_objects=objects)
 
 
 def _require_no_tweak_mode(owners) -> None:
@@ -84,7 +87,7 @@ def import_action_bindings(name: str, armature: bpy.types.Object, transaction: E
         action = staged_import_action(name, armature, rollback)
         yield action, bindings, rollback
         for owner, slot in bindings.items():
-            if owner == armature:
+            if owner == armature and armature.type == "ARMATURE":
                 _reset_pose_channels(armature, action_slot_animated_bone_components(action, slot), rollback)
             reset_keys = (
                 isinstance(owner, bpy.types.Key) and previous is not None and action_owns_key_binding(previous, owner)
@@ -119,18 +122,38 @@ def switch_rig_action(
     meshes: Iterable[bpy.types.Object] | None = None,
 ) -> tuple[int, int] | None:
     """Switch object and ShapeKey bindings as one operation."""
-    ensure_armature_pose(armature)
+    objects = {}
+    if armature.type == "ARMATURE":
+        ensure_armature_pose(armature)
+    else:
+        rig = inspect_anim_target(armature, scene=scene)
+        objects = rig.objects
+        meshes = rig.meshes.values()
     meshes = tuple(meshes) if meshes is not None else inspect_armature(armature, scene=scene).meshes.values()
     rig_keys = _rig_keys(meshes) if sync_shapekeys else {}
     shared = shared_shape_keys(rig_keys, armature, scene)
     local_keys = tuple(keys for keys in rig_keys if keys not in shared)
-    _require_no_tweak_mode((armature, *local_keys))
+    _require_no_tweak_mode((armature, *objects.values(), *local_keys))
     slot = object_slot_for_export(target_action, armature, meshes=meshes)
+    if objects:
+        validate_target(armature, export_clip_type(target_action, None, slot=slot))
     previous = armature.animation_data.action if armature.animation_data else None
     frame_range = None
     key_slots = set()
     with ExitStack() as rollback:
-        _reset_pose_channels(armature, action_slot_animated_bone_components(target_action, slot), rollback)
+        if objects:
+            children = hierarchy_bindings(target_action, objects, slot)
+            for obj in objects.values():
+                if obj == armature:
+                    continue
+                if obj in children:
+                    stage_action_binding(obj, rollback, protect_previous=protect_previous)
+                    assign_action_slot(obj, *children[obj])
+                elif previous and action_owns_binding(previous, obj):
+                    stage_action_binding(obj, rollback, protect_previous=protect_previous)
+                    clear_action_binding(obj)
+        else:
+            _reset_pose_channels(armature, action_slot_animated_bone_components(target_action, slot), rollback)
         stage_action_binding(armature, rollback, protect_previous=protect_previous)
         if slot is not None:
             assign_action_slot(armature, target_action, slot)
@@ -148,7 +171,7 @@ def switch_rig_action(
                 if previous is not None
                 else not supports_slotted_actions() and live is not None and is_companion_action(live)
             )
-            if not owns_keys and live is not None:
+            if not objects and not owns_keys and live is not None:
                 continue
             if owns_keys and (previous_slot := active_action_slot(keys)) is not None:
                 record_key_slot_owner(keys, live, previous_slot, rollback=rollback)
@@ -163,13 +186,13 @@ def switch_rig_action(
                 clear_action_binding(keys)
             if owns_keys:
                 reset_shapekey_values(keys, keep=action_slot_keys_animated(action, keys, key_slot), rollback=rollback)
-        if (
-            sync_scene_range
-            and scene is not None
-            and (bounds := action_frame_range(target_action, object_slot=slot, key_slots=key_slots)) is not None
-        ):
-            rollback.callback(_set_scene_range, scene, scene.frame_start, scene.frame_end)
-            frame_range = _set_scene_range(scene, floor(bounds[0]), ceil(bounds[1]))
+        if sync_scene_range and scene is not None:
+            bounds = action_frame_range(target_action) if objects else action_frame_range(
+                target_action, object_slot=slot, key_slots=key_slots
+            )
+            if bounds is not None:
+                rollback.callback(_set_scene_range, scene, scene.frame_start, scene.frame_end)
+                frame_range = _set_scene_range(scene, floor(bounds[0]), ceil(bounds[1]))
         rollback.pop_all()
     bump_cache_revision()
     clear_inspector_cache()
@@ -186,17 +209,22 @@ def delete_rig_action(
     scene: bpy.types.Scene | None = None,
 ) -> bool:
     """Detach the clip from this rig and return whether its Action was removed."""
-    meshes = inspect_armature(armature, scene=scene).meshes.values()
+    rig = inspect_anim_target(armature, scene=scene)
+    meshes = rig.meshes.values()
     local_keys = _deletion_keys(meshes, armature, scene, force_remove_shared=force_remove_shared)
-    owners = (armature, *local_keys)
+    objects = tuple(rig.objects.values()) or (armature,)
+    owners = (*objects, *local_keys)
     _require_no_tweak_mode(owners)
-    remove = force_remove_shared or not other_action_users(target_action, armature, local_keys=local_keys)
+    remove = force_remove_shared or not other_action_users(
+        target_action, armature, local_keys=local_keys, local_objects=objects
+    )
     keys_to_detach = [keys for keys in local_keys if action_owns_key_binding(target_action, keys)]
     commit = ExitStack()
     with ExitStack() as rollback:
-        if armature.animation_data and armature.animation_data.action == target_action:
-            stage_action_binding(armature, rollback)
-            clear_action_binding(armature)
+        for obj in objects:
+            if action_owns_binding(target_action, obj):
+                stage_action_binding(obj, rollback)
+                clear_action_binding(obj)
         for keys in keys_to_detach:
             stage_action_binding(keys, rollback)
             clear_action_binding(keys)

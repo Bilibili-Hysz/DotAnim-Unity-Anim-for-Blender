@@ -55,6 +55,7 @@ from ..state.rig_settings import (
     EXPORT_YAML_VERSIONS,
     FRAME_RANGE_TOOLTIP,
     IK_TOOLTIP,
+    OBJECT_CLIP_TYPES,
     PREFIX_TOOLTIP,
     TDOF_TOOLTIP,
     TRANSFORM_TOOLTIP,
@@ -63,7 +64,7 @@ from ..state.rig_settings import (
 from ..state.session_notice import clear_notice, set_notice
 from .common import (
     accepts_rig_drop,
-    active_armature,
+    active_anim_target,
     active_clip_binding,
     label_multiline,
     label_path,
@@ -79,7 +80,7 @@ from .file_browser import (
     revalidate_picker,
     selected_paths,
 )
-from .ops_mapping import MappingOperator, load_avatar_mapping
+from .ops_mapping import load_avatar_mapping
 from .preferences import (
     export_defaults,
     import_frame_defaults,
@@ -159,7 +160,7 @@ def _import_paths(
         operator.report({"WARNING"}, "Select Unity .anim files and a finite start frame")
         return {"CANCELLED"}
     if armature is None:
-        operator.report({"WARNING"}, "Select an armature")
+        operator.report({"WARNING"}, "Select an animation target")
         return {"CANCELLED"}
 
     fps = scene_fps(context.scene)
@@ -267,13 +268,14 @@ class _ImportSettings:
                 if not self.properties.is_property_set(name, ghost=False):
                     setattr(self, name, value)
 
-    def _draw_options(self, multiple=False):
+    def _draw_options(self, multiple=False, *, armature=True):
         for name in ("use_clip_fps", "frame_start", "set_frame_range"):
             self.layout.prop(self, name)
         row = self.layout.row()
         row.enabled = not multiple
         row.prop(self, "keep_action")
-        self.layout.prop(self, "auto_map_unmapped")
+        if armature:
+            self.layout.prop(self, "auto_map_unmapped")
         if multiple:
             self.layout.label(
                 text="Multiple files selected: Fake User is enabled automatically", icon="INFO", text_ctxt=CONTEXT
@@ -281,7 +283,7 @@ class _ImportSettings:
 
 
 class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operator):
-    """Import a Unity .anim as an Action on the active armature."""
+    """Import a Unity .anim as an Action on the active object."""
 
     bl_idname = "dotanim.import_clip"
     bl_label = "DotAnim: Import Unity .anim"
@@ -304,20 +306,20 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
         name="Save as Rig Default",
         default=False,
         options={"SKIP_SAVE"},
-        description="Save these frame settings as defaults on this armature",
+        description="Save these frame settings as defaults on this object",
     )
     metadata_preview: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     @classmethod
     def poll(cls, context):
-        if active_armature(context) is None:
-            cls.poll_message_set("Select an armature")
+        if active_anim_target(context) is None:
+            cls.poll_message_set("Select an animation target")
             return False
         return True
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         """Use the active rig's FPS preference when opening the file browser."""
-        armature = active_armature(context)
+        armature = active_anim_target(context)
         self._read_frame_preferences(armature)
         if self.files or (self.properties.is_property_set("filepath", ghost=False) and self.filepath):
             return self.execute(context)
@@ -334,8 +336,8 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
         if self._in_file_browser:
             self.draw_preview(context)
         else:
-            _draw_import_summary(self.layout, active_armature(context))
-        self._draw_options(len(self.files) > 1)
+            _draw_import_summary(self.layout, active_anim_target(context))
+        self._draw_options(len(self.files) > 1, armature=getattr(active_anim_target(context), "type", None) == "ARMATURE")
         if self._in_file_browser:
             self.layout.prop(self, "save_as_rig_default")
 
@@ -348,7 +350,7 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
             clear_last_import_summary()
             self.report({"WARNING"}, "Select a Unity .anim file to import")
             return {"CANCELLED"}
-        armature = active_armature(context)
+        armature = active_anim_target(context)
         self._read_frame_preferences(armature)
         defaults = new_rig_defaults(armature)
         result = _import_paths(
@@ -391,22 +393,28 @@ def _export_options(
     armature: bpy.types.Object,
     operator: bpy.types.Operator | None = None,
 ) -> _ExportSettings:
-    defaults = export_defaults(armature, _EXPORT_OPTIONS.values())
-    return {
+    properties = _EXPORT_OPTIONS
+    if armature.type != "ARMATURE":
+        properties = {**properties, "clip_type": "object_clip_type"}
+    defaults = export_defaults(armature, properties.values())
+    values = {
         name: getattr(operator, name)
         if operator is not None and operator.properties.is_property_set(name, ghost=False)
         else defaults[property_name]
-        for name, property_name in _EXPORT_OPTIONS.items()
+        for name, property_name in properties.items()
     }
+    if armature.type != "ARMATURE" and operator and operator.properties.is_property_set("object_clip_type", ghost=False):
+        values["clip_type"] = operator.object_clip_type
+    return values
 
 
 def _poll_export(operator: type[bpy.types.Operator], context: bpy.types.Context) -> bool:
-    armature = active_armature(context)
+    armature = active_anim_target(context)
     if armature is None:
-        operator.poll_message_set("Select an armature to export")
+        operator.poll_message_set("Select an animation target")
         return False
     if active_clip_binding(context, armature)[0] is None:
-        operator.poll_message_set("Assign an Action to the armature")
+        operator.poll_message_set("Assign an Action to the target")
         return False
     return True
 
@@ -440,7 +448,7 @@ def _export_messages(
 
 
 class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
-    """Export the active armature's Action as a Unity .anim."""
+    """Export the active object’s Action as a Unity .anim."""
 
     bl_idname = "dotanim.export_clip"
     bl_label = "DotAnim: Export Unity .anim"
@@ -476,6 +484,12 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         name="Include Humanoid IK Goals",
         default=True,
         description=IK_TOOLTIP,
+    )
+    object_clip_type: bpy.props.EnumProperty(
+        translation_context=CONTEXT,
+        name="Export Clip Type",
+        items=OBJECT_CLIP_TYPES,
+        default=0,
     )
     clip_type: bpy.props.EnumProperty(
         translation_context=CONTEXT,
@@ -523,15 +537,17 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
-        """Require an active armature with an assigned Action."""
+        """Require an animation target with an assigned Action."""
         return _poll_export(cls, context)
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         """Initialize the file browser from the active rig's export preferences."""
-        armature = active_armature(context)
+        armature = active_anim_target(context)
         explicit_path = self.properties.is_property_set("filepath", ghost=False)
         if armature is not None:
             for name, value in _export_options(armature, self).items():
+                if name == "clip_type" and armature.type != "ARMATURE":
+                    name = "object_clip_type"
                 if not self.properties.is_property_set(name, ghost=False):
                     setattr(self, name, value)
             action, slot = active_clip_binding(context, armature)
@@ -551,12 +567,18 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
 
     def draw(self, context: bpy.types.Context) -> None:
         """Display per-file export options."""
-        armature = active_armature(context)
+        armature = active_anim_target(context)
         action, slot = active_clip_binding(context, armature)
-        clip_type = export_clip_type(action, None, slot=slot, override=self.clip_type)
+        is_rig = armature is not None and armature.type == "ARMATURE"
+        clip_type = export_clip_type(action, None, slot=slot, override=self.clip_type if is_rig else self.object_clip_type)
         for warning in getattr(self, "_copy_warnings", ()):
             label_multiline(self.layout, warning, context.region.width, icon="ERROR")
         for name in _EXPORT_OPTIONS:
+            if not is_rig:
+                if name == "clip_type":
+                    name = "object_clip_type"
+                if name in {"include_armature_prefix", "include_ik_goals", "has_translation_dof"}:
+                    continue
             if name == "zero_origin" and self.frame_range_mode == "ACTION":
                 continue
             if name in {"include_ik_goals", "has_translation_dof"} and clip_type is not ClipType.HUMANOID:
@@ -570,10 +592,10 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         """Write the active Action to a Unity YAML file."""
         if not revalidate_picker(self, context):
             return {"CANCELLED"}
-        armature = active_armature(context)
+        armature = active_anim_target(context)
         action, _ = active_clip_binding(context, armature)
         if not self.filepath or action is None:
-            self.report({"WARNING"}, "Select an armature and a Unity .anim export path")
+            self.report({"WARNING"}, "Select an animation target and a Unity .anim export path")
             return {"CANCELLED"}
         target = Path(self._save_filepath(bpy.path.abspath(self.filepath))).absolute()
         try:
@@ -622,7 +644,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
     def poll(cls, context):
         if not _poll_export(cls, context):
             return False
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         action, slot = active_clip_binding(context, rig)
         if is_derived_action(action):
             cls.poll_message_set("Choose the original Action to re-export")
@@ -635,7 +657,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
     def invoke(self, context, event):
         self._confirmed_binding = None
         self._reviewed_stamp = ...
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         action, displayed_slot = active_clip_binding(context, rig)
         try:
             slot = service.resolve_export_slot(action, rig, scene=getattr(context, "scene", None))
@@ -683,7 +705,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
         label_path(self.layout, self._confirmed_binding[-1])
 
     def execute(self, context):
-        armature = active_armature(context)
+        armature = active_anim_target(context)
         action, _ = active_clip_binding(context, armature)
         try:
             slot = service.resolve_export_slot(action, armature, scene=context.scene)
@@ -728,12 +750,12 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         action, slot = active_clip_binding(context, rig)
         return action is not None and has_backup(get_source_path(action, slot, cached_only=True), cached_only=True)
 
     def invoke(self, context, event):
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         action, _ = active_clip_binding(context, rig)
         try:
             slot = service.resolve_export_slot(action, rig, scene=getattr(context, "scene", None))
@@ -774,7 +796,7 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
         self.layout.label(text="The Blender Action keeps its current curves", text_ctxt=CONTEXT)
 
     def execute(self, context):
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         action, _ = active_clip_binding(context, rig)
         try:
             slot = service.resolve_export_slot(action, rig, scene=context.scene)
@@ -802,7 +824,13 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
+class _TargetOperator:
+    @classmethod
+    def poll(cls, context):
+        return active_anim_target(context) is not None
+
+
+class DOTANIM_OT_batch_export_clips(_TargetOperator, bpy.types.Operator):
     bl_idname = "dotanim.batch_export_clips"
     bl_label = "DotAnim: Export All to Folder"
     bl_description = "Export every Action shown in the clip list as a Unity .anim in the chosen folder"
@@ -817,7 +845,7 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
     def invoke(self, context, event):
         if self.properties.is_property_set("directory", ghost=False) and self.directory:
             return self.execute(context)
-        rig = prepare_rig(active_armature(context))
+        rig = prepare_rig(active_anim_target(context))
         action = rig_action(rig)
         source_path = get_source_path(action, active_action_slot(rig)) if action is not None else None
         if (folder := preferred_io_directory(source_path)) is not None:
@@ -837,7 +865,7 @@ class DOTANIM_OT_batch_export_clips(MappingOperator, bpy.types.Operator):
         self._captured_action_uids = None
         if not revalidate_picker(self, context, bind_action=False):
             return {"CANCELLED"}
-        rig = prepare_rig(active_armature(context))
+        rig = prepare_rig(active_anim_target(context))
         target = Path(bpy.path.abspath(self.directory))
         if not self.directory or not target.is_dir():
             self.report({"WARNING"}, "Choose an existing export folder")
@@ -887,7 +915,7 @@ class DOTANIM_OT_dismiss_notice(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class DOTANIM_OT_import_drop_dispatch(_ImportSettings, MappingOperator, bpy.types.Operator):
+class DOTANIM_OT_import_drop_dispatch(_ImportSettings, _TargetOperator, bpy.types.Operator):
     """Apply dropped avatar bindings before importing dropped clips."""
 
     bl_idname = "dotanim.import_drop_dispatch"
@@ -904,8 +932,11 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, MappingOperator, bpy.type
     )
 
     def draw(self, context):
-        _draw_import_summary(self.layout, active_armature(context))
-        self._draw_options(sum(item.name.lower().endswith(".anim") for item in self.files) > 1)
+        _draw_import_summary(self.layout, active_anim_target(context))
+        self._draw_options(
+            sum(item.name.lower().endswith(".anim") for item in self.files) > 1,
+            armature=getattr(active_anim_target(context), "type", None) == "ARMATURE",
+        )
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         """Apply dropped files without opening the browser again."""
@@ -913,7 +944,7 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, MappingOperator, bpy.type
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         """Load dropped mappings first, then import the clips on the same rig."""
-        rig = active_armature(context)
+        rig = active_anim_target(context)
         self._read_frame_preferences(rig)
         defaults = new_rig_defaults(rig, include_frames=False)
         clear_last_import_summary()
@@ -924,6 +955,9 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, MappingOperator, bpy.type
         clips = [path for path in paths if path.suffix.casefold() == ".anim"]
         mappings = [path for path in paths if path.suffix.casefold() in {".ht", ".meta"}]
         mapped = False
+        if rig.type != "ARMATURE" and mappings:
+            self.report({"WARNING"}, "Select an armature")
+            mappings = []
         for path in mappings:
             try:
                 mapped = load_avatar_mapping(self, rig, path) or mapped

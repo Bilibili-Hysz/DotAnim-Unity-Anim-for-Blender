@@ -38,6 +38,7 @@ EXPORT_CLIP_TYPES = (
     ("GENERIC", "Generic", "Export as Unity Generic transform curves"),
     ("LEGACY", "Legacy", "Export as Unity Legacy transform curves"),
 )
+OBJECT_CLIP_TYPES = (EXPORT_CLIP_TYPES[0], EXPORT_CLIP_TYPES[2], EXPORT_CLIP_TYPES[3])
 EXPORT_LOOP_MODES = (
     ("AUTO", "Follow Clip Metadata", "Reuse the imported Loop Time value"),
     ("ON", "Loop On", "Enable Loop Time, for example for a walk cycle"),
@@ -247,6 +248,12 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         set=rig_profile.set_auto_tpose,
         update=rig_profile.calibration_changed,
         description="Calibrate the rig's rest pose to Unity's neutral T-pose",
+    )
+    object_clip_type: bpy.props.EnumProperty(
+        translation_context=CONTEXT,
+        name="Export Clip Type",
+        default=0,
+        items=OBJECT_CLIP_TYPES,
     )
     export_clip_type: bpy.props.EnumProperty(
         translation_context=CONTEXT,

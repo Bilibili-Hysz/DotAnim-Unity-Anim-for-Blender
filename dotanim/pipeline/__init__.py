@@ -18,6 +18,7 @@ if "options" in locals():
     clip_switcher = importlib.reload(clip_switcher)
     humanoid_calibration = importlib.reload(humanoid_calibration)
     humanoid_samples = importlib.reload(humanoid_samples)
+    object_hierarchy = importlib.reload(object_hierarchy)
     generic_pipeline = importlib.reload(generic_pipeline)
     humanoid_pipeline = importlib.reload(humanoid_pipeline)
     service = importlib.reload(service)
@@ -35,6 +36,7 @@ else:
         clip_switcher,
         humanoid_calibration,
         humanoid_samples,
+        object_hierarchy,
         generic_pipeline,
         humanoid_pipeline,
         service,

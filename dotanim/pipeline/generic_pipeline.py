@@ -33,13 +33,14 @@ from ..platform.action_io import (
     is_modifier_only,
     object_slot_for_export,
 )
-from ..platform.rig_inspector import RigInfo, inspect_armature
+from ..platform.rig_inspector import RigInfo, inspect_anim_target, inspect_armature
 from .clip_metadata import (
     BLENDSHAPE_TO_UNITY,
     export_origin,
     read_clip_sample_rate,
     restore_clip_metadata,
     store_clip_metadata,
+    validate_target,
 )
 from .clip_switcher import import_action_bindings
 from .curve_export import (
@@ -52,6 +53,7 @@ from .curve_export import (
 )
 from .curve_import import validate_import_timing
 from .curve_infinity import CLAMPED, Infinity, shared_curve_infinity
+from .object_hierarchy import export_hierarchy_clip, import_hierarchy_clip
 from .track_codec import (
     BONE_CHANNELS,
     IDENTITY_MAT4,
@@ -121,9 +123,16 @@ def import_generic_clip(
     scene: bpy.types.Scene | None = None,
 ) -> bpy.types.Action:
     """Import a Legacy or Generic clip as an Action with object and ShapeKey slots."""
+    validate_target(armature_obj, clip.clip_type)
     rate = clip.sample_rate if fps is None else fps
     _validate_settings(clip.clip_type, rate)
     validate_import_timing(clip, rate, frame_start)
+    if armature_obj.type != "ARMATURE":
+        return import_hierarchy_clip(
+            clip, armature_obj, rate=rate, frame_start=frame_start, action_name=action_name, assign=assign,
+            rotation_mode=rotation_mode, dense_rate=dense_rate, exact_source=exact_source,
+            linear_samples=linear_samples, transaction=transaction, scene=scene,
+        )
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj, scene=scene)
     with import_action_bindings(action_name or clip.name, armature_obj, transaction) as (
@@ -639,14 +648,24 @@ def export_generic_clip(
 ) -> AnimClipIR:
     """Export a single Action's bone transforms and linked ShapeKeys to a Unity clip."""
     scene = scene or bpy.context.scene
-    ensure_armature_pose(armature_obj)
-    rig = inspect_armature(armature_obj, scene=scene)
+    validate_target(armature_obj, clip_type)
+    if armature_obj.type == "ARMATURE":
+        ensure_armature_pose(armature_obj)
+    rig = inspect_anim_target(armature_obj, scene=scene)
     slot = object_slot_for_export(action, armature_obj, meshes=rig.meshes.values())
     metadata_slot = slot if binding_slot is None else binding_slot
     rate = action_rate(action, sample_rate, slot=metadata_slot, scene=scene)
     _validate_settings(clip_type, rate)
-    clip = AnimClipIR(action.name, clip_type, rate)
     frame_start = export_origin(action, frame_start, metadata_slot)
+    if rig.objects:
+        return export_hierarchy_clip(
+            action, armature_obj, rig, metadata_slot, clip_type=clip_type, rate=rate,
+            fps=action_rate(action, None, slot=metadata_slot, scene=scene), frame_start=frame_start,
+            include_extra_transforms=include_extra_transforms, include_blendshapes=include_blendshapes,
+            include_live_shapekeys=include_live_shapekeys, evaluation_mode=evaluation_mode,
+            visual_frame_range=visual_frame_range, scene=scene,
+        )
+    clip = AnimClipIR(action.name, clip_type, rate)
     visual = use_visual_export(
         evaluation_mode,
         armature_obj,

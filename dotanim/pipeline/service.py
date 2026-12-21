@@ -68,7 +68,7 @@ from ..platform.backup_store import (
     restore_backup_with_stamp,
 )
 from ..platform.namespace import stored_rig_options
-from ..platform.rig_inspector import inspect_armature
+from ..platform.rig_inspector import inspect_anim_target
 from ..platform.session_state import (
     approve_export_path,
     bump_cache_revision,
@@ -92,6 +92,7 @@ from .clip_metadata import (
     is_derived_action,
     linked_source_paths,
     lossy_sources,
+    protected_components,
     read_clip_metadata_schema_version,
     read_clip_yaml_version,
     set_clip_yaml_version,
@@ -101,6 +102,7 @@ from .clip_metadata import (
     set_sync_stamp,
     store_exported_transform_bindings,
     stored_passthrough_floats,
+    validate_target,
 )
 from .curve_export import cycle_boundaries, jump_guard_time, repeated_jump_times
 from .curve_infinity import CLAMPED
@@ -220,6 +222,7 @@ def import_anim_file(
         warnings.simplefilter("always", UserWarning)
         try:
             clip, stamp = _load_clip(path, max_bytes=options.max_bytes)
+            validate_target(armature, clip.clip_type)
             source = path.resolve()
             if clip.missing_sample_rate:
                 warnings.warn("Missing m_SampleRate. The clip may be incomplete. Export to a new file.", stacklevel=2)
@@ -265,7 +268,7 @@ def import_anim_file(
             if auto_mapping and not rig_profile.peek_stored_bone_map(armature):
                 rollback.enter_context(rig_profile.mapping_transaction(armature))
                 rig_profile.set_stored_bone_map(armature, auto_mapping)
-            channels = collect_action_channel_summary(action, armature, inspect_armature(armature, scene=scene).meshes)
+            channels = collect_action_channel_summary(action, armature, inspect_anim_target(armature, scene=scene).meshes)
             key_count = authored_key_count(action)
             bump_cache_revision()
             set_sync_stamp(action, stamp, slot)
@@ -644,7 +647,7 @@ def _check_source_paths(action, linked_source, target, batch_names):
     return False
 
 
-def _inspect_export_target(target, expected):
+def _inspect_export_target(target, expected, *, hierarchy=False):
     """Bind destination validation to the exact bytes checked again by the atomic publisher."""
     conflict = "The linked file has changed or has no verified baseline"
     try:
@@ -658,7 +661,10 @@ def _inspect_export_target(target, expected):
         expected is None or Path(expected.source_path) != Path(live.source_path) or expected.sha256 != live.sha256
     ):
         raise ExternalConflictError(conflict)
-    if skipped := parse_anim_bytes(raw).overwrite_blockers:
+    destination = parse_anim_bytes(raw)
+    if hierarchy and (protected := protected_components(destination)):
+        _require_lossless_destination(protected)
+    if skipped := destination.overwrite_blockers:
         _require_lossless_destination(skipped)
     return live
 
@@ -697,7 +703,7 @@ def _detached_shape_channels(action, armature, scene, binding_slot=None):
     if not slots:
         return []
     bindings = index_slot_bindings(bpy.data.shape_keys)
-    meshes = inspect_armature(armature, scene=scene).meshes.values()
+    meshes = inspect_anim_target(armature, scene=scene).meshes.values()
     resolved = {}
     for mesh in meshes:
         keys = mesh.data.shape_keys
@@ -709,7 +715,7 @@ def _detached_shape_channels(action, armature, scene, binding_slot=None):
     # A face-only rig can own KEY slots without an OBJECT slot on this clip.
     for other in getattr(scene, "objects", ()):
         if other != armature and other.type == "ARMATURE":
-            other_meshes = inspect_armature(other, scene=scene).meshes.values()
+            other_meshes = inspect_anim_target(other, scene=scene).meshes.values()
             other_slots.update(rig_key_action_slots(action, other_meshes, bindings=bindings))
     missing = []
     for target, slot in slots:
@@ -796,7 +802,7 @@ def resolve_export_slot(action, armature, *, scene=None):
         if getattr(action, "id_root", "") == "KEY" or not any(
             binding.target_id_type == "OBJECT" for binding in iter_action_slots(action)
         ):
-            meshes = inspect_armature(armature, scene=scene).meshes.values()
+            meshes = inspect_anim_target(armature, scene=scene).meshes.values()
             if not rig_key_action_slots(action, meshes):
                 raise ValueError("The Action has no compatible slot for this armature")
         return slot
@@ -805,7 +811,7 @@ def resolve_export_slot(action, armature, *, scene=None):
     all_keys = {slot for slot in action.slots if slot.target_id_type == "KEY"}
     if not all_keys:
         return None
-    meshes = inspect_armature(armature, scene=scene).meshes.values()
+    meshes = inspect_anim_target(armature, scene=scene).meshes.values()
     rig_keys = {keys for mesh in meshes if (keys := mesh.data.shape_keys) is not None}
     bindings = index_slot_bindings(bpy.data.shape_keys)
     rig_slots = all_keys & rig_key_action_slots(action, meshes, bindings=bindings)
@@ -863,6 +869,8 @@ def export_anim_file(
 ) -> ExportResult:
     """Export one Action. Failures retain any prior messages in ``warnings``."""
     _require_editable_action(action)
+    if options.clip_type == "HUMANOID":
+        validate_target(armature, ClipType.HUMANOID)
     slot = resolve_export_slot(action, armature, scene=scene)
     settings = stored_rig_options(armature)
     warnings: list[str] = []
@@ -877,7 +885,12 @@ def export_anim_file(
         warn=warnings.append,
         scene=scene,
     )
-    clip_type = export_clip_type(action, settings, slot=slot, override=options.clip_type)
+    hierarchy = getattr(armature, "type", "ARMATURE") != "ARMATURE"
+    override = options.clip_type
+    if override is None and hierarchy:
+        override = getattr(settings, "object_clip_type", "AUTO")
+    clip_type = export_clip_type(action, settings, slot=slot, override=override)
+    validate_target(armature, clip_type)
     destination = target.resolve()
     if target.suffix.casefold() != ".anim" or destination.suffix.casefold() != ".anim":
         raise ValueError("The export destination must be an .anim file")
@@ -897,7 +910,7 @@ def export_anim_file(
                 expected_stamp = baseline
                 if overwrites_source and baseline is None:
                     raise ExternalConflictError("The linked file has changed or has no verified baseline")
-            destination_stamp = _inspect_export_target(destination, expected_stamp)
+            destination_stamp = _inspect_export_target(destination, expected_stamp, hierarchy=hierarchy)
         overwriting = overwrites_source or destination_stamp is not None
         if check_copy_loss(action, slot, warnings, overwriting=overwriting):
             # Keep the original linked until the user repairs or explicitly clears the snapshot.
@@ -943,7 +956,7 @@ def export_anim_file(
                 target,
                 result.stamp,
                 clip,
-                inspect_armature(armature, scene=scene),
+                inspect_anim_target(armature, scene=scene),
                 include_armature_prefix=options.include_armature_prefix,
             )
         else:

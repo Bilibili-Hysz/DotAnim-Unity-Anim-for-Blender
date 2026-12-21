@@ -15,6 +15,13 @@ _IDENTITY_QUAT: Quat = (1.0, 0.0, 0.0, 0.0)
 _AFFINE_ROW: Quat = (0.0, 0.0, 0.0, 1.0)
 _BASIS: Mat4 = ((-1, 0, 0, 0), (0, 0, -1, 0), (0, 1, 0, 0), _AFFINE_ROW)
 _BASIS_INV: Mat4 = ((-1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), _AFFINE_ROW)
+CAMERA_LOCAL_OFFSET_MAT4: Mat4 = (
+    (-1.0, 0.0, 0.0, 0.0),
+    (0.0, 0.0, 1.0, 0.0),
+    (0.0, 1.0, 0.0, 0.0),
+    _AFFINE_ROW,
+)
+CAMERA_LOCAL_OFFSET_QUAT: Quat = (0.0, 0.0, sqrt(0.5), sqrt(0.5))
 _UNWEIGHTED = 1.0 / 3.0
 _Point = tuple[float, float]
 _Controls = tuple[_Point, _Point, _Point, _Point]
@@ -247,6 +254,34 @@ def unity_quat_to_blender(q: Quat) -> Quat:
 def blender_quat_to_unity(q: Quat) -> Quat:
     """Convert a Blender WXYZ rotation to Unity coordinates."""
     return q[0], q[1], -q[3], q[2]
+
+
+def unity_local_trs_to_blender(
+    pos: Vec3, quat: Quat, scale: Vec3, *, is_camera: bool = False, parent_is_camera: bool = False
+) -> tuple[Vec3, Quat, Vec3]:
+    """Cancel the parent's camera frame on the left and apply the child's on the right."""
+    pos, quat, scale = unity_pos_to_blender(pos), unity_quat_to_blender(quat), unity_scale_to_blender(scale)
+    if parent_is_camera:
+        pos = -pos[0], pos[2], pos[1]
+        quat = quat_mul(quat_conjugate(CAMERA_LOCAL_OFFSET_QUAT), quat)
+    if is_camera:
+        quat = quat_mul(quat, CAMERA_LOCAL_OFFSET_QUAT)
+        # Moving the offset through the diagonal scale exchanges Y and Z, including their signs.
+        scale = scale[0], scale[2], scale[1]
+    return pos, quat, scale
+
+
+def blender_local_trs_to_unity(
+    pos: Vec3, quat: Quat, scale: Vec3, *, is_camera: bool = False, parent_is_camera: bool = False
+) -> tuple[Vec3, Quat, Vec3]:
+    """Undo camera frames without decomposing a matrix or losing negative scales."""
+    if is_camera:
+        quat = quat_mul(quat, quat_conjugate(CAMERA_LOCAL_OFFSET_QUAT))
+        scale = scale[0], scale[2], scale[1]
+    if parent_is_camera:
+        pos = -pos[0], pos[2], pos[1]
+        quat = quat_mul(CAMERA_LOCAL_OFFSET_QUAT, quat)
+    return blender_pos_to_unity(pos), blender_quat_to_unity(quat), blender_scale_to_unity(scale)
 
 
 def blender_mat4_to_unity(m: Mat4) -> Mat4:

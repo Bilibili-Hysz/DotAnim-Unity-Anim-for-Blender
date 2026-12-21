@@ -29,7 +29,7 @@ from ..platform.action_io import (
 )
 from ..platform.clip_properties import CLIP_TYPE_KEY, get_clip_property, key_slot_count
 from ..platform.namespace import RIG_PROPERTY, rig_options
-from ..platform.rig_inspector import inspect_armature
+from ..platform.rig_inspector import inspect_anim_target, inspect_armature
 from ..platform.session_state import cache_revision, refresh_action_sync_status
 from .clip_metadata import export_origin, get_source_path, read_clip_inspector_meta
 from .source_fidelity import inspect_source_fidelity
@@ -150,7 +150,7 @@ def inspect_rig_clip(
     _inspected_slots.move_to_end(key[:-1])
     if len(_inspected_slots) > _CACHE_LIMIT:
         _inspected_slots.popitem(last=False)
-    rig = inspect_armature(armature)
+    rig = inspect_armature(armature) if armature.type == "ARMATURE" else inspect_anim_target(armature)
     channels = collect_action_channel_summary(action, armature, rig.meshes, object_slot=slot)
     key_slots = rig_key_action_slots(action, rig.meshes.values())
     metadata_slot = slot
@@ -170,7 +170,7 @@ def inspect_rig_clip(
         kind.title(),
         fps,
         loop,
-        action_frame_range(action, object_slot=slot, key_slots=key_slots),
+        action_frame_range(action) if rig.objects else action_frame_range(action, object_slot=slot, key_slots=key_slots),
         str(source) if source is not None else "",
         RigContentSummary(
             channels.has_root_transform,
@@ -190,9 +190,10 @@ def inspect_rig_clip(
 
 
 def _rig_mesh_keys(armature: bpy.types.Object, *, scene=None) -> _MeshKeys:
+    inspect = inspect_armature if armature.type == "ARMATURE" else inspect_anim_target
     return tuple(
         (mesh, keys)
-        for mesh in inspect_armature(armature, scene=scene).meshes.values()
+        for mesh in inspect(armature, scene=scene).meshes.values()
         if (keys := mesh.data.shape_keys) is not None
     )
 
@@ -233,7 +234,7 @@ def _scan_visibility(armature, actions, *, scene=None):
 def _filter_visibility(actions, visibility, mode, query):
     visible, imported, _ = visibility
     return [
-        visible[action.session_uid]
+        visible.get(action.session_uid, False)
         and (mode != "IMPORTED" or action.session_uid in imported)
         and (not query or query in action.name.casefold())
         for action in actions
@@ -327,9 +328,17 @@ def cached_rig_action_mask(rig, actions, *, query=None, scene=None, area=None) -
     scene = scene if scene is not None else getattr(bpy.context, "scene", None)
     if query is not None:
         _clip_queries[_query_key(rig, scene, area)] = query.casefold()
+    if query is not None and rig.type != "ARMATURE":
+        # Native UIList filtering also runs during redraw. Leave scene scans to explicit refresh operations.
+        entry = _clip_visibility.get(_visibility_key(rig, actions, scene))
+        if entry is None:
+            active = rig.animation_data.action if rig.animation_data else None
+            return [action == active and query.casefold() in action.name.casefold() for action in actions]
+    else:
+        entry = _visibility_entry(rig, actions, scene)
     return _filter_visibility(
         actions,
-        _visibility_entry(rig, actions, scene),
+        entry,
         rig_options(rig).clip_list_filter,
         clip_list_query(rig, scene, area=area),
     )
