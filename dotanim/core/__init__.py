@@ -39,6 +39,8 @@ from .ir import (
     ClipType,
     FloatTrack,
     Keyframe,
+    NULL_OBJECT_REF,
+    ObjectRef,
     TransformTrack,
 )
 
@@ -58,5 +60,7 @@ __all__ = [
     "ClipType",
     "FloatTrack",
     "Keyframe",
+    "NULL_OBJECT_REF",
+    "ObjectRef",
     "TransformTrack",
 ]

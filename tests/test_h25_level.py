@@ -120,7 +120,10 @@ class RootLevelTests(unittest.TestCase):
                         self.assertEqual(after[:2], before[:2])
                         self.assertAlmostEqual(after[2] - before[2], -level * scale)
                     self.assertEqual(clip, original)
-                    self.assertEqual(human.get_clip_property(action, self.slot, human.SETTINGS), asdict(clip.settings))
+                    expected = asdict(clip.settings)
+                    expected['additive_reference_pose_clip'] = str(clip.settings.additive_reference_pose_clip)
+                    expected['_preserve_' + 'zero_stop'] = expected.pop('explicit_zero_stop')
+                    self.assertEqual(human.get_clip_property(action, self.slot, human.SETTINGS), expected)
                     self.assertEqual(metadata.read_decoded_root_level(action, self.slot), level)
 
     def test_exact_source_edit_clear_copy_and_visual(self):
@@ -166,7 +169,7 @@ class RootLevelTests(unittest.TestCase):
     def test_passthrough_and_repeated_restore(self):
         action, sample = self.decode(source(), dense_rate=30.)
         raw = source().float_tracks[1]
-        human.set_clip_property(action, self.slot, metadata.PASSTHROUGH_FLOATS, json.dumps([asdict(raw)]))
+        human.set_clip_property(action, self.slot, metadata.PASSTHROUGH_FLOATS, json.dumps([dict(asdict(raw), script=str(raw.script))]))
         with patch.object(human, '_sample_keyed_humanoid', return_value=([], set())):
             result = self.encode(action, sample(0.)['location'])
         metadata.restore_clip_metadata(action, result, slot=self.slot)

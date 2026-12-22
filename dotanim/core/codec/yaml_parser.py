@@ -27,6 +27,7 @@ from ..ir import (
     ClipSettings,
     ClipType,
     FloatTrack,
+    ObjectRef,
     Keyframe,
     TransformTrack,
 )
@@ -203,15 +204,15 @@ def _vector_slopes(text: str, axes: str) -> tuple[float, ...]:
     return slopes
 
 
-def _read_reference(text: str, lines: Lines, indent: int) -> str:
+def _read_reference(text: str, lines: Lines, indent: int) -> ObjectRef:
     if text.startswith("{"):
-        return text  # mapping() already stripped flow comments without changing quoted values.
+        return ObjectRef.parse(text)  # mapping() already stripped flow comments without changing quoted values.
     scalar = plain_scalar(text)
     if not scalar and lines.current is not None and lines.current[0] > indent:
         entries = [f"{key}: {plain_scalar(value)}" for key, value in mapping(lines, lines.current[0])]
         if entries:
-            return "{" + ", ".join(entries) + "}"
-    return scalar
+            return ObjectRef.parse("{" + ", ".join(entries) + "}")
+    return ObjectRef.parse(scalar)
 
 
 def _assign(
@@ -468,13 +469,11 @@ def _read_tracks(
             if key == "curve":
                 _read_track_curve(value, lines, item_indent, track, axes, components, budget, unsupported, section)
             elif key == "script":
-                track.script = _read_reference(value, lines, item_indent) or "{fileID: 0}"
+                track.script = _read_reference(value, lines, item_indent)
             elif key == "path" or (not axes and key in _TRACK_FIELDS):
                 _assign(track, _TRACK_FIELDS.get(key, key), value, lines, item_indent)
         if isinstance(track, FloatTrack):
             track.keyframes = components[0]
-            if not track.script.strip():
-                track.script = "{fileID: 0}"
             clip.float_tracks.append(track)
         else:
             _merge_transform(track, transforms, attribute, components, section, unsupported)
@@ -889,7 +888,7 @@ def _read_bounds_or_settings(key, value, lines, indent, clip, unsupported):
         elif key == "m_AnimationClipSettings" and field in SETTINGS_FIELDS:
             _assign(clip.settings, SETTINGS_FIELDS[field], scalar, lines, field_indent)
             if field == "m_StopTime":
-                clip.settings._preserve_zero_stop = clip.settings.stop_time == 0.0
+                clip.settings.explicit_zero_stop = clip.settings.stop_time == 0.0
 
 
 def _read_events(key, value, lines, indent, clip, budget, unsupported):

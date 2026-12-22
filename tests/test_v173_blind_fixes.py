@@ -81,4 +81,4 @@ class OverwriteInspection(unittest.TestCase):
 """)
         self.assertEqual(clip.overwrite_blockers, ())
         self.assertEqual(clip.events[0].data, "left: foot")
-        self.assertEqual(clip.events[0].object_reference_parameter, "{fileID: 0}")
+        self.assertEqual(clip.events[0].object_reference_parameter.to_yaml(), "{fileID: 0}")

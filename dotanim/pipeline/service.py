@@ -110,6 +110,7 @@ from .generic_pipeline import export_generic_clip, import_generic_clip
 from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
 from .options import (
     BatchExportResult,
+    ExportBuildContext,
     ExportOptions,
     ExportResult,
     ImportOptions,
@@ -492,10 +493,10 @@ def _crop_grid_time(grid, extra, jumps, offset):
     return times, out_times, set(events.values())
 
 
-def _preserve_passthrough(clip, start, end, offset):
+def _preserve_passthrough(clip, passthrough_sections, start, end, offset):
     preserved = set()
     unsafe = []
-    for track, field in clip.passthrough_sections:
+    for track, field in passthrough_sections:
         if isinstance(track, FloatTrack):
             channels = (track.keyframes,)
             infinity = track.pre_infinity, track.post_infinity
@@ -566,7 +567,7 @@ def _crop_float_tracks(clip, sample, preserved):
 
 
 def _sample_crop_clip_range(
-    clip: AnimClipIR, t_start: float, t_end: float, *, zero_origin: bool, warn=None
+    clip: AnimClipIR, t_start: float, t_end: float, *, zero_origin: bool, warn=None, context=None
 ) -> None:
     offset = t_start if zero_origin else 0.0
     dense = {}
@@ -577,7 +578,9 @@ def _sample_crop_clip_range(
             id(track.keyframes): track for track in tracks
             if is_unity_dense_humanoid_track(track, duration, clip.sample_rate)
         }
-    preserved, unsafe = _preserve_passthrough(clip, t_start, t_end, offset)
+    preserved, unsafe = _preserve_passthrough(
+        clip, context.passthrough_sections if context is not None else (), t_start, t_end, offset
+    )
     if unsafe:
         message = f"Cannot losslessly crop Unity-owned tracks ({', '.join(unsafe)})."
         if warn is None:
@@ -727,7 +730,7 @@ def _detached_shape_channels(action, armature, scene, binding_slot=None):
     return missing
 
 
-def _build_export_clip(action, armature, slot, clip_type, options, clip_options, warnings, *, overwrites_source):
+def _build_export_clip(action, armature, slot, clip_type, options, clip_options, warnings, *, overwrites_source, context):
     if options.include_blendshapes and (
         missing := _detached_shape_channels(action, armature, clip_options["scene"], binding_slot=slot)
     ):
@@ -751,14 +754,16 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
             auto_tpose=None,
             include_ik_goals=options.include_ik_goals,
             translation_dof_override=options.has_translation_dof,
+            context=context,
             **clip_options,
         )
     else:
-        clip = export_generic_clip(action, armature, clip_type=clip_type, **clip_options)
-    if clip.unsupported_sections:
+        clip = export_generic_clip(action, armature, clip_type=clip_type, context=context, **clip_options)
+    blockers = tuple(dict.fromkeys((*clip.unsupported_sections, *context.export_blockers)))
+    if blockers:
         if overwrites_source:
-            _require_lossless_destination(clip.unsupported_sections)
-        warnings.append(f"The copy has unsupported sections ({', '.join(clip.unsupported_sections)}).")
+            _require_lossless_destination(blockers)
+        warnings.append(f"The copy has unsupported sections ({', '.join(blockers)}).")
     if options.loop_mode in {"ON", "OFF"}:
         clip.settings.loop_time = options.loop_mode == "ON"
     if frame_range is not None:
@@ -769,6 +774,7 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
             (last - origin) / clip.sample_rate,
             zero_origin=options.zero_origin,
             warn=None if overwrites_source else warnings.append,
+            context=context,
         )
     return clip
 
@@ -824,10 +830,12 @@ def resolve_export_slot(action, armature, *, scene=None):
     return None
 
 
-def _update_export_link(action, slot, target, stamp, clip, rig, *, include_armature_prefix):
+def _update_export_link(action, slot, target, stamp, clip, rig, *, include_armature_prefix, context):
     ensure_clip_metadata_version(action, slot)
     set_clip_yaml_version(action, clip.yaml_version, slot)
-    store_exported_transform_bindings(action, slot, clip, rig, include_armature_prefix=include_armature_prefix)
+    store_exported_transform_bindings(
+        action, slot, clip, rig, include_armature_prefix=include_armature_prefix, context=context
+    )
     set_source_path(action, target.resolve(), slot)
     set_skipped_sections(action, (), slot)
     set_sync_stamp(action, stamp, slot)
@@ -872,6 +880,7 @@ def export_anim_file(
     slot = resolve_export_slot(action, armature, scene=scene)
     settings = stored_rig_options(armature)
     warnings: list[str] = []
+    context = ExportBuildContext()
     scene = scene or bpy.context.scene
     clip_options = dict(
         include_extra_transforms=options.include_extra_transforms,
@@ -923,6 +932,7 @@ def export_anim_file(
             clip_options,
             warnings,
             overwrites_source=overwriting,
+            context=context,
         )
         if existing_clip is not None and (protected := protected_components(existing_clip, preserved_by=clip)):
             _require_lossless_destination(protected)
@@ -959,6 +969,7 @@ def export_anim_file(
                 clip,
                 inspect_anim_target(armature, scene=scene),
                 include_armature_prefix=options.include_armature_prefix,
+                context=context,
             )
         else:
             refresh_action_sync_status(action, slot)

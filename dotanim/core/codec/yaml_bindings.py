@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Unity binding attribute IDs used by AnimationClip YAML."""
 
-import re
 from collections.abc import Iterable, Iterator
 from zlib import crc32
 
 from ..humanoid.human_trait import IK_GOALS, MUSCLES, TDOF_BONES
-from ..ir import ClipBinding, FloatTrack, TransformTrack
+from ..ir import ClipBinding, FloatTrack, ObjectRef, TransformTrack
 
 _MOTION_NAMES = ("Motion", "Root", *IK_GOALS)
 _TDOF_START = dict(zip(TDOF_BONES, (140, 143, 146, 152, 164, 176, 188), strict=True))
@@ -36,13 +35,9 @@ def binding_hash(name: str) -> int:
     return crc32(name.encode("utf-8"))
 
 
-_EMPTY_SCRIPT_RE = re.compile(r"^\{\s*fileID\s*:\s*0\s*\}$")
-
-
-def is_empty_script_ref(script: str) -> bool:
+def is_empty_script_ref(script: ObjectRef | str) -> bool:
     """Return True when a YAML PPtr script reference points to null ({fileID: 0})."""
-    stripped = script.strip()
-    return not stripped or bool(_EMPTY_SCRIPT_RE.match(stripped))
+    return ObjectRef.parse(script).is_null if isinstance(script, str) else script.is_null
 
 
 def is_humanoid_float_track(track: FloatTrack) -> bool:
@@ -73,11 +68,9 @@ def float_binding(track: FloatTrack) -> tuple[int, int, int]:
     return binding_hash(track.attribute), track.class_id, custom_type
 
 
-def script_binding_key(script: str) -> tuple[str, ...]:
+def script_binding_key(script: ObjectRef | str) -> tuple[str, ...]:
     """Compare script references independently of YAML field spacing and order."""
-    if is_empty_script_ref(script):
-        return ()
-    return tuple(sorted("".join(field.split()) for field in script.strip().strip("{}").split(",")))
+    return ObjectRef.parse(script).binding_key() if isinstance(script, str) else script.binding_key()
 
 
 def binding_key(binding: ClipBinding) -> tuple[int, int, int, tuple[str, ...]]:

@@ -21,7 +21,7 @@ from dotanim.core.ir import AnimClipIR, AnimEvent, ClipType, FloatTrack, Keyfram
 from dotanim.core.math_utils import CAMERA_LOCAL_OFFSET_MAT4, compose_trs, unity_euler_to_quat
 from dotanim.pipeline.clip_switcher import delete_rig_action, switch_rig_action
 from dotanim.pipeline.generic_pipeline import export_generic_clip, import_generic_clip
-from dotanim.pipeline.options import ExportOptions, ImportOptions
+from dotanim.pipeline.options import ExportBuildContext, ExportOptions, ImportOptions
 from dotanim.pipeline.service import export_anim_file, import_anim_file, quick_reexport_action
 from dotanim.platform.action_io import active_action_slot, companion_actions, supports_slotted_actions
 from dotanim.ui import common, panels
@@ -212,10 +212,11 @@ class Hierarchy(unittest.TestCase):
         for obj in (root, camera):
             self.assertIsNone(obj.animation_data)
         for mode in ("FCURVE", "DEPSGRAPH"):
-            exported = export_generic_clip(action, root, evaluation_mode=mode)
+            ctx = ExportBuildContext()
+            exported = export_generic_clip(action, root, evaluation_mode=mode, context=ctx)
             self.verify(exported, clip)
             self.assertEqual(exported.float_tracks, clip.float_tracks)
-            self.assertEqual(len(exported.passthrough_sections), 4)
+            self.assertEqual(len(ctx.passthrough_sections), 4)
             for obj in (root, camera):
                 self.assertIsNone(obj.animation_data)
 

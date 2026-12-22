@@ -2,7 +2,6 @@
 """Deterministic Unity YAML serialization for the AnimationClip IR."""
 
 import os
-import re
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from functools import lru_cache
@@ -18,6 +17,7 @@ from ..ir import (
     ClipType,
     FloatTrack,
     Keyframe,
+    ObjectRef,
     TransformTrack,
     is_valid_document_file_id,
 )
@@ -139,41 +139,23 @@ def _emit_curve(
             target.write(f"      {field}: {getattr(track, attribute)}\n")
 
 
-_REFERENCE_FIELD = re.compile(r"[ \t]*(fileID|guid|type)[ \t]*:[ \t]*(-?[0-9]+|[a-fA-F0-9]+)[ \t]*")
-
-
 def is_valid_object_reference(value: object) -> bool:
-    if not isinstance(value, str) or not value.startswith("{") or not value.endswith("}"):
-        return False
-    fields = {}
-    for entry in value[1:-1].split(","):
-        match = _REFERENCE_FIELD.fullmatch(entry)
-        if match is None or match[1] in fields:
-            return False
-        fields[match[1]] = match[2]
-    if (
-        fields.keys() not in ({"fileID"}, {"fileID", "guid", "type"})
-        or any(not re.fullmatch(r"-?[0-9]+", fields[name]) for name in ("fileID", "type") if name in fields)
-        or ("guid" in fields and not re.fullmatch(r"[0-9a-fA-F]{32}", fields["guid"]))
-    ):
-        return False
-    file_id = fields["fileID"]
-    digits = file_id.removeprefix("-").lstrip("0") or "0"
-    if len(digits) > 19:
-        return False
-    fid = -int(digits) if file_id.startswith("-") else int(digits)
-    return -(1 << 63) <= fid < (1 << 63)
+    if isinstance(value, ObjectRef):
+        return value.is_valid
+    if isinstance(value, str):
+        return bool(value) and value.startswith("{") and value.endswith("}") and ObjectRef.parse(value).is_valid
+    return False
 
 
-def _object_reference(value: str) -> str:
+def _object_reference(value: ObjectRef | str) -> str:
     if not is_valid_object_reference(value):
         raise ValueError(f"Invalid Unity object reference: {value!r}")
-    return value
+    return ObjectRef.parse(value).to_yaml()
 
 
-def _normalized_script(script: str) -> str:
+def _normalized_script(script: ObjectRef | str) -> str:
     if isinstance(script, str):
-        script = script.strip() or "{fileID: 0}"
+        script = ObjectRef.parse(script)
     return _object_reference(script)
 
 
@@ -181,11 +163,11 @@ def _merged_bindings(clip: AnimClipIR) -> Iterator[ClipBinding]:
     saved = {}
     conflicts = []
     for binding in clip.bindings:
+        _object_reference(binding.script)
         if saved.setdefault(binding_key(binding), binding) != binding:
             conflicts.append(binding)
     derived = chain(transform_clip_bindings(clip.transform_tracks), map(float_clip_binding, clip.float_tracks))
     for binding in derived:
-        binding = replace(binding, script=_normalized_script(binding.script))
         original = saved.pop(binding_key(binding), None)
         yield replace(original, is_int_curve=binding.is_int_curve or original.is_int_curve) if original else binding
     yield from saved.values()
@@ -239,7 +221,7 @@ def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> No
 
     def include_key_times(keys: list[Keyframe]) -> None:
         nonlocal latest_key
-        if end_time == 0 and not clip.settings._preserve_zero_stop and keys:
+        if end_time == 0 and not clip.settings.explicit_zero_stop and keys:
             track_end = max(key.time for key in keys)
             latest_key = track_end if latest_key is None else max(latest_key, track_end)
 

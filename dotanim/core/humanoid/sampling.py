@@ -16,7 +16,7 @@ _key_time = attrgetter("time")
 def humanoid_duration(clip: AnimClipIR, tracks) -> float:
     settings = clip.settings
     duration = settings.stop_time - settings.start_time
-    if settings.stop_time == 0 and not settings._preserve_zero_stop:
+    if settings.stop_time == 0 and not settings.explicit_zero_stop:
         spans = [(t.keyframes[0].time, t.keyframes[-1].time) for t in tracks if t.keyframes]
         if spans:
             duration = max(end for _, end in spans) - min(start for start, _ in spans)

@@ -13,7 +13,7 @@ import json
 import logging
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from hashlib import sha256
 from math import isfinite, isnan
 from pathlib import Path
@@ -46,6 +46,7 @@ from ..core.ir import (
     is_valid_document_file_id,
     iter_keyframe_channels,
 )
+from ..core.yaml_lexer import RAW_REFERENCE_FIELDS
 from ..platform.action_io import is_hierarchy_action, iter_action_slots, iter_slot_fcurves, missing_hierarchy_paths
 from ..platform.backup_store import SyncStamp
 from ..platform.clip_properties import (
@@ -76,6 +77,7 @@ from ..platform.clip_properties import (
 )
 from ..platform.rig_inspector import resolve_bone_name
 from ..platform.session_state import has_multiple_object_slots, mark_action_dirty
+from .options import ExportBuildContext
 
 
 def _ik_goal_attributes() -> frozenset[str]:
@@ -87,6 +89,25 @@ def _ik_goal_attributes() -> frozenset[str]:
 
 
 IK_GOAL_ATTRS = _ik_goal_attributes()
+
+
+# v1.8 stores this IDProperty under the original private field name.
+_ZERO_STOP_KEY = "_preserve_" + "zero_stop"
+
+
+def _metadata_row(record):
+    row = {}
+    for field in fields(record):
+        value = getattr(record, field.name)
+        row[field.name] = str(value) if field.name in RAW_REFERENCE_FIELDS else value
+    return row
+
+
+def _settings_row(settings):
+    row = _metadata_row(settings)
+    row[_ZERO_STOP_KEY] = row.pop("explicit_zero_stop")
+    return row
+
 
 SOURCE_PATH_KEY = "dotanim_source_path"
 _LOSSY_ORIGINALS = "dotanim_lossy_originals"
@@ -384,7 +405,7 @@ def read_decoded_root_level(action, slot) -> float:
 
 def _inspector_events(action: bpy.types.Action, slot=None, *, clip=None) -> tuple[AnimEvent, ...]:
     events = []
-    defaults = asdict(AnimEvent())
+    defaults = _metadata_row(AnimEvent())
     for row in _json_rows(action, EVENTS, slot, clip=clip):
         if _finite_number(row.get("time")) is None:
             if clip is not None:
@@ -534,13 +555,13 @@ def store_clip_metadata(
     set_clip_property(action, slot, CLIP_TYPE_KEY, clip.clip_type.value)
     set_clip_property(action, slot, CLIP_SAMPLE_RATE_KEY, clip.sample_rate if rate is None else rate)
     set_clip_property(action, slot, CLIP_FRAME_START_KEY, frame_start)
-    set_clip_property(action, slot, SETTINGS, asdict(clip.settings))
-    set_clip_property(action, slot, EVENTS, json.dumps([asdict(event) for event in clip.events]))
+    set_clip_property(action, slot, SETTINGS, _settings_row(clip.settings))
+    set_clip_property(action, slot, EVENTS, json.dumps([_metadata_row(event) for event in clip.events]))
     set_clip_property(
         action,
         slot,
         BINDING_METADATA,
-        json.dumps([asdict(binding) for binding in clip.bindings]) if clip.bindings else None,
+        json.dumps([_metadata_row(binding) for binding in clip.bindings]) if clip.bindings else None,
     )
     set_skipped_sections(action, clip.overwrite_blockers, slot)
     if exclude_float_ids is None:
@@ -555,7 +576,8 @@ def store_clip_metadata(
     ):
         raise ValueError("The clip has no usable curves, events or passthrough tracks")
     for key, tracks in ((PASSTHROUGH_FLOATS, passthrough), (PASSTHROUGH_TRANSFORMS, vectors)):
-        set_clip_property(action, slot, key, json.dumps([asdict(track) for track in tracks]) if tracks else None)
+        payload = json.dumps([_metadata_row(track) for track in tracks], default=asdict) if tracks else None
+        set_clip_property(action, slot, key, payload)
     action.update_tag()
     mark_action_dirty(action, slot)
 
@@ -595,10 +617,11 @@ def restore_clip_metadata(
     encoded_motion: Iterable[str] = (),
     include_tdof: bool = True,
     goal_source_rate: float | None = None,
+    context: ExportBuildContext | None = None,
 ) -> None:
     clip.events = list(_inspector_events(action, slot, clip=clip))
     path_changes = _restore_transforms(
-        action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings
+        action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings, context
     )
     _restore_floats(
         action,
@@ -610,6 +633,7 @@ def restore_clip_metadata(
         set(solved_ik_goals),
         include_tdof,
         goal_source_rate,
+        context,
     )
     _restore_settings(action, clip, set(encoded_motion), slot)
     _apply_binding_metadata(clip, path_changes)
@@ -648,7 +672,7 @@ def _stored_track(entry, *, transform):
         if (
             not isinstance(entry.get("attribute"), str)
             or "class_id" not in entry
-            or not is_valid_object_reference(entry.get("script", "{fileID: 0}") or "{fileID: 0}")
+            or not is_valid_object_reference(entry.get("script", "{fileID: 0}"))
             or type(entry.get("is_int_curve", False)) is not bool
         ):
             raise ValueError
@@ -711,10 +735,12 @@ def _read_imported_paths(action, clip, slot):
     return paths
 
 
-def store_exported_transform_bindings(action, slot, clip, rig, *, include_armature_prefix):
+def store_exported_transform_bindings(
+    action, slot, clip, rig, *, include_armature_prefix, context: ExportBuildContext | None = None
+):
     """Store the paths and binding metadata from the published clip."""
     if rig.objects:
-        paths = clip.hierarchy_paths
+        paths = context.hierarchy_paths if context is not None else {}
     else:
         paths = _exported_bone_paths(action, slot, clip, rig, include_armature_prefix)
     set_clip_property(action, slot, CONFLICTING_BONE_PATHS, json.dumps(paths) if paths else None)
@@ -722,7 +748,7 @@ def store_exported_transform_bindings(action, slot, clip, rig, *, include_armatu
         action,
         slot,
         BINDING_METADATA,
-        json.dumps([asdict(binding) for binding in clip.bindings]) if clip.bindings else None,
+        json.dumps([_metadata_row(binding) for binding in clip.bindings]) if clip.bindings else None,
     )
 
 
@@ -743,7 +769,10 @@ def _exported_bone_paths(action, slot, clip, rig, include_armature_prefix):
     return paths
 
 
-def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings):
+def _restore_transforms(
+    action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings,
+    context: ExportBuildContext | None = None,
+):
     stored = list(_stored_tracks(action, PASSTHROUGH_TRANSFORMS, slot, clip, transform=True))
     occupied = {track.path for track in stored}
     paths = _read_imported_paths(action, clip, slot)
@@ -752,7 +781,12 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
         missing = missing_hierarchy_paths(
             action, hierarchy_bindings, published=paths, authored=(track.path for track in clip.transform_tracks)
         )
-        clip.unsupported_sections += tuple(f"Missing object: {path}" for path in missing)
+        for path in missing:
+            blocker = f"Missing object: {path}"
+            if context is None:
+                clip.unsupported_sections += (blocker,)
+            else:
+                context.add_blocker(blocker)
         paths = {key: (source, True) for key, source in paths.items()}
     elif rig is not None:
         paths = _resolve_imported_paths(paths, rig)
@@ -769,8 +803,8 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
             for binding in transform_clip_bindings((track,)):
                 old_binding = replace(binding, path=binding_hash(source))
                 path_changes[binding_key(old_binding)] = new_path
-        if hierarchy_bindings is not None:
-            clip.hierarchy_paths[local_path] = track.path
+        if hierarchy_bindings is not None and context is not None:
+            context.hierarchy_paths[local_path] = track.path
     by_path = {track.path: track for track in clip.transform_tracks}
     if hierarchy_bindings is not None and len(by_path) != len(clip.transform_tracks):
         raise ValueError("Conflicting Unity paths for animated hierarchy objects")
@@ -799,14 +833,14 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
             clip.transform_tracks.append(track)
             by_path[track.path] = track
             for field in ("position", "scale", "rotation", "euler"):
-                if any(getattr(track, field) or ()):
-                    clip.passthrough_sections.append((track, field))
+                if context is not None and any(getattr(track, field) or ()):
+                    context.passthrough_sections.append((track, field))
         else:
-            _restore_transform_channels(clip, existing, track)
+            _restore_transform_channels(existing, track, context)
     return path_changes
 
 
-def _restore_transform_channels(clip, existing, track):
+def _restore_transform_channels(existing, track, context):
     fields = ("position", "scale")
     if not (any(existing.rotation or ()) or any(existing.euler or ())):
         fields += ("rotation", "euler")
@@ -814,7 +848,8 @@ def _restore_transform_channels(clip, existing, track):
         channel = getattr(track, field)
         if any(channel or ()) and not any(getattr(existing, field) or ()):
             setattr(existing, field, channel)
-            clip.passthrough_sections.append((existing, field))
+            if context is not None:
+                context.passthrough_sections.append((existing, field))
             existing.section_meta[field] = track.curve_meta(field)
             if field == "euler":
                 existing.rotation_order = track.rotation_order
@@ -830,6 +865,7 @@ def _restore_floats(
     solved_ik_goals,
     include_tdof,
     goal_source_rate,
+    context: ExportBuildContext | None = None,
 ):
     existing = {_float_binding(t) for t in clip.float_tracks}
     for track in _stored_tracks(action, PASSTHROUGH_FLOATS, slot, clip):
@@ -852,7 +888,8 @@ def _restore_floats(
                         point.time *= factor
                         point.in_slope /= factor
                         point.out_slope /= factor
-        clip.passthrough_sections.append((track, "keyframes"))
+        if context is not None:
+            context.passthrough_sections.append((track, "keyframes"))
         clip.float_tracks.append(track)
     populated = {}
     for track in clip.float_tracks:
@@ -932,6 +969,8 @@ def _restore_clip_bindings(action, clip, slot):
     bindings = []
     for row in _json_rows(action, BINDING_METADATA, slot, clip=clip):
         try:
+            if "script" in row and not is_valid_object_reference(row["script"]):
+                raise ValueError
             binding = ClipBinding(**row)
             if (
                 not all(
@@ -946,7 +985,6 @@ def _restore_clip_bindings(action, clip, slot):
                 )
                 or type(binding.is_int_curve) is not bool
                 or type(binding.is_serialize_reference_curve) is not bool
-                or not is_valid_object_reference(binding.script)
             ):
                 raise ValueError
         except (TypeError, ValueError):
@@ -982,9 +1020,10 @@ def _restore_settings(action: bpy.types.Action, clip: AnimClipIR, encoded_motion
     stored = as_mapping(raw)
     if not isinstance(raw, (Mapping, IDPropertyGroup)):
         _mark_malformed(clip, SETTINGS)
-    values = asdict(ClipSettings())
+    values = _metadata_row(ClipSettings())
     for name, default in values.items():
-        value = stored.get(name, default)
+        key = _ZERO_STOP_KEY if name == "explicit_zero_stop" else name
+        value = stored.get(key, default)
         if isinstance(default, float):
             value = _finite_number(value)
         elif isinstance(default, bool) and type(value) in (int, bool) and value in (0, 1):

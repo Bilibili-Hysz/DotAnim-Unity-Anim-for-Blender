@@ -8,12 +8,96 @@ from enum import Enum
 from itertools import chain
 
 
+_REFERENCE_FIELD = re.compile(r"[ \t]*(fileID|guid|type)[ \t]*:[ \t]*([^ \t,]+)[ \t]*")
+
+
 class ClipType(str, Enum):
     """Unity animation type."""
 
     LEGACY = "legacy"
     GENERIC = "generic"
     HUMANOID = "humanoid"
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectRef:
+    """Typed Unity YAML object reference."""
+
+    file_id: int = 0
+    guid: str | None = None
+    type: int | None = None
+    raw: str | None = None
+
+    @classmethod
+    def parse(cls, value: "ObjectRef | str") -> "ObjectRef":
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            raise TypeError("ObjectRef.parse expects ObjectRef or str")
+        stripped = value.strip()
+        if not stripped:
+            return NULL_OBJECT_REF
+        if stripped.startswith("{") and stripped.endswith("}"):
+            fields = {}
+            for entry in stripped[1:-1].split(","):
+                match = _REFERENCE_FIELD.fullmatch(entry)
+                if match is None or match[1] in fields:
+                    return cls(raw=value)
+                key, token = match.groups()
+                if key != "guid":
+                    if not re.fullmatch(r"-?[0-9]+", token):
+                        return cls(raw=value)
+                    digits = token.removeprefix("-").lstrip("0") or "0"
+                    token = "-" + digits if token.startswith("-") else digits
+                fields[key] = token
+            if set(fields) not in ({"fileID"}, {"fileID", "guid", "type"}):
+                return cls(raw=value)
+            try:
+                file_id = int(fields["fileID"])
+                type_id = int(fields["type"]) if "type" in fields else None
+            except ValueError:
+                return cls(raw=value)
+            guid = fields.get("guid")
+            parsed = cls(file_id=file_id, guid=guid, type=type_id)
+            if parsed.is_valid:
+                return parsed
+        return cls(raw=value)
+
+    @property
+    def is_null(self) -> bool:
+        return self.raw is None and self.file_id == 0 and self.guid is None and self.type is None
+
+    @property
+    def is_valid(self) -> bool:
+        file_id_valid = type(self.file_id) is int and -(1 << 63) <= self.file_id < (1 << 63)
+        pair_valid = (self.guid is None and self.type is None) or (
+            isinstance(self.guid, str)
+            and re.fullmatch(r"[0-9a-fA-F]{32}", self.guid) is not None
+            and type(self.type) is int
+        )
+        return file_id_valid and pair_valid and self.raw is None
+
+    def to_yaml(self) -> str:
+        if self.raw is not None:
+            return self.raw
+        if self.guid is not None and self.type is not None:
+            return f"{{fileID: {self.file_id}, guid: {self.guid}, type: {self.type}}}"
+        return f"{{fileID: {self.file_id}}}"
+
+    def binding_key(self) -> tuple[str, ...]:
+        if self.is_null:
+            return ()
+        if self.raw is None:
+            if self.guid is None:
+                return (f"fileID:{self.file_id}",)
+            return (f"fileID:{self.file_id}", f"guid:{self.guid}", f"type:{self.type}")
+        return tuple(sorted("".join(field.split()) for field in self.raw.strip().strip("{}").split(",")))
+
+    def __str__(self) -> str:
+        return self.to_yaml()
+
+
+NULL_OBJECT_REF = ObjectRef()
 
 
 @dataclass(slots=True)
@@ -41,9 +125,13 @@ class FloatTrack:
     pre_infinity: int = 2
     post_infinity: int = 2
     rotation_order: int = 4
-    script: str = "{fileID: 0}"
+    script: ObjectRef = NULL_OBJECT_REF
     flags: int = 16
     is_int_curve: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.script, str):
+            self.script = ObjectRef.parse(self.script)
 
 
 @dataclass(slots=True, eq=False)
@@ -114,9 +202,13 @@ class ClipSettings:
     keep_original_position_xz: bool = False
     height_from_feet: bool = False
     mirror: bool = False
-    additive_reference_pose_clip: str = "{fileID: 0}"
+    additive_reference_pose_clip: ObjectRef = NULL_OBJECT_REF
     additive_reference_pose_time: float = 0.0
-    _preserve_zero_stop: bool = field(default=False, repr=False, compare=False)
+    explicit_zero_stop: bool = field(default=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.additive_reference_pose_clip, str):
+            self.additive_reference_pose_clip = ObjectRef.parse(self.additive_reference_pose_clip)
 
 
 @dataclass(slots=True)
@@ -129,7 +221,11 @@ class AnimEvent:
     float_parameter: float = 0.0
     int_parameter: int = 0
     message_options: int = 0
-    object_reference_parameter: str = "{fileID: 0}"
+    object_reference_parameter: ObjectRef = NULL_OBJECT_REF
+
+    def __post_init__(self) -> None:
+        if isinstance(self.object_reference_parameter, str):
+            self.object_reference_parameter = ObjectRef.parse(self.object_reference_parameter)
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,10 +236,14 @@ class ClipBinding:
     attribute: int
     class_id: int
     custom_type: int = 0
-    script: str = "{fileID: 0}"
+    script: ObjectRef = NULL_OBJECT_REF
     is_int_curve: bool = False
     is_serialize_reference_curve: bool = False
     metadata: int = 0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.script, str):
+            object.__setattr__(self, "script", ObjectRef.parse(self.script))
 
 
 @dataclass(slots=True)
@@ -170,12 +270,6 @@ class AnimClipIR:
     bindings: tuple[ClipBinding, ...] = ()
     object_hide_flags: int = 0
     missing_sample_rate: bool = field(default=False, compare=False)
-    # Export-only ownership. A restored transform can share a path with authored sections.
-    passthrough_sections: list[tuple[FloatTrack | TransformTrack, str]] = field(
-        default_factory=list, compare=False, repr=False
-    )
-    # Local object path -> emitted Unity path, excluding passthrough tracks.
-    hierarchy_paths: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def overwrite_blockers(self) -> tuple[str, ...]:

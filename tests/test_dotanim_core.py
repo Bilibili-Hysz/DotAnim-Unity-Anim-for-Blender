@@ -963,13 +963,13 @@ class CoreRoundTrips(unittest.TestCase):
 ''')
         event, = clip.events
         track, = clip.float_tracks
-        self.assertEqual(event.object_reference_parameter,
+        self.assertEqual(event.object_reference_parameter.to_yaml(),
                          '{fileID: 2100000, guid: fed32122222222222222222222222222, type: 2}')
-        self.assertEqual(clip.settings.additive_reference_pose_clip,
+        self.assertEqual(clip.settings.additive_reference_pose_clip.to_yaml(),
                          '{fileID: 7400000, guid: def45611111111111111111111111111, type: 2}')
         self.assertTrue(clip.settings.has_additive_reference_pose)
         self.assertEqual(event.function_name, 'ApplyReference')
-        self.assertEqual(track.script,
+        self.assertEqual(track.script.to_yaml(),
                          '{fileID: 11500000, guid: abc12300000000000000000000000000, type: 3}')
         self.assertEqual(parse_anim_text(write_anim_text(clip)), clip)
 
@@ -990,9 +990,9 @@ class CoreRoundTrips(unittest.TestCase):
       type: 2}
     functionName: ApplyReference
 ''')
-        self.assertEqual(clip.float_tracks[0].script, '{fileID: 11500000, guid: deadbeef, type: 3}')
-        self.assertEqual(clip.settings.additive_reference_pose_clip, '{fileID: 7400000, guid: "abc #def}", type: 2}')
-        self.assertEqual(clip.events[0].object_reference_parameter, "{fileID: 2100000, guid: 'fed'' #321}', type: 2}")
+        self.assertEqual(clip.float_tracks[0].script.to_yaml(), '{fileID: 11500000, guid: deadbeef, type: 3}')
+        self.assertEqual(clip.settings.additive_reference_pose_clip.to_yaml(), '{fileID: 7400000, guid: "abc #def}", type: 2}')
+        self.assertEqual(clip.events[0].object_reference_parameter.to_yaml(), "{fileID: 2100000, guid: 'fed'' #321}', type: 2}")
         with self.assertRaisesRegex(ValueError, 'Invalid Unity object reference'):
             write_anim_text(clip)
 
@@ -1539,7 +1539,7 @@ class Wave3CodecTests(unittest.TestCase):
                 text = write_anim_text(AnimClipIR('Valid reference', events=[
                     AnimEvent(function_name='Notify', object_reference_parameter=reference),
                 ]))
-                self.assertEqual(parse_anim_text(text).events[0].object_reference_parameter, reference)
+                self.assertEqual(parse_anim_text(text).events[0].object_reference_parameter.to_yaml(), reference)
 
     def test_flow_curve_and_block_scalar_are_marked_without_literal_event_data(self):
         text = """AnimationClip:

@@ -3,13 +3,26 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import bpy
 
 from ..core.codec import DEFAULT_MAX_ANIM_BYTES
-from ..core.ir import AnimClipIR
+from ..core.ir import AnimClipIR, FloatTrack, TransformTrack
+
+
+@dataclass(slots=True)
+class ExportBuildContext:
+    """Export-only bookkeeping detached from the Unity clip IR."""
+
+    passthrough_sections: list[tuple[FloatTrack | TransformTrack, str]] = field(default_factory=list)
+    hierarchy_paths: dict[str, str] = field(default_factory=dict)
+    export_blockers: list[str] = field(default_factory=list)
+
+    def add_blocker(self, blocker: str) -> None:
+        if blocker not in self.export_blockers:
+            self.export_blockers.append(blocker)
 
 
 @dataclass(frozen=True, slots=True)

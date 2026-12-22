@@ -27,7 +27,7 @@ from ..core.humanoid import (
     HumanoidCalibration,
 )
 from ..core.humanoid.muscle_solver import folded_muscle_sources, muscle_fold_target, twist_links
-from ..core.ir import FloatTrack, Keyframe
+from ..core.ir import FloatTrack, Keyframe, ObjectRef
 from ..platform.action_io import (
     POSE_CHANNEL_DEFAULTS,
     curve_modifier_state,
@@ -411,7 +411,10 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
                 cal_digest=None, fc_digest=motion_curve_digest(group, fcurves), present=False, tracks=[]
             )
         if group in groups:
-            record = {name: getattr(track, name) for name in _TRACK_FIELDS}
+            record = {
+                name: track.script.to_yaml() if name == "script" else getattr(track, name)
+                for name in _TRACK_FIELDS
+            }
             record["keyframes"] = [_KEY_FIELDS(key) for key in track.keyframes]
             groups[group]["tracks"].append(record)
             groups[group]["present"] = True
@@ -497,7 +500,9 @@ def _snapshot_records(data, *, captured):
         tracks = []
         for row in group["tracks"]:
             track = FloatTrack(**row)
-            if not all(isinstance(v, str) for v in (track.attribute, track.path, track.script)):
+            if not isinstance(track.script, ObjectRef) or not track.script.is_valid:
+                return None
+            if not all(isinstance(v, str) for v in (track.attribute, track.path)):
                 return None
             if not is_humanoid_float_track(track) or not isinstance(track.keyframes, list) or not track.keyframes:
                 return None

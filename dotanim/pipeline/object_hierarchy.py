@@ -25,6 +25,7 @@ from .clip_metadata import (
     set_skipped_sections,
     store_clip_metadata,
 )
+from .options import ExportBuildContext
 from .clip_switcher import import_action_bindings
 from .curve_export import direct_frame_range, encode_curve, encode_scalar, visual_grid
 from .curve_infinity import CLAMPED, shared_curve_infinity
@@ -239,6 +240,7 @@ def export_hierarchy_clip(
     evaluation_mode,
     visual_frame_range,
     scene,
+    context: ExportBuildContext | None = None,
 ):
     """Collect relative transforms and Shape Keys across the selected clip and live child bindings."""
     if evaluation_mode not in {"AUTO", "FCURVE", "DEPSGRAPH"}:
@@ -306,15 +308,17 @@ def export_hierarchy_clip(
         preserve_imported_paths=preserve_imported_paths,
         include_transforms=include_extra_transforms,
         include_blendshapes=include_blendshapes,
+        context=context,
     )
     omitted = {binding_key(float_clip_binding(track)) for track in clip.float_tracks if is_component_track(track)}
     clip.bindings = tuple(binding for binding in clip.bindings if binding_key(binding) not in omitted)
     clip.float_tracks = [track for track in clip.float_tracks if not is_component_track(track)]
-    clip.passthrough_sections = [
-        (track, field)
-        for track, field in clip.passthrough_sections
-        if not isinstance(track, FloatTrack) or not is_component_track(track)
-    ]
+    if context is not None:
+        context.passthrough_sections = [
+            (track, field)
+            for track, field in context.passthrough_sections
+            if not isinstance(track, FloatTrack) or not is_component_track(track)
+        ]
     if any(not track.path for track in clip.transform_tracks):
         clip.has_generic_root_transform = True
     return clip

@@ -150,7 +150,7 @@ class CurveMath(unittest.TestCase):
         track = FloatTrack('', 'RootT.x', 95, [Keyframe(0, 0), Keyframe(1 / 30, 1)])
         clip = AnimClipIR('Zero', ClipType.HUMANOID, 30, float_tracks=[track], use_high_quality_curve=False)
         self.assertEqual(human._humanoid_dense_rates(clip, {'RootT.x': track}), {'RootT.x': 30})
-        clip.settings._preserve_zero_stop = True
+        clip.settings.explicit_zero_stop = True
         self.assertEqual(human._humanoid_dense_rates(clip, {'RootT.x': track}), {})
 
     def test_editor_mirror_span(self):

@@ -36,7 +36,7 @@ from ..core.humanoid.muscle_solver import (
 from ..core.humanoid.parallel_twist import resolve_effective_limb_rotations
 from ..core.humanoid.sampling import humanoid_duration, prepare_human_track
 from ..core.humanoid.visual_pose import visual_rotation_quat
-from ..core.ir import AnimClipIR, ClipType, FloatTrack, TransformTrack
+from ..core.ir import AnimClipIR, ClipType, FloatTrack, ObjectRef, TransformTrack
 from ..core.math_utils import (
     Mat4,
     Quat,
@@ -89,6 +89,7 @@ from .clip_metadata import (
     validate_target,
 )
 from .clip_switcher import import_action_bindings
+from .options import ExportBuildContext
 from .curve_export import (
     ExportGrid,
     check_sample_count,
@@ -243,7 +244,7 @@ def _import_root_level(
         or settings.height_from_feet is not False
         or settings.mirror is not False
         or settings.has_additive_reference_pose is not False
-        or not isinstance(settings.additive_reference_pose_clip, str)
+        or not isinstance(settings.additive_reference_pose_clip, (ObjectRef, str))
         or not is_empty_script_ref(settings.additive_reference_pose_clip)
         or settings.additive_reference_pose_time
         or settings.cycle_offset or settings.orientation_offset_y
@@ -1261,6 +1262,7 @@ def export_humanoid_clip(
     translation_dof_override: bool | None = None,
     scene: bpy.types.Scene | None = None,
     binding_slot=None,
+    context: ExportBuildContext | None = None,
 ) -> AnimClipIR:
     """Export an Action as a Unity Humanoid clip."""
     validate_target(armature_obj, ClipType.HUMANOID)
@@ -1329,7 +1331,11 @@ def export_humanoid_clip(
     if snapshot:
         removed = _removed_mappings(snapshot["groups"], calibration)
         if removed:
-            clip.unsupported_sections += (f"removed Humanoid bone mappings ({', '.join(removed)})",)
+            blocker = f"removed Humanoid bone mappings ({', '.join(removed)})"
+            if context is None:
+                clip.unsupported_sections += (blocker,)
+            else:
+                context.add_blocker(blocker)
     grid = None
     visual_motion: _VisualMotion = {}
     if visual:
@@ -1410,6 +1416,7 @@ def export_humanoid_clip(
         encoded_motion=encoded_motion,
         include_tdof=use_tdof,
         goal_source_rate=snapshot["rate"] if snapshot else read_clip_sample_rate(action, metadata_slot),
+        context=context,
     )
     if (
         not snapshot

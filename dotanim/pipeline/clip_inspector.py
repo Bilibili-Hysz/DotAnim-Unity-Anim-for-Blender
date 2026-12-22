@@ -126,7 +126,7 @@ def _event_summary(event: AnimEvent, frame: float) -> EventSummary:
     if event.int_parameter:
         arguments.append(str(event.int_parameter))
     if not is_empty_script_ref(event.object_reference_parameter):
-        arguments.append(event.object_reference_parameter)
+        arguments.append(event.object_reference_parameter.to_yaml())
     return EventSummary(event.time, frame, event.function_name, ", ".join(arguments))
 
 

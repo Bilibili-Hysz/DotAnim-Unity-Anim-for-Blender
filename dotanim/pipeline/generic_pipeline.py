@@ -54,6 +54,7 @@ from .curve_export import (
 from .curve_import import validate_import_timing
 from .curve_infinity import CLAMPED, Infinity, shared_curve_infinity
 from .object_hierarchy import export_hierarchy_clip, import_hierarchy_clip
+from .options import ExportBuildContext
 from .track_codec import (
     BONE_CHANNELS,
     IDENTITY_MAT4,
@@ -645,6 +646,7 @@ def export_generic_clip(
     scene: bpy.types.Scene | None = None,
     warn: Callable[[str], None] | None = None,
     binding_slot: ActionSlot | None = None,
+    context: ExportBuildContext | None = None,
 ) -> AnimClipIR:
     """Export a single Action's bone transforms and linked ShapeKeys to a Unity clip."""
     scene = scene or bpy.context.scene
@@ -665,6 +667,7 @@ def export_generic_clip(
             include_live_shapekeys=include_live_shapekeys, evaluation_mode=evaluation_mode,
             preserve_imported_paths=preserve_imported_paths,
             visual_frame_range=visual_frame_range, scene=scene,
+            context=context,
         )
     clip = AnimClipIR(action.name, clip_type, rate)
     visual = use_visual_export(
@@ -730,6 +733,7 @@ def export_generic_clip(
         action,
         clip,
         slot=metadata_slot,
+        context=context,
         rig=rig,
         preserve_imported_paths=preserve_imported_paths,
         include_transforms=include_extra_transforms,
