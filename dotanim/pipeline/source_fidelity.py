@@ -28,6 +28,7 @@ from ..core.humanoid import (
 )
 from ..core.humanoid.muscle_solver import folded_muscle_sources, muscle_fold_target, twist_links
 from ..core.ir import FloatTrack, Keyframe, ObjectRef
+from ..platform import blend_schema as schema
 from ..platform.action_io import (
     POSE_CHANNEL_DEFAULTS,
     curve_modifier_state,
@@ -39,7 +40,7 @@ from ..platform.session_state import has_multiple_object_slots
 from .clip_metadata import IK_GOAL_ATTRS, MOTION_CHANNELS
 from .track_codec import rotation_channel
 
-SOURCE_FIDELITY_KEY = "dotanim_source_fidelity"
+SOURCE_FIDELITY_KEY = schema.SOURCE_FIDELITY_KEY
 _MAX_SOURCE_FIDELITY_BYTES = 4 * 1024 * 1024
 _MAX_SOURCE_FIDELITY_EXPANDED_BYTES = 16 * 1024 * 1024
 _MAX_SOURCE_FIDELITY_KEYS = 200_000
@@ -273,13 +274,13 @@ def location_digest(bone, fcurves):
 def motion_curve_digest(group, fcurves):
     if group == "motion_q":
         components = [
-            fcurves.get(('["unity_anim_MotionQ"]', index)) for index in range(len(MOTION_CHANNELS["MotionQ"]))
+            fcurves.get((f'["{schema.MOTION_Q}"]', index)) for index in range(len(MOTION_CHANNELS["MotionQ"]))
         ]
         return sha256(
             _bytes(tuple(_curve_digest(curve) if curve is not None else None for curve in components))
         ).hexdigest()
     prefix, axis = group.split(".")
-    curve = fcurves.get((f'["unity_anim_{prefix}"]', MOTION_CHANNELS[prefix].index(axis)))
+    curve = fcurves.get((f'["{schema.MOTION_PROPERTIES[prefix]}"]', MOTION_CHANNELS[prefix].index(axis)))
     return _curve_digest(curve) if curve is not None else None
 
 
@@ -293,7 +294,7 @@ class SourceFidelityStatus:
     size_bytes: int = 0
 
 
-_SIZE_KEY = "dotanim_source_fidelity_sizes"
+_SIZE_KEY = schema.SIZE_KEY
 # A fresh capture has a validated digest but no live inspection status yet.
 _snapshot_validation: OrderedDict[tuple[int, str], tuple[bytes | None, SourceFidelityStatus | None]] = OrderedDict()
 

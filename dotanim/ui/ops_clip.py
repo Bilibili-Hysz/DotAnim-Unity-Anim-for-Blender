@@ -23,6 +23,7 @@ from ..platform.backup_store import has_backup
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.rig_inspector import inspect_anim_target, inspect_armature
 from ..platform.session_state import bump_cache_revision, mark_action_dirty
+from ..state.session_notice import clear_notice, get_notice
 from .common import (
     activate_object,
     active_anim_target,
@@ -34,6 +35,7 @@ from .common import (
     scene_fps,
     set_scene_frame_range,
 )
+from .file_browser import picker_binding
 from .preferences import prepare_rig
 
 
@@ -158,6 +160,9 @@ class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
         bump_cache_revision()
         clear_inspector_cache()
         inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene))
+        notice = get_notice()
+        if notice and "CLEAR_SNAPSHOT" in notice.actions and notice.binding == picker_binding(context):
+            clear_notice()
         self.report({"INFO"}, "Cleared source snapshot; export will solve directly from Blender curves")
 
 

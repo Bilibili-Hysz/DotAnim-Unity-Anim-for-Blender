@@ -41,24 +41,24 @@ class HybridLevelTests(unittest.TestCase):
         self.rig = RigInfo('Armature', bones, {bone.path: bone.name for bone in bones.values()}, {})
         self.mapping = {name: name for name in ('Hips', 'Spine', 'LeftUpperLeg')}
         self.hips = SimpleNamespace(name='Hips', bone=SimpleNamespace(use_connect=False))
-        self.enterContext(patch.object(h25.human, 'resolve_bone_name', resolve_bone_name))
+        self.enterContext(patch.object(h25.importer, 'resolve_bone_name', resolve_bone_name))
 
     def level(self, clip):
-        return h25.human._import_root_level(clip, self.hips, rig=self.rig, rig_to_human=self.mapping)
+        return h25.importer.import_root_level(clip, self.hips, rig=self.rig, rig_to_human=self.mapping)
 
     def test_hybrid_decode_and_edited_export(self):
         case = h25.RootLevelTests()
         self.addCleanup(case.doCleanups)
         case.setUp()
         case.hips.name = 'Hips'
-        h25.human.inspect_armature.return_value = self.rig
+        h25.importer.inspect_armature.return_value = self.rig
 
         # Carry the extra channels through real Action metadata without Blender curve writers.
         def passthrough(clip, *args, unmatched_transforms, **kwargs):
             unmatched_transforms.extend(clip.transform_tracks)
             return set()
 
-        h25.human.import_extra_transforms.side_effect = passthrough
+        h25.importer.import_extra_transforms.side_effect = passthrough
         _, reference = case.decode(hybrid_clip(0.))
         scale = case.calibration.human_scale
         for level in (.12, -.12):
@@ -93,7 +93,7 @@ class HybridLevelTests(unittest.TestCase):
         self.assertEqual(self.level(clip), .12)
         self.assertEqual(self.level(replace(clip, float_tracks=clip.float_tracks[:3])), .12)
         shapes_only = replace(clip, transform_tracks=[])
-        self.assertEqual(h25.human._import_root_level(shapes_only, self.hips), .12)
+        self.assertEqual(h25.importer.import_root_level(shapes_only, self.hips), .12)
         clip.float_tracks.append(replace(clip.float_tracks[-1], path='Body'))
         self.assertEqual(self.level(clip), .12)
         del clip.float_tracks[1]
@@ -106,8 +106,8 @@ class HybridLevelTests(unittest.TestCase):
             with self.subTest(path=path):
                 tracks = [*clip.transform_tracks, TransformTrack(path)]
                 self.assertEqual(self.level(replace(clip, transform_tracks=tracks)), 0.)
-        self.assertEqual(h25.human._import_root_level(clip, self.hips), 0.)
-        self.assertEqual(h25.human._import_root_level(clip, self.hips, rig=self.rig), .12)
+        self.assertEqual(h25.importer.import_root_level(clip, self.hips), 0.)
+        self.assertEqual(h25.importer.import_root_level(clip, self.hips, rig=self.rig), .12)
         self.mapping.clear()
         self.assertEqual(self.level(replace(clip, transform_tracks=[TransformTrack('Hips')])), 0.)
         self.hips.bone.use_connect = True

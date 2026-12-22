@@ -223,6 +223,33 @@ def _sample_hierarchy(clip, root, rig, bindings, curves, objects, shapes, scene,
             )
 
 
+def hierarchy_export_channels(
+    action, root, rig, slot, evaluation_mode, include_extra_transforms, include_blendshapes, include_live_shapekeys,
+):
+    """Resolve bindings and visual channels without evaluating or rebinding the scene."""
+    if evaluation_mode not in {"AUTO", "FCURVE", "DEPSGRAPH"}:
+        raise ValueError(f"Unknown export evaluation mode {evaluation_mode!r}")
+    active = is_active_action(root, action, slot)
+    bindings = hierarchy_bindings(action, rig.objects, slot, include_live=active)
+    curves = {obj: slot_fcurves(*binding) for obj, binding in bindings.items()}
+    objects = _visual_objects(rig, bindings, curves, evaluation_mode) if include_extra_transforms else {}
+    shapes = {}
+    if include_blendshapes:
+        for mesh in rig.meshes.values():
+            keys = mesh.data.shape_keys
+            if keys is None or keys in bindings:
+                continue
+            binding = shape_key_binding(action, keys, is_active=active and include_live_shapekeys)
+            bindings[keys] = binding
+            curves[keys] = slot_fcurves(*binding)
+            if evaluation_mode != "FCURVE":
+                paths = {p for p, _ in active_driver_channels(keys.animation_data)} if include_live_shapekeys else set()
+                paths.update(c.data_path for c in curves[keys].values() if has_curve_modifiers(c))
+                if names := {block.name: [] for block in keys.key_blocks if block.path_from_id("value") in paths}:
+                    shapes[mesh] = names
+    return active, bindings, curves, objects, shapes
+
+
 def export_hierarchy_clip(
     action,
     root,
@@ -243,27 +270,10 @@ def export_hierarchy_clip(
     context: ExportBuildContext | None = None,
 ):
     """Collect relative transforms and Shape Keys across the selected clip and live child bindings."""
-    if evaluation_mode not in {"AUTO", "FCURVE", "DEPSGRAPH"}:
-        raise ValueError(f"Unknown export evaluation mode {evaluation_mode!r}")
     clip = AnimClipIR(action.name, clip_type, rate)
-    active = is_active_action(root, action, slot)
-    bindings = hierarchy_bindings(action, rig.objects, slot, include_live=active)
-    curves = {obj: slot_fcurves(*binding) for obj, binding in bindings.items()}
-    objects = _visual_objects(rig, bindings, curves, evaluation_mode) if include_extra_transforms else {}
-    shapes = {}
-    if include_blendshapes:
-        for mesh in rig.meshes.values():
-            keys = mesh.data.shape_keys
-            if keys is None or keys in bindings:
-                continue
-            binding = shape_key_binding(action, keys, is_active=active and include_live_shapekeys)
-            bindings[keys] = binding
-            curves[keys] = slot_fcurves(*binding)
-            if evaluation_mode != "FCURVE":
-                paths = {p for p, _ in active_driver_channels(keys.animation_data)} if include_live_shapekeys else set()
-                paths.update(c.data_path for c in curves[keys].values() if has_curve_modifiers(c))
-                if names := {block.name: [] for block in keys.key_blocks if block.path_from_id("value") in paths}:
-                    shapes[mesh] = names
+    active, bindings, curves, objects, shapes = hierarchy_export_channels(
+        action, root, rig, slot, evaluation_mode, include_extra_transforms, include_blendshapes, include_live_shapekeys,
+    )
     if objects or shapes:
         _sample_hierarchy(
             clip, root, rig, bindings, curves, objects, shapes, scene, frame_start, fps, visual_frame_range

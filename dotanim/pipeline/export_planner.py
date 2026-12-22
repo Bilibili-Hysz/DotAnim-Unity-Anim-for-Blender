@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Inspect an export without binding Actions, sampling the scene or publishing files."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from itertools import pairwise
+from dataclasses import replace
+from pathlib import Path
+
+import bpy
+
+from ..core.codec import DEFAULT_MAX_ANIM_BYTES, parse_anim_bytes, read_anim_bytes
+from ..core.evaluator import stepped_interval
+from ..core.export_plan import ExportBlocker, ExportPlan, ExportPlanInputs, GroupPlanEntry, build_export_plan
+from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
+from ..platform.action_io import (
+    active_action_slot,
+    find_action_slot,
+    index_slot_bindings,
+    is_active_action,
+    iter_action_slots,
+    object_slot_count,
+    object_slot_for_export,
+    rig_key_action_slots,
+    supports_slotted_actions,
+)
+from ..platform.backup_store import capture_sync_stamp_from_bytes
+from ..platform.namespace import stored_rig_options
+from ..platform.rig_inspector import inspect_anim_target
+from .clip_metadata import (
+    CLIP_METADATA_SCHEMA_VERSION,
+    export_clip_type,
+    export_origin,
+    get_skipped_sections,
+    get_source_path,
+    get_sync_stamp,
+    is_copied_or_renamed_action,
+    lossy_sources,
+    protected_components,
+    read_clip_metadata_schema_version,
+    restore_clip_metadata,
+    validate_target,
+)
+from .curve_export import direct_frame_range
+from .curve_infinity import CLAMPED
+from .generic_pipeline import action_rate, inspect_generic_channels, validate_rate
+from .humanoid_calibration import calibrate_rig
+from .humanoid_pipeline import (
+    can_reuse_group,
+    can_reuse_motion,
+    keyed_group_decisions,
+    prepare_humanoid_export_pose,
+    removed_mappings,
+    snapshot_timing_matches,
+)
+from .options import ExportBuildContext, ExportOptions
+from .source_fidelity import inspect_source_fidelity, load_humanoid_source_fidelity
+from .visual_binding import slot_fcurves
+
+
+class ExportBlockedError(ValueError):
+    def __init__(self, message: str, plan: ExportPlan | None = None, *, blockers: tuple[ExportBlocker, ...] = ()):
+        super().__init__(message)
+        self.plan = plan
+        self.blockers = plan.blockers if plan is not None else blockers
+
+
+def _resolve_export_slot(action, armature):
+    animation = armature.animation_data
+    count = object_slot_count(action)
+    if animation is not None and animation.action == action:
+        slot = active_action_slot(armature)
+        if slot is None and count == 1:
+            slot = find_action_slot(action, armature, "OBJECT")
+    else:
+        slot = find_action_slot(action, armature, "OBJECT")
+    if slot is None:
+        if count > 1:
+            raise ValueError("Select an Action slot")
+        # Flat Actions have a synthetic slot count and store their clip metadata on the Action.
+        if count == 1 and supports_slotted_actions():
+            raise ValueError("The Action has no compatible OBJECT slot for the armature")
+    return slot
+
+
+def resolve_export_slot(action, armature, *, scene=None):
+    """Resolve the binding that owns this rig's export metadata and linked path."""
+    if action is None or armature is None:
+        raise ValueError("Choose an existing Action")
+    slot = _resolve_export_slot(action, armature)
+    if not supports_slotted_actions():
+        if getattr(action, "id_root", "") == "KEY" or not any(
+            binding.target_id_type == "OBJECT" for binding in iter_action_slots(action)
+        ):
+            meshes = inspect_anim_target(armature, scene=scene).meshes.values()
+            if not rig_key_action_slots(action, meshes):
+                raise ValueError("The Action has no compatible slot for this armature")
+        return slot
+    if slot is not None or object_slot_count(action):
+        return slot
+    all_keys = {slot for slot in action.slots if slot.target_id_type == "KEY"}
+    if not all_keys:
+        return None
+    meshes = inspect_anim_target(armature, scene=scene).meshes.values()
+    rig_keys = {keys for mesh in meshes if (keys := mesh.data.shape_keys) is not None}
+    bindings = index_slot_bindings(bpy.data.shape_keys)
+    rig_slots = all_keys & rig_key_action_slots(action, meshes, bindings=bindings)
+    if not rig_slots:
+        raise ValueError("The Action has no compatible slot for this armature")
+    if any(bindings.owners.get((action, slot.handle), set()) - rig_keys for slot in rig_slots):
+        raise ValueError("The Action's ShapeKey slot is shared with another armature")
+    if rig_slots != all_keys:
+        if len(rig_slots) == 1:
+            return next(iter(rig_slots))
+        raise ValueError("The Action has no unambiguous slot for this armature")
+    return None
+
+
+def resolve_export_frame_range(
+    mode: str,
+    scene: bpy.types.Scene,
+    warn: Callable[[str], None],
+) -> tuple[float, float] | None:
+    if mode == "ACTION":
+        return None
+    if mode == "PREVIEW":
+        if scene.use_preview_range:
+            return float(scene.frame_preview_start), float(scene.frame_preview_end)
+        warn("Preview Range is disabled. Exporting the Scene Range.")
+    elif mode != "SCENE":
+        raise ValueError(f"Unknown frame range mode {mode!r}")
+    return float(scene.frame_start), float(scene.frame_end)
+
+
+def resolve_export_type(action, armature, slot, options):
+    settings = stored_rig_options(armature)
+    hierarchy = getattr(armature, "type", "ARMATURE") != "ARMATURE"
+    override = options.clip_type
+    if override is None and hierarchy:
+        override = getattr(settings, "object_clip_type", "AUTO")
+    clip_type = export_clip_type(action, settings, slot=slot, override=override)
+    validate_target(armature, clip_type)
+    return clip_type
+
+
+def integer_curve_downgrade(clip, yaml_version):
+    if (clip.yaml_version if yaml_version is None else yaml_version) != 6:
+        return False
+    return any(track.is_int_curve for track in clip.float_tracks) or any(binding.is_int_curve for binding in clip.bindings)
+
+
+def preserve_passthrough(passthrough_sections, start, end, offset):
+    """Adjust detached Unity-owned keys for a crop and identify sections requiring resampling."""
+    preserved = set()
+    unsafe = []
+    for track, field in passthrough_sections:
+        if isinstance(track, FloatTrack):
+            channels = (track.keyframes,)
+            infinity = track.pre_infinity, track.post_infinity
+            label = track.attribute
+        else:
+            channels = getattr(track, field)
+            infinity = track.curve_meta(field)[:2]
+            label = field
+        # Vector components share one Unity knot grid. Only collapse a constant
+        # section as a whole, and never infer constancy from endpoint values alone.
+        contained = infinity == CLAMPED and all(start <= k.time <= end for keys in channels for k in keys)
+        if not contained:
+            constant = all(
+                a.value == b.value and (stepped_interval(a, b) or a.out_slope == b.in_slope == 0)
+                for keys in channels for a, b in pairwise(keys)
+            )
+            if not constant:
+                unsafe.append(f"{track.path}/{label}")
+                continue
+        for keys in channels:
+            if keys and not contained:
+                key = keys[0]
+                keys[:] = [Keyframe(
+                    start - offset, key.value, key.in_slope, key.out_slope, key.tangent_mode,
+                    key.weighted_mode, key.in_weight, key.out_weight,
+                )]
+            elif offset:
+                for key in keys:
+                    key.time -= offset
+        preserved.add((id(track), field))
+    return preserved, unsafe
+
+
+def _group_entry(group, record, pose, curves, fingerprints, projected):
+    if group == "motion_q" or group in {"MotionT.x", "MotionT.y", "MotionT.z"}:
+        reuse = can_reuse_motion(group, record, curves)
+    else:
+        reuse = can_reuse_group(group, record, fingerprints, projected)
+        if group == "root_t" and pose.travel_root:
+            reuse = False
+    if reuse:
+        return GroupPlanEntry(group, "REUSE_SOURCE", "Unchanged source curves")
+    return GroupPlanEntry(group, "RESOLVE_CURVES", "Modified curves or calibration")
+
+
+def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, frames):
+    calibration, rest = calibrate_rig(rig, target, None, None, None, hydrate_profile=False)
+    object_slot = object_slot_for_export(action, target, meshes=rig.meshes.values())
+    curves = slot_fcurves(action, object_slot)
+    pose, motion, visual, _ = prepare_humanoid_export_pose(
+        action, slot, target, rig, calibration, rest, curves,
+        has_translation_dof=False, translation_dof_override=options.has_translation_dof,
+        evaluation_mode=options.evaluation_mode, is_active=is_active_action(target, action, object_slot),
+        include_blendshapes=options.include_blendshapes, include_live_shapekeys=options.include_live_shapekeys,
+        include_ik_goals=options.include_ik_goals, warn=None,
+    )
+    inputs = replace(inputs, evaluation_mode="VISUAL" if visual else "FCURVE")
+    snapshot = load_humanoid_source_fidelity(action, slot)
+    if snapshot is None:
+        return inputs
+    start = export_origin(action, 1.0, slot)
+    rate_ok, start_ok = snapshot_timing_matches(snapshot, rate, start)
+    groups = snapshot["groups"]
+    if visual or not (rate_ok and start_ok):
+        reason = "Visual evaluation bypasses snapshot" if visual else "Snapshot rate or start frame differs"
+        entries = tuple(GroupPlanEntry(group, "VISUAL_BYPASS", reason) for group in groups)
+    else:
+        bounds = direct_frame_range(action, object_slot, scene, frames)
+        _, fingerprints, projected, _ = keyed_group_decisions(target, pose, motion, curves, groups, rate, start, bounds)
+        entries = tuple(
+            _group_entry(group, record, pose, curves, fingerprints, projected) for group, record in groups.items()
+        )
+    return replace(
+        inputs, has_source_snapshot=True, snapshot_valid=True, snapshot_rate_matches=rate_ok,
+        snapshot_start_matches=start_ok, group_statuses=entries,
+        removed_humanoid_mappings=tuple(removed_mappings(groups, calibration)),
+    )
+
+
+def _inspect_destination(action, slot, target, inputs, preserved):
+    source = get_source_path(action, slot)
+    linked = source is not None and source.resolve() == target
+    skipped = list(inputs.skipped_sections)
+    for path, sections in lossy_sources(action):
+        if path.resolve() == target:
+            skipped.extend(sections)
+    inputs = replace(inputs, overwriting_source=linked, skipped_sections=tuple(skipped))
+    baseline = get_sync_stamp(action, slot) if linked else None
+    try:
+        raw, stat = read_anim_bytes(target, max_bytes=DEFAULT_MAX_ANIM_BYTES)
+    except FileNotFoundError:
+        return replace(inputs, external_conflict=linked and baseline is not None)
+    if linked:
+        live = capture_sync_stamp_from_bytes(target, raw, stat)
+        changed = baseline is None or Path(baseline.source_path) != target or baseline.sha256 != live.sha256
+        inputs = replace(inputs, external_conflict=changed)
+    try:
+        existing = parse_anim_bytes(raw)
+    except ValueError:
+        # The conflict dialog still needs to review an externally replaced file.
+        if inputs.external_conflict:
+            return inputs
+        raise
+    protected = protected_components(existing, preserved_by=preserved)
+    protected_names = set(protected)
+    # Older hierarchy imports also recorded protected component names as skipped sections.
+    return replace(
+        inputs, protected_components=protected,
+        skipped_sections=tuple(name for name in inputs.skipped_sections if name not in protected_names),
+        unsupported_sections=(*inputs.unsupported_sections, *existing.overwrite_blockers),
+    )
+
+
+def inspect_export_plan(
+    action, target_obj, target_path: Path | None = None, *, options: ExportOptions | None = None, scene=None,
+) -> ExportPlan:
+    """Preview source decisions using only existing bindings and detached clip metadata."""
+    scene = scene or bpy.context.scene
+    options = options or ExportOptions()
+    slot = resolve_export_slot(action, target_obj, scene=scene)
+    clip_type = resolve_export_type(action, target_obj, slot, options)
+    rig = inspect_anim_target(target_obj, scene=scene)
+    rate = action_rate(action, None, slot=slot, scene=scene)
+    validate_rate(rate)
+    inputs = ExportPlanInputs(
+        clip_type, skipped_sections=get_skipped_sections(action, slot),
+        schema_newer=read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION,
+        copied_or_renamed=is_copied_or_renamed_action(action, slot),
+    )
+    frames = options.frame_range or resolve_export_frame_range(options.frame_range_mode, scene, lambda _: None)
+    bindings = None
+    metadata = AnimClipIR(action.name, clip_type, rate)
+    if clip_type is ClipType.HUMANOID:
+        inputs = _inspect_humanoid(action, target_obj, rig, slot, scene, options, inputs, rate, frames)
+    else:
+        visual, bindings, paths = inspect_generic_channels(action, target_obj, rig, slot, options)
+        inputs = replace(inputs, evaluation_mode="VISUAL" if visual else "FCURVE")
+        metadata.transform_tracks = [TransformTrack(path) for path in paths]
+    if not inputs.snapshot_valid:
+        status = inspect_source_fidelity(action, slot)
+        inputs = replace(inputs, has_source_snapshot=status.state != "NONE", snapshot_valid=status.state == "ACTIVE")
+    context = ExportBuildContext()
+    restore_clip_metadata(
+        action, metadata, slot=slot, hierarchy_bindings=bindings, context=context,
+        include_transforms=options.include_extra_transforms, include_blendshapes=options.include_blendshapes,
+        include_ik_goals=options.include_ik_goals, preserve_imported_paths=options.preserve_imported_paths,
+    )
+    unsafe = []
+    if frames is not None and not rig.objects:
+        origin = export_origin(action, 1.0, slot)
+        start, end = ((frame - origin) / rate for frame in frames)
+        _, unsafe = preserve_passthrough(context.passthrough_sections, start, end, start if options.zero_origin else 0.0)
+    inputs = replace(
+        inputs, missing_hierarchy_paths=context.missing_hierarchy_paths,
+        unsupported_sections=(*metadata.unsupported_sections, *unsafe),
+        integer_curve_downgrade=integer_curve_downgrade(metadata, options.yaml_version),
+    )
+    if target_path is not None:
+        # Hierarchy exports omit opaque component tracks. Armature exports restore them from metadata.
+        preserved = None if rig.objects else metadata
+        inputs = _inspect_destination(action, slot, Path(target_path).resolve(), inputs, preserved)
+    return build_export_plan(inputs)

@@ -20,7 +20,9 @@ if "options" in locals():
     humanoid_samples = importlib.reload(humanoid_samples)
     object_hierarchy = importlib.reload(object_hierarchy)
     generic_pipeline = importlib.reload(generic_pipeline)
+    humanoid_import = importlib.reload(humanoid_import)
     humanoid_pipeline = importlib.reload(humanoid_pipeline)
+    export_planner = importlib.reload(export_planner)
     service = importlib.reload(service)
 else:
     from . import (
@@ -38,6 +40,8 @@ else:
         humanoid_samples,
         object_hierarchy,
         generic_pipeline,
+        humanoid_import,
         humanoid_pipeline,
+        export_planner,
         service,
     )

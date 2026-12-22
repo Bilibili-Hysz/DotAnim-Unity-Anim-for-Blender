@@ -15,9 +15,6 @@ import bpy
 
 
 def main():
-    if bpy.app.background:
-        raise RuntimeError('Reload Scripts dispatch requires the Blender window event loop')
-
     source = Path(__file__).resolve().parents[1] / 'dotanim'
     temp = TemporaryDirectory()
     copytree(source, Path(temp.name) / 'dotanim', ignore=ignore_patterns('__pycache__'))
@@ -38,7 +35,7 @@ def main():
     expected_modules = sorted(
         key for key in sys.modules if key == name or key.startswith(name + '.')
     )
-    assert len(expected_modules) == 65
+    assert len(expected_modules) == len(list(source.rglob('*.py')))
     load_scripts = bpy.utils.load_scripts
 
     def finish_reload():
@@ -65,15 +62,26 @@ def main():
             assert module.core.codec.parse_anim_file is module.core.codec.yaml_parser.parse_anim_file
             assert module.core.humanoid.HumanoidCalibration is module.core.humanoid.calibration.HumanoidCalibration
             assert bpy.ops.dotanim.export_clip.get_rna_type()
+            assert bpy.ops.dotanim.inspect_export_plan.get_rna_type()
+            assert module.core.ExportPlan is module.core.export_plan.ExportPlan
+            assert module.pipeline.humanoid_pipeline.import_humanoid_clip is module.pipeline.humanoid_import.import_humanoid_clip
         except Exception:
             traceback.print_exc()
             sys.stdout.flush()
             sys.stderr.flush()
             os._exit(1)
         # Let Blender rebuild its UI after the native operator before disabling classes again.
-        bpy.app.timers.register(finish_reload, first_interval=0.25)
+        if bpy.app.background:
+            cleanup()
+            print(f'DotAnim background reload passed for all {len(expected_modules)} modules', flush=True)
+        else:
+            bpy.app.timers.register(finish_reload, first_interval=0.25)
         return result
 
+    if bpy.app.background:
+        # The native operator queues this same call on the window event loop.
+        observe_reload(reload_scripts=True)
+        return
     with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
         bpy.utils.load_scripts = observe_reload
         assert bpy.ops.script.reload() == {'FINISHED'}

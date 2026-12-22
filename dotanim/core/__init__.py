@@ -7,6 +7,7 @@ if "ir" in locals():
     import importlib
 
     ir = importlib.reload(ir)
+    export_plan = importlib.reload(export_plan)
     hierarchy = importlib.reload(hierarchy)
     math_utils = importlib.reload(math_utils)
     evaluator = importlib.reload(evaluator)
@@ -16,6 +17,7 @@ if "ir" in locals():
 else:
     from . import (
         ir,
+        export_plan,
         hierarchy,
         math_utils,
         evaluator,
@@ -24,6 +26,7 @@ else:
         codec,
     )
 
+from .export_plan import ExportBlocker, ExportPlan, ExportPlanInputs, GroupPlanEntry, build_export_plan
 from .hierarchy import HierarchyNode, build_hierarchy_index, normalize_unity_path, resolve_hierarchy_node
 from .math_utils import (
     CAMERA_LOCAL_OFFSET_MAT4,
@@ -45,6 +48,12 @@ from .ir import (
 )
 
 __all__ = [
+    "export_plan",
+    "ExportBlocker",
+    "ExportPlan",
+    "ExportPlanInputs",
+    "GroupPlanEntry",
+    "build_export_plan",
     "HierarchyNode",
     "build_hierarchy_index",
     "normalize_unity_path",

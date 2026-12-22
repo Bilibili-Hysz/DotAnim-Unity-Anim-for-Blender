@@ -19,6 +19,8 @@ class ExportBuildContext:
     passthrough_sections: list[tuple[FloatTrack | TransformTrack, str]] = field(default_factory=list)
     hierarchy_paths: dict[str, str] = field(default_factory=dict)
     export_blockers: list[str] = field(default_factory=list)
+    removed_humanoid_mappings: tuple[str, ...] = ()
+    missing_hierarchy_paths: tuple[str, ...] = ()
 
     def add_blocker(self, blocker: str) -> None:
         if blocker not in self.export_blockers:

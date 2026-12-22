@@ -47,6 +47,7 @@ from ..core.ir import (
     iter_keyframe_channels,
 )
 from ..core.yaml_lexer import RAW_REFERENCE_FIELDS
+from ..platform import blend_schema as schema
 from ..platform.action_io import is_hierarchy_action, iter_action_slots, iter_slot_fcurves, missing_hierarchy_paths
 from ..platform.backup_store import SyncStamp
 from ..platform.clip_properties import (
@@ -109,12 +110,12 @@ def _settings_row(settings):
     return row
 
 
-SOURCE_PATH_KEY = "dotanim_source_path"
-_LOSSY_ORIGINALS = "dotanim_lossy_originals"
-SYNC_STAMP_KEY = "dotanim_sync_stamp"
-LINKED_ACTION_NAME_KEY = "dotanim_linked_action_name"
+SOURCE_PATH_KEY = schema.SOURCE_PATH_KEY
+_LOSSY_ORIGINALS = schema.LOSSY_ORIGINALS
+SYNC_STAMP_KEY = schema.SYNC_STAMP_KEY
+LINKED_ACTION_NAME_KEY = schema.LINKED_ACTION_NAME_KEY
 # Quick Re-Export requires explicit confirmation before overwriting a clip tagged with a newer schema.
-CLIP_METADATA_SCHEMA_VERSION = 1
+CLIP_METADATA_SCHEMA_VERSION = schema.BLEND_SCHEMA_BY_KEY[METADATA].schema_version
 BLENDSHAPE_TO_UNITY = 100.0
 BLENDSHAPE_FROM_UNITY = 1.0 / BLENDSHAPE_TO_UNITY
 MOTION_CHANNELS = {"MotionT": "xyz", "MotionQ": "wxyz"}
@@ -168,15 +169,15 @@ def protected_components(clip: AnimClipIR, *, preserved_by: AnimClipIR | None = 
 # The dotanim_studio_is_* keys protect originals when opening .blend files from other editions.
 def is_derived_action(action):
     return (
-        "dotanim_backup_source" in action
-        or "unity_anim_root_preview_source" in action
+        schema.BACKUP_SOURCE in action
+        or schema.ROOT_PREVIEW_SOURCE in action
         or any(
             action.get(key)
             for key in (
-                "dotanim_is_backup",
-                "dotanim_is_preview",
-                "dotanim_studio_is_backup",
-                "dotanim_studio_is_preview",
+                schema.IS_BACKUP,
+                schema.IS_PREVIEW,
+                schema.COMPANION_BACKUP,
+                schema.COMPANION_PREVIEW,
             )
         )
     )
@@ -244,8 +245,7 @@ def is_copied_or_renamed_action(action: bpy.types.Action, slot=None) -> bool:
 
 
 def _schema_version(meta):
-    version = as_mapping(meta).get("schema_version", 0)
-    return version if type(version) is int else 0
+    return schema.normalize_schema_version(as_mapping(meta).get("schema_version"))
 
 
 def read_clip_metadata_schema_version(action: bpy.types.Action, slot=None) -> int:
@@ -781,6 +781,8 @@ def _restore_transforms(
         missing = missing_hierarchy_paths(
             action, hierarchy_bindings, published=paths, authored=(track.path for track in clip.transform_tracks)
         )
+        if context is not None:
+            context.missing_hierarchy_paths = tuple(missing)
         for path in missing:
             blocker = f"Missing object: {path}"
             if context is None:

@@ -31,11 +31,11 @@ def load_pipeline():
     stubs.update(bpy=MagicMock(), mathutils=MagicMock())
     stubs['bpy'].types.FCurve = object
     with patch.dict(sys.modules, stubs):
-        from dotanim.pipeline import clip_metadata, humanoid_pipeline, humanoid_samples, source_fidelity
-        return humanoid_pipeline, humanoid_samples, clip_metadata, source_fidelity
+        from dotanim.pipeline import clip_metadata, humanoid_import, humanoid_pipeline, humanoid_samples, source_fidelity
+        return humanoid_import, humanoid_pipeline, humanoid_samples, clip_metadata, source_fidelity
 
 
-human, sampling, metadata, fidelity = load_pipeline()
+importer, human, sampling, metadata, fidelity = load_pipeline()
 IDENTITY = (1., 0., 0., 0.)
 REST = {'Hips': compose_trs((0., 1., 0.), IDENTITY, (1., 1., 1.))}
 
@@ -67,10 +67,15 @@ class RootLevelTests(unittest.TestCase):
         self.enterContext(patch.object(fidelity, 'group_fingerprints', return_value=self.fingerprints))
         self.enterContext(patch.object(metadata, 'iter_slot_fcurves', return_value=[SimpleNamespace(is_empty=False)]))
         self.enterContext(patch.multiple(
-            human, ensure_armature_pose=MagicMock(), calibrate_rig=MagicMock(return_value=(self.calibration, REST)),
+            importer, ensure_armature_pose=MagicMock(), calibrate_rig=MagicMock(return_value=(self.calibration, REST)),
             inspect_armature=MagicMock(return_value=SimpleNamespace(meshes={}, bones={})),
             slot_fcurves=MagicMock(return_value={}), import_extra_transforms=MagicMock(return_value=set()),
-            import_blendshapes=MagicMock(), object_slot_for_export=MagicMock(return_value=self.slot),
+            import_blendshapes=MagicMock(),
+        ))
+        self.enterContext(patch.multiple(
+            human, ensure_armature_pose=importer.ensure_armature_pose, calibrate_rig=importer.calibrate_rig,
+            inspect_armature=importer.inspect_armature, slot_fcurves=importer.slot_fcurves,
+            object_slot_for_export=MagicMock(return_value=self.slot),
             action_rate=MagicMock(return_value=60.), direct_frame_range=MagicMock(return_value=(1., 61.)),
             warn_fcurve=MagicMock(), group_fingerprints=MagicMock(return_value=self.fingerprints),
         ))
@@ -79,9 +84,9 @@ class RootLevelTests(unittest.TestCase):
         action = Action()
         action.slots = [self.slot]
         with (
-            patch.object(human, 'import_action_bindings', return_value=nullcontext((action, {}, None))),
-            patch.object(human, 'ensure_slot_channelbag', return_value=(self.slot, None)),
-            patch.object(human, 'write_pose') as write,
+            patch.object(importer, 'import_action_bindings', return_value=nullcontext((action, {}, None))),
+            patch.object(importer, 'ensure_slot_channelbag', return_value=(self.slot, None)),
+            patch.object(importer, 'write_pose') as write,
         ):
             human.import_humanoid_clip(clip, self.armature, assign=False, **options)
         sample = write.call_args.args[4]
@@ -99,7 +104,7 @@ class RootLevelTests(unittest.TestCase):
         samples = sampling.HumanoidSamples(self.calibration, pose.names, pose.locations, False, visual=True)
         samples.append(sampling.sample_local_pose(self.armature, motion, self.calibration, REST, 1., is_active=True))
         with (
-            patch.object(human, '_prepare_humanoid_export_pose', return_value=prepared),
+            patch.object(human, 'prepare_humanoid_export_pose', return_value=prepared),
             patch.object(human, '_sample_visual_humanoid', return_value=(grid, samples, {})),
         ):
             return human.export_humanoid_clip(action, self.armature, include_extra_transforms=False,
@@ -169,7 +174,7 @@ class RootLevelTests(unittest.TestCase):
     def test_passthrough_and_repeated_restore(self):
         action, sample = self.decode(source(), dense_rate=30.)
         raw = source().float_tracks[1]
-        human.set_clip_property(action, self.slot, metadata.PASSTHROUGH_FLOATS, json.dumps([dict(asdict(raw), script=str(raw.script))]))
+        metadata.set_clip_property(action, self.slot, metadata.PASSTHROUGH_FLOATS, json.dumps([dict(asdict(raw), script=str(raw.script))]))
         with patch.object(human, '_sample_keyed_humanoid', return_value=([], set())):
             result = self.encode(action, sample(0.)['location'])
         metadata.restore_clip_metadata(action, result, slot=self.slot)
@@ -194,7 +199,7 @@ class RootLevelTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 metadata.read_decoded_root_level(action, self.slot)
         record['decoded_root_level'] = .12
-        human.set_clip_property(action, self.slot, human.SETTINGS, None)
+        metadata.set_clip_property(action, self.slot, human.SETTINGS, None)
         with self.assertRaises(ValueError):
             metadata.read_decoded_root_level(action, self.slot)
 
@@ -204,20 +209,20 @@ class RootLevelTests(unittest.TestCase):
             settings = replace(clip.settings, keep_original_position_y=keep, loop_blend_position_y=bake,
                                height_from_feet=feet)
             expected = .12 if keep and bake and not feet else 0.
-            self.assertEqual(human._import_root_level(replace(clip, settings=settings), self.hips), expected)
+            self.assertEqual(importer.import_root_level(replace(clip, settings=settings), self.hips), expected)
         for change in ({'mirror': True}, {'has_additive_reference_pose': True}, {'cycle_offset': .1},
                        {'additive_reference_pose_clip': '{fileID: 74}'}, {'level': float('nan')}, {'level': True}):
             settings = replace(clip.settings, **change)
-            self.assertEqual(human._import_root_level(replace(clip, settings=settings), self.hips), 0.)
+            self.assertEqual(importer.import_root_level(replace(clip, settings=settings), self.hips), 0.)
         for change in ({'clip_type': ClipType.GENERIC}, {'has_motion_float_curves': True}, {'compressed': True},
                        {'transform_tracks': [TransformTrack('Root')]}, {'unsupported_sections': ('unknown',)}):
-            self.assertEqual(human._import_root_level(replace(clip, **change), self.hips), 0.)
+            self.assertEqual(importer.import_root_level(replace(clip, **change), self.hips), 0.)
         x, y, z = clip.float_tracks
         for tracks in ([x, y], [x, z], [y, z], [x, y, z, y], [x, y, z, replace(y, attribute='MotionT.y')]):
-            self.assertEqual(human._import_root_level(replace(clip, float_tracks=tracks), self.hips), 0.)
+            self.assertEqual(importer.import_root_level(replace(clip, float_tracks=tracks), self.hips), 0.)
         for change in ({'path': 'Child'}, {'class_id': 0}, {'is_int_curve': True}, {'keyframes': []},
                        {'flags': 99}, {'pre_infinity': 99}, {'script': '{fileID: 77}'}, {'keyframes': y.keyframes[::-1]}):
             tracks = [x, replace(y, **change), z]
-            self.assertEqual(human._import_root_level(replace(clip, float_tracks=tracks), self.hips), 0.)
+            self.assertEqual(importer.import_root_level(replace(clip, float_tracks=tracks), self.hips), 0.)
         self.hips.bone.use_connect = True
-        self.assertEqual(human._import_root_level(clip, self.hips), 0.)
+        self.assertEqual(importer.import_root_level(clip, self.hips), 0.)

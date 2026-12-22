@@ -53,7 +53,7 @@ from .curve_export import (
 )
 from .curve_import import validate_import_timing
 from .curve_infinity import CLAMPED, Infinity, shared_curve_infinity
-from .object_hierarchy import export_hierarchy_clip, import_hierarchy_clip
+from .object_hierarchy import export_hierarchy_clip, hierarchy_export_channels, import_hierarchy_clip
 from .options import ExportBuildContext
 from .track_codec import (
     BONE_CHANNELS,
@@ -627,6 +627,27 @@ def sample_visual_export(
             )
         )
     return grid
+
+
+def inspect_generic_channels(action, target, rig, slot, options):
+    """Return visual mode and authored hierarchy paths for a metadata-only export."""
+    if not rig.objects:
+        visual = use_visual_export(
+            options.evaluation_mode, target, rig, action, include_blendshapes=options.include_blendshapes,
+            include_live_shapekeys=options.include_live_shapekeys,
+        )
+        return visual, None, ()
+    _, bindings, curves, objects, shapes = hierarchy_export_channels(
+        action, target, rig, slot, options.evaluation_mode, options.include_extra_transforms,
+        options.include_blendshapes, options.include_live_shapekeys,
+    )
+    paths = []
+    if options.include_extra_transforms:
+        for path, obj in rig.objects.items():
+            channels = ("location", rotation_channel(obj), "scale")
+            if obj in objects or any(name in channels for name, _ in curves.get(obj, ())):
+                paths.append(path)
+    return bool(objects or shapes), bindings, paths
 
 
 def export_generic_clip(

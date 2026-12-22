@@ -9,14 +9,20 @@ class SessionNotice:
     level: str
     text: str
     details: str = ""
+    actions: tuple[str, ...] = ()
+    sections: str = ""
+    binding: tuple[int, int, int, str] | None = None
 
 
 _notice: SessionNotice | None = None
 
 
-def set_notice(level: str, text: str, *, details: str = "") -> None:
+def set_notice(
+    level: str, text: str, *, details: str = "", actions: tuple[str, ...] = (), sections: str = "",
+    binding: tuple[int, int, int, str] | None = None,
+) -> None:
     global _notice
-    _notice = SessionNotice(level, text, details)
+    _notice = SessionNotice(level, text, details, actions, sections, binding)
 
 
 def get_notice() -> SessionNotice | None:

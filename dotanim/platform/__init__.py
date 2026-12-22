@@ -7,6 +7,7 @@ if "namespace" in locals():
     import importlib
 
     namespace = importlib.reload(namespace)
+    blend_schema = importlib.reload(blend_schema)
     i18n_catalog = importlib.reload(i18n_catalog)
     diagnostics_env = importlib.reload(diagnostics_env)
     action_io = importlib.reload(action_io)
@@ -20,6 +21,7 @@ if "namespace" in locals():
 else:
     from . import (
         namespace,
+        blend_schema,
         i18n_catalog,
         diagnostics_env,
         action_io,

@@ -29,6 +29,7 @@ from ..pipeline.clip_metadata import (
     read_clip_metadata_schema_version,
     read_clip_yaml_version,
 )
+from ..pipeline.export_planner import ExportBlockedError, inspect_export_plan
 from ..pipeline.humanoid_calibration import MissingHumanoidHipsError
 from ..pipeline.options import ExportOptions, ExportResult, ImportOptions
 from ..platform.action_io import active_action_slot, slot_binding_key
@@ -61,11 +62,12 @@ from ..state.rig_settings import (
     TRANSFORM_TOOLTIP,
     ZERO_ORIGIN_TOOLTIP,
 )
-from ..state.session_notice import clear_notice, set_notice
+from ..state.session_notice import clear_notice, get_notice, set_notice
 from .common import (
     accepts_rig_drop,
     active_anim_target,
     active_clip_binding,
+    label_joined,
     label_multiline,
     label_path,
     rig_action,
@@ -426,15 +428,36 @@ def _make_export_options(armature: bpy.types.Object, operator: bpy.types.Operato
     return ExportOptions(**{**values, "yaml_version": int(str(values["yaml_version"])[1:])})
 
 
+def _blocked_notice(plan, context, *, quick=False):
+    blocker = plan.blockers[0]
+    sections = ", ".join(blocker.sections[:16])
+    if len(blocker.sections) > 16:
+        sections += f" … +{len(blocker.sections) - 16}"
+    reason = blocker.reason
+    if quick and blocker.code == "SKIPPED_SECTIONS":
+        reason = "Cannot Quick Re-Export: the original clip had skipped sections. Export to a new file."
+    set_notice(
+        "ERROR", reason, actions=plan.suggested_actions, sections=sections,
+        binding=picker_binding(context) if context is not None else None,
+    )
+
+
 def _export_messages(
     operator: bpy.types.Operator,
     warnings: tuple[str, ...],
     *,
     error: Exception | None = None,
+    context=None,
 ) -> None:
     _report_messages(operator, warnings)
     if error is not None:
         record_error("Export", error)
+        if isinstance(error, ExportBlockedError) and error.plan is not None:
+            _blocked_notice(error.plan, context)
+            blocker = error.blockers[0]
+            reason = bpy.app.translations.pgettext_iface(blocker.reason, CONTEXT)
+            operator.report({"ERROR"}, f"{reason} {', '.join(blocker.sections)}")
+            return
         message = bpy.app.translations.pgettext_rpt(str(error), CONTEXT)
         operator.report({"ERROR"}, message)
     constraint_warning = "This armature has bone constraints. F-Curve export reads direct bone keyframes only."
@@ -456,6 +479,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     bl_translation_context = CONTEXT
     bl_options = set()
     filename_ext = ".anim"
+    suggest_copy: bpy.props.BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
 
     filepath: bpy.props.StringProperty(
         name="File Path", translation_context=CONTEXT, subtype="FILE_PATH", options={"SKIP_SAVE"}
@@ -558,7 +582,11 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
                     skipped_template=bpy.app.translations.pgettext_iface(service.SKIPPED_COPY_WARNING, CONTEXT),
                 )
                 filename = f"{service.action_filename_stem(action.name)}.anim"
-                folder = preferred_io_directory(get_source_path(action, slot))
+                source = get_source_path(action, slot)
+                folder = preferred_io_directory(source)
+                if getattr(self, "suggest_copy", False):
+                    stem = source.stem if source else Path(filename).stem
+                    filename = f"{stem}_copy.anim"
                 self.filepath = str(folder / filename) if folder is not None else filename
                 self._picker_binding = picker_binding(context)
                 context.window_manager.fileselect_add(self)
@@ -604,7 +632,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
                 report_warnings=partial(_export_messages, self),
             )
         except (OSError, ValueError, RuntimeError) as error:
-            _export_messages(self, (), error=error)
+            _export_messages(self, (), error=error, context=context)
             return {"CANCELLED"}
         prepare_rig(armature)
         remember_io_directory(target.parent)
@@ -614,6 +642,8 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
 
 
 def _report_export(operator, result: ExportResult):
+    if (notice := get_notice()) and notice.actions:
+        clear_notice()
     template = (
         "Synced {name} ({keys} keys, previous version backed up) — switch back to Unity to auto-reload"
         if result.backup_saved
@@ -627,6 +657,71 @@ def _report_export(operator, result: ExportResult):
 
 def _linked_export_binding(context, action, slot):
     return picker_binding(context, bind_action=False), action.session_uid, slot_binding_key(action, slot)
+
+
+def _linked_options(rig, action, slot):
+    options = _make_export_options(rig)
+    version = read_clip_yaml_version(action, slot)
+    return replace(options, yaml_version=version or options.yaml_version, preserve_imported_paths=True)
+
+
+class DOTANIM_OT_inspect_export_plan(bpy.types.Operator):
+    bl_idname = "dotanim.inspect_export_plan"
+    bl_label = "Preview Export Plan"
+    bl_description = "Inspect Exact Source group reuse, re-solved curves, and overwrite blockers before exporting"
+    bl_translation_context = CONTEXT
+
+    @classmethod
+    def poll(cls, context):
+        return _poll_export(cls, context)
+
+    def execute(self, context):
+        rig = active_anim_target(context)
+        action, _ = active_clip_binding(context, rig)
+        try:
+            slot = service.resolve_export_slot(action, rig, scene=context.scene)
+            target = get_source_path(action, slot)
+            options = _linked_options(rig, action, slot) if target else _make_export_options(rig)
+            self._plan = inspect_export_plan(action, rig, target, options=options, scene=context.scene)
+        except (OSError, ValueError, RuntimeError) as error:
+            _export_messages(self, (), error=error, context=context)
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+    def invoke(self, context, event):
+        result = self.execute(context)
+        if result == {"CANCELLED"} or bpy.app.background:
+            return result
+        return context.window_manager.invoke_popup(self, width=480)
+
+    def draw(self, context):
+        plan = self._plan
+        layout = self.layout
+        layout.label(text="Preview Export Plan", icon="VIEWZOOM", text_ctxt=CONTEXT)
+        mode = "Visual" if plan.evaluation_mode == "VISUAL" else "F-Curve"
+        label_joined(layout, (plan.clip_type.value.title(), mode))
+        if plan.groups:
+            box = layout.box()
+            changed = plan.resolved_groups
+            for label, count in (
+                ("Reused (Exact Source)", len(plan.reused_groups)),
+                ("Re-solved (Curves)", len(changed)),
+                ("Visual Bypass", len(plan.visual_bypass_groups)),
+            ):
+                row = box.row()
+                row.label(text=label, text_ctxt=CONTEXT)
+                row.label(text=str(count), translate=False)
+            if changed:
+                names = ", ".join(entry.group for entry in changed[:16])
+                if len(changed) > 16:
+                    names += f" … +{len(changed) - 16}"
+                label_multiline(box, names, 460, translate=False)
+        for blocker in plan.blockers:
+            box = layout.box()
+            label_multiline(box, blocker.reason, 460, icon="ERROR")
+            label_multiline(box, ", ".join(blocker.sections), 460, translate=False)
+        for warning in plan.warnings:
+            label_multiline(layout, warning, 460, icon="INFO")
 
 
 class DOTANIM_OT_quick_reexport(bpy.types.Operator):
@@ -668,11 +763,16 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
                     CONTEXT,
                 ).format(sections=", ".join(skipped))
                 self.report({"ERROR"}, text)
-                set_notice(
-                    "ERROR", "Cannot Quick Re-Export: the original clip had skipped sections. Export to a new file."
-                )
+                self._blocked_plan = service.skipped_export_plan(action, slot, skipped)
+                _blocked_notice(self._blocked_plan, context, quick=True)
                 return {"CANCELLED"}
             target = service.resolve_linked_export_path(action, slot)
+            plan = inspect_export_plan(
+                action, rig, target, options=_linked_options(rig, action, slot), scene=context.scene,
+            )
+            if not plan.can_overwrite:
+                self._blocked_plan = plan
+                raise ExportBlockedError(plan.blockers[0].reason, plan)
             # Confirm paths on first use each session and again for external edits or copied or renamed Actions.
             approved = is_export_path_approved(action, slot, target, rig=rig)
             displayed = get_source_path(action, displayed_slot, cached_only=True)
@@ -685,7 +785,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
                 return self.execute(context)
             self._reviewed_stamp = capture_sync_stamp(target) if live is None else live
         except (OSError, ValueError, RuntimeError) as error:
-            _export_messages(self, (), error=error)
+            _export_messages(self, (), error=error, context=context)
             return {"CANCELLED"}
         self._confirmed_binding = _linked_export_binding(context, action, slot), target
         if newer:
@@ -716,9 +816,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
             if reviewed is None and not is_export_path_approved(action, slot, target, rig=armature):
                 raise ValueError("Confirm the linked export destination for this Blender session")
             defaults = new_rig_defaults(armature)
-            options = _make_export_options(armature)
-            if (version := read_clip_yaml_version(action, slot)) is not None:
-                options = replace(options, yaml_version=version)
+            options = _linked_options(armature, action, slot)
             result = service.quick_reexport_action(
                 action,
                 armature,
@@ -729,7 +827,7 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
                 reviewed_path=target,
             )
         except (OSError, ValueError, RuntimeError) as error:
-            _export_messages(self, getattr(error, "warnings", ()), error=error)
+            _export_messages(self, getattr(error, "warnings", ()), error=error, context=context)
             return {"CANCELLED"}
         prepare_rig(armature, defaults=defaults)
         remember_io_directory(result.path.parent)
@@ -1027,6 +1125,7 @@ CLASSES = (
     DOTANIM_OT_import_anim,
     DOTANIM_OT_export_anim,
     DOTANIM_OT_quick_reexport,
+    DOTANIM_OT_inspect_export_plan,
     DOTANIM_OT_restore_previous_export,
     DOTANIM_OT_batch_export_clips,
     DOTANIM_OT_dismiss_notice,

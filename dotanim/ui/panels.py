@@ -32,6 +32,7 @@ from .common import (
     scene_fps,
     transform_export_label,
 )
+from .file_browser import picker_binding
 
 _BONE_STATES = {
     "MAPPED": (1, "CHECKMARK"),
@@ -236,7 +237,7 @@ def _draw_advanced(layout, settings, clip_type, *, is_rig=True):
 
 def _draw_notice(layout, context):
     notice = get_notice()
-    if notice is None:
+    if notice is None or (notice.binding is not None and notice.binding != picker_binding(context)):
         return
     box = layout.box()
     row = box.row(align=True)
@@ -248,6 +249,15 @@ def _draw_notice(layout, context):
         details = bpy.app.translations.pgettext_iface(notice.details, CONTEXT)
         message = message.format(details=details)
     _draw_wrapped(box, context, message, translate=False)
+    if notice.sections:
+        _draw_wrapped(box, context, notice.sections, translate=False)
+    for action in notice.actions:
+        box.operator_context = "INVOKE_DEFAULT"
+        if action == "CLEAR_SNAPSHOT":
+            box.operator("dotanim.clear_source_snapshot", text="Clear Snapshot", text_ctxt=CONTEXT)
+        elif action == "SAVE_AS_COPY":
+            copy = box.operator("dotanim.export_clip", text="Save as Copy…", text_ctxt=CONTEXT)
+            copy.suggest_copy = True
     diagnostics = (notice.text, notice.details)
     if "Humanoid sync requires Hips mapped to an existing rig bone" in diagnostics:
         box.operator_context = "INVOKE_DEFAULT"
@@ -498,10 +508,13 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
     def draw(self, context):
         rig = active_anim_target(context)
         layout = self.layout
+        action, slot = active_clip_binding(context, rig)
         settings = _editable_settings(layout, rig)
         if settings is None:
+            if action is not None:
+                layout.operator_context = "INVOKE_DEFAULT"
+                layout.operator("dotanim.inspect_export_plan", text="Plan", text_ctxt=CONTEXT, icon="VIEWZOOM")
             return
-        action, slot = active_clip_binding(context, rig)
         row = layout.row(align=True)
         row.operator_context = "INVOKE_DEFAULT"
         row.prop(settings, "clip_list_filter", text="")
@@ -542,6 +555,8 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
             cached_only=True,
         )
         row = layout.row(align=True)
+        row.operator_context = "INVOKE_DEFAULT"
+        row.operator("dotanim.inspect_export_plan", text="Plan", text_ctxt=CONTEXT, icon="VIEWZOOM")
         if snapshot.state == "NONE":
             row.label(text="Source Snapshot: Curves", text_ctxt=CONTEXT)
         elif snapshot.state == "INVALID":

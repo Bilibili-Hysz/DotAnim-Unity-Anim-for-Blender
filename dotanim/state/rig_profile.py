@@ -9,14 +9,15 @@ from math import isfinite
 import bpy
 
 from ..core.humanoid import HUMAN_BONES
+from ..platform import blend_schema as schema
 from ..platform.namespace import RIG_PROPERTY, rig_options, stored_rig_options
 
 MANUAL_SNAPSHOT_MODE = 2
-PROFILE_KEY = "dotanim_rig_profile_v1"
-_LEGACY_SETTINGS = ("dotanim_rig", "unity_anim_rig")
-_LEGACY_PROFILE_KEY = "dotanim_rig_profile"
+PROFILE_KEY = schema.PROFILE_KEY
+_LEGACY_SETTINGS = (schema.LEGACY_RIG, schema.UNITY_RIG)
+_LEGACY_PROFILE_KEY = schema.LEGACY_PROFILE_KEY
 _MAX_PROFILE_CHARS = 4 * 1024 * 1024
-_LOADED_PROFILE = "_dotanim_loaded_profile"
+_LOADED_PROFILE = schema.LOADED_PROFILE
 
 CALIBRATION_SOURCES = (
     ("AUTO_REST", "Rest Pose", "Use the rig rest pose as Unity T-pose"),

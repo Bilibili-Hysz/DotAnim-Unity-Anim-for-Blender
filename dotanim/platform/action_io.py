@@ -16,18 +16,19 @@ from typing import TYPE_CHECKING, Protocol
 import bpy
 
 from ..core.math_utils import BezierPoint
+from . import blend_schema as schema
 
 SUPPORTS_SLOTTED_ACTIONS = hasattr(bpy.types.Action, "slots")
 if not SUPPORTS_SLOTTED_ACTIONS:
     # Blender can expose RNA properties on instances and in bl_rna only.
     SUPPORTS_SLOTTED_ACTIONS = "slots" in getattr(getattr(bpy.types.Action, "bl_rna", None), "properties", ())
-_LEGACY_OBJECT_ACTIONS = "dotanim_child_actions"
-_HIERARCHY_SLOTS = "dotanim_hierarchy_slots"
-_LEGACY_KEY_ACTIONS = "unity_anim_legacy_key_actions"
-_LEGACY_COMPANION_FLAG = "_dotanim_companion_only"
-_KEY_OWNER = "_dotanim_key_owner"
-_KEY_OWNERS = "_dotanim_key_owners"
-LEGACY_SLOT_NAME = "unity_anim_legacy_slot_name"
+_LEGACY_OBJECT_ACTIONS = schema.LEGACY_OBJECT_ACTIONS
+_HIERARCHY_SLOTS = schema.HIERARCHY_SLOTS
+_LEGACY_KEY_ACTIONS = schema.LEGACY_KEY_ACTIONS
+_LEGACY_COMPANION_FLAG = schema.LEGACY_COMPANION_FLAG
+_KEY_OWNER = schema.KEY_OWNER
+_KEY_OWNERS = schema.KEY_OWNERS
+LEGACY_SLOT_NAME = schema.LEGACY_SLOT_NAME
 _ALL_SLOTS = object()
 POSE_CHANNEL_DEFAULTS = {
     "location": (0.0, 0.0, 0.0),
