@@ -42,7 +42,7 @@ class Planner(unittest.TestCase):
         self.source = self.directory / 'input.anim'
         self.addCleanup(clear_notice)
 
-    def humanoid(self):
+    def humanoid(self, extra_attributes=()):
         bpy.ops.object.mode_set(mode='EDIT')
         bones = self.arm.data.edit_bones
         for name, parent in HUMAN_BONE_PARENTS.items():
@@ -62,7 +62,8 @@ class Planner(unittest.TestCase):
         self.arm.pose.bones['LeftUpperArm'].rotation_mode = 'ZXY'
         attributes = ('Left Arm Twist In-Out', 'Left Forearm Stretch', 'LeftHand.Index.1 Stretched',
                       'Spine Front-Back', 'Left Upper Leg Front-Back', 'MotionT.z', 'MotionQ.w', 'RootT.y')
-        tracks = [FloatTrack('', name, 95, [Keyframe(0, .2), Keyframe(1, .35)]) for name in attributes]
+        tracks = [FloatTrack('', name, 95, [Keyframe(0, .2), Keyframe(1, .35)])
+                  for name in attributes + extra_attributes]
         self.import_clip(AnimClipIR('Source', ClipType.HUMANOID, 24, float_tracks=tracks))
         return self.arm.animation_data.action
 
@@ -107,7 +108,7 @@ class Planner(unittest.TestCase):
         bone.constraints.remove(constraint)
         set_clip_property(action, slot, CLIP_FRAME_START_KEY, 12.)
         plan = inspect_export_plan(action, self.arm)
-        self.assertEqual(plan.visual_bypass_groups, plan.groups)
+        self.assertEqual(plan.resolved_groups, plan.groups)
         self.assertIn('start frame', ' '.join(plan.warnings))
 
     def test_removed_mapping_and_recovery(self):

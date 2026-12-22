@@ -41,6 +41,8 @@ from .clip_metadata import IK_GOAL_ATTRS, MOTION_CHANNELS
 from .track_codec import rotation_channel
 
 SOURCE_FIDELITY_KEY = schema.SOURCE_FIDELITY_KEY
+SNAPSHOT_VERSION = 1
+DIGEST_VERSION = 1
 _MAX_SOURCE_FIDELITY_BYTES = 4 * 1024 * 1024
 _MAX_SOURCE_FIDELITY_EXPANDED_BYTES = 16 * 1024 * 1024
 _MAX_SOURCE_FIDELITY_KEYS = 200_000
@@ -422,7 +424,13 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
     if groups["root_t"]["present"]:
         hips = armature.pose.bones[calibration.bone_map["Hips"]]
         groups["root_t"]["location_digest"] = location_digest(hips, fcurves)
-    data = dict(version=1, rate=rate, frame_start=frame_start, groups=groups)
+    data = dict(
+        version=SNAPSHOT_VERSION,
+        digest_version=DIGEST_VERSION,
+        rate=rate,
+        frame_start=frame_start,
+        groups=groups,
+    )
     raw = json.dumps(data, separators=(",", ":")).encode("ascii")
     if len(raw) + _CHECKSUM_HEADER_SIZE - 1 > _MAX_SOURCE_FIDELITY_EXPANDED_BYTES:
         clear_source_fidelity(action, slot)
@@ -481,7 +489,14 @@ def _decode_snapshot(raw):
 
 def _snapshot_records(data, *, captured):
     row_type = tuple if captured else list
-    if not isinstance(data, dict) or data["version"] != 1 or not isinstance(data["groups"], dict):
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != SNAPSHOT_VERSION
+        or not isinstance(data.get("groups"), dict)
+    ):
+        return None
+    digest_version = data.get("digest_version", 1)
+    if type(digest_version) is not int or digest_version != DIGEST_VERSION:
         return None
     if not all(
         type(data[key]) in (float, int) and abs(data[key]) <= sys.float_info.max and isfinite(data[key])

@@ -204,10 +204,11 @@ def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, f
     calibration, rest = calibrate_rig(rig, target, None, None, None, hydrate_profile=False)
     object_slot = object_slot_for_export(action, target, meshes=rig.meshes.values())
     curves = slot_fcurves(action, object_slot)
+    active = is_active_action(target, action, object_slot)
     pose, motion, visual, _ = prepare_humanoid_export_pose(
         action, slot, target, rig, calibration, rest, curves,
         has_translation_dof=False, translation_dof_override=options.has_translation_dof,
-        evaluation_mode=options.evaluation_mode, is_active=is_active_action(target, action, object_slot),
+        evaluation_mode=options.evaluation_mode, is_active=active,
         include_blendshapes=options.include_blendshapes, include_live_shapekeys=options.include_live_shapekeys,
         include_ik_goals=options.include_ik_goals, warn=None,
     )
@@ -218,9 +219,14 @@ def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, f
     start = export_origin(action, 1.0, slot)
     rate_ok, start_ok = snapshot_timing_matches(snapshot, rate, start)
     groups = snapshot["groups"]
-    if visual or not (rate_ok and start_ok):
-        reason = "Visual evaluation bypasses snapshot" if visual else "Snapshot rate or start frame differs"
-        entries = tuple(GroupPlanEntry(group, "VISUAL_BYPASS", reason) for group in groups)
+    if visual:
+        entries = tuple(
+            GroupPlanEntry(group, "VISUAL_BYPASS", "Visual evaluation bypasses snapshot") for group in groups
+        )
+    elif not (rate_ok and start_ok):
+        entries = tuple(
+            GroupPlanEntry(group, "RESOLVE_CURVES", "Snapshot rate or start frame differs") for group in groups
+        )
     else:
         bounds = direct_frame_range(action, object_slot, scene, frames)
         _, fingerprints, projected, _ = keyed_group_decisions(target, pose, motion, curves, groups, rate, start, bounds)
