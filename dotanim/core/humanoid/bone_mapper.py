@@ -616,6 +616,7 @@ def auto_map_humanoid_bones(
     for target, options in moved:
         if target is not None:
             candidates[target].extend(options)
+    hip_candidates = []
     for human, aliases in _ALIASES.items():
         if human in mapping:
             continue
@@ -636,7 +637,18 @@ def auto_map_humanoid_bones(
             bone = min(options)[-1]
             mapping[human] = bone
             used.add(bone)
+            if human == "Hips" and parent_map and len(options) > 1:
+                hip_candidates = [option[-1] for option in sorted(options)]
     if parent_map:
+        # MMD upper and lower bodies can be siblings under a common waist or center.
+        branches = [mapping[key] for key in ("Spine", "LeftUpperLeg", "RightUpperLeg") if key in mapping]
+        if hip_candidates and any(not _descends_from(branch, mapping["Hips"], parent_map) for branch in branches):
+            for candidate in hip_candidates:
+                if candidate not in used and all(_descends_from(branch, candidate, parent_map) for branch in branches):
+                    used.remove(mapping["Hips"])
+                    mapping["Hips"] = candidate
+                    used.add(candidate)
+                    break
         anatomical = {
             bone for bone in (deform_set & existing if deform_set else existing) if not is_control_or_helper_bone(bone)
         }

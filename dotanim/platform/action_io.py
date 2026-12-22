@@ -266,15 +266,17 @@ def hierarchy_bindings(action, objects, root_slot, *, include_live=False):
     return bindings
 
 
-def missing_hierarchy_paths(action, bindings):
-    """Identify removed objects or slots before an overwrite can discard imported motion."""
+def missing_hierarchy_paths(action, bindings, *, published=(), authored=()):
+    """Check slot ownership and the last published paths, including independent child Actions."""
     paths = action.get(_HIERARCHY_SLOTS, {})
     resolved = set()
     for target, slot in bindings.values():
         if slot is not None:
             key = str(slot.handle) if SUPPORTS_SLOTTED_ACTIONS and target == action else target.get(LEGACY_SLOT_NAME)
             resolved.add(key)
-    return [path for key, path in paths.items() if path and key not in resolved]
+    missing = {path for key, path in paths.items() if path and key not in resolved}
+    missing.update(set(published).difference(authored, {""}))
+    return sorted(missing)
 
 
 def slot_metadata_owner(action: bpy.types.Action, slot: ActionSlot) -> tuple[bpy.types.Action, str]:
@@ -969,6 +971,8 @@ def find_action_slot(
             return next(iter(bound))
         if bound:
             return None
+    if id_type == "OBJECT" and owner.type == "ARMATURE" and is_hierarchy_action(action):
+        return None
     if id_type in {"OBJECT", "KEY"}:
         slots = [slot for slot in slots if _slot_available_to(action, slot, owner, bindings=bindings)]
     if id_type == "KEY":
@@ -978,6 +982,9 @@ def find_action_slot(
             return matches[0] if len(matches) == 1 else None
         slots = [slot for slot, keys in recorded if keys is None]
     named = next((slot for slot in slots if slot.name_display == owner.name), None)
+    if named is not None and id_type == "OBJECT" and owner.type != "ARMATURE":
+        if any(curve.data_path.startswith("pose.bones[") for curve in iter_slot_fcurves(action, named)):
+            return None
     if named is not None or id_type != "OBJECT" or len(slots) != 1:
         return named
     slot = slots[0]

@@ -1740,9 +1740,10 @@ def _collect_keyed_batches(
             continue
         if kind == "bone" and not any(BONE_MUSCLES.get(human, ())):
             continue
-        # Identical schedules share both probes and inverse solves, even for distinct curves.
+        # Independent muscle groups may share key times but wrap differently.
         knots, cubic = schedule(curves)
-        batch = batches.setdefault(knots, _KeyedBatch())
+        infinity = shared_curve_infinity(tuple(curves), for_sampling=True)
+        batch = batches.setdefault((knots, infinity), _KeyedBatch())
         batch.groups.add(group)
         batch.curves.update(curves)
         batch.rotation_bones.update(rotations)
@@ -1752,8 +1753,9 @@ def _collect_keyed_batches(
     return tracks, batches, suppressed_goals
 
 
-def _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps, rate, start, original_groups):
+def _encode_keyed_batch(armature, pose, motion, local_rest, batch, knots, infinity, rate, start, original_groups):
     calibration = pose.calibration
+    frames, jumps = knots
     grid = ExportGrid.from_knots(
         sorted(frames), jumps, cubic=batch.cubic, rate=rate, start=start, humanoid_curves=batch.curves,
     )
@@ -1770,7 +1772,6 @@ def _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps
     )
     for frame in grid.probes:
         samples.append(extract_pose(frame))
-    infinity = shared_curve_infinity(tuple(batch.curves), for_sampling=True)
     if infinity != CLAMPED and tuple(next(iter(batch.curves)).range()) != (grid.frames[0], grid.frames[-1]):
         infinity = CLAMPED
     for track in encode_humanoid_curves(
@@ -1881,9 +1882,9 @@ def _sample_keyed_humanoid(
         use_tdof=use_tdof,
         projected=projected,
     )
-    for (frames, jumps), batch in batches.items():
+    for (knots, infinity), batch in batches.items():
         solved = list(
-            _encode_keyed_batch(armature, pose, motion, local_rest, batch, frames, jumps, rate, start, original_groups)
+            _encode_keyed_batch(armature, pose, motion, local_rest, batch, knots, infinity, rate, start, original_groups)
         )
         _restore_solved_root_level(solved, root_level)
         tracks.extend(solved)

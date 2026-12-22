@@ -463,7 +463,7 @@ def write_transform(
     axis_modes: dict[str, tuple[Infinity | None, ...]] | None = None,
 ) -> None:
     """Write a transform's position, rotation and scale samples."""
-    winding = _euler_knots(source_euler) if source_euler and not rotation.euler_order else set()
+    winding = _euler_knots(source_euler) if source_euler else set()
     orders = {rotation.path: rotation.euler_order} if rotation.euler_order else {}
     if (
         not axis_modes

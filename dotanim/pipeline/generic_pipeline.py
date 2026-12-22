@@ -663,6 +663,7 @@ def export_generic_clip(
             fps=action_rate(action, None, slot=metadata_slot, scene=scene), frame_start=frame_start,
             include_extra_transforms=include_extra_transforms, include_blendshapes=include_blendshapes,
             include_live_shapekeys=include_live_shapekeys, evaluation_mode=evaluation_mode,
+            preserve_imported_paths=preserve_imported_paths,
             visual_frame_range=visual_frame_range, scene=scene,
         )
     clip = AnimClipIR(action.name, clip_type, rate)

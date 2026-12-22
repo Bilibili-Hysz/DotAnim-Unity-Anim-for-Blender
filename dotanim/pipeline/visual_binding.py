@@ -126,10 +126,10 @@ def _snapshot_pose(owners):
     ]
 
 
-def _reset_outgoing_object_channels(owner, action, slot):
+def _outgoing_object_channels(owner, action, slot):
     channels = set(slot_fcurves(action, slot))
     animation = owner.animation_data
-    if animation.use_nla:
+    if animation and animation.use_nla:
         tracks = animation.nla_tracks
         solo = any(track.is_solo for track in tracks)
         for track in tracks:
@@ -137,7 +137,22 @@ def _reset_outgoing_object_channels(owner, action, slot):
                 for strip in track.strips:
                     if strip.action is not None and not strip.mute:
                         channels.update(slot_fcurves(strip.action, nla_strip_slot(strip)))
-    for path, index in channels:
+    return channels
+
+
+def object_delta_channels(owner, *, is_active):
+    """Keep static offsets, clearing axes controlled by the outgoing Action or NLA."""
+    animation = owner.animation_data
+    action = animation.action if animation else None
+    outgoing = set() if is_active else _outgoing_object_channels(owner, action, active_action_slot(owner))
+    return {
+        name: tuple(defaults[i] if (name, i) in outgoing else value for i, value in enumerate(getattr(owner, name)))
+        for name, defaults in _OBJECT_CHANNEL_DEFAULTS.items() if name.startswith("delta_")
+    }
+
+
+def _reset_outgoing_object_channels(owner, action, slot):
+    for path, index in _outgoing_object_channels(owner, action, slot):
         defaults = _OBJECT_CHANNEL_DEFAULTS.get(path)
         if defaults is not None and 0 <= index < len(defaults):
             getattr(owner, path)[index] = defaults[index]
@@ -169,11 +184,13 @@ def _visual_binding(
     is_armature = getattr(owner, "type", None) == "ARMATURE"
     restore = ExitStack()
     try:
-        if is_armature:
-            restore.callback(_restore_pose, _snapshot_pose((owner, *owner.pose.bones)))
+        if isinstance(owner, bpy.types.Object):
+            owners = (owner, *owner.pose.bones) if is_armature else (owner,)
+            restore.callback(_restore_pose, _snapshot_pose(owners))
         _save_keyed_properties(restore, owner, action, slot)
         if is_armature:
             _restore_pose((bone, POSE_CHANNEL_DEFAULTS) for bone in owner.pose.bones)
+        if isinstance(owner, bpy.types.Object):
             _reset_outgoing_object_channels(owner, previous, previous_slot)
         ad.use_nla = False
         ad.action_blend_type = "REPLACE"

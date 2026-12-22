@@ -9,6 +9,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
 from functools import partial
+from itertools import chain
 from typing import cast
 
 import bpy
@@ -16,6 +17,7 @@ from mathutils import Euler, Matrix, Quaternion
 
 from ..core.codec.yaml_bindings import is_blendshape_float_track
 from ..core.evaluator import align_quaternion_keys, curve_value_range, evaluate_curve
+from ..core.hierarchy import normalize_unity_path
 from ..core.ir import (
     AnimClipIR,
     FloatTrack,
@@ -89,7 +91,7 @@ from .curve_import import (
     write_transform,
 )
 from .curve_infinity import CLAMPED, Infinity, curve_infinity, shared_curve_infinity
-from .visual_binding import FCurves, active_driver_channels, slot_fcurves
+from .visual_binding import FCurves, active_driver_channels, object_delta_channels, slot_fcurves
 
 _UNIT_SCALE: Vec3 = (1.0, 1.0, 1.0)
 IDENTITY_MAT4: Mat4 = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
@@ -783,6 +785,16 @@ def _preserve_excluded_transform(track, unmatched_transforms):
 def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floats, unmatched_transforms):
     by_bone: dict[str, TransformTrack] = {}
     claimed_paths: dict[str, str] = {}
+    if rig is not None and rig.objects:
+        # Reserve exact matches across both Unity encodings before resolving any leaf aliases.
+        scalar_tracks = (
+            track for track in clip.float_tracks
+            if track.class_id == 4 and track.keyframes and track.attribute in TRANSFORM_FLOAT_ATTRS
+        )
+        for track in chain(clip.transform_tracks, scalar_tracks):
+            path = normalize_unity_path(track.path)
+            if path in rig.nodes:
+                claimed_paths.setdefault(rig.nodes[path].path, track.path)
 
     def claim(name, track):
         existing = claimed_paths.setdefault(name, track.path)
@@ -790,7 +802,7 @@ def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floa
             if unmatched_transforms is not None:
                 unmatched_transforms.append(track)
             warnings.warn(
-                f"Skipped conflicting transform path '{track.path}' for bone '{name}' (already bound to '{existing}')",
+                f"Skipped conflicting transform path '{track.path}' for '{name}' (already bound to '{existing}')",
                 UserWarning,
                 stacklevel=2,
             )
@@ -822,7 +834,8 @@ def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floa
             pre, post, _ = bound.curve_meta(field)
             if any(mode is not None and mode != (pre, post) for mode in axes):
                 differing_modes.setdefault(name, {})[field] = axes
-    claimed_paths.pop("", None)
+    if rig is None or not rig.objects:
+        claimed_paths.pop("", None)
     return by_bone, claimed_paths, differing_modes
 
 
@@ -927,7 +940,7 @@ def import_hierarchy_transforms(
 ):
     if rig is None:
         return None
-    tracks, _, modes = _bind_extra_transforms(clip, rig, True, set(), consumed_floats, unmatched_transforms)
+    tracks, paths, modes = _bind_extra_transforms(clip, rig, True, set(), consumed_floats, unmatched_transforms)
     bounds = _extra_transform_bounds(clip, modes)
     for path, obj in rig.objects.items():
         if path and path not in tracks:
@@ -945,6 +958,11 @@ def import_hierarchy_transforms(
                 assign=assign, rotation_mode=rotation_mode, dense_rate=dense_rate,
                 include_integer_ticks=not exact_source, linear_samples=linear_samples, hierarchy_root=root,
             )
+    aliases = {path: source for path, source in paths.items() if path != source}
+    if aliases:
+        set_clip_property(action, root_slot, CONFLICTING_BONE_PATHS, json.dumps(aliases))
+        for path, source in aliases.items():
+            warnings.warn(f"Bound Unity path '{source}' to hierarchy object '{path}' by name", stacklevel=2)
     return root_slot
 
 
@@ -1199,6 +1217,12 @@ def export_object_transform(
     parent_inv = _object_parent_inverse(obj, hierarchy_root)
     write_all = _has_linear_transform(parent_inv)
     position_matrix = mat4_mul(CAMERA_LOCAL_OFFSET_MAT4, parent_inv) if camera.get("parent_is_camera") else parent_inv
+    if hierarchy_root is not None:
+        offsets = object_delta_channels(obj, is_active=is_active)
+        delta_location, delta_scale = offsets["delta_location"], offsets["delta_scale"]
+        delta_rotation = basis_rotation(
+            obj, rot_channel, offsets.get(f"delta_{rot_channel}", POSE_CHANNEL_DEFAULTS[rot_channel])
+        )
 
     def evaluate(name: str, frame: float, overrides) -> tuple[float, ...]:
         defaults = tuple(getattr(obj, name)) if is_active else POSE_CHANNEL_DEFAULTS[name]
@@ -1207,7 +1231,7 @@ def export_object_transform(
     def eval_position(frame: float, overrides=None) -> Vec3:
         pos = evaluate("location", frame, overrides)
         if hierarchy_root is not None:
-            pos = tuple(a + b for a, b in zip(pos, obj.delta_location, strict=True))
+            pos = tuple(a + b for a, b in zip(pos, delta_location, strict=True))
         local = tuple(sum(row[i] * pos[i] for i in range(3)) + row[3] for row in position_matrix[:3])
         return blender_pos_to_unity(cast(Vec3, local))
 
@@ -1215,8 +1239,8 @@ def export_object_transform(
         quat = basis_rotation(obj, rot_channel, evaluate(rot_channel, frame, overrides))
         scale = cast(Vec3, evaluate("scale", frame, overrides))
         if hierarchy_root is not None:
-            quat = quat_mul(_object_delta_rotation(obj, obj.rotation_mode), quat)
-            scale = tuple(a * b for a, b in zip(scale, obj.delta_scale, strict=True))
+            quat = quat_mul(delta_rotation, quat)
+            scale = tuple(a * b for a, b in zip(scale, delta_scale, strict=True))
         if write_all:
             _, quat, scale = decompose_trs(mat4_mul(parent_inv, compose_trs((0.0, 0.0, 0.0), quat, scale)))
         return blender_local_trs_to_unity((0.0, 0.0, 0.0), quat, scale, **camera)[1:]
@@ -1297,6 +1321,7 @@ def export_blendshapes(
     tracks = []
     represented = set()
     object_paths = {obj: path for path, obj in rig.objects.items()}
+    sampled_by_key = {mesh.data.shape_keys: names for mesh, names in (sampled_shapes or {}).items()}
     for mesh in sorted(rig.meshes.values(), key=lambda obj: obj.name):
         keys = mesh.data.shape_keys
         if keys is None or keys in represented:
@@ -1305,7 +1330,7 @@ def export_blendshapes(
         bound_action, slot = shape_key_binding(action, keys, is_active=is_active and include_live_shapekeys)
         fcurves = slot_fcurves(bound_action, slot)
         unity_paths = blendshape_paths(bound_action, slot)
-        sampled = sampled_shapes.get(mesh, {}) if sampled_shapes else {}
+        sampled = sampled_by_key.get(keys, {})
         for block in keys.key_blocks:
             if block.name in sampled:
                 continue
@@ -1320,7 +1345,7 @@ def export_blendshapes(
                     modifier_frame_range=modifier_frame_range,
                 )
                 if keyframes:
-                    unity_path = object_paths.get(mesh, unity_paths.get(path, mesh.name))
+                    unity_path = unity_paths.get(path, object_paths.get(mesh, mesh.name))
                     infinity = curve_infinity(curve, for_sampling=sample_cycles) or CLAMPED
                     tracks.append(FloatTrack(unity_path, f"blendShape.{block.name}", 137, keyframes, *infinity))
     return tracks

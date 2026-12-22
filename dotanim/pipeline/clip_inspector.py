@@ -79,6 +79,7 @@ class ClipContentSummary:
     blendshapes: tuple[ShapeKeyTrackSummary, ...]
     unmatched_blendshapes: tuple[str, ...]
     events: tuple[EventSummary, ...]
+    muted_meshes: frozenset[str] = frozenset()
 
 
 _CACHE_LIMIT = 128
@@ -165,6 +166,8 @@ def inspect_rig_clip(
     origin = export_origin(action, 1.0, metadata_slot)
     rate = fps if fps is not None else scene_fps
     source = get_source_path(action, metadata_slot)
+    shapes = tuple(ShapeKeyTrackSummary(*row) for row in channels.shapekeys)
+    muted_meshes = {track.mesh_name for track in shapes} - {track.mesh_name for track in shapes if not track.muted}
     summary = ClipContentSummary(
         action.name,
         kind.title(),
@@ -178,9 +181,10 @@ def inspect_rig_clip(
             channels.bone_keyframe_count,
             unmatched_transforms,
         ),
-        tuple(ShapeKeyTrackSummary(*row) for row in channels.shapekeys),
+        shapes,
         unmatched_shapes,
         tuple(_event_summary(event, origin + rate * event.time) for event in events),
+        frozenset(muted_meshes),
     )
     _cache[key] = summary
     _cache.move_to_end(key)

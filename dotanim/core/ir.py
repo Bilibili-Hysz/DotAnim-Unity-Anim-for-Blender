@@ -174,6 +174,8 @@ class AnimClipIR:
     passthrough_sections: list[tuple[FloatTrack | TransformTrack, str]] = field(
         default_factory=list, compare=False, repr=False
     )
+    # Local object path -> emitted Unity path, excluding passthrough tracks.
+    hierarchy_paths: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def overwrite_blockers(self) -> tuple[str, ...]:

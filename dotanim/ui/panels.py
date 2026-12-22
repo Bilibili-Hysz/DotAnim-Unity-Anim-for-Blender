@@ -396,6 +396,14 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
         fake_user.action_uid, fake_user.rig_uid = str(item.session_uid), str(rig.session_uid)
 
 
+_DETAIL_LIMIT = 64
+
+
+def _more_rows(layout, count):
+    if count > 0:
+        layout.label(text=f"… +{count}", translate=False)
+
+
 def _draw_armature(layout, settings, rig_summary):
     row = _foldout(layout, settings, "show_armature_detail", "Armature")
     tags = [bpy.app.translations.pgettext_iface("Root", CONTEXT)] if rig_summary.has_root_transform else []
@@ -406,11 +414,14 @@ def _draw_armature(layout, settings, rig_summary):
     box = layout.box()
     box.prop(settings, "bone_detail_filter")
     query = settings.bone_detail_filter.casefold()
-    for bone in rig_summary.bones:
-        if query in bone.name.casefold():
-            box.operator(
-                "dotanim.focus_animated_bone", text=bone.name, icon="BONE_DATA", translate=False
-            ).bone_name = bone.name
+    bones = rig_summary.bones
+    if query:
+        bones = [bone for bone in bones if query in bone.name.casefold()]
+    for bone in bones[:_DETAIL_LIMIT]:
+        box.operator(
+            "dotanim.focus_animated_bone", text=bone.name, icon="BONE_DATA", translate=False
+        ).bone_name = bone.name
+    _more_rows(box, len(bones) - _DETAIL_LIMIT)
     if rig_summary.unmatched_transforms:
         box.label(
             text=bpy.app.translations.pgettext_iface("Unmatched transforms: {count}", CONTEXT).format(
@@ -440,15 +451,16 @@ def _draw_blendshapes(layout, settings, summary):
     box = layout.box()
     box.prop(settings, "blendshape_filter")
     query = settings.blendshape_filter.casefold()
-    for mesh, entries in groupby(summary.blendshapes, key=lambda track: track.mesh_name):
-        tracks = tuple(entries)
-        visible = [track for track in tracks if query in mesh.casefold() or query in track.key_name.casefold()]
-        if not visible:
-            continue
+    tracks = summary.blendshapes
+    unmatched = summary.unmatched_blendshapes
+    if query:
+        tracks = [t for t in tracks if query in t.mesh_name.casefold() or query in t.key_name.casefold()]
+        unmatched = [name for name in unmatched if query in name.casefold()]
+    for mesh, entries in groupby(tracks[:_DETAIL_LIMIT], key=lambda track: track.mesh_name):
         row = box.row(align=True)
         row.label(text=mesh, icon="MESH_DATA", translate=False)
-        _mute_control(row, mesh, muted=all(track.muted for track in tracks))
-        for track in visible:
+        _mute_control(row, mesh, muted=mesh in summary.muted_meshes)
+        for track in entries:
             row = box.row(align=True)
             row.label(text=track.key_name, translate=False)
             row.label(
@@ -461,13 +473,14 @@ def _draw_blendshapes(layout, settings, summary):
             _mute_control(row, mesh, key_name=track.key_name, muted=track.muted)
             focus = row.operator("dotanim.focus_shapekey", text="", icon="RESTRICT_SELECT_OFF")
             focus.mesh_name, focus.key_name = mesh, track.key_name
-    unmatched = [name for name in summary.unmatched_blendshapes if query in name.casefold()]
-    if unmatched:
+    remaining = max(0, _DETAIL_LIMIT - len(tracks))
+    if unmatched and remaining:
         box.label(text="Unmatched BlendShapes", text_ctxt=CONTEXT, icon="INFO")
-        for name in unmatched:
+        for name in unmatched[:remaining]:
             row = box.row(align=True)
             row.label(text=name, translate=False)
             row.operator("dotanim.copy_text", text="", icon="COPYDOWN").text = name
+    _more_rows(box, len(tracks) + len(unmatched) - _DETAIL_LIMIT)
 
 
 class DOTANIM_PT_clip_inspector(bpy.types.Panel):
@@ -566,7 +579,7 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
             _foldout(layout, settings, "show_events_detail", label, translated=True)
             if settings.show_events_detail:
                 events = layout.box().column(align=True)
-                for event in summary.events:
+                for event in summary.events[:_DETAIL_LIMIT]:
                     events.operator(
                         "dotanim.jump_to_event_frame",
                         icon="MARKER",
@@ -576,6 +589,7 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
                             name=event.function_name,
                         ),
                     ).frame = event.frame
+                _more_rows(events, len(summary.events) - _DETAIL_LIMIT)
 
 
 class DOTANIM_PT_rig_setup(bpy.types.Panel):

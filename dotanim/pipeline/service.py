@@ -647,7 +647,7 @@ def _check_source_paths(action, linked_source, target, batch_names):
     return False
 
 
-def _inspect_export_target(target, expected, *, hierarchy=False):
+def _inspect_export_target(target, expected):
     """Bind destination validation to the exact bytes checked again by the atomic publisher."""
     conflict = "The linked file has changed or has no verified baseline"
     try:
@@ -655,18 +655,16 @@ def _inspect_export_target(target, expected, *, hierarchy=False):
     except FileNotFoundError:
         if expected is not ... and expected is not None:
             raise ExternalConflictError(conflict) from None
-        return None
+        return None, None
     live = capture_sync_stamp_from_bytes(target, raw, stat)
     if expected is not ... and (
         expected is None or Path(expected.source_path) != Path(live.source_path) or expected.sha256 != live.sha256
     ):
         raise ExternalConflictError(conflict)
     destination = parse_anim_bytes(raw)
-    if hierarchy and (protected := protected_components(destination)):
-        _require_lossless_destination(protected)
     if skipped := destination.overwrite_blockers:
         _require_lossless_destination(skipped)
-    return live
+    return live, destination
 
 
 SKIPPED_COPY_WARNING = "The copy omits skipped sections ({sections})."
@@ -905,12 +903,13 @@ def export_anim_file(
         warnings.append(warning)
     try:
         destination_stamp = None
+        existing_clip = None
         if _batch_names is None:
             if expected_stamp is ... and strict:
                 expected_stamp = baseline
                 if overwrites_source and baseline is None:
                     raise ExternalConflictError("The linked file has changed or has no verified baseline")
-            destination_stamp = _inspect_export_target(destination, expected_stamp, hierarchy=hierarchy)
+            destination_stamp, existing_clip = _inspect_export_target(destination, expected_stamp)
         overwriting = overwrites_source or destination_stamp is not None
         if check_copy_loss(action, slot, warnings, overwriting=overwriting):
             # Keep the original linked until the user repairs or explicitly clears the snapshot.
@@ -925,6 +924,8 @@ def export_anim_file(
             warnings,
             overwrites_source=overwriting,
         )
+        if existing_clip is not None and (protected := protected_components(existing_clip, preserved_by=clip)):
+            _require_lossless_destination(protected)
         if (warning := _empty_export_warning(clip, target, new_file=_batch_names is not None)) is not None:
             warnings.append(warning)
         _check_integer_curve_downgrade(clip, options.yaml_version, warnings, overwrites_source=overwriting)

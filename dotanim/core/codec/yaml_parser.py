@@ -974,6 +974,8 @@ def _restore_binding_metadata(clip: AnimClipIR, bindings: list[ClipBinding], uns
 
 def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy):
     clip.transform_tracks.extend(transforms.values())
+    if any(any(track.rotation or ()) and any(track.euler or ()) for track in transforms.values()):
+        unsupported["dual rotation/euler curves"] = None
     populated = {}
     scalar_axes = set()
     for track in clip.float_tracks:

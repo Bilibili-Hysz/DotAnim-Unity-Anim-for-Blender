@@ -46,7 +46,7 @@ from ..core.ir import (
     is_valid_document_file_id,
     iter_keyframe_channels,
 )
-from ..platform.action_io import is_hierarchy_action, iter_action_slots, iter_slot_fcurves
+from ..platform.action_io import is_hierarchy_action, iter_action_slots, iter_slot_fcurves, missing_hierarchy_paths
 from ..platform.backup_store import SyncStamp
 from ..platform.clip_properties import (
     BINDING_METADATA,
@@ -127,8 +127,21 @@ def is_component_track(track: FloatTrack) -> bool:
     return not (is_blendshape_float_track(track) or (track.class_id == 4 and track.attribute in TRANSFORM_FLOAT_ATTRS))
 
 
-def protected_components(clip: AnimClipIR) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(track.attribute for track in clip.float_tracks if is_component_track(track)))
+def _float_binding(track):
+    return track.path, track.attribute, track.class_id, script_binding_key(track.script)
+
+
+def protected_components(clip: AnimClipIR, *, preserved_by: AnimClipIR | None = None) -> tuple[str, ...]:
+    """Report Unity-owned curves that would lose their binding or opaque payload."""
+    outgoing = {} if preserved_by is None else {_float_binding(t): t for t in preserved_by.float_tracks}
+    missing = {}
+    for track in clip.float_tracks:
+        if not is_component_track(track) or is_humanoid_float_track(track):
+            continue
+        other = outgoing.get(_float_binding(track))
+        if other is None or replace(other, script=track.script) != track:
+            missing[track.attribute] = None
+    return tuple(missing)
 
 
 # The dotanim_studio_is_* keys protect originals when opening .blend files from other editions.
@@ -573,6 +586,7 @@ def restore_clip_metadata(
     *,
     slot=None,
     rig=None,
+    hierarchy_bindings=None,
     preserve_imported_paths: bool = False,
     include_transforms: bool = True,
     include_blendshapes: bool = True,
@@ -583,7 +597,9 @@ def restore_clip_metadata(
     goal_source_rate: float | None = None,
 ) -> None:
     clip.events = list(_inspector_events(action, slot, clip=clip))
-    path_changes = _restore_transforms(action, clip, slot, rig, include_transforms, preserve_imported_paths)
+    path_changes = _restore_transforms(
+        action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings
+    )
     _restore_floats(
         action,
         clip,
@@ -697,6 +713,20 @@ def _read_imported_paths(action, clip, slot):
 
 def store_exported_transform_bindings(action, slot, clip, rig, *, include_armature_prefix):
     """Store the paths and binding metadata from the published clip."""
+    if rig.objects:
+        paths = clip.hierarchy_paths
+    else:
+        paths = _exported_bone_paths(action, slot, clip, rig, include_armature_prefix)
+    set_clip_property(action, slot, CONFLICTING_BONE_PATHS, json.dumps(paths) if paths else None)
+    set_clip_property(
+        action,
+        slot,
+        BINDING_METADATA,
+        json.dumps([asdict(binding) for binding in clip.bindings]) if clip.bindings else None,
+    )
+
+
+def _exported_bone_paths(action, slot, clip, rig, include_armature_prefix):
     previous = _resolve_imported_paths(_read_imported_paths(action, None, slot), rig)
     names = {
         f"{rig.armature_name}/{bone.path}" if include_armature_prefix else bone.path: bone.name
@@ -710,25 +740,27 @@ def store_exported_transform_bindings(action, slot, clip, rig, *, include_armatu
     for track in clip.transform_tracks:
         if name := names.get(track.path):
             paths.setdefault(name, track.path)
-    set_clip_property(action, slot, CONFLICTING_BONE_PATHS, json.dumps(paths) if paths else None)
-    set_clip_property(
-        action,
-        slot,
-        BINDING_METADATA,
-        json.dumps([asdict(binding) for binding in clip.bindings]) if clip.bindings else None,
-    )
+    return paths
 
 
-def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_imported_paths):
+def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings):
     stored = list(_stored_tracks(action, PASSTHROUGH_TRANSFORMS, slot, clip, transform=True))
     occupied = {track.path for track in stored}
     paths = _read_imported_paths(action, clip, slot)
-    if rig is not None:
+    if hierarchy_bindings is not None:
+        # Check only authored objects here, before adding unbound Unity tracks.
+        missing = missing_hierarchy_paths(
+            action, hierarchy_bindings, published=paths, authored=(track.path for track in clip.transform_tracks)
+        )
+        clip.unsupported_sections += tuple(f"Missing object: {path}" for path in missing)
+        paths = {key: (source, True) for key, source in paths.items()}
+    elif rig is not None:
         paths = _resolve_imported_paths(paths, rig)
     else:
         paths = {key: (source, False) for key, source in paths.items()}
     path_changes = {}
     for track in clip.transform_tracks:
+        local_path = track.path
         source, exact = paths.get(track.path, (track.path, True))
         if preserve_imported_paths or not exact or track.path in occupied:
             track.path = source
@@ -737,7 +769,11 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
             for binding in transform_clip_bindings((track,)):
                 old_binding = replace(binding, path=binding_hash(source))
                 path_changes[binding_key(old_binding)] = new_path
+        if hierarchy_bindings is not None:
+            clip.hierarchy_paths[local_path] = track.path
     by_path = {track.path: track for track in clip.transform_tracks}
+    if hierarchy_bindings is not None and len(by_path) != len(clip.transform_tracks):
+        raise ValueError("Conflicting Unity paths for animated hierarchy objects")
     by_bone = {}
     bone_counts = Counter()
     if (
@@ -795,12 +831,9 @@ def _restore_floats(
     include_tdof,
     goal_source_rate,
 ):
-    def binding(track):
-        return track.path, track.attribute, track.class_id, script_binding_key(track.script)
-
-    existing = {binding(t) for t in clip.float_tracks}
+    existing = {_float_binding(t) for t in clip.float_tracks}
     for track in _stored_tracks(action, PASSTHROUGH_FLOATS, slot, clip):
-        key = binding(track)
+        key = _float_binding(track)
         if key in existing and (is_blendshape_float_track(track) or is_humanoid_float_track(track)):
             continue
         if not include_transforms and track.class_id == 4 and track.attribute in TRANSFORM_FLOAT_ATTRS:
@@ -823,7 +856,7 @@ def _restore_floats(
         clip.float_tracks.append(track)
     populated = {}
     for track in clip.float_tracks:
-        if track.keyframes and populated.setdefault(binding(track), track) != track:
+        if track.keyframes and populated.setdefault(_float_binding(track), track) != track:
             _mark_malformed(clip, "m_FloatCurves")
 
 

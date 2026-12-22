@@ -267,23 +267,31 @@ def mapping_status(
     bindings = tuple((row.human_bone, row.rig_bone) for row in rows)
     edit = rig.mode == "EDIT"
     bones = rig.data.edit_bones if edit else rig.data.bones
-    parents = _mapped_bone_parents(bones, bindings)
     if not use_cache:
-        return _validate_bindings(bindings, parents)
+        return _validate_bindings(bindings, _mapped_bone_parents(bones, bindings))
 
     status_key = (
         cache_revision(),
         rig.session_uid,
         edit,
-        tuple(parents.items()),
         bindings,
         bpy.app.translations.locale,
         bpy.context.preferences.view.use_translate_interface,
     )
-    if status_key not in _mapping_status:
-        _mapping_status.clear()
-        _mapping_status[status_key] = _validate_bindings(bindings, parents)
-    return _mapping_status[status_key]
+    if cached := _mapping_status.get(status_key):
+        parents, missing, status = cached
+        # Renaming or reparenting a bone need not advance the add-on revision.
+        if all(
+            (bone := bones.get(name)) is not None and (bone.parent.name if bone.parent else None) == parent
+            for name, parent in parents.items()
+        ) and not any(bones.get(name) for name in missing):
+            return status
+    parents = _mapped_bone_parents(bones, bindings)
+    missing = {name for _, name in bindings if name and name not in parents}
+    status = _validate_bindings(bindings, parents)
+    _mapping_status.clear()
+    _mapping_status[status_key] = parents, missing, status
+    return status
 
 
 def _mapped_bone_parents(bones, bindings) -> dict[str, str | None]:
