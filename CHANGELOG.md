@@ -1,5 +1,13 @@
 # DotAnim changelog
 
+## 1.8.0
+
+- Speed up Unity YAML parsing and writing with a bit-exact fast path verified by 1,008 differential tests. Parsing and writing each took under a second on a 6.83 MB clip with 25,656 keys.
+- Optimize the Shared Kernel Humanoid solver, evaluator, and animation pipeline. Benchmarks showed 1.92× faster imports and 1.84× faster exports with zero numerical drift and byte-identical `.anim` exports.
+- Extend dependency-free auto-mapping to UE5 Manny and Quinn (55 bones, automatically excluding helper, twist, and IK bones), VRM 1.0 (including thumb metacarpals), Cascadeur, and zero-indexed MMD thumbs (親指０/１/２).
+- Sync multi-level Prefab hierarchies (`EMPTY`, `MESH`, `CAMERA`, `LIGHT`) and child mesh Shape Keys using flat and companion Actions in Blender 4.2–4.3 and native Slotted Actions in 4.4–5.3+.
+- Round-trip Camera Transforms exactly by converting between Blender’s `-Z` and Unity’s `+Z` forward axes and preserving non-identity `matrix_parent_inverse` values. Block destructive overwrites of Unity Camera optics and field-of-view (FOV) tracks.
+
 ## 1.7.3
 
 - Align Humanoid body orientation, center-of-mass landmarks, `humanScale`, and ground estimation with Unity playback across standard, high-heel/boot, raised, and non-upright or yaw-rotated rest skeletons, ignoring hidden, disabled, foreign-armature, and non-foot prop meshes.

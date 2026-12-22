@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Build and validate the standalone DotAnim Blender extension archive."""
 
 from __future__ import annotations

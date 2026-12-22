@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 EXTENSION_ID = "dotanim"
 DISPLAY_NAME = "DotAnim"
-VERSION = "1.7.3"
+VERSION = "1.8.0"
 WEBSITE = "https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender"
 
 # Blender identifies installed extensions by their repository-qualified module name.
