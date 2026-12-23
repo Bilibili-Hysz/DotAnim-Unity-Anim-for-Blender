@@ -21,6 +21,7 @@ class ExportBuildContext:
     export_blockers: list[str] = field(default_factory=list)
     removed_humanoid_mappings: tuple[str, ...] = ()
     missing_hierarchy_paths: tuple[str, ...] = ()
+    bridged_activation_paths: set[str] = field(default_factory=set)
 
     def add_blocker(self, blocker: str) -> None:
         if blocker not in self.export_blockers:
@@ -35,6 +36,7 @@ class ImportOptions:
     keep_actions: bool = False
     max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES
     auto_map_unmapped: bool = True
+    include_activation_tracks: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +55,7 @@ class ExportOptions:
     zero_origin: bool = True
     frame_range: tuple[float, float] | None = None
     preserve_imported_paths: bool = False
+    include_activation_tracks: bool = False
 
 
 @dataclass(frozen=True, slots=True)

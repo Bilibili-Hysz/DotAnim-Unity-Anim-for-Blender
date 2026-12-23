@@ -9,7 +9,7 @@ website = "https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender"
 maintainer = "Hysz Studio"
 type = "add-on"
 
-tags = ["Animation", "Import-Export", "Rigging"]
+tags = ["Animation", "Import-Export", "Rigging", "Game Engine"]
 
 blender_version_min = "4.2.0"
 

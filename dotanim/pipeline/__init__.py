@@ -13,6 +13,7 @@ if "options" in locals():
     curve_import = importlib.reload(curve_import)
     curve_export = importlib.reload(curve_export)
     track_codec = importlib.reload(track_codec)
+    activation_tracks = importlib.reload(activation_tracks)
     source_fidelity = importlib.reload(source_fidelity)
     clip_inspector = importlib.reload(clip_inspector)
     clip_switcher = importlib.reload(clip_switcher)
@@ -33,6 +34,7 @@ else:
         curve_import,
         curve_export,
         track_codec,
+        activation_tracks,
         source_fidelity,
         clip_inspector,
         clip_switcher,

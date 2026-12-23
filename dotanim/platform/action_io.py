@@ -114,6 +114,11 @@ def iter_slot_channelbags(action: bpy.types.Action, slot: ActionSlot | None) -> 
                 yield bag
 
 
+def slot_channelbag(action: bpy.types.Action | None, slot: ActionSlot | None) -> Channelbag | None:
+    """Return the first existing channelbag for a binding."""
+    return next(iter_slot_channelbags(action, slot), None)
+
+
 def channelbag_fcurves(bag: Channelbag):
     """Return the editable F-Curve collection behind a channelbag."""
     return bag.fcurves
@@ -221,6 +226,10 @@ def companion_actions(action):
 
 def is_hierarchy_action(action: bpy.types.Action) -> bool:
     return _HIERARCHY_SLOTS in action
+
+
+def _is_object_hierarchy_action(action: bpy.types.Action) -> bool:
+    return _HIERARCHY_SLOTS in action and "" in action.get(_HIERARCHY_SLOTS, {}).values()
 
 
 def ensure_hierarchy_slot(action, obj, path):
@@ -374,6 +383,19 @@ def keyframe_samples(curve: bpy.types.FCurve) -> Iterator[tuple[float, float, st
     names = _KEY_ENUM_NAMES["interpolation"]
     for i, mode in enumerate(modes):
         yield coordinates[2 * i], coordinates[2 * i + 1], names[mode]
+
+
+def set_fcurve_constant_keys(
+    channelbag: Channelbag, data_path: str, index: int, points: Sequence[tuple[float, float]]
+) -> bpy.types.FCurve:
+    """Replace a scalar F-Curve with exact constant-interpolation keyframes."""
+    fcurve = _reset_fcurve(channelbag, data_path, index, len(points))
+    if points:
+        keys = fcurve.keyframe_points
+        keys.foreach_set("co", array("f", [value for point in points for value in point]))
+        keys.foreach_set("interpolation", array("i", [_KEY_ENUMS["interpolation"]["CONSTANT"]] * len(points)))
+    fcurve.update()
+    return fcurve
 
 
 def _set_bezier_points(keys, points: list[BezierPoint]) -> None:
@@ -972,8 +994,17 @@ def find_action_slot(
             return next(iter(bound))
         if bound:
             return None
-    if id_type == "OBJECT" and owner.type == "ARMATURE" and is_hierarchy_action(action):
+    if id_type == "OBJECT" and owner.type == "ARMATURE" and _is_object_hierarchy_action(action):
         return None
+    if id_type == "OBJECT" and owner.type == "ARMATURE" and is_hierarchy_action(action):
+        paths = action.get(_HIERARCHY_SLOTS, {})
+        slots = [
+            slot
+            for slot in slots
+            if not paths.get(
+                str(slot.handle) if SUPPORTS_SLOTTED_ACTIONS else slot.target.get(LEGACY_SLOT_NAME)
+            )
+        ]
     if id_type in {"OBJECT", "KEY"}:
         slots = [slot for slot in slots if _slot_available_to(action, slot, owner, bindings=bindings)]
     if id_type == "KEY":

@@ -24,6 +24,7 @@ from ..platform.action_io import (
     legacy_companion_action_pointers,
     object_slot_count,
     rig_key_action_slots,
+    is_hierarchy_action,
     slot_binding_key,
     supports_slotted_actions,
 )
@@ -32,6 +33,7 @@ from ..platform.namespace import RIG_PROPERTY, rig_options
 from ..platform.rig_inspector import inspect_anim_target, inspect_armature
 from ..platform.session_state import cache_revision, refresh_action_sync_status
 from .clip_metadata import export_origin, get_source_path, read_clip_inspector_meta
+from .activation_tracks import ActivationTrackSummary, summarize_activation_tracks
 from .source_fidelity import inspect_source_fidelity
 
 
@@ -80,6 +82,7 @@ class ClipContentSummary:
     unmatched_blendshapes: tuple[str, ...]
     events: tuple[EventSummary, ...]
     muted_meshes: frozenset[str] = frozenset()
+    activations: tuple[ActivationTrackSummary, ...] = ()
 
 
 _CACHE_LIMIT = 128
@@ -167,13 +170,16 @@ def inspect_rig_clip(
     rate = fps if fps is not None else scene_fps
     source = get_source_path(action, metadata_slot)
     shapes = tuple(ShapeKeyTrackSummary(*row) for row in channels.shapekeys)
+    activations = summarize_activation_tracks(action, metadata_slot, armature, rig)
     muted_meshes = {track.mesh_name for track in shapes} - {track.mesh_name for track in shapes if not track.muted}
     summary = ClipContentSummary(
         action.name,
         kind.title(),
         fps,
         loop,
-        action_frame_range(action) if rig.objects else action_frame_range(action, object_slot=slot, key_slots=key_slots),
+        action_frame_range(action) if rig.objects or is_hierarchy_action(action) else action_frame_range(
+            action, object_slot=slot, key_slots=key_slots
+        ),
         str(source) if source is not None else "",
         RigContentSummary(
             channels.has_root_transform,
@@ -185,6 +191,7 @@ def inspect_rig_clip(
         unmatched_shapes,
         tuple(_event_summary(event, origin + rate * event.time) for event in events),
         frozenset(muted_meshes),
+        activations,
     )
     _cache[key] = summary
     _cache.move_to_end(key)

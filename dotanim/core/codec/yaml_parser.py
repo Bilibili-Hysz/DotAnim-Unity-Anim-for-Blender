@@ -120,6 +120,12 @@ MAX_KEYFRAMES = 5_000_000
 MAX_EVENTS = 50_000
 _TIMING_FIELDS = {"start_time", "stop_time", "time"}
 _REGULAR_FILE_ERROR = "AnimationClip path must be a regular file"
+_BINARY_ANIM_ERROR = (
+    "This .anim file appears to be binary rather than Unity YAML. In Unity, set Project Settings > Editor > Asset Serialization Mode to 'Force Text', or duplicate embedded FBX clips with Ctrl+D."
+)
+_NO_CLIP_ERROR = (
+    "No AnimationClip mapping found in Unity YAML. Ensure Unity Asset Serialization Mode is 'Force Text' (or duplicate embedded FBX clips with Ctrl+D)."
+)
 
 
 class _DecodedLimitError(ValueError):
@@ -1062,7 +1068,7 @@ def _parse_lines(source: str | TextIO) -> AnimClipIR:
         elif documents == 0 and not content.startswith(("%", "...")):
             documents = 1  # The first YAML document may omit its separator.
     else:
-        raise ValueError("No AnimationClip mapping found in Unity YAML")
+        raise ValueError(_NO_CLIP_ERROR)
 
     if lines.current and lines.current[0]:
         clip = _read_clip(lines, lines.current[0], serialized=serialized)
@@ -1106,8 +1112,11 @@ class _SizeLimitedReader(RawIOBase):
 
     def readinto(self, buffer: bytearray | memoryview) -> int:
         count = self.source.readinto(memoryview(buffer)[: self.limit - self.size + 1])
-        self.size += count
         _check_size(self.size, self.limit)
+        _check_size(self.size + count, self.limit)
+        if b"\x00" in memoryview(buffer)[:count]:
+            raise ValueError(_BINARY_ANIM_ERROR)
+        self.size += count
         return count
 
 
@@ -1127,8 +1136,13 @@ def read_anim_bytes(path: Path, *, max_bytes: int | None):
 
 
 def parse_anim_bytes(raw: bytes) -> AnimClipIR:
-    with TextIOWrapper(BytesIO(raw), encoding="utf-8-sig") as text:
-        return _parse_lines(text)
+    if b"\x00" in raw:
+        raise ValueError(_BINARY_ANIM_ERROR)
+    try:
+        with TextIOWrapper(BytesIO(raw), encoding="utf-8-sig") as text:
+            return _parse_lines(text)
+    except UnicodeDecodeError as error:
+        raise ValueError(_BINARY_ANIM_ERROR) from error
 
 
 def parse_anim_file(path: str | PathLike[str], *, max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES) -> AnimClipIR:
@@ -1137,17 +1151,19 @@ def parse_anim_file(path: str | PathLike[str], *, max_bytes: int | None = DEFAUL
     path = Path(path)
     size = regular_file_size(path, error=_REGULAR_FILE_ERROR)
     if max_bytes is None:
-        with path.open(encoding="utf-8-sig") as source:
-            return _parse_lines(source)
+        raw, _ = read_anim_bytes(path, max_bytes=None)
+        return parse_anim_bytes(raw)
     _check_size(size, max_bytes)
     with path.open("rb", buffering=0) as source:
         content = BufferedReader(_SizeLimitedReader(source, max_bytes))
-        with TextIOWrapper(content, encoding="utf-8-sig") as text:
-            clip = _parse_lines(text)
-            # The first clip may end before EOF. Count the remaining bytes too.
-            while content.read(64 * 1024):
-                pass
-        return clip
+        try:
+            with TextIOWrapper(content, encoding="utf-8-sig") as text:
+                clip = _parse_lines(text)
+                while content.read(64 * 1024):
+                    pass
+                return clip
+        except UnicodeDecodeError as error:
+            raise ValueError(_BINARY_ANIM_ERROR) from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -1368,7 +1384,21 @@ class _PreviewState:
 
 def _preview_windows(source: BinaryIO):
     chunk = source.read(_HEADER_SCAN_LIMIT + 1)
+    if b"\x00" in chunk:
+        raise ValueError(_BINARY_ANIM_ERROR)
     complete = len(chunk) <= _HEADER_SCAN_LIMIT
+    if complete:
+        try:
+            chunk.decode("utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ValueError(_BINARY_ANIM_ERROR) from error
+    else:
+        boundary = chunk.rfind(b"\n")
+        preview = chunk[:boundary] if boundary != -1 else chunk[: -min(3, len(chunk))]
+        try:
+            preview.decode("utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ValueError(_BINARY_ANIM_ERROR) from error
     prefix = chunk if complete else chunk[:_PREVIEW_WINDOW]
     head = Lines(_preview_lines(prefix, at_eof=complete, encoding="utf-8-sig"))
     size = len(chunk)
@@ -1379,15 +1409,22 @@ def _preview_windows(source: BinaryIO):
         if size > _PREVIEW_WINDOW:
             source.seek(size - window_size)
             raw = source.read(window_size)
-            tail_lines = raw[1:].decode("utf-8", errors="replace").splitlines()
-            tail = tail_lines if raw[:1] in (b"\n", b"\r") else tail_lines[1:]
+            if b"\x00" in raw:
+                raise ValueError(_BINARY_ANIM_ERROR)
+            complete_tail = raw if raw[:1] in (b"\n", b"\r") else raw[raw.find(b"\n") + 1:]
+            try:
+                complete_tail.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise ValueError(_BINARY_ANIM_ERROR) from error
+            tail_text = complete_tail.decode("utf-8")
+            tail = tail_text.splitlines()
 
     while head.current is not None:
         if head.current[0] == 0 and head.current[1].startswith("AnimationClip:"):
             break
         head.advance()
     else:
-        raise ValueError("No AnimationClip mapping found in Unity YAML")
+        raise ValueError(_NO_CLIP_ERROR)
     head.advance()
     return chunk, complete, head, size, tail
 

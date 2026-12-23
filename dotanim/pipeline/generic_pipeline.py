@@ -42,6 +42,7 @@ from .clip_metadata import (
     store_clip_metadata,
     validate_target,
 )
+from .activation_tracks import export_activation_tracks, import_activation_tracks
 from .clip_switcher import import_action_bindings
 from .curve_export import (
     ExportGrid,
@@ -122,6 +123,7 @@ def import_generic_clip(
     linear_samples: bool = False,
     transaction: ExitStack | None = None,
     scene: bpy.types.Scene | None = None,
+    include_activation_tracks: bool = False,
 ) -> bpy.types.Action:
     """Import a Legacy or Generic clip as an Action with object and ShapeKey slots."""
     validate_target(armature_obj, clip.clip_type)
@@ -133,6 +135,7 @@ def import_generic_clip(
             clip, armature_obj, rate=rate, frame_start=frame_start, action_name=action_name, assign=assign,
             rotation_mode=rotation_mode, dense_rate=dense_rate, exact_source=exact_source,
             linear_samples=linear_samples, transaction=transaction, scene=scene,
+            include_activation_tracks=include_activation_tracks,
         )
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj, scene=scene)
@@ -177,6 +180,11 @@ def import_generic_clip(
             outgoing_action=armature_obj.animation_data.action if armature_obj.animation_data else None,
             consumed_floats=consumed_floats,
             dense_rate=dense_rate,
+        )
+        import_activation_tracks(
+            action, clip, armature_obj, rig, root_slot=slot, root_bag=bag, bindings=bindings,
+            assign=assign, rate=rate, frame_start=frame_start, consumed_floats=consumed_floats,
+            transaction=rollback, include_activation_tracks=include_activation_tracks, scene=scene,
         )
         store_clip_metadata(
             action,
@@ -668,6 +676,7 @@ def export_generic_clip(
     warn: Callable[[str], None] | None = None,
     binding_slot: ActionSlot | None = None,
     context: ExportBuildContext | None = None,
+    include_activation_tracks: bool = False,
 ) -> AnimClipIR:
     """Export a single Action's bone transforms and linked ShapeKeys to a Unity clip."""
     scene = scene or bpy.context.scene
@@ -689,6 +698,7 @@ def export_generic_clip(
             preserve_imported_paths=preserve_imported_paths,
             visual_frame_range=visual_frame_range, scene=scene,
             context=context,
+            include_activation_tracks=include_activation_tracks,
         )
     clip = AnimClipIR(action.name, clip_type, rate)
     visual = use_visual_export(
@@ -760,6 +770,15 @@ def export_generic_clip(
         include_transforms=include_extra_transforms,
         include_blendshapes=include_blendshapes,
     )
+    activation, editable, blockers = export_activation_tracks(
+        action, armature_obj, rig, metadata_slot, rate=rate, frame_start=frame_start,
+        include_activation_tracks=include_activation_tracks, scene=scene,
+    )
+    clip.float_tracks.extend(activation)
+    if context is not None:
+        context.bridged_activation_paths.update(editable)
+        for blocker in blockers:
+            context.add_blocker(blocker)
     if any(not track.path for track in clip.transform_tracks):
         clip.has_generic_root_transform = True
     return clip

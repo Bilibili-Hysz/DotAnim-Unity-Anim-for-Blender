@@ -7,7 +7,7 @@ from math import floor
 
 from mathutils import Quaternion
 
-from ..core.codec.yaml_bindings import binding_key, float_clip_binding
+from ..core.codec.yaml_bindings import binding_key, float_clip_binding, is_activation_float_track
 from ..core.ir import AnimClipIR, FloatTrack, TransformTrack
 from ..core.math_utils import blender_local_trs_to_unity
 from ..platform.action_io import (
@@ -15,6 +15,7 @@ from ..platform.action_io import (
     action_owns_binding,
     hierarchy_bindings,
     is_active_action,
+    slot_channelbag,
 )
 from ..platform.rig_inspector import SUPPORTED_OBJECT_TYPES, inspect_anim_target
 from .clip_metadata import (
@@ -25,6 +26,7 @@ from .clip_metadata import (
     set_skipped_sections,
     store_clip_metadata,
 )
+from .activation_tracks import export_activation_tracks, import_activation_tracks
 from .options import ExportBuildContext
 from .clip_switcher import import_action_bindings
 from .curve_export import direct_frame_range, encode_curve, encode_scalar, visual_grid
@@ -63,6 +65,7 @@ def import_hierarchy_clip(
     linear_samples,
     transaction,
     scene,
+    include_activation_tracks=False,
 ):
     """Create transactional OBJECT and KEY bindings in a single logical clip."""
     rig = inspect_anim_target(root, scene=scene)
@@ -105,6 +108,12 @@ def import_hierarchy_clip(
             consumed_floats=consumed,
             dense_rate=dense_rate,
         )
+        bridged_paths = import_activation_tracks(
+            action, clip, root, rig, root_slot=slot, root_bag=slot_channelbag(action, slot),
+            bindings=bindings, assign=assign, rate=rate, frame_start=frame_start,
+            consumed_floats=consumed, transaction=rollback,
+            include_activation_tracks=include_activation_tracks, scene=scene,
+        )
         store_clip_metadata(
             action,
             clip,
@@ -115,7 +124,7 @@ def import_hierarchy_clip(
             passthrough_transforms=unmatched,
         )
         # Keep component data in passthrough metadata only. A separate transform copy must disclose omissions.
-        protected = protected_components(clip)
+        protected = protected_components(clip, editable_activation_paths=bridged_paths)
         if protected:
             set_skipped_sections(action, dict.fromkeys((*clip.overwrite_blockers, *protected)), slot)
     return action
@@ -268,6 +277,7 @@ def export_hierarchy_clip(
     visual_frame_range,
     scene,
     context: ExportBuildContext | None = None,
+    include_activation_tracks=False,
 ):
     """Collect relative transforms and Shape Keys across the selected clip and live child bindings."""
     clip = AnimClipIR(action.name, clip_type, rate)
@@ -320,14 +330,29 @@ def export_hierarchy_clip(
         include_blendshapes=include_blendshapes,
         context=context,
     )
-    omitted = {binding_key(float_clip_binding(track)) for track in clip.float_tracks if is_component_track(track)}
+    activation, editable, blockers = export_activation_tracks(
+        action, root, rig, slot, rate=rate, frame_start=frame_start,
+        include_activation_tracks=include_activation_tracks, scene=scene,
+    )
+    clip.float_tracks.extend(activation)
+    if context is not None:
+        context.bridged_activation_paths.update(editable)
+        for blocker in blockers:
+            context.add_blocker(blocker)
+    bridged = context.bridged_activation_paths if context is not None else editable
+    def is_bridged_activation(track):
+        return is_activation_float_track(track) and track.path in bridged
+
+    omitted = {binding_key(float_clip_binding(track)) for track in clip.float_tracks if is_component_track(track) and not is_bridged_activation(track)}
     clip.bindings = tuple(binding for binding in clip.bindings if binding_key(binding) not in omitted)
-    clip.float_tracks = [track for track in clip.float_tracks if not is_component_track(track)]
+    clip.float_tracks = [track for track in clip.float_tracks if not is_component_track(track) or is_bridged_activation(track)]
     if context is not None:
         context.passthrough_sections = [
             (track, field)
             for track, field in context.passthrough_sections
-            if not isinstance(track, FloatTrack) or not is_component_track(track)
+            if not isinstance(track, FloatTrack)
+            or not is_component_track(track)
+            or is_bridged_activation(track)
         ]
     if any(not track.path for track in clip.transform_tracks):
         clip.has_generic_root_transform = True

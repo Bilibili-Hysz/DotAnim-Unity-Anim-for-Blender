@@ -92,6 +92,7 @@ from .curve_export import (
     warn_fcurve,
 )
 from .curve_infinity import CLAMPED, curve_infinity, shared_curve_infinity
+from .activation_tracks import export_activation_tracks
 from .generic_pipeline import (
     action_rate,
     orthogonal_quaternion,
@@ -586,6 +587,7 @@ def export_humanoid_clip(
     scene: bpy.types.Scene | None = None,
     binding_slot=None,
     context: ExportBuildContext | None = None,
+    include_activation_tracks: bool = False,
 ) -> AnimClipIR:
     """Export an Action as a Unity Humanoid clip."""
     validate_target(armature_obj, ClipType.HUMANOID)
@@ -733,6 +735,15 @@ def export_humanoid_clip(
         goal_source_rate=snapshot["rate"] if snapshot else read_clip_sample_rate(action, metadata_slot),
         context=context,
     )
+    activation, editable, blockers = export_activation_tracks(
+        action, armature_obj, rig, metadata_slot, rate=rate, frame_start=frame_start,
+        include_activation_tracks=include_activation_tracks, scene=scene,
+    )
+    clip.float_tracks.extend(activation)
+    if context is not None:
+        context.bridged_activation_paths.update(editable)
+        for blocker in blockers:
+            context.add_blocker(blocker)
     if (
         not snapshot
         and get_clip_property(action, metadata_slot, SETTINGS) is None

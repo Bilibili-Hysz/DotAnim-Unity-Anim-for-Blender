@@ -26,6 +26,8 @@ from ..core.codec.yaml_bindings import (
     binding_key,
     float_clip_binding,
     is_blendshape_float_track,
+    is_activation_float_track,
+    is_valid_binary_activation_track,
     is_empty_script_ref,
     is_humanoid_float_track,
     script_binding_key,
@@ -153,11 +155,27 @@ def _float_binding(track):
     return track.path, track.attribute, track.class_id, script_binding_key(track.script)
 
 
-def protected_components(clip: AnimClipIR, *, preserved_by: AnimClipIR | None = None) -> tuple[str, ...]:
+def protected_components(
+    clip: AnimClipIR,
+    *,
+    preserved_by: AnimClipIR | None = None,
+    editable_activation_paths=(),
+) -> tuple[str, ...]:
     """Report Unity-owned curves that would lose their binding or opaque payload."""
     outgoing = {} if preserved_by is None else {_float_binding(t): t for t in preserved_by.float_tracks}
     missing = {}
     for track in clip.float_tracks:
+        if is_activation_float_track(track) and track.path in editable_activation_paths:
+            if not is_valid_binary_activation_track(track, clip.bindings):
+                missing[track.attribute] = None
+                continue
+            if preserved_by is None:
+                continue
+            other = outgoing.get(_float_binding(track))
+            if other is not None and is_valid_binary_activation_track(other, preserved_by.bindings):
+                continue
+            missing[track.attribute] = None
+            continue
         if not is_component_track(track) or is_humanoid_float_track(track):
             continue
         other = outgoing.get(_float_binding(track))

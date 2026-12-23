@@ -11,6 +11,7 @@ from pathlib import Path
 import bpy
 
 from ..core.codec import DEFAULT_MAX_ANIM_BYTES, parse_anim_bytes, read_anim_bytes
+from ..core.codec.yaml_bindings import is_activation_float_track
 from ..core.evaluator import stepped_interval
 from ..core.export_plan import ExportBlocker, ExportPlan, ExportPlanInputs, GroupPlanEntry, build_export_plan
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
@@ -35,12 +36,17 @@ from .clip_metadata import (
     get_skipped_sections,
     get_source_path,
     get_sync_stamp,
+    is_component_track,
     is_copied_or_renamed_action,
     lossy_sources,
     protected_components,
     read_clip_metadata_schema_version,
     restore_clip_metadata,
     validate_target,
+)
+from .activation_tracks import (
+    export_activation_tracks,
+    has_recorded_activation_tracks,
 )
 from .curve_export import direct_frame_range
 from .curve_infinity import CLAMPED
@@ -240,7 +246,7 @@ def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, f
     )
 
 
-def _inspect_destination(action, slot, target, inputs, preserved):
+def _inspect_destination(action, slot, target, inputs, preserved, editable_activation_paths=()):
     source = get_source_path(action, slot)
     linked = source is not None and source.resolve() == target
     skipped = list(inputs.skipped_sections)
@@ -264,7 +270,9 @@ def _inspect_destination(action, slot, target, inputs, preserved):
         if inputs.external_conflict:
             return inputs
         raise
-    protected = protected_components(existing, preserved_by=preserved)
+    protected = protected_components(
+        existing, preserved_by=preserved, editable_activation_paths=editable_activation_paths
+    )
     protected_names = set(protected)
     # Older hierarchy imports also recorded protected component names as skipped sections.
     return replace(
@@ -289,6 +297,9 @@ def inspect_export_plan(
         clip_type, skipped_sections=get_skipped_sections(action, slot),
         schema_newer=read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION,
         copied_or_renamed=is_copied_or_renamed_action(action, slot),
+        extra_warnings=(
+            "Bridged Unity Activation Tracks were omitted because 'Unity Activation Tracks' is disabled.",
+        ) if has_recorded_activation_tracks(action, slot) and not options.include_activation_tracks else (),
     )
     frames = options.frame_range or resolve_export_frame_range(options.frame_range_mode, scene, lambda _: None)
     bindings = None
@@ -308,6 +319,14 @@ def inspect_export_plan(
         include_transforms=options.include_extra_transforms, include_blendshapes=options.include_blendshapes,
         include_ik_goals=options.include_ik_goals, preserve_imported_paths=options.preserve_imported_paths,
     )
+    activation, editable, blockers = export_activation_tracks(
+        action, target_obj, rig, slot, rate=rate, frame_start=export_origin(action, 1.0, slot),
+        include_activation_tracks=options.include_activation_tracks, scene=scene,
+    )
+    metadata.float_tracks.extend(activation)
+    context.bridged_activation_paths.update(editable)
+    for blocker in blockers:
+        context.add_blocker(blocker)
     unsafe = []
     if frames is not None and not rig.objects:
         origin = export_origin(action, 1.0, slot)
@@ -315,11 +334,22 @@ def inspect_export_plan(
         _, unsafe = preserve_passthrough(context.passthrough_sections, start, end, start if options.zero_origin else 0.0)
     inputs = replace(
         inputs, missing_hierarchy_paths=context.missing_hierarchy_paths,
-        unsupported_sections=(*metadata.unsupported_sections, *unsafe),
+        unsupported_sections=(*metadata.unsupported_sections, *unsafe, *context.export_blockers),
         integer_curve_downgrade=integer_curve_downgrade(metadata, options.yaml_version),
     )
     if target_path is not None:
         # Hierarchy exports omit opaque component tracks. Armature exports restore them from metadata.
-        preserved = None if rig.objects else metadata
-        inputs = _inspect_destination(action, slot, Path(target_path).resolve(), inputs, preserved)
+        if rig.objects:
+            preserved = (
+                replace(metadata, float_tracks=[
+                    track for track in metadata.float_tracks
+                    if not is_component_track(track) or (is_activation_float_track(track) and track.path in editable)
+                ])
+                if editable else None
+            )
+        else:
+            preserved = metadata
+        inputs = _inspect_destination(
+            action, slot, Path(target_path).resolve(), inputs, preserved, editable
+        )
     return build_export_plan(inputs)

@@ -42,6 +42,7 @@ class ExportPlanInputs:
     schema_newer: bool = False
     external_conflict: bool = False
     copied_or_renamed: bool = False
+    extra_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +119,7 @@ def build_export_plan(inputs: ExportPlanInputs) -> ExportPlan:
         "The export cannot preserve these clip sections.",
     )
     warnings = []
+    warnings.extend(inputs.extra_warnings)
     if inputs.integer_curve_downgrade:
         warnings.append(INT_CURVE_DOWNGRADE_WARNING)
     if inputs.schema_newer:

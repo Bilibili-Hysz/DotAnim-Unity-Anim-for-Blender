@@ -58,6 +58,7 @@ from .clip_metadata import (
     store_clip_metadata,
     validate_target,
 )
+from .activation_tracks import import_activation_tracks
 from .clip_switcher import import_action_bindings
 from .curve_import import (
     PoseChannels,
@@ -580,6 +581,7 @@ class HumanoidImportRequest:
     auto_map_out: dict[str, str] | None = None
     transaction: ExitStack | None = None
     scene: bpy.types.Scene | None = None
+    include_activation_tracks: bool = False
 
 
 def import_humanoid_clip(
@@ -602,6 +604,7 @@ def import_humanoid_clip(
     auto_map_out: dict[str, str] | None = None,
     transaction: ExitStack | None = None,
     scene: bpy.types.Scene | None = None,
+    include_activation_tracks: bool = False,
     request: HumanoidImportRequest | None = None,
 ) -> bpy.types.Action:
     """A supplied request takes precedence over the individual keyword options."""
@@ -623,6 +626,7 @@ def import_humanoid_clip(
             auto_map_out=auto_map_out,
             transaction=transaction,
             scene=scene,
+            include_activation_tracks=include_activation_tracks,
         )
     return _import_clip(clip, armature_obj, request)
 
@@ -725,6 +729,12 @@ def _import_clip(clip: AnimClipIR, armature_obj: bpy.types.Object, request: Huma
                 outgoing_action=armature_obj.animation_data.action if armature_obj.animation_data else None,
                 consumed_floats=consumed_floats,
                 dense_rate=request.dense_rate,
+            )
+            import_activation_tracks(
+                action, clip, armature_obj, rig, root_slot=slot, root_bag=bag, bindings=bindings,
+                assign=request.assign, rate=rate, frame_start=request.frame_start,
+                consumed_floats=consumed_floats, transaction=rollback,
+                include_activation_tracks=request.include_activation_tracks, scene=request.scene,
             )
         # Binding resets unkeyed pose components. Fingerprint the live defaults after that reset.
         if request.exact_source and request.dense_rate is None and not request.linear_samples:

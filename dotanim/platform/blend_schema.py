@@ -64,6 +64,8 @@ FOOT_LENGTHS_KEY = "unity_anim_clip_foot_lengths"
 LEG_STRETCH_KEY = "unity_anim_leg_stretch"
 ARM_STRETCH_KEY = "unity_anim_arm_stretch"
 AVATAR_DESCRIPTION_KEY = "unity_anim_clip_avatar_description"
+ACTIVATION_PROP = "_dotanim_unity_active"
+ACTIVATION_PATHS = "unity_anim_clip_activation_paths"
 MOTION_T = "unity_anim_MotionT"
 MOTION_Q = "unity_anim_MotionQ"
 MOTION_PROPERTIES = {"MotionT": MOTION_T, "MotionQ": MOTION_Q}
@@ -118,6 +120,8 @@ BLEND_PROPERTY_SPECS: tuple[BlendPropertySpec, ...] = (
     BlendPropertySpec(LEG_STRETCH_KEY, "Object", 0, "legacy_compat", True, "Avatar leg stretch"),
     BlendPropertySpec(ARM_STRETCH_KEY, "Object", 0, "legacy_compat", True, "Avatar arm stretch"),
     BlendPropertySpec(AVATAR_DESCRIPTION_KEY, "Object", 0, "legacy_compat", False, "Imported avatar description"),
+    BlendPropertySpec(ACTIVATION_PROP, "Object", 1, "scalar_flag", True, "Bridged Unity GameObject.m_IsActive state (timeline only)"),
+    BlendPropertySpec(ACTIVATION_PATHS, "Action/Slot", 1, "metadata_json", False, "Imported GameObject.m_IsActive bridge bindings"),
     BlendPropertySpec(MOTION_T, "Object", 0, "legacy_compat", True, "Motion translation channels"),
     BlendPropertySpec(MOTION_Q, "Object", 0, "legacy_compat", True, "Motion rotation channels"),
 )

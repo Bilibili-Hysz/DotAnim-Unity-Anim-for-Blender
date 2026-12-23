@@ -212,6 +212,8 @@ def _draw_advanced(layout, settings, clip_type, *, is_rig=True):
         tags = []
         if settings.export_yaml_version != "V7":
             tags.append(settings.export_yaml_version.lower())
+        if settings.include_activation_tracks:
+            tags.append("Activation")
         for enabled, label in (
             (not is_rig or settings.export_include_armature_prefix, "No Prefix"),
             (settings.export_include_extra_transforms, "No Transforms"),
@@ -357,6 +359,7 @@ class DOTANIM_PT_main(bpy.types.Panel):
         row = imports.row(align=True)
         for name in ("use_clip_fps", "set_frame_range_on_import"):
             row.prop(settings, name)
+        imports.prop(settings, "include_activation_tracks")
         exports = layout.box()
         exports.label(text="Export", text_ctxt=CONTEXT)
         for name in (selection, "export_evaluation_mode", "export_loop_mode"):
@@ -493,6 +496,25 @@ def _draw_blendshapes(layout, settings, summary):
     _more_rows(box, len(tracks) + len(unmatched) - _DETAIL_LIMIT)
 
 
+def _draw_activations(layout, settings, summary):
+    if not summary.activations:
+        return
+    label = bpy.app.translations.pgettext_iface("Activation Tracks ({count})", CONTEXT).format(
+        count=len(summary.activations)
+    )
+    _foldout(layout, settings, "show_activation_detail", label, translated=True)
+    if not settings.show_activation_detail:
+        return
+    box = layout.box().column(align=True)
+    for track in summary.activations[:_DETAIL_LIMIT]:
+        label_path = f"{track.path} → {track.object_name}" if track.path else track.object_name
+        box.label(
+            text=f"{label_path} ({track.keyframe_count} keys)",
+            translate=False,
+        )
+    _more_rows(box, len(summary.activations) - _DETAIL_LIMIT)
+
+
 class DOTANIM_PT_clip_inspector(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -578,6 +600,7 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
             row.operator("dotanim.clear_source_snapshot", text="Clear", text_ctxt=CONTEXT)
         if summary is None:
             return
+        _draw_activations(layout, settings, summary)
         if rig.type != "ARMATURE":
             for label, count in (
                 ("{count} BlendShapes", len(summary.blendshapes)),

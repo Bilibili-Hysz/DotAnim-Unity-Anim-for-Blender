@@ -67,6 +67,7 @@ TDOF_TOOLTIP = (
 ZERO_ORIGIN_TOOLTIP = "Shift cropped clip timing to start at 0.0s without moving the character in 3D space"
 TRANSFORM_TOOLTIP = "Include transform curves, for example a keyed accessory bone"
 BLENDSHAPE_TOOLTIP = "Include facial curves, for example blendShape.Blink"
+ACTIVATION_TOOLTIP = "Bridge Unity GameObject.m_IsActive tracks to editable timeline keys"
 
 
 def _mapping_changed(item: bpy.types.PropertyGroup, _context: bpy.types.Context) -> None:
@@ -149,6 +150,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     show_armature_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name="Armature", default=False)
     show_blendshape_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name="BlendShapes", default=True)
     show_events_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name="Events", default=False)
+    show_activation_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name="Activation", default=False)
     blendshape_filter: bpy.props.StringProperty(translation_context=CONTEXT, name="Search BlendShapes", default="")
     bone_detail_filter: bpy.props.StringProperty(translation_context=CONTEXT, name="Search Bones", default="")
     tpose_snapshot: bpy.props.CollectionProperty(type=DOTANIM_PG_pose_matrix)
@@ -172,6 +174,12 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         name="Use Clip FPS",
         default=False,
         description=CLIP_FPS_TOOLTIP,
+    )
+    include_activation_tracks: bpy.props.BoolProperty(
+        translation_context=CONTEXT,
+        name="Unity Activation Tracks",
+        default=False,
+        description=ACTIVATION_TOOLTIP,
     )
     set_frame_range_on_import: bpy.props.BoolProperty(
         translation_context=CONTEXT,

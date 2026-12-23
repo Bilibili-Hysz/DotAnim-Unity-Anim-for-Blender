@@ -2191,13 +2191,14 @@ class ClipOperators(unittest.TestCase):
         cases = (
             (DOTANIM_OT_import_anim, bpy.ops.dotanim.import_clip, {'metadata_preview': 'Clip preview'},
              ('use_clip_fps', 'frame_start', 'set_frame_range', 'keep_action', 'auto_map_unmapped',
-              'save_as_rig_default'), 'Clip preview'),
+              'include_activation_tracks', 'save_as_rig_default'), 'Clip preview'),
             (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {'clip_type': 'HUMANOID'},
              ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'frame_range_mode', 'include_extra_transforms',
-              'include_blendshapes', 'include_armature_prefix', 'include_ik_goals', 'has_translation_dof'), None),
+              'include_blendshapes', 'include_armature_prefix', 'include_ik_goals', 'has_translation_dof',
+              'include_activation_tracks'), None),
             (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {'clip_type': 'GENERIC', 'frame_range_mode': 'SCENE'},
              ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'frame_range_mode', 'zero_origin', 'include_extra_transforms',
-              'include_blendshapes', 'include_armature_prefix'), None),
+              'include_blendshapes', 'include_armature_prefix', 'include_activation_tracks'), None),
             (DOTANIM_OT_delete_mapping_preset, bpy.ops.dotanim.delete_mapping_preset,
              {'filepath': str(self.directory / 'example.json')}, (), 'example.json'),
         )
@@ -3538,6 +3539,7 @@ class ClipOperators(unittest.TestCase):
             properties=Mock(is_property_set=Mock(return_value=False)), report=Mock(),
             files=[], filepath='', directory='',
             use_clip_fps=False, set_frame_range=False, frame_start=1., keep_action=False, auto_map_unmapped=False,
+            include_activation_tracks=False,
         )
         op._read_frame_preferences = lambda rig: kind._read_frame_preferences(op, rig)
         self.assertEqual(kind.invoke(op, current, None), {'RUNNING_MODAL'})
@@ -3670,7 +3672,8 @@ class ClipOperators(unittest.TestCase):
             self.assertIn(f"Imported '{action.name}' · {authored_key_count(action)} keys", layout.labels)
             self.assertNotIn('AnimationClip preview unavailable', layout.labels)
             self.assertEqual([name for name, _ in layout.properties],
-                             ['use_clip_fps', 'frame_start', 'set_frame_range', 'keep_action', 'auto_map_unmapped'])
+                             ['use_clip_fps', 'frame_start', 'set_frame_range', 'keep_action', 'auto_map_unmapped',
+                              'include_activation_tracks'])
         bpy.ops.dotanim.import_clip(filepath=str(path), save_as_rig_default=True, use_clip_fps=True, set_frame_range=True)
         self.assertEqual((settings.use_clip_fps, settings.set_frame_range_on_import), (True, True))
         other = path.with_name('second.anim')

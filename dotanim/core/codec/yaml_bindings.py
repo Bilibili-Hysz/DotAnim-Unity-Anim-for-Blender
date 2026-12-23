@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Unity binding attribute IDs used by AnimationClip YAML."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
+from math import inf, isfinite, isinf
 from zlib import crc32
 
 from ..humanoid.human_trait import IK_GOALS, MUSCLES, TDOF_BONES
-from ..ir import ClipBinding, FloatTrack, ObjectRef, TransformTrack
+from ..ir import ClipBinding, FloatTrack, Keyframe, NULL_OBJECT_REF, ObjectRef, TransformTrack
 
 _MOTION_NAMES = ("Motion", "Root", *IK_GOALS)
 _TDOF_START = dict(zip(TDOF_BONES, (140, 143, 146, 152, 164, 176, 188), strict=True))
@@ -28,6 +29,10 @@ HUMANOID_ATTRIBUTES = {
     "RightHandTDOF.z": 199,
 }
 TRANSFORM_BINDINGS = {"position": 1, "rotation": 2, "scale": 3, "euler": 4}
+ACTIVATION_ATTRIBUTE = "m_IsActive"
+ACTIVATION_CLASS_ID = 1
+ACTIVATION_BINDING_HASH = 2086281974
+ACTIVATION_VALUE_EPSILON = 1e-4
 
 
 def binding_hash(name: str) -> int:
@@ -79,6 +84,123 @@ def binding_key(binding: ClipBinding) -> tuple[int, int, int, tuple[str, ...]]:
 
 def float_clip_binding(track: FloatTrack) -> ClipBinding:
     return ClipBinding(binding_hash(track.path), *float_binding(track), track.script, track.is_int_curve)
+
+
+def is_activation_float_track(track: FloatTrack) -> bool:
+    return (
+        track.attribute == ACTIVATION_ATTRIBUTE
+        and track.class_id == ACTIVATION_CLASS_ID
+        and is_empty_script_ref(track.script)
+        and not track.is_int_curve
+    )
+
+
+def has_standard_activation_binding(track: FloatTrack, bindings: Sequence[ClipBinding] = ()) -> bool:
+    if not is_activation_float_track(track):
+        return False
+    key = binding_key(float_clip_binding(track))
+    return all(
+        b.attribute == ACTIVATION_BINDING_HASH
+        and b.class_id == ACTIVATION_CLASS_ID
+        and b.custom_type == 0
+        and is_empty_script_ref(b.script)
+        and not b.is_int_curve
+        and not b.is_serialize_reference_curve
+        and b.metadata == 0
+        for b in bindings
+        if binding_key(b) == key
+    )
+
+
+def is_binary_activation_value(value: float, *, epsilon: float = ACTIVATION_VALUE_EPSILON) -> bool:
+    return isfinite(value) and (abs(value) <= epsilon or abs(value - 1.0) <= epsilon)
+
+
+def normalize_binary_activation_value(value: float, *, epsilon: float = ACTIVATION_VALUE_EPSILON) -> float:
+    if not isfinite(value):
+        raise ValueError("Activation values must be finite binary 0/1 values")
+    if abs(value) <= epsilon:
+        return 0.0
+    if abs(value - 1.0) <= epsilon:
+        return 1.0
+    raise ValueError("Activation values must be binary 0/1 values")
+
+
+def is_valid_binary_activation_track(track: FloatTrack, bindings: Sequence[ClipBinding] = ()) -> bool:
+    if not has_standard_activation_binding(track, bindings) or not track.keyframes:
+        return False
+    if (track.pre_infinity, track.post_infinity) != (2, 2):
+        return False
+    previous = None
+    for key in track.keyframes:
+        if not isfinite(key.time) or not is_binary_activation_value(key.value):
+            return False
+        value = normalize_binary_activation_value(key.value)
+        if previous is not None:
+            if key.time < previous.time or (key.time == previous.time and value != normalize_binary_activation_value(previous.value)):
+                return False
+            if value != normalize_binary_activation_value(previous.value) and not (
+                isinf(previous.out_slope) or isinf(key.in_slope)
+            ):
+                return False
+        previous = key
+    return True
+
+
+def make_activation_float_track(path: str, points: Sequence[tuple[float, float]]) -> FloatTrack:
+    if not points:
+        raise ValueError("Activation tracks require at least one keyframe")
+    keys = []
+    previous_time = None
+    for time, value in points:
+        if not isfinite(time) or (previous_time is not None and time < previous_time):
+            raise ValueError("Activation keyframe times must be finite and monotonic")
+        keys.append(
+            Keyframe(
+                time=float(time),
+                value=normalize_binary_activation_value(value),
+                in_slope=inf,
+                out_slope=inf,
+                tangent_mode=103,
+                weighted_mode=0,
+                in_weight=0.0,
+                out_weight=0.0,
+            )
+        )
+        previous_time = time
+    return FloatTrack(
+        path=path,
+        attribute=ACTIVATION_ATTRIBUTE,
+        class_id=ACTIVATION_CLASS_ID,
+        keyframes=keys,
+        pre_infinity=2,
+        post_infinity=2,
+        rotation_order=4,
+        script=NULL_OBJECT_REF,
+        flags=0,
+        is_int_curve=False,
+    )
+
+
+def crop_activation_track(track: FloatTrack, t_start: float, t_end: float, *, offset: float = 0.0) -> FloatTrack:
+    if not track.keyframes or t_end < t_start:
+        raise ValueError("Activation crop range is invalid")
+    epsilon = 1e-9
+    start_value = track.keyframes[0].value
+    for key in track.keyframes:
+        if key.time <= t_start + epsilon:
+            start_value = key.value
+        else:
+            break
+    points = [(t_start - offset, normalize_binary_activation_value(start_value))]
+    for key in track.keyframes:
+        if t_start + epsilon < key.time <= t_end + epsilon:
+            point = (key.time - offset, normalize_binary_activation_value(key.value))
+            if point[0] == points[-1][0]:
+                points[-1] = point
+            elif point[1] != points[-1][1] or point[0] != points[-1][0]:
+                points.append(point)
+    return make_activation_float_track(track.path, points)
 
 
 def transform_clip_bindings(tracks: Iterable[TransformTrack]) -> Iterator[ClipBinding]:

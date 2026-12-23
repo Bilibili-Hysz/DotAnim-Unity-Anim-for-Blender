@@ -40,13 +40,14 @@ from ..platform.backup_store import (
     latest_backup,
 )
 from ..platform.i18n_catalog import CONTEXT
-from ..platform.namespace import rig_options
+from ..platform.namespace import rig_options, stored_rig_options
 from ..platform.session_state import (
     is_export_path_approved,
     preferred_io_directory,
     remember_io_directory,
 )
 from ..state.rig_settings import (
+    ACTIVATION_TOOLTIP,
     BLENDSHAPE_TOOLTIP,
     CLIP_FPS_TOOLTIP,
     EXPORT_CLIP_TYPES,
@@ -155,6 +156,7 @@ def _import_paths(
     set_frame_range: bool = False,
     keep_actions: bool = False,
     auto_map_unmapped: bool = True,
+    include_activation_tracks: bool = False,
 ) -> set[str]:
     global _last_import_summary
     clear_last_import_summary()
@@ -173,6 +175,7 @@ def _import_paths(
         set_frame_range=set_frame_range,
         keep_actions=keep_actions or multiple,
         auto_map_unmapped=auto_map_unmapped,
+        include_activation_tracks=include_activation_tracks,
     )
     actions = []
     keys = 0
@@ -263,12 +266,21 @@ class _ImportSettings:
         default=True,
         description="Automatically detect and save Humanoid bone bindings when the active armature has no mapping",
     )
+    include_activation_tracks: bpy.props.BoolProperty(
+        translation_context=CONTEXT,
+        name="Unity Activation Tracks",
+        default=False,
+        description=ACTIVATION_TOOLTIP,
+    )
 
     def _read_frame_preferences(self, rig):
         if rig is not None:
             for name, value in import_frame_defaults(rig).items():
                 if not self.properties.is_property_set(name, ghost=False):
                     setattr(self, name, value)
+            settings = stored_rig_options(rig)
+            if settings is not None and not self.properties.is_property_set("include_activation_tracks", ghost=False):
+                self.include_activation_tracks = settings.include_activation_tracks
 
     def _draw_options(self, multiple=False, *, armature=True):
         for name in ("use_clip_fps", "frame_start", "set_frame_range"):
@@ -278,6 +290,7 @@ class _ImportSettings:
         row.prop(self, "keep_action")
         if armature:
             self.layout.prop(self, "auto_map_unmapped")
+        self.layout.prop(self, "include_activation_tracks")
         if multiple:
             self.layout.label(
                 text="Multiple files selected: Fake User is enabled automatically", icon="INFO", text_ctxt=CONTEXT
@@ -365,6 +378,7 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
             auto_map_unmapped=self.auto_map_unmapped,
             use_clip_fps=self.use_clip_fps,
             set_frame_range=self.set_frame_range,
+            include_activation_tracks=self.include_activation_tracks,
         )
         if result == {"FINISHED"}:
             prepare_rig(armature, defaults=defaults)
@@ -372,6 +386,7 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
                 settings = rig_options(armature)
                 settings.use_clip_fps = self.use_clip_fps
                 settings.set_frame_range_on_import = self.set_frame_range
+                settings.include_activation_tracks = self.include_activation_tracks
         return result
 
 
@@ -387,6 +402,7 @@ _EXPORT_OPTIONS = {
     "include_armature_prefix": "export_include_armature_prefix",
     "include_ik_goals": "include_ik_goals",
     "has_translation_dof": "has_translation_dof",
+    "include_activation_tracks": "include_activation_tracks",
 }
 _ExportSettings = dict[str, str | bool]
 
@@ -496,6 +512,12 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         name="Include BlendShapes",
         default=True,
         description=BLENDSHAPE_TOOLTIP,
+    )
+    include_activation_tracks: bpy.props.BoolProperty(
+        translation_context=CONTEXT,
+        name="Unity Activation Tracks",
+        default=False,
+        description=ACTIVATION_TOOLTIP,
     )
     include_armature_prefix: bpy.props.BoolProperty(
         translation_context=CONTEXT,

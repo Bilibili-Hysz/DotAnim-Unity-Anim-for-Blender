@@ -30,7 +30,7 @@ from ..core.codec import (
     read_anim_bytes,
     write_anim_text,
 )
-from ..core.codec.yaml_bindings import is_humanoid_float_track
+from ..core.codec.yaml_bindings import crop_activation_track, is_activation_float_track, is_humanoid_float_track
 from ..core.evaluator import (
     CYCLE_INFINITY,
     align_quaternion_keys,
@@ -77,6 +77,7 @@ from ..platform.session_state import (
 )
 from ..state import rig_profile
 from .clip_inspector import refresh_clip_list_cache
+from .activation_tracks import has_recorded_activation_tracks
 from .clip_metadata import (
     CLIP_METADATA_SCHEMA_VERSION,
     IK_GOAL_ATTRS,
@@ -249,6 +250,7 @@ def import_anim_file(
                 rotation_mode="KEEP",
                 transaction=rollback,
                 scene=scene,
+                include_activation_tracks=options.include_activation_tracks,
             )
             auto_mapping = {}
             if clip.clip_type is ClipType.HUMANOID:
@@ -495,10 +497,20 @@ def _crop_transform_tracks(clip, sample, preserved):
             track.section_meta[field] = (2, 2, order)
 
 
-def _crop_float_tracks(clip, sample, preserved):
+def _crop_float_tracks(clip, sample, preserved, context, t_start, t_end, offset):
     groups = {}
     for track in clip.float_tracks:
         if (id(track), "keyframes") in preserved:
+            continue
+        if (
+            context is not None
+            and is_activation_float_track(track)
+            and track.path in context.bridged_activation_paths
+        ):
+            cropped = crop_activation_track(track, t_start, t_end, offset=offset)
+            track.keyframes = cropped.keyframes
+            track.pre_infinity = cropped.pre_infinity
+            track.post_infinity = cropped.post_infinity
             continue
         prefix, _, axis = track.attribute.rpartition(".")
         if is_humanoid_float_track(track) and prefix in _HUMANOID_QUATERNIONS and axis in ("x", "y", "z", "w"):
@@ -573,7 +585,7 @@ def _sample_crop_clip_range(
         return result
 
     _crop_transform_tracks(clip, sample, preserved)
-    _crop_float_tracks(clip, sample, preserved)
+    _crop_float_tracks(clip, sample, preserved, context, t_start, t_end, offset)
 
     clip.events = [
         replace(event, time=min(t_end, max(t_start, event.time)) - offset)
@@ -686,6 +698,8 @@ def _detached_shape_channels(action, armature, scene, binding_slot=None):
 
 
 def _build_export_clip(action, armature, slot, clip_type, options, clip_options, warnings, *, overwrites_source, context):
+    if has_recorded_activation_tracks(action, slot) and not options.include_activation_tracks:
+        warnings.append("Bridged Unity Activation Tracks were omitted because 'Unity Activation Tracks' is disabled.")
     if options.include_blendshapes and (
         missing := _detached_shape_channels(action, armature, clip_options["scene"], binding_slot=slot)
     ):
@@ -710,10 +724,14 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
             include_ik_goals=options.include_ik_goals,
             translation_dof_override=options.has_translation_dof,
             context=context,
+            include_activation_tracks=options.include_activation_tracks,
             **clip_options,
         )
     else:
-        clip = export_generic_clip(action, armature, clip_type=clip_type, context=context, **clip_options)
+        clip = export_generic_clip(
+            action, armature, clip_type=clip_type, context=context,
+            include_activation_tracks=options.include_activation_tracks, **clip_options
+        )
     blockers = tuple(dict.fromkeys((*clip.unsupported_sections, *context.export_blockers)))
     if blockers:
         if overwrites_source:
@@ -830,7 +848,9 @@ def export_anim_file(
             overwrites_source=overwriting,
             context=context,
         )
-        if existing_clip is not None and (protected := protected_components(existing_clip, preserved_by=clip)):
+        if existing_clip is not None and (protected := protected_components(
+            existing_clip, preserved_by=clip, editable_activation_paths=context.bridged_activation_paths
+        )):
             _require_lossless_destination(protected, clip_type, inputs=ExportPlanInputs(
                 clip_type, overwriting_source=overwrites_source, protected_components=protected,
             ))
