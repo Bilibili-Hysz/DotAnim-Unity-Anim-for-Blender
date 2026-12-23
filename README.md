@@ -14,6 +14,18 @@ Ideal for **VRChat / VRM / MMD** avatar animations and BlendShape facial clips, 
 
 ---
 
+## Live Preview & Screenshots
+
+![DotAnim 1.8 Live Demo — Blender 5.3 and Unity 6000.6 playing the same .anim in lockstep plus BlendShape facial sync](assets/dotanim_demo_preview.gif)
+
+*Real-time lockstep playback of the exact same exported `.anim` clip in Blender 5.3 and Unity 6000.6 (zero FBX round-trip), followed by live BlendShape facial sync.*
+
+![Blender 5.3 and Unity 6000.6 Side-by-Side Comparison](assets/blender_unity_compare.jpg)
+
+![DotAnim 1.8 UI Showcase — 2D Humanoid HUD, Clip Content & Events, BlendShapes, Prefab & Camera Sync](assets/dotanim_ui_showcase.jpg)
+
+---
+
 ## Install & Quick Start
 
 1. **Install from Blender Extensions (Recommended — built-in search & auto-updates)**:
@@ -57,6 +69,7 @@ Developed and maintained by **Hysz Studio** (**`KEJIA-SHI`** on [Blender Extensi
 - **Bug reports & compatibility**: [GitHub Issues](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/issues) — please click **Copy Diagnostic Info** in Add-on Preferences and paste the sanitized summary.
 - **General inquiries**: `shij8878@gmail.com` (EN / JA) · `9395885979@qq.com` (ZH).
 - **Response schedule**: Independent maintenance — typically replied within **72 hours** or batched on **weekends**.
+- **Optional commercial edition**: Need Sparse Cubic Bézier compression, AI/mocap zero-phase denoising, Soft-IK foot lock, Unity CoM root motion, cross-rig batch retargeting, VRChat AV3 Action+FX split, or a zero-`bpy` CLI? See standalone **DotAnim Studio** on [Gumroad](https://shijester.gumroad.com/l/dotanim-studio) or [BOOTH](https://hysz001.booth.pm/items/9457363).
 
 ---
 

@@ -14,6 +14,18 @@
 
 ---
 
+## 実機比較＆スクリーンショット
+
+![DotAnim 1.8 実機デモ — Blender 5.3 と Unity 6000.6 で同一 .anim を同期再生＋BlendShape 表情同期](assets/dotanim_demo_preview.gif)
+
+*DotAnim から直接書き出した同一の `.anim` を Blender 5.3 と Unity 6000.6 で同期再生（FBX 不要）、および BlendShape 表情クリップの直接編集。*
+
+![Blender 5.3 と Unity 6000.6 の同一フレーム比較](assets/blender_unity_compare.jpg)
+
+![DotAnim 1.8 主な画面 — 2D ヒューマノイド HUD・クリップ管理＆イベント・BlendShape・Prefab／カメラ同期](assets/dotanim_ui_showcase.jpg)
+
+---
+
 ## インストールとクイックスタート
 
 1. **Blender 公式エクステンションからインストール（推奨・自動更新対応）**：
@@ -57,6 +69,7 @@ DotAnim は、単体で完結する無料オープンソースの Blender ⇔ Un
 - **不具合報告・動作検証**：[GitHub Issues](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/issues) までお寄せください。アドオン設定の「診断情報をコピー」の結果を貼り付けていただくと迅速に確認できます。
 - **その他のお問い合わせ**：`shij8878@gmail.com`（EN / JA）・`9395885979@qq.com`（ZH）。
 - **返信目安**：個人保守のため、通常 **72 時間以内** または **週末にまとめて** 返信いたします。
+- **上位商用版（任意）**：疎ベジェ圧縮、AI／モキャップノイズ除去、ソフト IK 足ロック、Unity CoM ルートモーション、クロスリグ一括リターゲット、VRChat AV3 分割、ゼロ `bpy` ヘッドレス CLI が必要な場合は、単体商用版の **DotAnim Studio**（[BOOTH](https://hysz001.booth.pm/items/9457363) · [Gumroad](https://shijester.gumroad.com/l/dotanim-studio)）も用意しています。
 
 ---
 
