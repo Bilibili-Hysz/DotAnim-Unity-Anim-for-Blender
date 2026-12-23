@@ -2,18 +2,25 @@
 
 [English](README.md) | **简体中文** | [日本語](README.ja.md)
 
+[![Blender Extensions](https://img.shields.io/badge/Blender_Extensions-DotAnim-F5792A?logo=blender&logoColor=white)](https://extensions.blender.org/add-ons/dotanim/)
+[![GitHub Release](https://img.shields.io/github/v/release/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender?label=GitHub%20Releases)](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest)
+[![Blender 4.2–5.3+](https://img.shields.io/badge/Blender-4.2%20LTS%E2%80%935.3%2B-265787)](https://extensions.blender.org/add-ons/dotanim/)
+
 ![DotAnim Cover](assets/dotanim_cover_16x9.jpg)
 
 在 **Blender 4.2 LTS–5.3+** 与 **Unity 2022.3 / Unity 6** 之间直接双向读写 `.anim` 动画文件——纯 Python 零外部依赖，彻底告别繁琐的 FBX 反复导入导出。
+
+适合 **VRChat / VRM / MMD** 角色动作与 BlendShape 表情 Clip 编辑、**Unity Humanoid / Generic / Legacy** 骨骼动画制作，以及 **Prefab / Camera** 多层层级变换动画同步。
 
 ---
 
 ## 安装与快速上手
 
-1. 通过 **GitHub Releases 离线包** 或 **Blender 4.2+ 远程扩展源** 安装：
-   - **离线安装包**：从 [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) 下载 `dotanim-<version>.zip`（**无需解压**），在 Blender 4.2+ 中打开 **编辑 → 偏好设置 → 获取扩展** → 右上角菜单 → **从磁盘安装**。
-   - **远程扩展源（可选，支持 Blender 内在线更新）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`（在 **获取扩展 → 仓库 → + → 添加远程仓库** 中添加）。
-2. 直接选中骨架、相机、空物体、网格或灯光，打开 3D 视图侧边栏（`N` 键）中的 **DotAnim** 标签页。
+1. **通过 Blender 官方扩展商店安装（推荐，免配置且支持自动更新）**：
+   - 在 Blender 4.2+ 中打开 **编辑 → 偏好设置 → 获取扩展**，直接搜索 **`DotAnim`** 点击安装，或访问 [extensions.blender.org/add-ons/dotanim](https://extensions.blender.org/add-ons/dotanim/) 页面一键安装。
+   - **备选 — GitHub 离线 ZIP 安装包**：从 [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) 下载 `dotanim-<version>.zip`（**无需解压**），在 **获取扩展 → 右上角菜单 → 从磁盘安装** 中选择即可。
+   - **备选 — 自建远程扩展源**：在 **获取扩展 → 仓库 → + → 添加远程仓库** 中填入 `https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`。
+2. 直接选中骨架、相机、空物体（Prefab 根节点）、网格或灯光，打开 3D 视图侧边栏（`N` 键）中的 **DotAnim** 标签页。
 3. DotAnim 原生接入 Blender 翻译系统，自动跟随 Blender 界面语言（**编辑 → 偏好设置 → 界面 → 翻译**），内置 **简体中文**、**繁體中文**、**English** 与 **日本語** 界面与悬浮提示（Tooltip）。
 
 ---
@@ -45,7 +52,7 @@ DotAnim 是一款完全独立、免费开源的 Blender ↔ Unity `.anim` 双向
 
 ## 开发者与技术支持
 
-由 **Hysz Studio** 独立开发维护（专注 Blender / Unity 动画与 3D 资产管线的独立工具工作室）。
+由 **Hysz Studio**（[Blender Extensions](https://extensions.blender.org/add-ons/dotanim/) 账号 **`KEJIA-SHI`**）独立开发维护——专注 Blender / Unity 动画与 3D 资产管线的独立工具工作室。
 
 - **Bug 反馈与兼容问题**：请统一提交至 [GitHub Issues](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/issues)，并附带扩展偏好设置中「复制诊断信息」生成的脱敏文本。
 - **其他咨询**：邮件联系 `9395885979@qq.com`（中文）· `shij8878@gmail.com`（EN / JA）。

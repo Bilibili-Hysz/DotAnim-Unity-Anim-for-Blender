@@ -2,18 +2,25 @@
 
 **English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
+[![Blender Extensions](https://img.shields.io/badge/Blender_Extensions-DotAnim-F5792A?logo=blender&logoColor=white)](https://extensions.blender.org/add-ons/dotanim/)
+[![GitHub Release](https://img.shields.io/github/v/release/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender?label=GitHub%20Releases)](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest)
+[![Blender 4.2–5.3+](https://img.shields.io/badge/Blender-4.2%20LTS%E2%80%935.3%2B-265787)](https://extensions.blender.org/add-ons/dotanim/)
+
 ![DotAnim Cover](assets/dotanim_cover_16x9.jpg)
 
 Import and export Unity `.anim` clips directly between **Blender 4.2 LTS–5.3+** and **Unity 2022.3 / Unity 6** — skip FBX round-trips with a pure-Python engine and zero external dependencies.
+
+Ideal for **VRChat / VRM / MMD** avatar animations and BlendShape facial clips, **Unity Humanoid / Generic / Legacy** skeletal animation, and **Prefab / Camera** hierarchy clips.
 
 ---
 
 ## Install & Quick Start
 
-1. Install via **GitHub Releases (Offline ZIP)** or **Blender 4.2+ Remote Repository**:
-   - **Offline ZIP**: Download `dotanim-<version>.zip` (keep it zipped) from [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest). In Blender 4.2+, open **Edit → Preferences → Get Extensions** → top-right menu → **Install from Disk** and select `dotanim-<version>.zip`.
-   - **Remote Repository URL** (optional auto-updates inside Blender): `https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json` (add under **Get Extensions → Repositories → + → Add Remote Repository**).
-2. Select an Armature, Camera, Empty, Mesh, or Light directly and open the **DotAnim** tab in the 3D View sidebar (`N`).
+1. **Install from Blender Extensions (Recommended — built-in search & auto-updates)**:
+   - In Blender 4.2+, open **Edit → Preferences → Get Extensions**, search for **`DotAnim`**, and click **Install** — or install directly from [extensions.blender.org/add-ons/dotanim](https://extensions.blender.org/add-ons/dotanim/).
+   - **Alternative — Offline ZIP**: Download `dotanim-<version>.zip` (keep it zipped) from [GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest), then open **Get Extensions → top-right menu → Install from Disk**.
+   - **Alternative — Self-Hosted Remote Repository**: Add `https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json` under **Get Extensions → Repositories → + → Add Remote Repository**.
+2. Select an Armature, Camera, Empty (Prefab root), Mesh, or Light directly and open the **DotAnim** tab in the 3D View sidebar (`N`).
 3. DotAnim follows Blender's native Interface Language (**Edit → Preferences → Interface → Translation**) with built-in **English**, **简体中文**, **繁體中文**, and **日本語** UI and tooltips.
 
 ---
@@ -45,7 +52,7 @@ DotAnim is a standalone, free & open-source extension for direct Blender ↔ Uni
 
 ## Maintainer & Support
 
-Developed and maintained by **Hysz Studio** — an independent tool studio focused on Blender, Unity, and 3D animation asset pipelines.
+Developed and maintained by **Hysz Studio** (**`KEJIA-SHI`** on [Blender Extensions](https://extensions.blender.org/add-ons/dotanim/)) — an independent tool studio focused on Blender, Unity, and 3D animation asset pipelines.
 
 - **Bug reports & compatibility**: [GitHub Issues](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/issues) — please click **Copy Diagnostic Info** in Add-on Preferences and paste the sanitized summary.
 - **General inquiries**: `shij8878@gmail.com` (EN / JA) · `9395885979@qq.com` (ZH).

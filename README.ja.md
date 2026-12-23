@@ -2,18 +2,25 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **日本語**
 
+[![Blender Extensions](https://img.shields.io/badge/Blender_Extensions-DotAnim-F5792A?logo=blender&logoColor=white)](https://extensions.blender.org/add-ons/dotanim/)
+[![GitHub Release](https://img.shields.io/github/v/release/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender?label=GitHub%20Releases)](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest)
+[![Blender 4.2–5.3+](https://img.shields.io/badge/Blender-4.2%20LTS%E2%80%935.3%2B-265787)](https://extensions.blender.org/add-ons/dotanim/)
+
 ![DotAnim Cover](assets/dotanim_cover_16x9.jpg)
 
 **Blender 4.2 LTS–5.3+** と **Unity 2022.3 / Unity 6** の間で Unity の `.anim`（AnimationClip）を直接双方向に読み書きできる、外部依存ゼロの純 Python 拡張機能です。FBX の再インポート地獄から解放されます。
+
+**VRChat / VRM / MMD** アバターのモーションや BlendShape 表情クリップ編集、**Unity Humanoid / Generic / Legacy** スケルトンアニメーション、**Prefab / Camera** 階層アニメの同期に最適です。
 
 ---
 
 ## インストールとクイックスタート
 
-1. **GitHub Releases（オフライン ZIP）** または **Blender 4.2+ リモートリポジトリ** からインストールします：
-   - **オフライン ZIP**：[GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) から `dotanim-<version>.zip` をダウンロードし（**解凍不要**）、Blender 4.2 以降で **編集 → プリファレンス → エクステンションを入手** → 右上メニュー → **ディスクからインストール** で選択します。
-   - **リモートリポジトリ URL（任意・Blender 内自動更新対応）**：`https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json`（**エクステンションを入手 → リポジトリ → + → リモートリポジトリを追加** から登録）。
-2. アーマチュア、カメラ、エンプティ、メッシュ、ライトのいずれかを直接選択し、3D ビューのサイドバー（`N` キー）で **DotAnim** タブを開きます。
+1. **Blender 公式エクステンションからインストール（推奨・自動更新対応）**：
+   - Blender 4.2 以降で **編集 → プリファレンス → エクステンションを入手** を開き、**`DotAnim`** で検索してインストールします（[extensions.blender.org/add-ons/dotanim](https://extensions.blender.org/add-ons/dotanim/) からも直接導入できます）。
+   - **代替手段 — オフライン ZIP**：[GitHub Releases](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/releases/latest) から `dotanim-<version>.zip` をダウンロードし（**解凍不要**）、**エクステンションを入手 → 右上メニュー → ディスクからインストール** で選択します。
+   - **代替手段 — 自前リモートリポジトリ**：**エクステンションを入手 → リポジトリ → + → リモートリポジトリを追加** に `https://bilibili-hysz.github.io/DotAnim-Unity-Anim-for-Blender/index.json` を登録します。
+2. アーマチュア、カメラ、エンプティ（Prefab ルート）、メッシュ、ライトのいずれかを直接選択し、3D ビューのサイドバー（`N` キー）で **DotAnim** タブを開きます。
 3. DotAnim は Blender 標準の翻訳システムに登録されており、Blender のインターフェース言語（**編集 → プリファレンス → インターフェース → 翻訳**）に自動追従します。**日本語**・**English**・**简体中文**・**繁體中文** の UI およびツールチップに対応しています。
 
 ---
@@ -45,7 +52,7 @@ DotAnim は、単体で完結する無料オープンソースの Blender ⇔ Un
 
 ## 開発者・サポート
 
-**Hysz Studio**（Blender・Unity 向けのアニメーションおよび 3D アセットパイプラインに特化した個人ツール開発スタジオ）が開発・保守しています。
+**Hysz Studio**（[Blender Extensions](https://extensions.blender.org/add-ons/dotanim/) 開発者名：**`KEJIA-SHI`**）が開発・保守しています（Blender・Unity 向けのアニメーションおよび 3D アセットパイプラインに特化した個人ツール開発スタジオ）。
 
 - **不具合報告・動作検証**：[GitHub Issues](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/issues) までお寄せください。アドオン設定の「診断情報をコピー」の結果を貼り付けていただくと迅速に確認できます。
 - **その他のお問い合わせ**：`shij8878@gmail.com`（EN / JA）・`9395885979@qq.com`（ZH）。
