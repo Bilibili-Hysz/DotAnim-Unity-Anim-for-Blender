@@ -14,6 +14,18 @@
 
 ---
 
+## 实机对比与界面预览
+
+![DotAnim 1.8 实机演示 — Blender 5.3 与 Unity 6000.6 同 .anim 锁步播放与 BlendShape 表情同步](assets/dotanim_demo_preview.gif)
+
+*同一导出的 `.anim` 在 Blender 5.3 与 Unity 6000.6 中逐帧锁步回放（全程零 FBX 中转），以及 VRChat / VRM 形态键表情实时同步。*
+
+![Blender 5.3 与 Unity 6000.6 同帧并排实机对比](assets/blender_unity_compare.jpg)
+
+![DotAnim 1.8 核心界面一览 — 2D 人形骨骼图、片段内容与事件、表情形态键、多层 Prefab 与相机同步](assets/dotanim_ui_showcase.jpg)
+
+---
+
 ## 安装与快速上手
 
 1. **通过 Blender 官方扩展商店安装（推荐，免配置且支持自动更新）**：
@@ -57,6 +69,7 @@ DotAnim 是一款完全独立、免费开源的 Blender ↔ Unity `.anim` 双向
 - **Bug 反馈与兼容问题**：请统一提交至 [GitHub Issues](https://github.com/Bilibili-Hysz/DotAnim-Unity-Anim-for-Blender/issues)，并附带扩展偏好设置中「复制诊断信息」生成的脱敏文本。
 - **其他咨询**：邮件联系 `9395885979@qq.com`（中文）· `shij8878@gmail.com`（EN / JA）。
 - **响应节奏**：独立维护，通常在 **72 小时内** 或 **周末集中回复**。
+- **进阶商业版（可选）**：如需要稀疏三次贝塞尔拟合、AI/动捕零相位去抖、柔性 IK 锁脚、Unity CoM 根运动烘焙、跨骨架批量重定向、VRChat AV3 拆分或零 `bpy` 无头 CLI，可了解完全独立的商业扩展 **DotAnim Studio**（[Gumroad](https://shijester.gumroad.com/l/dotanim-studio) · [BOOTH](https://hysz001.booth.pm/items/9457363)）。
 
 ---
 
