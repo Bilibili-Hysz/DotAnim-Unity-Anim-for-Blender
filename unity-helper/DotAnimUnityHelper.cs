@@ -1,0 +1,753 @@
+// SPDX-License-Identifier: MIT
+// Optional standalone Unity Editor helper for DotAnim / DotAnim Studio.
+// Drop into any Assets/Editor/ folder. Editor-only (#if UNITY_EDITOR), zero runtime footprint, zero networking.
+
+#if UNITY_EDITOR
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+using Debug = UnityEngine.Debug;
+
+namespace HyszStudio.DotAnim
+{
+    public sealed class PreflightReport
+    {
+        public bool IsTextYaml;
+        public int SerializedVersion;
+        public string ClipType;
+        public int ActivationTracks;
+        public string[] UnsupportedSections;
+        public string[] UnityOwnedComponents;
+        public string Summary;
+
+        public override string ToString()
+        {
+            return Summary ?? string.Empty;
+        }
+    }
+
+    public static class DotAnimUnityHelper
+    {
+        private const string ForceTextGuidance =
+            "Unity Asset Serialization Mode is not set to 'Force Text'. " +
+            "Set Project Settings > Editor > Asset Serialization Mode > Force Text so DotAnim can read .anim YAML.";
+
+        private static readonly string[] UnsupportedSectionNames =
+        {
+            "m_PPtrCurves",
+            "m_CompressedRotationCurves",
+            "m_IntCurves",
+        };
+
+        // ---------------------------------------------------------------------
+        // 1. Extract Editable .anim Copy (FBX embedded clips or read-only clips)
+        // ---------------------------------------------------------------------
+
+        [MenuItem("Tools/DotAnim/Extract Editable .anim Copy", false, 100)]
+        [MenuItem("Assets/DotAnim/Extract Editable .anim Copy", false, 2000)]
+        public static void ExtractSelectedClipsMenu()
+        {
+            var paths = GetSelectedAssetPaths();
+            if (paths.Length == 0)
+            {
+                Notify("Select one or more AnimationClip or FBX assets in the Project window.", true);
+                return;
+            }
+
+            var created = new List<string>();
+            foreach (var assetPath in paths)
+            {
+                created.AddRange(ExtractEditableClips(assetPath));
+            }
+
+            if (created.Count == 0)
+            {
+                Notify("No AnimationClip sub-assets were found in the current selection.", true);
+                return;
+            }
+
+            Notify("Extracted " + created.Count + " editable .anim copy(s):\n" + string.Join("\n", created), false);
+        }
+
+        public static string[] ExtractEditableClips(string assetPath, string outputDirectory = null)
+        {
+            if (string.IsNullOrEmpty(assetPath))
+            {
+                return Array.Empty<string>();
+            }
+
+            var clips = new List<AnimationClip>();
+            foreach (var asset in AssetDatabase.LoadAllAssetsAtPath(assetPath))
+            {
+                if (asset is AnimationClip clip && !clip.name.StartsWith("__preview__", StringComparison.Ordinal))
+                {
+                    clips.Add(clip);
+                }
+            }
+
+            if (clips.Count == 0)
+            {
+                return Array.Empty<string>();
+            }
+
+            if (EditorSettings.serializationMode != SerializationMode.ForceText)
+            {
+                Debug.LogWarning("[DotAnim] " + ForceTextGuidance);
+                if (!Application.isBatchMode)
+                {
+                    EditorUtility.DisplayDialog("DotAnim — Force Text Recommended", ForceTextGuidance, "OK");
+                }
+            }
+
+            string targetDir = string.IsNullOrEmpty(outputDirectory)
+                ? (Path.GetDirectoryName(assetPath) ?? "Assets").Replace('\\', '/')
+                : outputDirectory.Replace('\\', '/').TrimEnd('/');
+
+            if (!Directory.Exists(targetDir))
+            {
+                Directory.CreateDirectory(targetDir);
+            }
+
+            var outputs = new List<string>();
+            foreach (var source in clips)
+            {
+                var copy = UnityEngine.Object.Instantiate(source);
+                string cleanName = SanitizeFileName(string.IsNullOrEmpty(source.name) ? "Clip" : source.name);
+                copy.name = cleanName + "_Editable";
+                string candidate = targetDir + "/" + copy.name + ".anim";
+                string uniquePath = AssetDatabase.GenerateUniqueAssetPath(candidate);
+                AssetDatabase.CreateAsset(copy, uniquePath);
+                outputs.Add(uniquePath);
+            }
+
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh();
+            return outputs.ToArray();
+        }
+
+        // ---------------------------------------------------------------------
+        // 2. Export Humanoid Mapping (.ht) for DotAnim Load Avatar
+        // ---------------------------------------------------------------------
+
+        [MenuItem("Tools/DotAnim/Export Humanoid Mapping (.ht)", false, 101)]
+        [MenuItem("Assets/DotAnim/Export Humanoid Mapping (.ht)", false, 2001)]
+        public static void ExportSelectedHumanTemplateMenu()
+        {
+            var paths = GetSelectedAssetPaths();
+            if (paths.Length == 0)
+            {
+                Notify("Select a Humanoid Avatar or FBX asset in the Project window.", true);
+                return;
+            }
+
+            string sourcePath = paths[0];
+            string defaultDir = Path.GetDirectoryName(Path.GetFullPath(sourcePath)) ?? Application.dataPath;
+            string defaultName = SanitizeFileName(Path.GetFileNameWithoutExtension(sourcePath)) + ".ht";
+            string outputPath = EditorUtility.SaveFilePanel("Export Unity HumanTemplate (.ht)", defaultDir, defaultName, "ht");
+            if (string.IsNullOrEmpty(outputPath))
+            {
+                return;
+            }
+
+            try
+            {
+                string written = ExportHumanTemplate(sourcePath, outputPath);
+                Notify("Exported Humanoid template:\n" + written, false);
+            }
+            catch (Exception ex)
+            {
+                Notify("Could not export Humanoid template:\n" + ex.Message, true);
+            }
+        }
+
+        public static string ExportHumanTemplate(string assetPath, string outputPath)
+        {
+            if (string.IsNullOrEmpty(assetPath))
+            {
+                throw new ArgumentException("Asset path is required.", nameof(assetPath));
+            }
+            if (string.IsNullOrEmpty(outputPath))
+            {
+                throw new ArgumentException("Output path is required.", nameof(outputPath));
+            }
+
+            HumanDescription description;
+            if (!TryGetHumanDescription(assetPath, out description) || description.human == null || description.human.Length == 0)
+            {
+                throw new InvalidOperationException("No valid Humanoid HumanDescription found on '" + assetPath + "'.");
+            }
+
+            string templateName = Path.GetFileNameWithoutExtension(outputPath);
+            var sb = new StringBuilder();
+            sb.Append("%YAML 1.1\n");
+            sb.Append("%TAG !u! tag:unity3d.com,2011:\n");
+            sb.Append("--- !u!1105 &110500000\n");
+            sb.Append("HumanTemplate:\n");
+            sb.Append("  m_ObjectHideFlags: 0\n");
+            sb.Append("  m_CorrespondingSourceObject: {fileID: 0}\n");
+            sb.Append("  m_PrefabInstance: {fileID: 0}\n");
+            sb.Append("  m_PrefabAsset: {fileID: 0}\n");
+            sb.Append("  m_Name: ").Append(FormatYamlScalar(templateName)).Append('\n');
+            sb.Append("  m_BoneTemplate:\n");
+
+            foreach (var bone in description.human)
+            {
+                if (string.IsNullOrEmpty(bone.humanName) || string.IsNullOrEmpty(bone.boneName))
+                {
+                    continue;
+                }
+                sb.Append("    ")
+                  .Append(FormatYamlScalar(bone.humanName))
+                  .Append(": ")
+                  .Append(FormatYamlScalar(bone.boneName))
+                  .Append('\n');
+            }
+
+            string parent = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+
+            File.WriteAllText(outputPath, sb.ToString(), new UTF8Encoding(false));
+            return outputPath;
+        }
+
+        private static bool TryGetHumanDescription(string assetPath, out HumanDescription description)
+        {
+            var avatar = AssetDatabase.LoadAssetAtPath<Avatar>(assetPath);
+            if (avatar == null)
+            {
+                foreach (var obj in AssetDatabase.LoadAllAssetsAtPath(assetPath))
+                {
+                    if (obj is Avatar subAvatar)
+                    {
+                        avatar = subAvatar;
+                        break;
+                    }
+                }
+            }
+
+            if (avatar != null && avatar.isValid && avatar.isHuman && avatar.humanDescription.human != null && avatar.humanDescription.human.Length > 0)
+            {
+                description = avatar.humanDescription;
+                return true;
+            }
+
+            if (AssetImporter.GetAtPath(assetPath) is ModelImporter importer &&
+                importer.animationType == ModelImporterAnimationType.Human &&
+                importer.humanDescription.human != null &&
+                importer.humanDescription.human.Length > 0)
+            {
+                description = importer.humanDescription;
+                return true;
+            }
+
+            description = default;
+            return false;
+        }
+
+        // ---------------------------------------------------------------------
+        // 3. Preflight Check Selected .anim
+        // ---------------------------------------------------------------------
+
+        [MenuItem("Tools/DotAnim/Preflight Check Selected .anim", false, 102)]
+        [MenuItem("Assets/DotAnim/Preflight Check Selected .anim", false, 2002)]
+        public static void PreflightSelectedMenu()
+        {
+            var paths = GetSelectedAssetPaths();
+            var summaries = new List<string>();
+            foreach (var assetPath in paths)
+            {
+                if (!assetPath.EndsWith(".anim", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var report = InspectAnimFile(Path.GetFullPath(assetPath));
+                Debug.Log("[DotAnim Preflight] " + assetPath + ": " + report.Summary);
+                summaries.Add(Path.GetFileName(assetPath) + "\n  " + report.Summary);
+            }
+
+            if (summaries.Count == 0)
+            {
+                Notify("Select one or more .anim files in the Project window.", true);
+                return;
+            }
+
+            Notify(string.Join("\n\n", summaries), false);
+        }
+
+        public static PreflightReport InspectAnimFile(string filePath)
+        {
+            byte[] raw = File.ReadAllBytes(filePath);
+            if (raw.Length == 0 || Array.IndexOf(raw, (byte)0) >= 0)
+            {
+                return BuildBinaryReport();
+            }
+
+            string text;
+            try
+            {
+                var strictUtf8 = new UTF8Encoding(false, true);
+                int offset = raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF ? 3 : 0;
+                text = strictUtf8.GetString(raw, offset, raw.Length - offset);
+            }
+            catch (DecoderFallbackException)
+            {
+                return BuildBinaryReport();
+            }
+
+            string[] lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            int clipIndex = -1;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (lines[i].StartsWith("AnimationClip:", StringComparison.Ordinal))
+                {
+                    clipIndex = i;
+                    break;
+                }
+            }
+
+            if (clipIndex < 0)
+            {
+                return BuildBinaryReport();
+            }
+
+            int serializedVersion = 0;
+            bool isLegacy = false;
+            bool hasHumanoidStream = false;
+            int activationTracks = 0;
+            var unsupported = new List<string>();
+            var unityOwned = new List<string>();
+            var seenOwned = new HashSet<string>(StringComparer.Ordinal);
+
+            string currentSection = string.Empty;
+            string pendingAttribute = null;
+            int pendingClassId = -1;
+
+            Action flushFloatCurve = () =>
+            {
+                if (pendingAttribute == null)
+                {
+                    return;
+                }
+                if (pendingClassId == 95)
+                {
+                    hasHumanoidStream = true;
+                }
+                else if (pendingAttribute == "m_IsActive" && pendingClassId == 1)
+                {
+                    activationTracks++;
+                }
+                else if (pendingAttribute == "m_Enabled" ||
+                         pendingAttribute.StartsWith("material.", StringComparison.Ordinal) ||
+                         pendingAttribute == "field of view")
+                {
+                    string label = pendingAttribute.StartsWith("material.", StringComparison.Ordinal)
+                        ? "material.*"
+                        : pendingAttribute;
+                    if (seenOwned.Add(label))
+                    {
+                        unityOwned.Add(label);
+                    }
+                }
+                pendingAttribute = null;
+                pendingClassId = -1;
+            };
+
+            for (int i = clipIndex + 1; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                if (line.StartsWith("---", StringComparison.Ordinal))
+                {
+                    break;
+                }
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                int indent = CountLeadingSpaces(line);
+                string trimmed = line.Trim();
+
+                if (indent == 2 && !trimmed.StartsWith("-", StringComparison.Ordinal))
+                {
+                    flushFloatCurve();
+                    int colon = trimmed.IndexOf(':');
+                    if (colon <= 0)
+                    {
+                        continue;
+                    }
+                    string key = trimmed.Substring(0, colon);
+                    string val = trimmed.Substring(colon + 1).Trim();
+                    currentSection = key;
+
+                    if (key == "serializedVersion" && int.TryParse(val, out int ver))
+                    {
+                        serializedVersion = ver;
+                    }
+                    else if (key == "m_Legacy")
+                    {
+                        isLegacy = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (Array.IndexOf(UnsupportedSectionNames, key) >= 0)
+                    {
+                        if (!string.IsNullOrEmpty(val) && val != "[]" && val != "{}")
+                        {
+                            unsupported.Add(key);
+                        }
+                    }
+                    continue;
+                }
+
+                if (Array.IndexOf(UnsupportedSectionNames, currentSection) >= 0)
+                {
+                    if (trimmed.StartsWith("-", StringComparison.Ordinal) && !unsupported.Contains(currentSection))
+                    {
+                        unsupported.Add(currentSection);
+                    }
+                    continue;
+                }
+
+                if (currentSection == "m_FloatCurves")
+                {
+                    if (indent == 2 || (indent <= 4 && trimmed.StartsWith("-", StringComparison.Ordinal)))
+                    {
+                        flushFloatCurve();
+                    }
+                    if (trimmed.StartsWith("attribute:", StringComparison.Ordinal))
+                    {
+                        pendingAttribute = UnquoteYamlScalar(trimmed.Substring("attribute:".Length).Trim());
+                    }
+                    else if (trimmed.StartsWith("classID:", StringComparison.Ordinal) &&
+                             int.TryParse(trimmed.Substring("classID:".Length).Trim(), out int cid))
+                    {
+                        pendingClassId = cid;
+                    }
+                }
+            }
+
+            flushFloatCurve();
+
+            string clipType = isLegacy ? "Legacy" : (hasHumanoidStream ? "Humanoid" : "Generic");
+            var notes = new List<string>
+            {
+                "Text YAML v" + serializedVersion,
+                "Type: " + clipType,
+            };
+
+            if (unsupported.Count > 0)
+            {
+                notes.Add("Unsupported/protected sections: " + string.Join(", ", unsupported) + " (DotAnim blocks destructive overwrite)");
+            }
+            if (activationTracks > 0)
+            {
+                notes.Add("Activation tracks (m_IsActive): " + activationTracks + " (enable 'Unity Activation Tracks' in DotAnim to edit)");
+            }
+            if (unityOwned.Count > 0)
+            {
+                notes.Add("Unity-owned curves: " + string.Join(", ", unityOwned));
+            }
+            if (unsupported.Count == 0 && activationTracks == 0 && unityOwned.Count == 0)
+            {
+                notes.Add("Ready for direct DotAnim import & sync");
+            }
+
+            return new PreflightReport
+            {
+                IsTextYaml = true,
+                SerializedVersion = serializedVersion,
+                ClipType = clipType,
+                ActivationTracks = activationTracks,
+                UnsupportedSections = unsupported.ToArray(),
+                UnityOwnedComponents = unityOwned.ToArray(),
+                Summary = string.Join(" | ", notes),
+            };
+        }
+
+        private static PreflightReport BuildBinaryReport()
+        {
+            return new PreflightReport
+            {
+                IsTextYaml = false,
+                SerializedVersion = 0,
+                ClipType = "Unknown",
+                ActivationTracks = 0,
+                UnsupportedSections = Array.Empty<string>(),
+                UnityOwnedComponents = Array.Empty<string>(),
+                Summary = "Binary .anim detected — " + ForceTextGuidance,
+            };
+        }
+
+        // ---------------------------------------------------------------------
+        // 4. Optional Offline DotAnim Studio CLI Batch Runner Window
+        // ---------------------------------------------------------------------
+
+        [MenuItem("Tools/DotAnim/Studio CLI Batch Runner…", false, 120)]
+        public static void OpenStudioCliRunner()
+        {
+            StudioCliRunnerWindow.ShowWindow();
+        }
+
+        public static string BuildCliArguments(string subcommand, string inputPath, string outputPath, string extraArgs)
+        {
+            var parts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(subcommand))
+            {
+                parts.Add(subcommand.Trim());
+            }
+            if (!string.IsNullOrWhiteSpace(inputPath))
+            {
+                parts.Add(QuoteArgument(inputPath.Trim()));
+            }
+            if (!string.IsNullOrWhiteSpace(outputPath))
+            {
+                parts.Add("-o");
+                parts.Add(QuoteArgument(outputPath.Trim()));
+            }
+            if (!string.IsNullOrWhiteSpace(extraArgs))
+            {
+                parts.Add(extraArgs.Trim());
+            }
+            return string.Join(" ", parts);
+        }
+
+        // ---------------------------------------------------------------------
+        // Shared Utilities
+        // ---------------------------------------------------------------------
+
+        private static string[] GetSelectedAssetPaths()
+        {
+            var paths = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var obj in Selection.objects)
+            {
+                string path = AssetDatabase.GetAssetPath(obj);
+                if (!string.IsNullOrEmpty(path) && seen.Add(path))
+                {
+                    paths.Add(path);
+                }
+            }
+            return paths.ToArray();
+        }
+
+        private static void Notify(string message, bool warning)
+        {
+            if (warning)
+            {
+                Debug.LogWarning("[DotAnim] " + message);
+            }
+            else
+            {
+                Debug.Log("[DotAnim] " + message);
+            }
+            if (!Application.isBatchMode)
+            {
+                EditorUtility.DisplayDialog("DotAnim Unity Helper", message, "OK");
+            }
+        }
+
+        private static int CountLeadingSpaces(string line)
+        {
+            int count = 0;
+            while (count < line.Length && line[count] == ' ')
+            {
+                count++;
+            }
+            return count;
+        }
+
+        private static string SanitizeFileName(string name)
+        {
+            var sb = new StringBuilder(name.Length);
+            var invalid = Path.GetInvalidFileNameChars();
+            foreach (char ch in name)
+            {
+                sb.Append(Array.IndexOf(invalid, ch) >= 0 ? '_' : ch);
+            }
+            string clean = sb.ToString().Trim();
+            return string.IsNullOrEmpty(clean) ? "Clip" : clean;
+        }
+
+        private static string FormatYamlScalar(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return "''";
+            }
+            bool needsQuote = value[0] == ' ' || value[value.Length - 1] == ' ';
+            if (!needsQuote)
+            {
+                for (int i = 0; i < value.Length; i++)
+                {
+                    char c = value[i];
+                    if (c == ':' || c == '#' || c == '\'' || c == '"' || c == '{' || c == '}' ||
+                        c == '[' || c == ']' || c == ',' || c == '&' || c == '*' || c == '!' ||
+                        c == '|' || c == '>' || c == '%' || c == '@' || c == '`' || c < 32)
+                    {
+                        needsQuote = true;
+                        break;
+                    }
+                }
+            }
+            return needsQuote ? "'" + value.Replace("'", "''") + "'" : value;
+        }
+
+        private static string UnquoteYamlScalar(string value)
+        {
+            if (value.Length >= 2 && value[0] == '\'' && value[value.Length - 1] == '\'')
+            {
+                return value.Substring(1, value.Length - 2).Replace("''", "'");
+            }
+            if (value.Length >= 2 && value[0] == '"' && value[value.Length - 1] == '"')
+            {
+                return value.Substring(1, value.Length - 2).Replace("\\\"", "\"");
+            }
+            return value;
+        }
+
+        private static string QuoteArgument(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return "\"\"";
+            }
+            return "\"" + value.Replace("\"", "\\\"") + "\"";
+        }
+
+        private sealed class StudioCliRunnerWindow : EditorWindow
+        {
+            private const string PrefPrefix = "DotAnim.CliRunner.";
+            private static readonly string[] Subcommands = { "inspect", "validate", "retarget", "vrchat-split", "export" };
+
+            private string _pythonPath;
+            private string _cliEntry;
+            private int _subcommandIndex;
+            private string _inputPath;
+            private string _outputPath;
+            private string _extraArgs;
+            private string _logOutput = string.Empty;
+            private Vector2 _scroll;
+
+            public static void ShowWindow()
+            {
+                var window = GetWindow<StudioCliRunnerWindow>("DotAnim Studio CLI");
+                window.minSize = new Vector2(460f, 320f);
+                window.Show();
+            }
+
+            private void OnEnable()
+            {
+                _pythonPath = EditorPrefs.GetString(PrefPrefix + "pythonPath", "python");
+                _cliEntry = EditorPrefs.GetString(PrefPrefix + "cliEntry", "-m dotanim_studio.cli");
+                _subcommandIndex = Mathf.Clamp(EditorPrefs.GetInt(PrefPrefix + "subcommandIndex", 0), 0, Subcommands.Length - 1);
+                _inputPath = EditorPrefs.GetString(PrefPrefix + "inputPath", string.Empty);
+                _outputPath = EditorPrefs.GetString(PrefPrefix + "outputPath", string.Empty);
+                _extraArgs = EditorPrefs.GetString(PrefPrefix + "extraArgs", string.Empty);
+            }
+
+            private void OnGUI()
+            {
+                EditorGUILayout.HelpBox(
+                    "Optional offline launcher for DotAnim Studio zero-bpy CLI. Free DotAnim users do not need this window.",
+                    MessageType.Info);
+
+                EditorGUI.BeginChangeCheck();
+                _pythonPath = EditorGUILayout.TextField("Python Executable", _pythonPath);
+                _cliEntry = EditorGUILayout.TextField("CLI Entry", _cliEntry);
+                _subcommandIndex = EditorGUILayout.Popup("Subcommand", _subcommandIndex, Subcommands);
+                _inputPath = EditorGUILayout.TextField("Input (.anim / Dir)", _inputPath);
+                _outputPath = EditorGUILayout.TextField("Output Path", _outputPath);
+                _extraArgs = EditorGUILayout.TextField("Extra Arguments", _extraArgs);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    EditorPrefs.SetString(PrefPrefix + "pythonPath", _pythonPath);
+                    EditorPrefs.SetString(PrefPrefix + "cliEntry", _cliEntry);
+                    EditorPrefs.SetInt(PrefPrefix + "subcommandIndex", _subcommandIndex);
+                    EditorPrefs.SetString(PrefPrefix + "inputPath", _inputPath);
+                    EditorPrefs.SetString(PrefPrefix + "outputPath", _outputPath);
+                    EditorPrefs.SetString(PrefPrefix + "extraArgs", _extraArgs);
+                }
+
+                string cliArgs = BuildCliArguments(Subcommands[_subcommandIndex], _inputPath, _outputPath, _extraArgs);
+                string fullArgs = string.IsNullOrWhiteSpace(_cliEntry) ? cliArgs : _cliEntry.Trim() + " " + cliArgs;
+                string preview = (_pythonPath ?? "python").Trim() + " " + fullArgs;
+
+                EditorGUILayout.Space(4f);
+                EditorGUILayout.LabelField("Command Preview", EditorStyles.boldLabel);
+                EditorGUILayout.SelectableLabel(preview, EditorStyles.textField, GUILayout.Height(EditorGUIUtility.singleLineHeight * 2f));
+
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    if (GUILayout.Button("Copy Command"))
+                    {
+                        EditorGUIUtility.systemCopyBuffer = preview;
+                        _logOutput = "Copied command to clipboard.";
+                    }
+                    if (GUILayout.Button("Run Offline CLI"))
+                    {
+                        RunOfflineProcess(_pythonPath, fullArgs);
+                    }
+                }
+
+                EditorGUILayout.Space(4f);
+                EditorGUILayout.LabelField("Output", EditorStyles.boldLabel);
+                _scroll = EditorGUILayout.BeginScrollView(_scroll, GUILayout.ExpandHeight(true));
+                EditorGUILayout.TextArea(_logOutput, GUILayout.ExpandHeight(true));
+                EditorGUILayout.EndScrollView();
+            }
+
+            private void RunOfflineProcess(string executable, string arguments)
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = string.IsNullOrWhiteSpace(executable) ? "python" : executable.Trim(),
+                        Arguments = arguments,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true,
+                    };
+
+                    var stdout = new StringBuilder();
+                    var stderr = new StringBuilder();
+                    using (var process = Process.Start(psi))
+                    {
+                        if (process == null)
+                        {
+                            _logOutput = "Failed to start CLI process.";
+                            return;
+                        }
+                        process.OutputDataReceived += (_, e) => { if (e.Data != null) stdout.AppendLine(e.Data); };
+                        process.ErrorDataReceived += (_, e) => { if (e.Data != null) stderr.AppendLine(e.Data); };
+                        process.BeginOutputReadLine();
+                        process.BeginErrorReadLine();
+
+                        if (!process.WaitForExit(60000))
+                        {
+                            try { process.Kill(); } catch (InvalidOperationException) { }
+                            _logOutput = "CLI process timed out after 60 seconds.\n" + stdout + stderr;
+                        }
+                        else
+                        {
+                            process.WaitForExit();
+                            _logOutput = "Exit code: " + process.ExitCode + "\n" + stdout + stderr;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logOutput = "CLI execution failed: " + ex.Message;
+                }
+                Repaint();
+            }
+        }
+    }
+}
+#endif
