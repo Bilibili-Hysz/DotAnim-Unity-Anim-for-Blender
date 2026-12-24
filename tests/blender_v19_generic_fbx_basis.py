@@ -154,6 +154,32 @@ class FbxBasis(ClipOperators):
         self.addCleanup(bpy.data.actions.remove, action)
         self.check_generic(action, tracks)
 
+    def test_mirrored_armature_object_keeps_unity_scale_axes(self):
+        for scale in ((.8, -1.2, .9), (.8, 1.2, -.9), (.8, -1.2, -.9)):
+            with self.subTest(scale=scale):
+                tracks = [transform('', scale)]
+                clip = AnimClipIR('Mirrored object', ClipType.GENERIC, RATE, tracks)
+                action = import_generic_clip(clip, self.arm, rotation_mode='QUATERNION')
+                self.addCleanup(bpy.data.actions.remove, action)
+                self.check_generic(action, tracks)
+
+    def test_armature_delta_scale_crossing_keeps_unkeyed_rotation(self):
+        self.arm.rotation_euler = (.3, -.6, .25)
+        self.arm.delta_scale = (1, -2, -.5)
+        self.arm.constraints.new('COPY_LOCATION').target = self.object('Offset')
+        for frame, scale in ((1, (1, -1, 3)), (3, (1, 1, 3))):
+            self.arm.scale = scale
+            self.arm.keyframe_insert('scale', frame=frame)
+        action = self.arm.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, action)
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            (track,) = export_generic_clip(action, self.arm, evaluation_mode=mode).transform_tracks
+            self.assertEqual(track.path, '')
+            self.assertIsNone(track.rotation)
+            for frame, expected in ((1, (1, -1.5, 2)), (2, (1, -1.5, 0)), (3, (1, -1.5, -2))):
+                actual = tuple(evaluate_curve(axis, (frame - 1) / RATE) for axis in track.scale)
+                self.assertLess(dist(actual, expected), 1e-5, (mode, frame, actual))
+
     def test_hybrid_mapped_body_and_extra_ear(self):
         bpy.ops.object.mode_set(mode='EDIT')
         ear = self.arm.data.edit_bones.new('Ear')

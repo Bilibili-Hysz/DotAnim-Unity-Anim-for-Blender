@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, cast
 import bpy
 from mathutils import Matrix
 
-from ..core.humanoid.visual_pose import mat3_polar_rotation
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, TransformTrack
 from ..core.math_utils import (
     Quat,
@@ -23,7 +22,6 @@ from ..core.math_utils import (
     blender_pos_to_unity,
     blender_quat_to_unity,
     blender_scale_to_unity,
-    mat3_to_quat,
     pose_basis_to_local_transform,
     quat_dot,
     quat_normalize,
@@ -43,6 +41,7 @@ from .clip_metadata import (
     read_clip_sample_rate,
     restore_clip_metadata,
     store_clip_metadata,
+    stored_sampled_rotations,
     validate_target,
 )
 from .activation_tracks import export_activation_tracks, import_activation_tracks
@@ -59,6 +58,7 @@ from .curve_import import validate_import_timing
 from .curve_infinity import CLAMPED, Infinity, shared_curve_infinity
 from .object_hierarchy import export_hierarchy_clip, hierarchy_export_channels, import_hierarchy_clip
 from .options import ExportBuildContext
+from .source_fidelity import sampled_rotation_digest
 from .track_codec import (
     BONE_CHANNELS,
     IDENTITY_MAT4,
@@ -73,6 +73,7 @@ from .track_codec import (
     import_extra_transforms,
     object_rotation_channels,
     parent_rest,
+    polar_rotation_scale,
     rotation_channel,
     shape_key_binding,
 )
@@ -152,6 +153,7 @@ def import_generic_clip(
             bindings[armature_obj] = slot
         consumed_floats: set[int] = set()
         unmatched_transforms: list[TransformTrack | FloatTrack] = []
+        sampled_bones = {}
         import_extra_transforms(
             clip,
             armature_obj,
@@ -169,6 +171,7 @@ def import_generic_clip(
             unmatched_transforms=unmatched_transforms,
             action=action,
             slot=slot,
+            sampled_bone_rotations=sampled_bones,
         )
         import_blendshapes(
             clip,
@@ -189,6 +192,12 @@ def import_generic_clip(
             assign=assign, rate=rate, frame_start=frame_start, consumed_floats=consumed_floats,
             transaction=rollback, include_activation_tracks=include_activation_tracks, scene=scene,
         )
+        sampled_rotations = {}
+        if sampled_bones:
+            curves = slot_fcurves(action, slot)
+            for name, source in sampled_bones.items():
+                digest = sampled_rotation_digest(armature_obj, rig, name, curves, rate, frame_start)
+                sampled_rotations[digest] = source
         store_clip_metadata(
             action,
             clip,
@@ -197,6 +206,7 @@ def import_generic_clip(
             frame_start=frame_start,
             exclude_float_ids=consumed_floats,
             passthrough_transforms=unmatched_transforms,
+            sampled_rotations=sampled_rotations,
         )
     return action
 
@@ -268,23 +278,21 @@ def orthogonal_quaternion(linear: Matrix, scale: float) -> Quat:
     return cast(Quat, tuple(-v for v in q)) if q[component] < 0.0 else q
 
 
-def _visual_trs(matrix: Matrix, *, bone: bool = False) -> tuple[Vec3, Quat, Vec3]:
+def _visual_trs(matrix: Matrix, *, bone: bool = False, authored_scale: Vec3 | None = None) -> tuple[Vec3, Quat, Vec3]:
     if bone:
         to_pos, to_quat, to_scale = blender_bone_pos_to_unity, blender_bone_quat_to_unity, blender_bone_scale_to_unity
     else:
         to_pos, to_quat, to_scale = blender_pos_to_unity, blender_quat_to_unity, blender_scale_to_unity
     position = to_pos(tuple(matrix.translation))
-    if (uniform := uniform_rotation(matrix)) is not None:
+    if (authored_scale is None or min(authored_scale) >= 0) and (uniform := uniform_rotation(matrix)) is not None:
         linear, scale = uniform
         return (
             position,
             to_quat(orthogonal_quaternion(linear, scale)),
             to_scale(tuple(linear.to_scale())),
         )
-    rotation = mat3_polar_rotation(matrix)
-    # The diagonal of RᵀM is the representable signed scale after removing shear.
-    scale = tuple(sum(rotation[i][j] * matrix[i][j] for i in range(3)) for j in range(3))
-    return position, to_quat(mat3_to_quat(rotation)), to_scale(scale)
+    rotation, scale = polar_rotation_scale(matrix, authored_scale)
+    return position, to_quat(rotation), to_scale(scale)
 
 
 def _visual_bone_trs(local: Matrix, pose_scale: Vec3) -> tuple[Vec3, Quat, Vec3]:
@@ -396,14 +404,15 @@ class _VisualTransforms:
 
     def append(self, evaluated: bpy.types.Object, index: int, *, include_root: bool) -> None:
         if include_root:
+            authored_scale = tuple(evaluated.scale * evaluated.delta_scale)
             # Use the initial object placement as rest. A constant constraint offset
             # is visible too, so compare it with the unconstrained local placement.
             if self.root.rest is None and evaluated.constraints:
                 basis = evaluated.matrix_basis
                 if evaluated.parent:
                     basis = evaluated.matrix_parent_inverse @ basis
-                self.root.rest = _visual_trs(basis)
-            self.root.append(_visual_trs(evaluated.matrix_local), index)
+                self.root.rest = _visual_trs(basis, authored_scale=authored_scale)
+            self.root.append(_visual_trs(evaluated.matrix_local, authored_scale=authored_scale), index)
         for name, track in self.bones.items():
             pb = evaluated.pose.bones[name]
             local = pb.parent.matrix.inverted_safe() @ pb.matrix if pb.parent else pb.matrix
@@ -767,6 +776,19 @@ def export_generic_clip(
                 frame_range=bounds,
                 sample_cycles=sample_cycles,
             )
+            if not sample_cycles and (sources := stored_sampled_rotations(action, metadata_slot)):
+                by_path = {track.path: track for track in bone_tracks}
+                for digest, source in sources.items():
+                    bone = rig.bones.get(source.path)
+                    if bone is None or not source.rotation:
+                        continue
+                    path = f"{rig.armature_name}/{bone.path}" if include_armature_prefix else bone.path
+                    track = by_path.get(path)
+                    if track and track.rotation and digest == sampled_rotation_digest(
+                        armature_obj, rig, bone.name, fcurves, rate, frame_start
+                    ):
+                        track.rotation = source.rotation
+                        track.section_meta["rotation"] = source.curve_meta("rotation")
             clip.transform_tracks = [root_track, *bone_tracks] if root_track is not None else bone_tracks
         if include_blendshapes:
             clip.float_tracks = export_blendshapes(

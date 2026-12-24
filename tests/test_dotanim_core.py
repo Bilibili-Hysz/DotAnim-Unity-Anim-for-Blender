@@ -1164,6 +1164,61 @@ class CoreRoundTrips(unittest.TestCase):
             self.assertEqual(key.weighted_mode, 3)
         self.assertEqual((keys[0].out_weight, keys[1].in_weight), (.65, .18))
 
+    def test_align_periodic_derivatives_and_unweighted_subdivision(self):
+        for weighted in (False, True):
+            keys = [Keyframe(0, 0, out_slope=3), Keyframe(1, 0, in_slope=-1)]
+            if weighted:
+                keys[0].weighted_mode, keys[0].out_weight = 2, .45
+                keys[1].weighted_mode, keys[1].in_weight = 1, .15
+            for mode in (0, 1, 3, 4):
+                with self.subTest(weighted=weighted, mode=mode):
+                    times = [-1, -.8, -.3, 0, .6, 1, 1.2, 1.7, 2]
+                    aligned = align_keys(keys, times, mode, mode)
+                    if not weighted:
+                        self.assertTrue(all(key.weighted_mode == 0 for key in aligned))
+                    for index in (1, 2, 4, 6, 7):
+                        key = aligned[index]
+                        h = 1e-6
+                        slope = (evaluate_curve(keys, key.time + h, mode, mode)
+                                 - evaluate_curve(keys, key.time - h, mode, mode)) / (2 * h)
+                        self.assertAlmostEqual(key.in_slope, slope, places=8)
+                        self.assertAlmostEqual(key.out_slope, slope, places=8)
+                    for i in range(-99, 200):
+                        time = i / 100
+                        self.assertAlmostEqual(evaluate_curve(aligned, time),
+                                               evaluate_curve(keys, time, mode, mode), places=11)
+
+    def test_align_fractional_ping_pong_turns(self):
+        keys = [Keyframe(.1, 0, out_slope=2), Keyframe(.1 + .2, 1, in_slope=3)]
+        times = [.1 + i * .2 for i in range(-4, 5)]
+        aligned = align_keys(keys, times, 0, 0)
+        for i, key in enumerate(aligned[1:-1], 1):
+            self.assertEqual((key.in_slope, key.out_slope), (3, -3) if i % 2 else (-2, 2))
+
+    def test_align_sparse_periodic_knots_across_seams(self):
+        keys = [Keyframe(0, 0), Keyframe(1, 1)]
+        for mode, sign in ((0, -1), (1, 1)):
+            aligned = align_keys(keys, [-2, -.25, 0, 1, 1.25, 3], mode, mode)
+            for key in (aligned[1], aligned[-2]):
+                self.assertAlmostEqual(key.in_slope, sign * 1.125)
+                self.assertAlmostEqual(key.out_slope, sign * 1.125)
+        clamped = align_keys(keys, [-1, 0, .25, 1, 2], 2, 2)
+        self.assertEqual((clamped[0].out_slope, clamped[-1].in_slope), (0, 0))
+
+    def test_weights_clamp_only_during_evaluation_and_handle_conversion(self):
+        for outgoing, incoming in ((-.5, 2.5), (2.5, -.5), (.2, .6)):
+            keys = [Keyframe(0, 0, weighted_mode=2, out_weight=outgoing),
+                    Keyframe(1, 1, weighted_mode=1, in_weight=incoming)]
+            values = [evaluate_curve(keys, i / 100) for i in range(101)]
+            self.assertEqual(values, sorted(values))
+            points = unity_keyframes_to_blender_bezier(keys, 30, 0)
+            self.assertEqual(len(points), 2)
+            self.assertAlmostEqual(points[0].handle_right[0], 30 * min(1, max(0, outgoing)))
+            self.assertAlmostEqual(points[1].handle_left[0], 30 * (1 - min(1, max(0, incoming))))
+            for point in points:
+                self.assertTrue(all(map(isfinite, (*point.handle_left, *point.handle_right))))
+            self.assertEqual((keys[0].out_weight, keys[1].in_weight), (outgoing, incoming))
+
     def test_curve_infinity(self):
         keys = [Keyframe(0, 0, out_slope=4), Keyframe(1, 4, in_slope=4)]
         # Unity 6000.6.11f1 AnimationCurve.Evaluate wraps 0 as PingPong and 1 as Loop.

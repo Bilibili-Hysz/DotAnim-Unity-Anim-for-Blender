@@ -20,7 +20,8 @@ from dotanim.core.codec.yaml_bindings import (
 )
 from dotanim.core.codec.yaml_parser import inspect_anim_preview, parse_anim_bytes, parse_anim_file, parse_anim_text
 from dotanim.core.codec.yaml_writer import write_anim_text
-from dotanim.core.ir import AnimClipIR, ClipBinding, FloatTrack, Keyframe, ObjectRef
+from dotanim.core.ir import AnimClipIR, ClipBinding, ClipType, FloatTrack, Keyframe, ObjectRef
+from dotanim.core.yaml_lexer import parse_float
 
 MANIFEST = Path(__file__).resolve().parents[1] / "dotanim" / "blender_manifest.toml"
 
@@ -88,6 +89,18 @@ class ActivationCoreTests(unittest.TestCase):
             {"is_serialize_reference_curve": True},
         ):
             self.assertFalse(has_standard_activation_binding(_activation_track(), (_activation_binding(**bad_binding),)))
+
+    def test_activation_conflicts_use_unity_time_and_normalized_values(self):
+        for second_time in (1.0, 1.0 + 1e-9):
+            with self.subTest(second_time=second_time), self.assertRaises(ValueError):
+                _activation_track(((1.0, 0.0), (second_time, 1.0)))
+        with self.assertRaises(ValueError):
+            _activation_track(((1e40, 1.0),))
+        track = _activation_track(((1.0, 1.0), (1.0, 0.99999), (1.00001, 0.0)))
+        self.assertTrue(is_valid_binary_activation_track(track))
+        parsed = parse_anim_text(write_anim_text(AnimClipIR("Duplicate", float_tracks=[track])))
+        self.assertEqual(parsed.unsupported_sections, ())
+        self.assertEqual(parsed.float_tracks, [track])
 
     def test_yaml_round_trip_wire_format_and_binding(self):
         text = write_anim_text(AnimClipIR("Activation", float_tracks=[_activation_track(path="Hair/Ribbon")]))
@@ -159,6 +172,111 @@ class ActivationCoreTests(unittest.TestCase):
         with MANIFEST.open("rb") as handle:
             manifest = tomllib.load(handle)
         self.assertIn("Game Engine", manifest["tags"])
+
+
+class CodecRegressionTests(unittest.TestCase):
+    def test_complete_preview_verifies_binding_and_editor_mirror_above_128_kib(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "metadata.anim"
+        runtime = write_anim_text(AnimClipIR("Metadata", float_tracks=[_activation_track(((0.0, 1.0),))]))
+        mirror = (
+            "m_EditorCurves:\n  - curve: {m_Curve: [{time: 0, value: 1, inSlope: Infinity, outSlope: Infinity}]}\n"
+            "    path: Prop\n    attribute: m_IsActive\n    classID: 1"
+        )
+        padded = runtime.replace("AnimationClip:\n", "AnimationClip:\n#" + "x" * 160_000 + "\n")
+        text = padded.replace("m_EditorCurves: []", mirror)
+        for data, expected in (
+            (text, ()),
+            (text.replace(f"attribute: {ACTIVATION_BINDING_HASH}", "attribute: 42"), ("m_ClipBindingConstant",)),
+            (text.replace(mirror, mirror.replace("value: 1", "value: 0")), ("m_EditorCurves",)),
+            (padded.replace("m_EulerEditorCurves: []", "m_EulerEditorCurves:\n  - curve: []"), ("m_EulerEditorCurves",)),
+        ):
+            with self.subTest(expected=expected):
+                path.write_bytes(data.encode())
+                self.assertEqual(parse_anim_text(data).unsupported_sections, expected)
+                preview = inspect_anim_preview(path)
+                self.assertTrue(preview.complete)
+                self.assertEqual(preview.unsupported_sections, expected)
+
+    def test_large_preview_observes_middle_float_bindings_with_known_timing(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "middle.anim"
+        head = (
+            b"AnimationClip:\n  m_Legacy: 0\n  m_SampleRate: 24\n"
+            b"  m_AnimationClipSettings:\n    m_StartTime: 0\n    m_StopTime: 1\n"
+        )
+        bone = b"  m_PositionCurves:\n  - path: Hips\n"
+        root = b"  - attribute: RootT.x\n    classID: 95\n  - attribute: RootQ.w\n    classID: 95\n"
+        muscle = b"  - curve:\n" + b"    # padding\n" * 500 + b"    attribute: Spine Front-Back\n    classID: 95\n"
+        shape = b"  - attribute: blendShape.Smile\n    path: Face\n    classID: 137\n"
+        padding = b"#" + b"x" * 180_000 + b"\n"
+        tail = b"  m_Events: []\n#" + b"x" * 500_000 + b"\n"
+        for transforms, tracks, kind, shapes, unsupported in (
+            (bone, b" []\n", "Generic", False, ()),
+            (bone, b"\n" + root, "Type pending import", False, ()),
+            (b"", b"\n" + root, "Humanoid", False, ()),
+            (bone, b"\n" + root + muscle + shape, "Humanoid", True, ()),
+            (b"", b" [{attribute: speed}]\n", "Type pending import", False, ("m_FloatCurves",)),
+            (b"", b"\n    [{attribute: speed}]\n", "Type pending import", False, ("m_FloatCurves",)),
+            (b"", b"\n  - {attribute: speed}\n", "Type pending import", False, ("m_FloatCurves",)),
+        ):
+            with self.subTest(kind=kind, shapes=shapes, unsupported=unsupported):
+                path.write_bytes(head + transforms + padding + b"  m_FloatCurves:" + tracks + tail)
+                preview = inspect_anim_preview(path)
+                self.assertFalse(preview.complete)
+                self.assertEqual(preview.clip_type, kind)
+                self.assertEqual(preview.has_blendshapes, shapes)
+                self.assertEqual(preview.unsupported_sections, unsupported)
+        path.write_bytes(head + padding + bone + b"  m_FloatCurves:\n" + root + tail)
+        self.assertEqual(parse_anim_file(path).clip_type, ClipType.GENERIC)
+        self.assertEqual(inspect_anim_preview(path).clip_type, "Type pending import")
+
+    def test_large_preview_reports_only_populated_middle_sections(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "unsupported.anim"
+        head = b"AnimationClip:\n  m_Name: Middle\n  m_IntCurves:\n  - curve: []\n"
+        for offset in (160_000, 512 * 1024 - 8, 800_000):
+            for value, expected in (
+                (b" []\n", ("m_IntCurves",)),
+                (b"\n  - curve: []\n", ("m_IntCurves", "m_PPtrCurves", "m_CompressedRotationCurves")),
+            ):
+                with self.subTest(offset=offset, value=value):
+                    sections = b"\n  m_PPtrCurves:" + value + b"  m_CompressedRotationCurves:" + value
+                    path.write_bytes((head + b"#").ljust(offset, b"x") + sections + b"#" + b"x" * 500_000 + b"\n")
+                    preview = inspect_anim_preview(path)
+                    self.assertFalse(preview.complete)
+                    self.assertEqual(preview.unsupported_sections, expected)
+
+    def test_legacy_infinity_digits_in_scalar_and_vector_steps(self):
+        for token, expected in (("1.#INF00", math.inf), ("+1.#INF00", math.inf), ("-1.#INF00", -math.inf)):
+            with self.subTest(token=token):
+                self.assertEqual(parse_float(token), expected)
+                clip = parse_anim_text(
+                    "AnimationClip:\n  m_FloatCurves:\n  - curve:\n      m_Curve:\n"
+                    f"      - time: 0\n        value: 0\n        inSlope: {token} # step\n"
+                    "  m_PositionCurves:\n  - curve:\n      m_Curve:\n      - time: 0\n"
+                    f"        value: 0\n        outSlope: {{x: {token}, y: 0, z: 0}}\n"
+                )
+                self.assertEqual(clip.float_tracks[0].keyframes[0].in_slope, expected)
+                self.assertEqual(clip.transform_tracks[0].position[0][0].out_slope, expected)
+        for token in ("1.#INF00x", "1.#INF.0", "1.#QNAN00", "1.#IND00"):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                parse_float(token)
+
+    def test_clip_metadata_must_be_finite(self):
+        settings = (
+            "m_StartTime", "m_StopTime", "m_OrientationOffsetY", "m_Level", "m_CycleOffset", "m_AdditiveReferencePoseTime",
+        )
+        fields = [
+            "m_Bounds:\n    m_Center: {x: 0, y: VALUE, z: 0}",
+            "m_Bounds:\n    m_Extent: {x: 0, y: 0, z: VALUE}",
+            "m_Events:\n  - time: VALUE",
+        ]
+        fields.extend(f"m_AnimationClipSettings:\n    {name}: VALUE" for name in settings)
+        for field in fields:
+            text = f"AnimationClip:\n  {field}\n"
+            with self.subTest(field=field):
+                self.assertEqual(parse_anim_text(text.replace("VALUE", "0.25")).unsupported_sections, ())
+            for token in (".nan", "-Infinity", "1e400"):
+                with self.subTest(field=field, token=token), self.assertRaisesRegex(ValueError, "finite"):
+                    parse_anim_text(text.replace("VALUE", token))
 
 
 if __name__ == "__main__":

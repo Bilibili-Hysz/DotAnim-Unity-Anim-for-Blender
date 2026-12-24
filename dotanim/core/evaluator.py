@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Evaluate Unity scalar animation curves without Blender."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from itertools import pairwise
@@ -14,7 +14,6 @@ from .math_utils import (
     key_weight,
     quat_dot,
     quat_normalize,
-    split_bezier,
     unity_handle,
 )
 
@@ -225,55 +224,95 @@ def evaluate_curve_at_times(
     return [sample(time) for time in times]
 
 
+def _alignment_time(time, delta, first, last, pre, post):
+    """Map one side of a knot to its source time and playback direction."""
+    if time < first or (time == first and delta < 0):
+        mode = pre
+    elif time > last or (time == last and delta > 0):
+        mode = post
+    else:
+        return time, 1
+    wrapped = _wrap_time(time, first, last, mode)
+    if mode in CYCLE_INFINITY:
+        # The incoming side of a loop seam belongs to the previous period.
+        return (last if wrapped == first and delta < 0 else wrapped), 1
+    if mode in PING_PONG_INFINITY:
+        # Rounding a fractional period can put the modulo and the wrapped
+        # time on opposite sides of a turn. Choose the inward segment there.
+        span = last - first
+        tol = 8 * max(ulp(time), ulp(first), ulp(last), ulp(span))
+        if wrapped - first <= tol:
+            return first, 1 if delta > 0 else -1
+        if last - wrapped <= tol:
+            return last, -1 if delta > 0 else 1
+        return wrapped, -1 if (time - first) % (2 * span) > span else 1
+    return wrapped, 0
+
+
+def _aligned_handle(keys, times, time, neighbor, pre, post):
+    delta = neighbor - time
+    time, direction = _alignment_time(time, delta, times[0], times[-1], pre, post)
+    if not direction or not delta:
+        return 1 / 3, 0.0
+    forward = delta * direction > 0
+    index = bisect_right(times, time) if forward else bisect_left(times, time)
+    left, right = keys[index - 1], keys[index]
+    if stepped_interval(left, right):
+        return 1 / 3, float("inf")
+
+    span = right.time - left.time
+    fraction = (time - left.time) / span
+    outgoing, incoming = key_weight(left, 2), key_weight(right, 1)
+    if outgoing == incoming == 1 / 3:
+        # Hermite subdivision preserves the one-third handle widths exactly.
+        slope = (
+            6 * fraction * (1 - fraction) * (right.value - left.value) / span
+            + (1 - fraction) * (1 - 3 * fraction) * left.out_slope
+            + fraction * (3 * fraction - 2) * right.in_slope
+        )
+        return 1 / 3, direction * slope
+
+    # A subcurve's endpoint handle is one third of the derivative times
+    # its parameter span. Use local coordinates to avoid large time offsets.
+    u = bezier_parameter(fraction, outgoing, 1 - incoming)
+    other = fraction + direction * delta / span
+    v = bezier_parameter(min(1.0, max(0.0, other)), outgoing, 1 - incoming)
+    width = abs(v - u)
+    a, b, c = (1 - u)**2, 2 * u * (1 - u), u**2
+    dx = span * (a * outgoing + b * (1 - incoming - outgoing) + c * incoming)
+    rise = span * outgoing * left.out_slope
+    fall = span * incoming * right.in_slope
+    dy = a * rise + b * (right.value - left.value - rise - fall) + c * fall
+    weight, slope = unity_handle(dx * width, direction * dy * width, abs(delta))
+    # A sparse target interval may span several source segments. Only its
+    # endpoint derivative is defined by this segment in that case.
+    if other < -1e-12 or other > 1 + 1e-12 or abs(weight - 1 / 3) < 1e-12:
+        weight = 1 / 3
+    return weight, slope
+
+
 def align_keys(keys: list[Keyframe], times: list[float], pre: int, post: int) -> list[Keyframe]:
     """Subdivide weighted cubic segments at the requested ordered knot times."""
-    if [key.time for key in keys] == times:
-        return list(keys)
     key_times = [key.time for key in keys]
+    if key_times == times:
+        return list(keys)
+    if not keys or key_times[0] == key_times[-1]:
+        return [Keyframe(time, keys[-1].value if keys else 0.0) for time in times]
     result = []
     for time in times:
         index = bisect_right(key_times, time)
         if index and key_times[index - 1] == time:
-            key = keys[index - 1]
-            result.append(Keyframe(
-                key.time, key.value, key.in_slope, key.out_slope, key.tangent_mode,
-                key.weighted_mode, key.in_weight, key.out_weight,
-            ))
+            result.append(replace(keys[index - 1]))
         else:
             result.append(Keyframe(time, evaluate_curve(keys, time, pre, post)))
     for start, stop in pairwise(result):
-        segment = bisect_right(key_times, start.time)
-        if not 0 < segment < len(keys) or keys[segment].time < stop.time:
-            start.out_slope = stop.in_slope = (stop.value - start.value) / (stop.time - start.time)
-            start.weighted_mode &= ~2
-            stop.weighted_mode &= ~1
+        index = bisect_right(key_times, start.time)
+        if 0 < index < len(keys) and key_times[index - 1] == start.time and key_times[index] == stop.time:
             continue
-        left, right = keys[segment - 1 : segment + 1]
-        if start.time == left.time and stop.time == right.time:
-            continue
-        if stepped_interval(left, right):
-            start.out_slope = stop.in_slope = float("inf")
-            continue
-        span = right.time - left.time
-        outgoing, incoming = key_weight(left, 2), 1 - key_weight(right, 1)
-        first = bezier_parameter((start.time - left.time) / span, outgoing, incoming)
-        last = bezier_parameter((stop.time - left.time) / span, outgoing, incoming)
-        dx_left, dx_right = span * outgoing, span * key_weight(right, 1)
-        handles = (
-            (left.time, left.value),
-            (left.time + dx_left, left.value + dx_left * left.out_slope),
-            (right.time - dx_right, right.value - dx_right * right.in_slope),
-            (right.time, right.value),
-        )
-        controls, _ = split_bezier(handles, last)
-        _, controls = split_bezier(controls, first / last if last else 0.0)
-        width = stop.time - start.time
-        before, after = controls[1], controls[2]
-        outgoing, incoming = before[0] - start.time, stop.time - after[0]
-        start.out_weight, start.out_slope = unity_handle(outgoing, before[1] - start.value, width)
-        stop.in_weight, stop.in_slope = unity_handle(incoming, stop.value - after[1], width)
-        start.weighted_mode |= 2
-        stop.weighted_mode |= 1
+        start.out_weight, start.out_slope = _aligned_handle(keys, key_times, start.time, stop.time, pre, post)
+        stop.in_weight, stop.in_slope = _aligned_handle(keys, key_times, stop.time, start.time, pre, post)
+        start.weighted_mode = (start.weighted_mode & ~2) | (2 if start.out_weight != 1 / 3 else 0)
+        stop.weighted_mode = (stop.weighted_mode & ~1) | (1 if stop.in_weight != 1 / 3 else 0)
     return result
 
 

@@ -538,6 +538,7 @@ def store_clip_metadata(
     exclude_float_ids: set[int] | None = None,
     passthrough_transforms: list[TransformTrack | FloatTrack] | None = None,
     decoded_root_level: float = 0.0,
+    sampled_rotations: dict[str, TransformTrack] | None = None,
 ) -> None:
     source_max_time = max(
         (key.time for keys in iter_keyframe_channels(clip) for key in keys),
@@ -558,6 +559,10 @@ def store_clip_metadata(
     }
     if decoded_root_level:
         clip_metadata["decoded_root_level"] = decoded_root_level
+    if sampled_rotations:
+        payload = json.dumps(sampled_rotations, default=asdict, separators=(",", ":"))
+        clip_metadata["sampled_rotations"] = payload
+        clip_metadata["sampled_rotations_digest"] = sha256(payload.encode()).hexdigest()
     if is_valid_document_file_id(clip.document_file_id):
         clip_metadata["document_file_id"] = clip.document_file_id
     if flags := clip.object_hide_flags:
@@ -707,6 +712,21 @@ def _stored_track(entry, *, transform):
         raise ValueError
     entry["section_meta"] = {name: tuple(v) for name, v in meta.items()}
     return TransformTrack(**entry)
+
+
+def stored_sampled_rotations(action, slot):
+    """Read optional per-clip tangent provenance. Fall back to the sampled curves on damage."""
+    metadata = clip_metadata_record(action, slot)
+    payload = metadata.get("sampled_rotations")
+    if not isinstance(payload, str) or sha256(payload.encode()).hexdigest() != metadata.get("sampled_rotations_digest"):
+        return {}
+    try:
+        entries = json.loads(payload)
+        if isinstance(entries, dict) and all(isinstance(row, dict) for row in entries.values()):
+            return {digest: _stored_track(row, transform=True) for digest, row in entries.items()}
+    except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        pass
+    return {}
 
 
 def _stored_tracks(action, key, slot, clip, *, transform=False):

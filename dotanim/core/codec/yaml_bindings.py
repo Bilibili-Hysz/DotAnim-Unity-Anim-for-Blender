@@ -7,6 +7,7 @@ from zlib import crc32
 
 from ..humanoid.human_trait import IK_GOALS, MUSCLES, TDOF_BONES
 from ..ir import ClipBinding, FloatTrack, Keyframe, NULL_OBJECT_REF, ObjectRef, TransformTrack
+from ..math_utils import float32
 
 _TDOF_START = dict(zip(TDOF_BONES, (140, 143, 146, 152, 164, 176, 188), strict=True))
 
@@ -161,14 +162,22 @@ def make_activation_float_track(path: str, points: Sequence[tuple[float, float]]
     if not points:
         raise ValueError("Activation tracks require at least one keyframe")
     keys = []
-    previous_time = None
+    previous_unity_time = None
     for time, value in points:
-        if not isfinite(time) or (previous_time is not None and time < previous_time):
+        if not isfinite(time) or (keys and time < keys[-1].time):
             raise ValueError("Activation keyframe times must be finite and monotonic")
+        # The runtime reader compares times at Unity's float32 precision.
+        try:
+            unity_time = float32(time)
+        except OverflowError as error:
+            raise ValueError("Activation keyframe time exceeds Unity's float32 range") from error
+        binary_value = normalize_binary_activation_value(value)
+        if unity_time == previous_unity_time and binary_value != keys[-1].value:
+            raise ValueError("Conflicting activation values at the same keyframe time")
         keys.append(
             Keyframe(
                 time=float(time),
-                value=normalize_binary_activation_value(value),
+                value=binary_value,
                 in_slope=inf,
                 out_slope=inf,
                 tangent_mode=103,
@@ -177,7 +186,7 @@ def make_activation_float_track(path: str, points: Sequence[tuple[float, float]]
                 out_weight=0.0,
             )
         )
-        previous_time = time
+        previous_unity_time = unity_time
     return FloatTrack(
         path=path,
         attribute=ACTIVATION_ATTRIBUTE,

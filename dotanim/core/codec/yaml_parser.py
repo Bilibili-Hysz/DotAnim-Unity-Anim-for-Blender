@@ -43,6 +43,7 @@ from ..yaml_lexer import (
     CLIP_FIELDS,
     CURVE_FIELDS,
     EVENT_FIELDS,
+    INFINITY_TOKEN,
     RAW_REFERENCE_FIELDS,
     SETTINGS_FIELDS,
     TRANSFORM_SECTIONS,
@@ -75,7 +76,6 @@ _TRACK_FIELDS = {"attribute": "attribute", "classID": "class_id", "flags": "flag
 _KEY_NUMBERS = ("value", "inSlope", "outSlope", "inWeight", "outWeight")
 # Halfway from the largest binary32 value to 2**128, ties round to infinity.
 _FLOAT32_OVERFLOW = 2.0**128 - 2.0**103
-_STEP_SLOPE = re.compile(r"[+-]?(?:inf(?:inity)?|\.inf|1\.#inf|∞)|−∞", re.IGNORECASE)
 _HEADER_SCAN_LIMIT = 512 * 1024
 _PREVIEW_WINDOW = 128 * 1024
 _MIDDLE_SCAN_LIMIT = 16 * 1024 * 1024
@@ -84,8 +84,10 @@ _MIDDLE_SCAN_OVERLAP = 64
 _MIDDLE_SCALAR_WINDOW = 256
 _MIDDLE_SETTINGS_WINDOW = 4096
 _CLIP_START = re.compile(rb"(?m)^(?:\A\xef\xbb\xbf)?AnimationClip:")
-_MIDDLE_FIELD = re.compile(rb"m_(?:SampleRate|AnimationClipSettings|FloatCurves|EditorCurves|IntCurves):")
 _UNSUPPORTED_SECTIONS = ("m_PPtrCurves", "m_CompressedRotationCurves", "m_IntCurves")
+_MIDDLE_FIELD = re.compile(
+    rb"m_(?:SampleRate|AnimationClipSettings|(?:Float|Int|PPtr|CompressedRotation|Rotation|Euler|Position|Scale)Curves):"
+)
 _EDITOR_SECTIONS = ("m_EditorCurves", "m_EulerEditorCurves")
 _BLOCK_SECTIONS = (
     "m_FloatCurves",
@@ -185,7 +187,7 @@ def validate_key_numbers(value: float, in_slope: float, out_slope: float, in_wei
 
 def _require_step_token(text: str) -> None:
     # float() also returns infinity for overflowing decimal literals like 1e400.
-    if not _STEP_SLOPE.fullmatch(plain_scalar(text)):
+    if not INFINITY_TOKEN.fullmatch(plain_scalar(text)):
         raise ValueError("Animation keyframe values must be finite")
 
 
@@ -239,8 +241,12 @@ def _assign(
         value = parse_bool(text)
     elif isinstance(current, int):
         value = _int(text)
+    elif attribute in _TIMING_FIELDS:
+        value = _timing_float(text, attribute)
     elif isinstance(current, float):
-        value = _timing_float(text, attribute) if attribute in _TIMING_FIELDS else parse_float(text)
+        value = parse_float(text)
+        if isinstance(target, ClipSettings) and not isfinite(value):
+            raise ValueError(f"Animation setting must be finite ({attribute})")
     else:
         value = parse_string(text)
     setattr(target, attribute, value)
@@ -904,8 +910,10 @@ def _read_bounds_or_settings(key, value, lines, indent, clip, unsupported):
     field_indent = lines.current[0]
     for field, scalar in mapping(lines, field_indent):
         if key == "m_Bounds" and field in ("m_Center", "m_Extent"):
-            horizontal, vertical, depth = parse_vector(scalar, "xyz")
-            setattr(clip.bounds, field[2:].lower(), (horizontal, vertical, depth))
+            vector = parse_vector(scalar, "xyz")
+            if not all(map(isfinite, vector)):
+                raise ValueError(f"Animation bounds must be finite ({field})")
+            setattr(clip.bounds, field[2:].lower(), vector)
         elif key == "m_AnimationClipSettings" and field in SETTINGS_FIELDS:
             _assign(clip.settings, SETTINGS_FIELDS[field], scalar, lines, field_indent)
             if field == "m_StopTime":
@@ -1219,8 +1227,13 @@ class AnimHeaderPreview:
     complete: bool
 
 
-def _preview_float_tracks(lines: Lines, indent: int, *, at_eof: bool) -> Iterable[FloatTrack]:
+def _preview_float_tracks(
+    lines: Lines, indent: int, unsupported: dict[str, None], *, at_eof: bool
+) -> Iterable[FloatTrack]:
     for depth, first in sequence(lines, indent):
+        if _unsupported_flow_row(first):
+            unsupported["m_FloatCurves"] = None
+            continue
         track = FloatTrack("", "")
         for key, value in mapping(lines, depth, first):
             if key in ("attribute", "path"):
@@ -1276,7 +1289,7 @@ def _preview_document_end(data: bytes, start: int, *, at_eof: bool) -> int:
     return len(data)
 
 
-def _preview_chunk_tracks(chunk: bytes, indent: int) -> Iterable[FloatTrack]:
+def _preview_chunk_tracks(chunk: bytes, indent: int, unsupported: dict[str, None]) -> Iterable[FloatTrack]:
     clip = _CLIP_START.search(chunk)
     if clip is None:
         return
@@ -1286,7 +1299,7 @@ def _preview_chunk_tracks(chunk: bytes, indent: int) -> Iterable[FloatTrack]:
         lines = Lines(_preview_lines(chunk[offset + 1 : end], at_eof=False))
         first = next(mapping(lines, indent), None)
         if first and not plain_scalar(first[1]):
-            yield from _preview_float_tracks(lines, indent, at_eof=False)
+            yield from _preview_float_tracks(lines, indent, unsupported, at_eof=False)
 
 
 def _preview_middle_fields(
@@ -1294,14 +1307,12 @@ def _preview_middle_fields(
     chunk: bytes,
     size: int,
     indent: int,
-    *,
-    need_rate: bool,
-    need_settings: bool,
-    check_float_curves: bool,
-    check_int_curves: bool,
+    markers: dict[bytes, int],
 ) -> Iterator[tuple[str, str, Lines]]:
+    if not markers:
+        return
     # Include enough of the tail to classify a block starting at the window boundary.
-    end = min(_PREVIEW_WINDOW + _MIDDLE_SCAN_LIMIT, size - _PREVIEW_WINDOW + _MIDDLE_SETTINGS_WINDOW)
+    end = min(_PREVIEW_WINDOW + _MIDDLE_SCAN_LIMIT, max(len(chunk), size - _PREVIEW_WINDOW + _MIDDLE_SETTINGS_WINDOW))
     offset = min(len(chunk), end)
     seek_needed = True
 
@@ -1318,19 +1329,6 @@ def _preview_middle_fields(
         return block
 
     prefix = b"\n" + b" " * indent
-    float_marker = b"m_FloatCurves:"
-    editor_marker = b"m_EditorCurves:"
-    markers: dict[bytes, int] = {}
-    if need_rate:
-        markers[b"m_SampleRate:"] = _MIDDLE_SCALAR_WINDOW
-    if need_settings:
-        markers[b"m_AnimationClipSettings:"] = _MIDDLE_SETTINGS_WINDOW
-    if check_float_curves:
-        markers[float_marker] = _MIDDLE_SCALAR_WINDOW
-        markers[editor_marker] = 0
-    if check_int_curves:
-        markers[b"m_IntCurves:"] = _MIDDLE_SETTINGS_WINDOW
-
     # Include the line that may have been cut off at the end of the head.
     start = max(0, chunk.rfind(b"\n", 0, _PREVIEW_WINDOW))
     data = chunk[start:offset]
@@ -1358,12 +1356,12 @@ def _preview_middle_fields(
         marker = match[0]
         cursor = match.end()
         width = markers.pop(marker)
-        if marker == editor_marker:
-            markers.pop(float_marker, None)
-            continue
-
         window_end = position + width
-        if width == _MIDDLE_SCALAR_WINDOW and (newline := data.find(b"\n", cursor, window_end)) != -1:
+        if marker == b"m_FloatCurves:":
+            # Binding fields may follow long key lists. Use all available bytes,
+            # including the rest of the initial read when it overlaps the tail.
+            window_end = max(window_end, len(data))
+        elif width == _MIDDLE_SCALAR_WINDOW and (newline := data.find(b"\n", cursor, window_end)) != -1:
             window_end = newline + 1
         if document_end == len(data) and window_end > len(data):
             continuation = max(cursor, len(data) - 4)
@@ -1406,6 +1404,7 @@ def inspect_anim_preview(path: str | PathLike[str]) -> AnimHeaderPreview:
 @dataclass(slots=True)
 class _PreviewState:
     name: str
+    complete: bool
     rate: float | None = None
     timing: _PreviewTiming = (None, None, None)
     legacy: bool = False
@@ -1484,7 +1483,6 @@ def _read_preview_field(
     lines: Lines,
     indent: int,
     at_eof: bool,
-    size: int,
     unsupported: dict[str, None],
 ) -> None:
     if key in _BLOCK_SECTIONS and not plain_scalar(value) and (flow := _next_flow_value(lines, indent)):
@@ -1502,15 +1500,19 @@ def _read_preview_field(
         populated = _populated_section(value, lines, indent)
         state.transforms |= populated
         # Only a complete window can distinguish root-only curves from a cut-off skeleton.
-        if populated and size <= _HEADER_SCAN_LIMIT and not state.bone_transforms:
+        if populated and state.complete and not state.bone_transforms:
             state.bone_transforms = any(
                 field == "path" and parse_string(scalar)
                 for depth, first in sequence(lines, indent)
                 for field, scalar in mapping(lines, depth, first)
             )
-    elif key == "m_FloatCurves" and not plain_scalar(value):
-        for track in _preview_float_tracks(lines, indent, at_eof=at_eof):
-            state.observe_float(track)
+    elif key == "m_FloatCurves":
+        if plain_scalar(value):
+            if "".join(plain_scalar(value).split()) != "[]":
+                unsupported[key] = None
+        else:
+            for track in _preview_float_tracks(lines, indent, unsupported, at_eof=at_eof):
+                state.observe_float(track)
     elif key == "m_Events" and not plain_scalar(value):
         for depth, first in sequence(lines, indent):
             state.event_count += 1
@@ -1518,7 +1520,7 @@ def _read_preview_field(
                 pass
     elif key in _UNSUPPORTED_SECTIONS and _populated_section(value, lines, indent):
         unsupported[key] = None
-    elif (key in _EDITOR_SECTIONS or key == "m_ClipBindingConstant") and size <= _PREVIEW_WINDOW:
+    elif state.complete and (key in _EDITOR_SECTIONS or key == "m_ClipBindingConstant"):
         state.check_curve_metadata |= _populated_section(value, lines, indent) or bool(
             lines.current and lines.current[0] > indent
         )
@@ -1533,52 +1535,45 @@ def _scan_preview_middle(
     size: int,
     indent: int,
     seen_in_head: set[str],
-    complete: bool,
     head: Lines,
     unsupported: dict[str, None],
 ) -> None:
     float_in_head = "m_FloatCurves" in seen_in_head
     curves_in_head = float_in_head or not seen_in_head.isdisjoint(TRANSFORM_SECTIONS)
-    if complete or head.current is not None:
+    if state.complete or head.current is not None:
         return
-    if float_in_head and not (state.humanoid_exclusive or state.legacy):
-        for track in _preview_chunk_tracks(chunk, indent):
+    if float_in_head:
+        for track in _preview_chunk_tracks(chunk, indent, unsupported):
             state.observe_float(track)
-            if state.humanoid_exclusive:
+            if state.blendshapes and (state.humanoid_exclusive or state.legacy):
                 break
-    need_rate = curves_in_head and state.rate is None
-    need_settings = curves_in_head and state.timing[:2] == (None, None)
-    check_int_curves = "m_IntCurves" not in unsupported
-    if not (need_rate or need_settings or check_int_curves):
-        return
-    check_float_curves = (
-        (need_rate or need_settings)
-        and state.legacy_seen
-        and state.transforms
-        and not (state.legacy or state.humanoid_exclusive or state.humanoid_motion or state.blendshapes or float_in_head)
-    )
-    for key, value, lines in _preview_middle_fields(
-        source,
-        chunk,
-        size,
-        indent,
-        need_rate=need_rate,
-        need_settings=need_settings,
-        check_float_curves=check_float_curves,
-        check_int_curves=check_int_curves,
-    ):
-        if key == "m_FloatCurves":
+    markers = {
+        (section + ":").encode(): _MIDDLE_SETTINGS_WINDOW
+        for section in _UNSUPPORTED_SECTIONS if section not in unsupported
+    }
+    if curves_in_head and state.rate is None:
+        markers[b"m_SampleRate:"] = _MIDDLE_SCALAR_WINDOW
+    if curves_in_head and state.timing[:2] == (None, None):
+        markers[b"m_AnimationClipSettings:"] = _MIDDLE_SETTINGS_WINDOW
+    if not float_in_head:
+        markers[b"m_FloatCurves:"] = _MIDDLE_SCAN_WINDOW
+    # RootT/RootQ alone only imply Humanoid when no skeleton accompanies them.
+    if not state.transforms and (not float_in_head or state.humanoid_motion):
+        for section in TRANSFORM_SECTIONS:
+            if section not in seen_in_head:
+                markers[(section + ":").encode()] = _MIDDLE_SETTINGS_WINDOW
+    for key, value, lines in _preview_middle_fields(source, chunk, size, indent, markers):
+        if key == "m_FloatCurves" and state.legacy_seen and state.transforms:
             state.float_curves_empty = "".join(plain_scalar(value).split()) == "[]"
-        else:
-            _read_preview_field(state, key, value, lines, indent, False, size, unsupported)
+        _read_preview_field(state, key, value, lines, indent, False, unsupported)
 
 
 def _finish_preview(
     state: _PreviewState,
     chunk: bytes,
-    complete: bool,
     unsupported: dict[str, None],
 ) -> AnimHeaderPreview:
+    complete = state.complete
     has_skeleton = state.bone_transforms if complete else state.transforms
     if state.legacy:
         kind = "Legacy"
@@ -1608,19 +1603,19 @@ def _finish_preview(
 
 def _read_anim_preview(source: BinaryIO, name: str) -> AnimHeaderPreview:
     chunk, complete, head, size, tail = _preview_windows(source)
-    state = _PreviewState(name)
+    state = _PreviewState(name, complete)
     unsupported: dict[str, None] = {}
     if head.current is not None and head.current[0] > 0:
         indent = head.current[0]
         seen_in_head: set[str] = set()
         for key, value in mapping(head, indent):
             seen_in_head.add(key)
-            _read_preview_field(state, key, value, head, indent, complete, size, unsupported)
+            _read_preview_field(state, key, value, head, indent, complete, unsupported)
         if tail is not None and head.current is None and (lines := _preview_tail(tail, indent, seen_in_head)):
             for key, value in mapping(lines, indent):
-                _read_preview_field(state, key, value, lines, indent, True, size, unsupported)
-        _scan_preview_middle(state, source, chunk, size, indent, seen_in_head, complete, head, unsupported)
-    return _finish_preview(state, chunk, complete, unsupported)
+                _read_preview_field(state, key, value, lines, indent, True, unsupported)
+        _scan_preview_middle(state, source, chunk, size, indent, seen_in_head, head, unsupported)
+    return _finish_preview(state, chunk, unsupported)
 
 
 def inspect_anim_header(path: str | PathLike[str]) -> tuple[str, str, float | None]:

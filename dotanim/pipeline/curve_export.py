@@ -13,7 +13,7 @@ from struct import pack, unpack
 
 import bpy
 
-from ..core.evaluator import CYCLE_INFINITY, PING_PONG_INFINITY
+from ..core.evaluator import CONSTANT_INFINITY, CYCLE_INFINITY, LOOP, PING_PONG, PING_PONG_INFINITY
 from ..core.ir import Keyframe
 from ..core.math_utils import (
     Quat,
@@ -612,15 +612,20 @@ def encode_scalar_fcurve(
     if frame_range is not None:
         first, last = frame_range
         knots = {t for t in knots if first <= t <= last} | {first, last}
-    frames = sample_frames(knots)
-    if humanoid_motion:
-        jumps = {
-            b.co.x for a, b in pairwise(curve.keyframe_points)
-            if a.interpolation == "CONSTANT" and a.co.y != b.co.y
-        }
-        frames = humanoid_sample_frames(frames, rate, start, curves=(curve,), jumps=jumps)
-    values = tuple(curve.evaluate(frame) / scale for frame in frames)
-    return _linear_keys(frames, values, rate, start)
+    if not knots:
+        return []
+    boundaries, jumps, seams, reflections = _sample_events(
+        (curve,), min(knots), max(knots), preserve_cycles=frame_range is None, bake_modifiers=True
+    )
+    frames = sample_frames(knots | boundaries | jumps, rate=rate, start=start)
+    grid = ExportGrid.from_knots(
+        frames, jumps, cubic=False, rate=rate, start=start, humanoid_curves=(curve,) if humanoid_motion else None
+    )
+    # A single sample normally shares its probe list with its output timestamps.
+    if seams and grid.probes is grid.frames:
+        grid.probes = grid.frames.copy()
+    _set_jump_probes(grid, seams, reflections)
+    return encode_scalar(grid, [curve.evaluate(frame) / scale for frame in grid.probes], rate, start)
 
 
 def warn_fcurve(
@@ -678,11 +683,46 @@ def sampled_range_grid(
     eval_quat: Callable[[float], Quat] | None = None,
 ) -> ExportGrid:
     """Schedule evaluated samples and repeated holds within the selected bounds."""
-    frames = set()
     intervals = (last - first) * rate / fps
     check_sample_count(3 * intervals + 1)
     count = ceil(intervals)
     ticks = (first + i * fps / rate for i in range(count))
+    frames, jumps, seams, reflections = _sample_events(curves, first, last, preserve_cycles)
+    frames.update(t for curve in curves for t in curve_frames(curve) if first <= t <= last)
+    frames.update(t for t in cycle_bounds if first <= t <= last)
+    frames.update((first, last, *jumps))
+    frames.update(_additional_ticks((t for t in ticks if t < last - 1e-8), frames, fps, start))
+    check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
+    knots = sorted(frames)
+    if jumps or eval_quat is not None:
+        knots = _refine_cubic_frames(list(curves), knots, jumps, eval_quat, jump_intervals_only=eval_quat is None)
+    grid = ExportGrid.from_knots(knots, jumps, cubic=True, rate=fps, start=start)
+    _set_jump_probes(grid, seams, reflections)
+    return grid
+
+
+def _modifier_cycle(curve: bpy.types.FCurve, first: float, last: float):
+    """Find candidate seams even when a modifier stack cannot transfer as Unity infinity."""
+    modifier = next((m for m in curve.modifiers if m.type == "CYCLES" and m.is_valid and not m.mute), None)
+    if modifier is None:
+        return None
+    begin, end = curve.range()
+    span = end - begin
+    if modifier.cycles_before:
+        first = max(first, begin - span * modifier.cycles_before)
+    if modifier.cycles_after:
+        last = min(last, end + span * modifier.cycles_after)
+    if modifier.use_restricted_range:
+        first, last = max(first, modifier.frame_start), min(last, modifier.frame_end)
+    if first > last:
+        return None
+    modes = {"NONE": CONSTANT_INFINITY, "MIRROR": PING_PONG, "REPEAT": LOOP, "REPEAT_OFFSET": LOOP}
+    return begin, end, modes[modifier.mode_before], modes[modifier.mode_after], first, last
+
+
+def _sample_events(curves, first, last, preserve_cycles, *, bake_modifiers=False):
+    """Collect cycle boundaries and both directions of stepped transitions before adding ticks."""
+    frames = set()
     jumps = set()
     seams = set()
     reflections = set()
@@ -690,8 +730,14 @@ def sampled_range_grid(
         infinity = curve_infinity(curve, for_sampling=True)
         cycle = None
         if infinity not in (None, CLAMPED):
-            cycle_start, cycle_end = curve.range()
-            cycle = (cycle_start, cycle_end, *infinity, first, last)
+            cycle = (*curve.range(), *infinity, first, last)
+        elif infinity is None and bake_modifiers:
+            cycle = _modifier_cycle(curve, first, last)
+        # A scalar bake inside the authored period has no exterior intervals to probe.
+        if bake_modifiers and cycle is not None and cycle[0] <= first and last <= cycle[1]:
+            cycle = None
+        if cycle is not None:
+            cycle_end = cycle[1]
             points = curve.keyframe_points or curve.sampled_points
             for time, mode in cycle_boundaries(*cycle):
                 if time < last:
@@ -717,15 +763,14 @@ def sampled_range_grid(
                     if reflected:
                         reflections.add(projected)
                     check_sample_count(len(jumps))
-    frames.update(t for curve in curves for t in curve_frames(curve) if first <= t <= last)
-    frames.update(t for t in cycle_bounds if first <= t <= last)
-    frames.update((first, last, *jumps))
-    frames.update(_additional_ticks((t for t in ticks if t < last - 1e-8), frames, fps, start))
-    check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
-    knots = sorted(frames)
-    if jumps or eval_quat is not None:
-        knots = _refine_cubic_frames(list(curves), knots, jumps, eval_quat, jump_intervals_only=eval_quat is None)
-    grid = ExportGrid.from_knots(knots, jumps, cubic=True, rate=fps, start=start)
+    return frames, jumps, seams, reflections
+
+
+def _set_jump_probes(grid: ExportGrid, seams: set[float], reflections: set[float]) -> None:
+    if not seams and not reflections:
+        return
+    knots = grid.frames
+    last = knots[-1]
     # Blender evaluates a repeated last key on the left of the seam. Keep the
     # output knot fixed and evaluate the next representable frame on its right.
     for index, frame in enumerate(knots):
@@ -737,4 +782,3 @@ def sampled_range_grid(
             if frame < last:
                 after = min(after, frame + (knots[index + 1] - frame) / 4)
             grid.probes[3 * index] = after
-    return grid

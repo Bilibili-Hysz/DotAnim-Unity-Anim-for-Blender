@@ -5808,6 +5808,95 @@ class ClipOperators(unittest.TestCase):
                 self.assertGreater(evaluate_curve(axis, seam - 1e-5), .999)
                 self.assertEqual(next(key.in_slope for key in axis if key.time == seam), inf)
 
+    def test_scalar_fallback_keeps_authored_subframe_over_colliding_tick(self):
+        from dotanim.core.math_utils import float32
+        from dotanim.pipeline.curve_export import encode_scalar_fcurve
+
+        curve = self.make_location_curve()
+        curve.keyframe_points[0].co.x = 26.
+        curve.keyframe_points[1].co.x = 28.
+        curve.update()
+        subframe = 27.000001907348633
+        curve.keyframe_points.insert(subframe, 1.)
+        for point in curve.keyframe_points:
+            point.interpolation = 'LINEAR'
+        curve.modifiers.new('GENERATOR').use_additive = True
+        # Only the shifted origin makes the tick and the next Blender float coincide in Unity.
+        for start, frames in ((1., [26., subframe, 28.]), (0., [26., 27., subframe, 28.])):
+            for motion in (False, True):
+                with self.subTest(start=start, motion=motion):
+                    keys = encode_scalar_fcurve(curve, 24., start, bake_modifiers=motion, humanoid_motion=motion)
+                    times = [key.time for key in keys]
+                    self.assertEqual(times, [(frame - start) / 24 for frame in frames])
+                    self.assertEqual(len(times), len(set(map(float32, times))))
+
+    def test_scalar_fallback_preserves_step_with_animated_modifier(self):
+        from math import inf, isfinite
+        from dotanim.pipeline.curve_export import encode_scalar_fcurve
+
+        curve = self.make_location_curve()
+        curve.keyframe_points.insert(2.5, 1.).interpolation = 'LINEAR'
+        curve.keyframe_points[0].interpolation = 'CONSTANT'
+        generator = curve.modifiers.new('GENERATOR')
+        generator.use_additive = True
+        generator.coefficients = (1., .25)
+        keys = encode_scalar_fcurve(curve, 24., 1., scale=.5)
+        jump = next(i for i, key in enumerate(keys) if key.time == 1.5 / 24)
+        self.assertEqual(keys[jump - 1].out_slope, inf)
+        self.assertEqual(keys[jump].in_slope, inf)
+        self.assertTrue(isfinite(keys[jump].out_slope))
+        for frame in (1.5, 2.25, 2.49, 2.5, 2.75, 4.5):
+            with self.subTest(frame=frame):
+                self.assertAlmostEqual(evaluate_curve(keys, (frame - 1) / 24), curve.evaluate(frame) / .5, places=5)
+
+    def test_scalar_fallback_bakes_cycle_seams_and_reflected_steps(self):
+        from math import inf, isfinite
+        from dotanim.core.math_utils import float32
+        from dotanim.pipeline.curve_export import encode_scalar_fcurve
+
+        curve = self.make_location_curve()
+        curve.keyframe_points.insert(2.5, 1.).interpolation = 'LINEAR'
+        curve.keyframe_points[0].interpolation = 'CONSTANT'
+        cycles = curve.modifiers.new('CYCLES')
+        cycles.mode_before, cycles.mode_after = 'MIRROR', 'REPEAT'
+        source = encode_scalar_fcurve(curve, 60., 0., bake_modifiers=True)
+        self.assertEqual(source[-1].value, 2.)
+        self.assertTrue(isfinite(source[-1].in_slope))
+        keys = encode_scalar_fcurve(curve, 60., 0., frame_range=(-3., 9.), bake_modifiers=True, humanoid_motion=True)
+        times = [float32(key.time) for key in keys]
+        self.assertEqual(times, sorted(set(times)))
+        for frame, after in ((-.5, 0.), (2.5, 1.), (5., 0.), (6.5, 1.), (9., 0.)):
+            with self.subTest(frame=frame):
+                self.assertEqual(next(key.in_slope for key in keys if key.time == frame / 60), inf)
+                self.assertAlmostEqual(evaluate_curve(keys, (frame - .01) / 60), curve.evaluate(frame - .01), places=5)
+                self.assertAlmostEqual(evaluate_curve(keys, frame / 60), after, places=5)
+        self.assertTrue(isfinite(next(key.in_slope for key in keys if key.time == 1 / 60)))
+        single, = encode_scalar_fcurve(curve, 60., 0., frame_range=(9., 9.), bake_modifiers=True)
+        self.assertEqual((single.time, single.value), (9 / 60, 0.))
+
+    def test_scalar_fallback_detects_limited_cycles_in_modifier_stack(self):
+        from math import inf, isfinite
+        from dotanim.pipeline.curve_export import encode_scalar_fcurve
+
+        curve = self.make_location_curve()
+        curve.keyframe_points[0].interpolation = 'LINEAR'
+        cycles = curve.modifiers.new('CYCLES')
+        cycles.cycles_after = 1
+        generator = curve.modifiers.new('GENERATOR')
+        generator.use_additive = True
+        generator.coefficients = (3., 0.)
+        keys = encode_scalar_fcurve(curve, 24., 1., frame_range=(-4., 14.))
+        for frame in (-3., 1., 5.):
+            with self.subTest(frame=frame):
+                time = (frame - 1) / 24
+                self.assertEqual(next(key.in_slope for key in keys if key.time == time), inf)
+                self.assertAlmostEqual(evaluate_curve(keys, time - .01 / 24), 4.995, places=5)
+                self.assertAlmostEqual(evaluate_curve(keys, time), 3., places=5)
+        for frame in (9., 13.):
+            endpoint = next(key for key in keys if key.time == (frame - 1) / 24)
+            self.assertTrue(isfinite(endpoint.in_slope))
+            self.assertEqual(endpoint.value, 5.)
+
     def test_sampled_grid_projects_reflected_holds_and_loop_endpoints(self):
         from math import inf
         from dotanim.pipeline.curve_export import encode_scalar, sampled_range_grid

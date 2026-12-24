@@ -380,7 +380,8 @@ def unity_handle(dx: float, dy: float, span: float) -> tuple[float, float]:
 
 def key_weight(key: Keyframe, side: int) -> float:
     if key.weighted_mode & side:
-        return key.in_weight if side == 1 else key.out_weight
+        weight = key.in_weight if side == 1 else key.out_weight
+        return min(1.0, max(0.0, weight))
     return _UNWEIGHTED
 
 

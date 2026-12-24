@@ -20,6 +20,7 @@ from mathutils import Euler, Matrix, Quaternion
 from ..core.codec.yaml_bindings import is_blendshape_float_track
 from ..core.evaluator import align_quaternion_keys, curve_value_range, evaluate_curve, packed_rotation_samples
 from ..core.hierarchy import normalize_unity_path
+from ..core.humanoid.visual_pose import mat3_polar_rotation
 from ..core.ir import (
     AnimClipIR,
     FloatTrack,
@@ -41,6 +42,7 @@ from ..core.math_utils import (
     compose_trs,
     decompose_trs,
     local_transform_to_pose_basis,
+    mat3_to_quat,
     mat4_mul,
     pose_basis_to_local_transform,
     quat_conjugate,
@@ -233,6 +235,15 @@ def align_rotation_keys(channels: KeyframeChannels | None, modes=None) -> Keyfra
 _mixed_rotations = OrderedDict()
 _MAX_MIXED_KNOTS = 50_000
 _mixed_knot_count = 0
+_rotation_cache_hook: Callable[[], None] | None = None
+
+
+def set_rotation_cache_hook(hook: Callable[[], None] | None) -> None:
+    """Notify the add-on when pointer-backed rotation data first needs history tracking."""
+    global _rotation_cache_hook
+    _rotation_cache_hook = hook
+    if hook and _mixed_rotations:
+        hook()
 
 
 def clear_rotation_cache():
@@ -261,6 +272,8 @@ def _remember_rotation(source, bag, path, mode, basis, rate, start):
     curves = tuple(collection.find(path, index=i) for i in range(ROTATION_CHANNELS[channel]))
     identity = _rotation_identity(curves)
     signature = _rotation_signature(curves, mode, basis, rate, start)
+    if not _mixed_rotations and _rotation_cache_hook:
+        _rotation_cache_hook()
     # Bound retained source keys across imports. Never retain RNA objects.
     if previous := _mixed_rotations.pop(identity, None):
         _mixed_knot_count -= len(previous[1][0])
@@ -994,6 +1007,7 @@ def import_extra_transforms(
     unmatched_transforms: list[TransformTrack | FloatTrack] | None = None,
     action: bpy.types.Action | None = None,
     slot=None,
+    sampled_bone_rotations: dict[str, TransformTrack] | None = None,
 ) -> set[str]:
     if include_integer_ticks is None:
         include_integer_ticks = not exact_source
@@ -1006,6 +1020,18 @@ def import_extra_transforms(
         consumed_floats,
         unmatched_transforms,
     )
+    if not exact_source or include_integer_ticks or dense_rate is not None or linear_samples:
+        # Generic cubic resampling retains the authored motion, but Blender
+        # cannot represent the individual tangent signs of a packed hold.
+        if sampled_bone_rotations is not None and not linear_samples:
+            remaining = _MAX_MIXED_KNOTS
+            for name, source in mixed_sources.items():
+                if name and len(source.rotation[0]) <= remaining:
+                    sampled_bone_rotations[name] = TransformTrack(
+                        name, rotation=source.rotation, section_meta={"rotation": source.curve_meta("rotation")}
+                    )
+                    remaining -= len(source.rotation[0])
+        mixed_sources.clear()
     if rig is not None and not rig.objects:
         mirrored = sum(
             _constant_mirrored_scale(track.scale) for name, track in by_bone.items() if name and name in rig.bones
@@ -1046,6 +1072,8 @@ def import_hierarchy_transforms(
     if rig is None:
         return None
     tracks, paths, modes, mixed = _bind_extra_transforms(clip, rig, True, set(), consumed_floats, unmatched_transforms)
+    if not exact_source or dense_rate is not None or linear_samples:
+        mixed.clear()
     bounds = _extra_transform_bounds(clip, modes)
     for path, obj in rig.objects.items():
         if path and path not in tracks:
@@ -1298,6 +1326,18 @@ def _export_transform(
     return track
 
 
+def polar_rotation_scale(matrix: Matrix | Mat4, authored_scale: Vec3 | None = None) -> tuple[Quat, Vec3]:
+    """Remove shear in Blender axes, undoing authored reflections before finding the rotation."""
+    linear = matrix
+    if authored_scale is not None and min(authored_scale) < 0:
+        signs = tuple(-1 if value < 0 else 1 for value in authored_scale)
+        linear = tuple(tuple(matrix[i][j] * signs[j] for j in range(3)) for i in range(3))
+    rotation = mat3_polar_rotation(linear)
+    # Project the original columns onto R so the diagonal of RᵀM retains the signs.
+    scale = tuple(sum(rotation[i][j] * matrix[i][j] for i in range(3)) for j in range(3))
+    return mat3_to_quat(rotation), scale
+
+
 def export_object_transform(
     obj: bpy.types.Object,
     fcurves: FCurves,
@@ -1347,7 +1387,11 @@ def export_object_transform(
             quat = quat_mul(delta_rotation, quat)
             scale = tuple(a * b for a, b in zip(scale, delta_scale, strict=True))
         if write_all:
-            _, quat, scale = decompose_trs(mat4_mul(parent_inv, compose_trs((0.0, 0.0, 0.0), quat, scale)))
+            local = mat4_mul(parent_inv, compose_trs((0.0, 0.0, 0.0), quat, scale))
+            if hierarchy_root is not None:
+                quat, scale = polar_rotation_scale(local, scale)
+            else:
+                _, quat, scale = decompose_trs(local)
         return blender_local_trs_to_unity((0.0, 0.0, 0.0), quat, scale, **camera)[1:]
 
     def eval_rotation(frame: float, overrides=None) -> Quat:
@@ -1371,8 +1415,9 @@ def export_object_transform(
     track = _encode_transform_fields(
         "", fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles
     )
-    if has_rot and not write_all and not sample_cycles:
-        basis = camera, delta_rotation if hierarchy_root is not None else (1.0, 0.0, 0.0, 0.0)
+    if has_rot and not write_all and not sample_cycles and _mixed_rotations:
+        # Match the import basis even when inactive playback filters outgoing delta channels.
+        basis = camera, _object_delta_rotation(obj, obj.rotation_mode)
         _restore_rotation(track, groups[rot_channel], obj.rotation_mode, basis, rate, start)
     return track
 

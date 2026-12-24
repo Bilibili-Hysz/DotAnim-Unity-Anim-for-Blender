@@ -9,7 +9,7 @@ from mathutils import Quaternion
 
 from ..core.codec.yaml_bindings import binding_key, float_clip_binding, is_activation_float_track
 from ..core.ir import AnimClipIR, FloatTrack, TransformTrack
-from ..core.math_utils import blender_local_trs_to_unity
+from ..core.math_utils import blender_local_trs_to_unity, quat_mul
 from ..platform.action_io import (
     action_has_multiple_layers,
     action_owns_binding,
@@ -42,7 +42,7 @@ from .track_codec import (
     import_hierarchy_transforms,
     object_camera_axes,
     object_rotation_channels,
-    rotation_channel,
+    polar_rotation_scale,
     shape_key_binding,
 )
 from .visual_binding import active_driver_channels, slot_fcurves, visual_evaluation
@@ -159,12 +159,32 @@ def _visual_objects(rig, bindings, curves, mode):
     return result
 
 
-def _signed_scale(evaluated, matrix):
-    # Decomposition can move two signs into a half turn. Resolve the scale in
-    # the unkeyed rotation's axes, including zero-length and reflected axes.
-    channel = rotation_channel(evaluated)
-    rotation = Quaternion(basis_rotation(evaluated, channel, tuple(getattr(evaluated, channel))))
-    local = rotation.to_matrix().transposed() @ matrix.to_3x3()
+def _hierarchy_matrix(evaluated, is_root):
+    if not evaluated.parent or evaluated.parent_type != "OBJECT":
+        return evaluated.matrix_local
+    inverse = evaluated.matrix_parent_inverse
+    if not evaluated.constraints and not evaluated.rigid_body:
+        # matrix_local loses axes when the parent's animated scale crosses zero.
+        basis = evaluated.matrix_basis
+        return basis if is_root else inverse @ basis
+    local = evaluated.matrix_local
+    return inverse.inverted() @ local if is_root else local
+
+
+def _signed_scale(evaluated, matrix, is_root):
+    channel, *delta = object_rotation_channels(evaluated)
+    rotation = basis_rotation(evaluated, channel, tuple(getattr(evaluated, channel)))
+    if delta:
+        offset = basis_rotation(evaluated, channel, tuple(getattr(evaluated, delta[0])))
+        rotation = quat_mul(offset, rotation)
+    axes = Quaternion(rotation).to_matrix()
+    if not is_root and evaluated.parent and evaluated.parent_type == "OBJECT":
+        # Only the child's inverse belongs to the clip. A half turn can look
+        # like two scale sign changes, even when the resulting matrix is diagonal.
+        inherited = axes.transposed() @ evaluated.matrix_parent_inverse.to_3x3() @ axes
+        if any(inherited[i][i] < 0 for i in range(3)):
+            return None
+    local = axes.transposed() @ matrix.to_3x3()
     if all(abs(local[i][j]) <= 1e-5 * max(1, abs(local[j][j])) for i in range(3) for j in range(3) if i != j):
         return rotation, tuple(local[i][i] for i in range(3))
     return None
@@ -188,17 +208,15 @@ def _sample_hierarchy(clip, root, rig, bindings, curves, objects, shapes, scene,
             scene.frame_set(whole, subframe=frame - whole)
             for obj, (_, channels, _) in objects.items():
                 evaluated = obj.evaluated_get(depsgraph)
-                matrix = evaluated.matrix_local
-                if obj == root and obj.parent and obj.parent_type == "OBJECT":
-                    matrix = evaluated.matrix_parent_inverse.inverted() @ matrix
-                pos, quat, scale = matrix.decompose()
-                if obj in rotations:
-                    if signed := _signed_scale(evaluated, matrix):
-                        quat, scale = signed
-                    else:
+                matrix = _hierarchy_matrix(evaluated, obj == root)
+                if obj in rotations and (signed := _signed_scale(evaluated, matrix, obj == root)):
+                    quat, scale = signed
+                else:
+                    if obj in rotations:
                         channels["rotation"] = rotations.pop(obj)
+                    quat, scale = polar_rotation_scale(matrix, evaluated.scale * evaluated.delta_scale)
                 sample = blender_local_trs_to_unity(
-                    tuple(pos), tuple(quat), tuple(scale), **object_camera_axes(obj, root)
+                    tuple(matrix.translation), quat, scale, **object_camera_axes(obj, root)
                 )
                 if obj in rotations:
                     rotations[obj].append(sample[1])

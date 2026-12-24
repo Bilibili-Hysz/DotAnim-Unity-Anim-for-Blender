@@ -328,7 +328,7 @@ def inspect_export_plan(
     for blocker in blockers:
         context.add_blocker(blocker)
     unsafe = []
-    if frames is not None and not rig.objects:
+    if frames is not None:
         origin = export_origin(action, 1.0, slot)
         start, end = ((frame - origin) / rate for frame in frames)
         _, unsafe = preserve_passthrough(context.passthrough_sections, start, end, start if options.zero_origin else 0.0)

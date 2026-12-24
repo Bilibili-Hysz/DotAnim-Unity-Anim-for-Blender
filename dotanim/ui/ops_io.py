@@ -439,7 +439,13 @@ def _poll_export(operator: type[bpy.types.Operator], context: bpy.types.Context)
 
 def _make_export_options(armature: bpy.types.Object, operator: bpy.types.Operator | None = None) -> ExportOptions:
     values = _export_options(armature, operator)
-    if operator is None or not operator.properties.is_property_set("has_translation_dof", ghost=False):
+    settings = stored_rig_options(armature)
+    if not (
+        values["has_translation_dof"]
+        or (settings and settings.is_property_set("has_translation_dof"))
+        or (operator and operator.properties.is_property_set("has_translation_dof", ghost=False))
+    ):
+        # Leave translation inference enabled until the user chooses a value.
         values.pop("has_translation_dof")
     return ExportOptions(**{**values, "yaml_version": int(str(values["yaml_version"])[1:])})
 
@@ -1100,6 +1106,7 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, _TargetOperator, bpy.type
                 set_frame_range=self.set_frame_range,
                 auto_map_unmapped=self.auto_map_unmapped,
                 keep_actions=self.keep_action or mapped,
+                include_activation_tracks=self.include_activation_tracks,
             )
             if imported == {"FINISHED"}:
                 prepare_rig(rig, defaults=defaults)

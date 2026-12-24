@@ -38,7 +38,7 @@ from ..platform.action_io import (
 )
 from ..platform.session_state import has_multiple_object_slots
 from .clip_metadata import IK_GOAL_ATTRS, MOTION_CHANNELS
-from .track_codec import rotation_channel
+from .track_codec import parent_rest, rotation_channel
 
 SOURCE_FIDELITY_KEY = schema.SOURCE_FIDELITY_KEY
 SNAPSHOT_VERSION = 1
@@ -265,6 +265,13 @@ def _source_group(attribute, calibration):
     if attribute.startswith("MotionT."):
         return attribute
     return None
+
+
+def sampled_rotation_digest(armature, rig, name, fcurves, rate, start):
+    """Bind packed tangents to the sampled pose curves, rest basis and timebase."""
+    bone = rig.bones[name]
+    curves = _bone_digest(armature, name, fcurves, _curve_digest, location=False, is_active=False)
+    return sha256(_bytes((curves, bone.rest_local, parent_rest(rig, bone), float(rate), float(start)))).hexdigest()
 
 
 def location_digest(bone, fcurves):

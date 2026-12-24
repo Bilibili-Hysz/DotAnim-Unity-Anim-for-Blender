@@ -341,14 +341,16 @@ def _sample_import_knots(knots, holds, arches, sample, euler_order, euler_orders
             hold_end = max(hold_end, holds[hold_index][1])
             hold_index += 1
         end = sample(tb)
-        before = limit(low, ta) if jump else end
+        # A finite change can also collapse onto one float32 frame. Fit to
+        # the first value and guard the transition to the last value there.
+        before = limit(low, ta) if jump else sample(low) if low < tb else end
         held = ta < hold_end or jump
         while arch is not None and arch[0] <= ta:
             arch_end = max(arch_end, arch[1])
             arch = next(pending_arches, None)
         if linear_samples and ta >= arch_end:
             _align_pose(before, previous, euler_order, euler_orders)
-            if jump:
+            if before is not end:
                 _align_pose(end, before, euler_order, euler_orders)
             _append_linear_pose(curves, a, b, end, before, held=held)
         else:
