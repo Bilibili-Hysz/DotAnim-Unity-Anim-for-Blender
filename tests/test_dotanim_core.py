@@ -74,6 +74,72 @@ class GenericRootMotion(unittest.TestCase):
                         self.assertEqual(clip.unsupported_sections, ('m_ClipBindingConstant',))
                         self.assertFalse(clip.bindings)
 
+    def test_v6_runtime_bindings_require_verified_track_keys(self):
+        from dotanim.core.codec.yaml_bindings import binding_hash
+
+        path = 'path_123'
+        source = (
+            'AnimationClip:\n  serializedVersion: 6\n  m_SampleRate: 24\n  m_PositionCurves:\n'
+            '  - curve:\n      m_Curve:\n      - time: 0\n        value: {x: 1, y: 2, z: 3}\n'
+            f'    path: {path}\n'
+        )
+        table = source + '  m_ClipBindingConstant:\n    genericBindings:\n'
+        self.assertFalse(parse_anim_text(source).overwrite_blockers)
+        for field in ('typeID', 'classID'):
+            row = f'    - path: {binding_hash(path)}\n      attribute: 1\n      {field}: 4\n      customType: 22\n'
+            valid = parse_anim_text(table + row)
+            self.assertFalse(valid.overwrite_blockers)
+            self.assertEqual(valid.bindings[0].custom_type, 22)
+            self.assertEqual(parse_anim_text(write_anim_text(valid)).bindings, valid.bindings)
+            for invalid in (row.replace(str(binding_hash(path)), '123'), row.replace('attribute: 1', 'attribute: 3'),
+                            row.replace(str(binding_hash(path)), 'abc'), row + '      isIntCurve: 7\n',
+                            row.replace(str(binding_hash(path)), str(binding_hash(path) + 2**32)),
+                            row + row, row + row.replace('22\n', '0\n'), row + '      attribute: 1\n',
+                            row.replace(f'{field}: 4', 'isPPtrCurve: 1')):
+                with self.subTest(row=invalid):
+                    parsed = parse_anim_text(table + invalid)
+                    self.assertEqual(parsed.overwrite_blockers, ('m_ClipBindingConstant',))
+                    self.assertEqual(parsed.transform_tracks, valid.transform_tracks)
+                    self.assertEqual(write_anim_text(parsed).count('      attribute: '), 1)
+
+    def test_packed_rotation_holds_only_the_stepped_interval(self):
+        from math import nextafter
+        from dotanim.core.evaluator import evaluate_quaternion_channels, packed_rotation_samples
+
+        left, right = .2500019, .5166683
+        channels = tuple([
+            Keyframe(left, a, out_slope=outgoing, weighted_mode=2, out_weight=.25),
+            Keyframe(right, b, in_slope=incoming, out_slope=.2), Keyframe(1, c),
+        ] for a, b, c, outgoing, incoming in zip(
+            (0, 0, -.3135, .9496), (0, 0, -.0071, 1), (0, 0, .6, .8),
+            (0, 0, 1.798, .5955), (-inf, inf, .30540004, .0024000765), strict=True,
+        ))
+        clip = AnimClipIR('Packed', transform_tracks=[TransformTrack('Bone', rotation=channels)])
+        original = write_anim_text(clip)
+        times = [left, .5083333, nextafter(right, left), right, .75]
+
+        def sample(curves):
+            return evaluate_quaternion_channels([(keys, 2, 2) for keys in curves], times)
+
+        scalar = sample(channels)
+        held = sample(packed_rotation_samples(channels))
+        self.assertEqual(held[:3], [scalar[0]] * 3)
+        self.assertAlmostEqual(held[1][2], -.3134965, places=6)
+        self.assertNotEqual(scalar[1], held[1])
+        self.assertEqual(held[3:], scalar[3:])
+        self.assertNotEqual(held[3], held[4])
+        self.assertEqual(write_anim_text(clip), original)
+        self.assertEqual(channels[0][1].in_slope, -inf)
+        partial = (*channels[:3], [])
+        staggered = (*channels[:3], [Keyframe(0, 1), *channels[3][1:]])
+        for curves in (partial, staggered):
+            self.assertIs(packed_rotation_samples(curves), curves)
+        for keys in channels[:2]:
+            keys[1].in_slope = 0
+        self.assertIs(packed_rotation_samples(channels), channels)
+        channels[0][0].out_slope = -inf
+        self.assertEqual(sample(packed_rotation_samples(channels)), held)
+
     def test_parser_and_preview_classification(self):
         keys = [Keyframe(0, .25)]
         root = TransformTrack('', position=(keys, keys, keys))

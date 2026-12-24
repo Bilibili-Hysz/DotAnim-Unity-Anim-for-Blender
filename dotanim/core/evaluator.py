@@ -3,6 +3,7 @@
 
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import replace
 from itertools import pairwise
 from math import copysign, isfinite, isinf, sqrt, ulp
 from operator import attrgetter
@@ -273,6 +274,31 @@ def align_keys(keys: list[Keyframe], times: list[float], pre: int, post: int) ->
         stop.in_weight, stop.in_slope = unity_handle(incoming, stop.value - after[1], width)
         start.weighted_mode |= 2
         stop.weighted_mode |= 1
+    return result
+
+
+def packed_rotation_samples(channels):
+    """Derive sampling-only curves for Unity's packed XYZW interval holds.
+
+    Check authored times before sign alignment can subdivide staggered axes.
+    Keep the original keys for serialization, including signed tangents and weights.
+    """
+    if not channels or len(channels) != 4 or len(channels[0]) < 2:
+        return channels
+    first = channels[0]
+    for keys in channels[1:]:
+        if len(keys) != len(first) or any(a.time != b.time for a, b in zip(first, keys, strict=True)):
+            return channels
+    result = channels
+    for index, (left, right) in enumerate(pairwise(zip(*channels, strict=True))):
+        steps = [stepped_interval(a, b) for a, b in zip(left, right, strict=True)]
+        if not any(steps) or all(steps):
+            continue
+        if result is channels:
+            result = tuple(list(keys) for keys in channels)
+        for keys, stepped in zip(result, steps, strict=True):
+            if not stepped:
+                keys[index] = replace(keys[index], out_slope=float("inf"))
     return result
 
 

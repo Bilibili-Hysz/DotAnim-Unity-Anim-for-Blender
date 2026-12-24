@@ -5,18 +5,20 @@ from __future__ import annotations
 
 import json
 import warnings
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
 from functools import partial
 from itertools import chain
+from math import isclose, isfinite
 from typing import cast
 
 import bpy
 from mathutils import Euler, Matrix, Quaternion
 
 from ..core.codec.yaml_bindings import is_blendshape_float_track
-from ..core.evaluator import align_quaternion_keys, curve_value_range, evaluate_curve
+from ..core.evaluator import align_quaternion_keys, curve_value_range, evaluate_curve, packed_rotation_samples
 from ..core.hierarchy import normalize_unity_path
 from ..core.ir import (
     AnimClipIR,
@@ -57,6 +59,8 @@ from ..platform.action_io import (
     POSE_CHANNEL_DEFAULTS,
     Channelbag,
     action_owns_key_binding,
+    channelbag_fcurves,
+    curve_key_signature,
     ensure_hierarchy_slot,
     ensure_slot_channelbag,
     find_action_slot,
@@ -73,6 +77,7 @@ from ..platform.clip_properties import (
     CONFLICTING_BONE_PATHS,
     set_clip_property,
 )
+from ..platform.i18n_catalog import CONTEXT
 from ..platform.rig_inspector import (
     BoneInfo,
     RigInfo,
@@ -221,6 +226,62 @@ def align_rotation_keys(channels: KeyframeChannels | None, modes=None) -> Keyfra
     if not channels or not any(channels):
         return None
     return align_quaternion_keys(channels, modes)
+
+
+# A Blender CONSTANT segment loses which Unity component supplied the step.
+# Keep only mixed packed sources, scoped to the exact imported curves and basis.
+_mixed_rotations = OrderedDict()
+_MAX_MIXED_KNOTS = 50_000
+_mixed_knot_count = 0
+
+
+def clear_rotation_cache():
+    global _mixed_knot_count
+    _mixed_rotations.clear()
+    _mixed_knot_count = 0
+
+
+def _rotation_identity(curves):
+    return curves[0].id_data.session_uid, tuple(curve.as_pointer() for curve in curves)
+
+
+def _rotation_signature(curves, mode, basis, rate, start):
+    return mode, basis, rate, start, tuple(
+        (curve.data_path, curve.array_index, is_curve_muted(curve), curve_key_signature(curve)) for curve in curves
+    )
+
+
+def _remember_rotation(source, bag, path, mode, basis, rate, start):
+    global _mixed_knot_count
+    count = len(source.rotation[0])
+    if count > _MAX_MIXED_KNOTS:
+        return
+    channel, _ = target_rotation_channel(mode)
+    collection = channelbag_fcurves(bag)
+    curves = tuple(collection.find(path, index=i) for i in range(ROTATION_CHANNELS[channel]))
+    identity = _rotation_identity(curves)
+    signature = _rotation_signature(curves, mode, basis, rate, start)
+    # Bound retained source keys across imports. Never retain RNA objects.
+    if previous := _mixed_rotations.pop(identity, None):
+        _mixed_knot_count -= len(previous[1][0])
+    while _mixed_knot_count + count > _MAX_MIXED_KNOTS:
+        _, (_, evicted, _) = _mixed_rotations.popitem(last=False)
+        _mixed_knot_count -= len(evicted[0])
+    keys = tuple([replace(key) for key in axis] for axis in source.rotation)
+    _mixed_rotations[identity] = signature, keys, source.curve_meta("rotation")
+    _mixed_knot_count += count
+
+
+def _restore_rotation(track, curves, mode, basis, rate, start):
+    if not _mixed_rotations or not all(curves):
+        return
+    saved = _mixed_rotations.get(_rotation_identity(curves))
+    if saved is None:
+        return
+    signature, rotation, meta = saved
+    if signature == _rotation_signature(curves, mode, basis, rate, start):
+        track.rotation = tuple([replace(key) for key in axis] for axis in rotation)
+        track.section_meta["rotation"] = meta
 
 
 def _aligned_rotation(track, axis_modes):
@@ -378,6 +439,7 @@ def _import_transform(
     frame_start: float,
     clip_bounds: tuple[float, float],
     *,
+    mixed_source,
     axis_modes: dict[str, tuple[Infinity | None, ...]],
     assign: bool,
     rotation_mode: str | None,
@@ -450,6 +512,8 @@ def _import_transform(
         linear_samples=linear_samples,
         axis_modes=_section_axis_modes(axis_modes, location_path, rotation_path, scale_path, euler=euler is not None),
     )
+    if mixed_source is not None:
+        _remember_rotation(mixed_source, bag, rotation_path, mode, relative_rest, rate, frame_start)
 
 
 def _resolve_euler_order(track: TransformTrack) -> int:
@@ -622,6 +686,7 @@ def _import_object_transform(
     frame_start: float,
     clip_bounds: tuple[float, float],
     *,
+    mixed_source,
     axis_modes: dict[str, tuple[Infinity | None, ...]],
     assign: bool,
     rotation_mode: str | None,
@@ -703,6 +768,8 @@ def _import_object_transform(
         coupled=has_linear_inverse,
         axis_modes=_section_axis_modes(axis_modes, "location", rot_channel, "scale", euler=euler is not None),
     )
+    if mixed_source is not None and not has_linear_inverse:
+        _remember_rotation(mixed_source, bag, rot_channel, mode, (camera, delta_rotation), rate, frame_start)
 
 
 def _transform_target(rig: RigInfo | None, path, import_root_object):
@@ -787,6 +854,7 @@ def _preserve_excluded_transform(track, unmatched_transforms):
 
 def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floats, unmatched_transforms):
     by_bone: dict[str, TransformTrack] = {}
+    mixed_sources = {}
     claimed_paths: dict[str, str] = {}
     if rig is not None and rig.objects:
         # Reserve exact matches across both Unity encodings before resolving any leaf aliases.
@@ -826,6 +894,12 @@ def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floa
                 unmatched_transforms.append(track)
             continue
         if claim(name, track):
+            # Only the vector source proves packing. Scalar axes merged below
+            # may have identical knot times and still interpolate independently.
+            rotation = packed_rotation_samples(track.rotation)
+            if rotation is not track.rotation:
+                mixed_sources[name] = track
+                track = replace(track, rotation=rotation)
             bind(name, track)
     differing_modes = {}
     for name, track, modes in _scalar_float_transform_tracks(
@@ -839,7 +913,7 @@ def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floa
                 differing_modes.setdefault(name, {})[field] = axes
     if rig is None or not rig.objects:
         claimed_paths.pop("", None)
-    return by_bone, claimed_paths, differing_modes
+    return by_bone, claimed_paths, differing_modes, mixed_sources
 
 
 def _extra_transform_bounds(clip, differing_modes):
@@ -852,7 +926,7 @@ def _extra_transform_bounds(clip, differing_modes):
 
 
 def _write_extra_transforms(
-    by_bone, armature_obj, rig, bag, rate, frame_start, clip_bounds, differing_modes, **options
+    by_bone, armature_obj, rig, bag, rate, frame_start, clip_bounds, differing_modes, mixed_sources, **options
 ):
     for name, track in by_bone.items():
         axis_modes = differing_modes.get(name, {})
@@ -864,6 +938,7 @@ def _write_extra_transforms(
                 rate,
                 frame_start,
                 clip_bounds,
+                mixed_source=mixed_sources.get(name),
                 axis_modes=axis_modes,
                 **options,
             )
@@ -878,9 +953,25 @@ def _write_extra_transforms(
                 rate,
                 frame_start,
                 clip_bounds,
+                mixed_source=mixed_sources.get(name),
                 axis_modes=axis_modes,
                 **options,
             )
+
+
+def _constant_mirrored_scale(channels):
+    if not channels or len(channels) != 3 or not all(channels):
+        return False
+    mirrored = False
+    for keys in channels:
+        low, high = curve_value_range(keys)
+        if not isfinite(low) or not isclose(low, high, rel_tol=1e-6):
+            return False
+        if low <= 0 <= high:
+            return False
+        if high < 0:
+            mirrored = not mirrored
+    return mirrored
 
 
 def import_extra_transforms(
@@ -907,7 +998,7 @@ def import_extra_transforms(
     if include_integer_ticks is None:
         include_integer_ticks = not exact_source
     exclude = exclude or set()
-    by_bone, export_paths, differing_modes = _bind_extra_transforms(
+    by_bone, export_paths, differing_modes, mixed_sources = _bind_extra_transforms(
         clip,
         rig,
         import_root_object,
@@ -915,6 +1006,16 @@ def import_extra_transforms(
         consumed_floats,
         unmatched_transforms,
     )
+    if rig is not None and not rig.objects:
+        mirrored = sum(
+            _constant_mirrored_scale(track.scale) for name, track in by_bone.items() if name and name in rig.bones
+        )
+        if mirrored:
+            message = bpy.app.translations.pgettext_iface(
+                "Bones with mirrored scale ({count}) may deform if the FBX rest pose differs. Original scale retained.",
+                CONTEXT,
+            )
+            warnings.warn(message.format(count=mirrored), UserWarning, stacklevel=2)
     if export_paths and action is not None:
         set_clip_property(action, slot, CONFLICTING_BONE_PATHS, json.dumps(export_paths))
 
@@ -928,6 +1029,7 @@ def import_extra_transforms(
         frame_start,
         clip_bounds,
         differing_modes,
+        mixed_sources,
         assign=assign,
         rotation_mode=rotation_mode,
         dense_rate=dense_rate,
@@ -943,7 +1045,7 @@ def import_hierarchy_transforms(
 ):
     if rig is None:
         return None
-    tracks, paths, modes = _bind_extra_transforms(clip, rig, True, set(), consumed_floats, unmatched_transforms)
+    tracks, paths, modes, mixed = _bind_extra_transforms(clip, rig, True, set(), consumed_floats, unmatched_transforms)
     bounds = _extra_transform_bounds(clip, modes)
     for path, obj in rig.objects.items():
         if path and path not in tracks:
@@ -958,6 +1060,7 @@ def import_hierarchy_transforms(
         if path in tracks:
             _import_object_transform(
                 tracks[path], obj, bag, rate, frame_start, bounds, axis_modes=modes.get(path, {}),
+                mixed_source=mixed.get(path),
                 assign=assign, rotation_mode=rotation_mode, dense_rate=dense_rate,
                 include_integer_ticks=not exact_source, linear_samples=linear_samples, hierarchy_root=root,
             )
@@ -1187,13 +1290,12 @@ def _export_transform(
         )
         if enabled
     }
-    return (
-        _encode_transform_fields(
-            path, fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles
-        )
-        if fields
-        else None
-    )
+    if not fields:
+        return None
+    track = _encode_transform_fields(path, fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles)
+    if has_rot and not sample_cycles:
+        _restore_rotation(track, groups[rotation], pose_bone.rotation_mode, relative_rest, rate, start)
+    return track
 
 
 def export_object_transform(
@@ -1266,9 +1368,13 @@ def export_object_transform(
         )
         if enabled
     }
-    return _encode_transform_fields(
+    track = _encode_transform_fields(
         "", fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles
     )
+    if has_rot and not write_all and not sample_cycles:
+        basis = camera, delta_rotation if hierarchy_root is not None else (1.0, 0.0, 0.0, 0.0)
+        _restore_rotation(track, groups[rot_channel], obj.rotation_mode, basis, rate, start)
+    return track
 
 
 def export_extra_transforms(

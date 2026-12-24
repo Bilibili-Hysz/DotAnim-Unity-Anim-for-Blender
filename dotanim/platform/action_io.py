@@ -1244,7 +1244,7 @@ def action_channel_signature(
                 start, end = curve.range()
                 bounds = (start, end) if bounds is None else (min(bounds[0], start), max(bounds[1], end))
             if include_key_values and (count or sampled or curve.modifiers):
-                details.append(_curve_key_signature(curve))
+                details.append(curve_key_signature(curve))
     return slots, curves, points, muted, hash((bounds, tuple(details)))
 
 
@@ -1266,7 +1266,7 @@ def curve_modifier_state(modifier: bpy.types.bpy_struct) -> tuple:
     return tuple(values)
 
 
-def _curve_key_signature(curve: bpy.types.FCurve) -> int:
+def curve_key_signature(curve: bpy.types.FCurve) -> int:
     values = []
     keys = curve.keyframe_points
     for points, properties, kind, width in (

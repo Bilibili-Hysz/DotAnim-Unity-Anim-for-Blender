@@ -7,6 +7,7 @@ transform curve encountered for that path.
 
 import re
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ from stat import S_ISREG
 from typing import BinaryIO, TextIO
 from warnings import warn
 
-from ..evaluator import curve_value_range, evaluate_curve, evaluate_quaternion_channels
+from ..evaluator import curve_value_range, evaluate_curve, evaluate_quaternion_channels, packed_rotation_samples
 from ..ir import (
     AnimClipIR,
     AnimEvent,
@@ -493,6 +494,28 @@ _BINDING_FIELDS = frozenset({
 })
 
 
+def _binding_id(text: str) -> int:
+    number = _int(text)
+    if not -(1 << 31) <= number < (1 << 32):
+        raise ValueError("Binding ID outside the 32-bit range")
+    return number & 0xFFFFFFFF
+
+
+def _binding_row(fields) -> ClipBinding:
+    if ("typeID" in fields) == ("classID" in fields) or parse_bool(fields.get("isPPtrCurve", "0")):
+        raise ValueError("Unsupported binding row")
+    return ClipBinding(
+        _binding_id(fields["path"]),
+        _binding_id(fields["attribute"]),
+        _int(fields["typeID"] if "typeID" in fields else fields["classID"]),
+        _int(fields.get("customType", "0")),
+        fields.get("script") or "{fileID: 0}",
+        parse_bool(fields.get("isIntCurve", "0")),
+        parse_bool(fields.get("isSerializeReferenceCurve", "0")),
+        _int(fields.get("metaData", "0")),
+    )
+
+
 def _read_bindings(lines: Lines, indent: int, unsupported: dict[str, None]) -> Iterator[ClipBinding]:
     count = 0
     for name, value in mapping(lines, indent):
@@ -522,24 +545,12 @@ def _read_bindings(lines: Lines, indent: int, unsupported: dict[str, None]) -> I
                 fields[field] = _read_reference(scalar, lines, depth) if field == "script" else scalar
             if plain_scalar(fields.get("serializedVersion", "2")) != "2":
                 unsupported["m_ClipBindingConstant"] = None
-            if parse_bool(fields.get("isPPtrCurve", "0")):
+            try:
+                binding = _binding_row(fields)
+            except (KeyError, ValueError):
                 unsupported["m_ClipBindingConstant"] = None
                 continue
-            has_type = ("typeID" in fields) ^ ("classID" in fields)
-            if not {"path", "attribute"}.issubset(fields) or not has_type:
-                unsupported["m_ClipBindingConstant"] = None
-                continue
-            type_id = _int(fields["typeID"] if "typeID" in fields else fields["classID"])
-            yield ClipBinding(
-                _int(fields["path"]) & 0xFFFFFFFF,
-                _int(fields["attribute"]) & 0xFFFFFFFF,
-                type_id,
-                _int(fields.get("customType", "0")),
-                fields.get("script") or "{fileID: 0}",
-                parse_bool(fields.get("isIntCurve", "0")),
-                parse_bool(fields.get("isSerializeReferenceCurve", "0")),
-                _int(fields.get("metaData", "0")),
-            )
+            yield binding
 
 
 def _flow_sequence(value: str, lines: Lines, indent: int) -> Iterator[str]:
@@ -792,7 +803,8 @@ def _euler_matches_rotation(prefix: str, axes: dict[str, _EditorCurve], track: T
     for a, b in pairwise(times):
         sample_times.update((0.75 * a + 0.25 * b, 0.25 * a + 0.75 * b))
     samples = sorted(sample_times)
-    rotations = evaluate_quaternion_channels([(keys, pre, post) for keys in track.rotation], samples)
+    rotation = packed_rotation_samples(track.rotation)
+    rotations = evaluate_quaternion_channels([(keys, pre, post) for keys in rotation], samples)
     return _euler_samples_match(samples, rotations, channels, order, unwrap, euler_times, curves, baked)
 
 
@@ -960,16 +972,27 @@ def _restore_binding_metadata(clip: AnimClipIR, bindings: list[ClipBinding], uns
     if not bindings:
         return
     by_key = {}
+    counts = Counter()
     for binding in bindings:
-        if by_key.setdefault(binding_key(binding), binding) != binding:
+        key = binding_key(binding)
+        counts[key] += 1
+        if by_key.setdefault(key, binding) != binding:
             unsupported["m_ClipBindingConstant"] = None
     defaults = {binding_key(binding): binding.custom_type for binding in transform_clip_bindings(clip.transform_tracks)}
+    counts.subtract(defaults.keys())
     for track in clip.float_tracks:
         derived = float_clip_binding(track)
         key = binding_key(derived)
+        counts[key] -= 1
         defaults[key] = derived.custom_type
         if original := by_key.get(key):
             track.is_int_curve = original.is_int_curve
+    # Each runtime track can account for one row. Preserve standalone tables,
+    # but never append unverifiable rows to regenerated runtime bindings.
+    if max(counts.values()) > (0 if defaults else 1):
+        unsupported["m_ClipBindingConstant"] = None
+        if defaults:
+            by_key = {key: row for key, row in by_key.items() if key in defaults}
     clip.bindings = tuple(
         binding
         for key, binding in by_key.items()
@@ -1371,7 +1394,7 @@ def _preview_settings(lines: Lines, indent: int, timing: _PreviewTiming) -> _Pre
 
 
 def inspect_anim_preview(path: str | PathLike[str]) -> AnimHeaderPreview:
-    """Read clip facts and check editor mirrors when the clip fits in the preview window."""
+    """Read clip facts and check bindings and editor mirrors within the preview window."""
     path = Path(path)
     regular_file_size(path, error=_REGULAR_FILE_ERROR)
     with path.open("rb") as source:
@@ -1394,7 +1417,7 @@ class _PreviewState:
     blendshapes: bool = False
     float_curves_empty: bool = False
     event_count: int = 0
-    check_editor_curves: bool = False
+    check_curve_metadata: bool = False
 
     def observe_float(self, track: FloatTrack) -> None:
         if is_humanoid_exclusive_float_track(track):
@@ -1495,8 +1518,8 @@ def _read_preview_field(
                 pass
     elif key in _UNSUPPORTED_SECTIONS and _populated_section(value, lines, indent):
         unsupported[key] = None
-    elif key in _EDITOR_SECTIONS and size <= _PREVIEW_WINDOW:
-        state.check_editor_curves |= _populated_section(value, lines, indent) or bool(
+    elif (key in _EDITOR_SECTIONS or key == "m_ClipBindingConstant") and size <= _PREVIEW_WINDOW:
+        state.check_curve_metadata |= _populated_section(value, lines, indent) or bool(
             lines.current and lines.current[0] > indent
         )
     elif key == "m_AnimationClipSettings":
@@ -1563,11 +1586,13 @@ def _finish_preview(
         kind = "Humanoid"
     else:
         kind = "Generic" if complete or state.float_curves_empty else "Type pending import"
-    if state.check_editor_curves:
+    if state.check_curve_metadata:
         # The bytes are already in memory. Leave malformed runtime data to full import.
         with suppress(ValueError):
             sections = parse_anim_bytes(chunk).unsupported_sections
-            unsupported.update(dict.fromkeys(section for section in sections if section in _EDITOR_SECTIONS))
+            unsupported.update(dict.fromkeys(
+                section for section in sections if section in _EDITOR_SECTIONS or section == "m_ClipBindingConstant"
+            ))
     return AnimHeaderPreview(
         state.name,
         kind,

@@ -30,11 +30,19 @@ from ..core.codec import (
     read_anim_bytes,
     write_anim_text,
 )
-from ..core.codec.yaml_bindings import crop_activation_track, is_activation_float_track, is_humanoid_float_track
+from ..core.codec.yaml_bindings import (
+    binding_key,
+    crop_activation_track,
+    float_clip_binding,
+    is_activation_float_track,
+    is_humanoid_float_track,
+    transform_clip_bindings,
+)
 from ..core.evaluator import (
     CYCLE_INFINITY,
     align_quaternion_keys,
     curve_sample_time,
+    packed_rotation_samples,
     prepare_curve_evaluator,
     stepped_interval,
 )
@@ -125,6 +133,7 @@ from .options import (
     ImportResult,
 )
 from .source_fidelity import encode_source_snapshot, inspect_source_fidelity
+from .track_codec import clear_rotation_cache
 
 _UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED_FILENAME = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])", re.IGNORECASE)
@@ -141,6 +150,7 @@ _PARSED_CLIP_CACHE: OrderedDict[
 def clear_parsed_clip_cache() -> None:
     """Release parsed clips from the current session."""
     _PARSED_CLIP_CACHE.clear()
+    clear_rotation_cache()
     encode_source_snapshot.cache_clear()
 
 
@@ -493,6 +503,8 @@ def _crop_transform_tracks(clip, sample, preserved):
             if channels is None or not any(channels) or (id(track), field) in preserved:
                 continue
             pre, post, order = track.curve_meta(field)
+            if field == "rotation":
+                channels = packed_rotation_samples(channels)
             setattr(track, field, sample([(keys, pre, post) for keys in channels], quaternion=field == "rotation"))
             track.section_meta[field] = (2, 2, order)
 
@@ -638,6 +650,7 @@ def _inspect_export_target(target, expected, clip_type):
 
 
 SKIPPED_COPY_WARNING = "The copy omits skipped sections ({sections})."
+BINDING_COPY_WARNING = "The copy omits unverified m_ClipBindingConstant rows. Unity may bind curves differently."
 
 
 def check_copy_loss(action, slot, warnings, *, overwriting, skipped_template=SKIPPED_COPY_WARNING):
@@ -650,6 +663,9 @@ def check_copy_loss(action, slot, warnings, *, overwriting, skipped_template=SKI
     if skipped := get_skipped_sections(action, slot):
         if overwriting:
             _require_lossless_destination(skipped, export_clip_type(action, None, slot=slot))
+        if "m_ClipBindingConstant" in skipped:
+            warnings.append(BINDING_COPY_WARNING)
+            skipped = tuple(section for section in skipped if section != "m_ClipBindingConstant")
         if "missing m_SampleRate" in skipped:
             warnings.append("Missing m_SampleRate. The copy uses a fallback rate and may lack source data.")
             skipped = tuple(section for section in skipped if section != "missing m_SampleRate")
@@ -732,6 +748,18 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
             action, armature, clip_type=clip_type, context=context,
             include_activation_tracks=options.include_activation_tracks, **clip_options
         )
+    # Older Actions may still carry unmatched rows without a skipped-section
+    # record. Validate after path remapping and all exported tracks are known.
+    if clip.bindings:
+        keys = {binding_key(row) for row in transform_clip_bindings(clip.transform_tracks)}
+        keys.update(binding_key(float_clip_binding(track)) for track in clip.float_tracks)
+        verified = tuple(row for row in clip.bindings if binding_key(row) in keys)
+        if len(verified) != len(clip.bindings):
+            if overwrites_source:
+                _require_lossless_destination(("m_ClipBindingConstant",), clip_type)
+            if BINDING_COPY_WARNING not in warnings:
+                warnings.append(BINDING_COPY_WARNING)
+            clip.bindings = verified
     blockers = tuple(dict.fromkeys((*clip.unsupported_sections, *context.export_blockers)))
     if blockers:
         if overwrites_source:

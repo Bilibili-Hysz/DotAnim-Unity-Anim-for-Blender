@@ -138,6 +138,15 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ): "副本会省略已跳过的部分（{sections}）。",
         (
             "DotAnim",
+            "Bones with mirrored scale ({count}) may deform if the FBX rest pose differs. Original scale retained.",
+        ): "{count} 根骨骼存在镜像缩放，可能与 FBX 静置姿势不匹配并导致变形。已保留原始缩放。",
+        (
+            "DotAnim",
+            "The copy omits unverified m_ClipBindingConstant rows. Unity may bind curves differently.",
+        ): "副本会省略无法验证的 m_ClipBindingConstant 条目。Unity 绑定曲线的方式可能会改变。",
+        ("*", "The copy omits unverified m_ClipBindingConstant rows. Unity may bind curves differently."): "副本会省略无法验证的 m_ClipBindingConstant 条目。Unity 绑定曲线的方式可能会改变。",
+        (
+            "DotAnim",
             "Invalid source snapshot. The copy uses resampled curves and loses exact source data.",
         ): "源快照无效。副本将使用重新采样的曲线，无法保留精确源数据。",
         (
@@ -968,6 +977,15 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "DotAnim",
             "The copy omits skipped sections ({sections}).",
         ): "副本會省略已略過的區段（{sections}）。",
+        (
+            "DotAnim",
+            "Bones with mirrored scale ({count}) may deform if the FBX rest pose differs. Original scale retained.",
+        ): "{count} 根骨骼具有鏡像縮放，可能與 FBX 靜置姿勢不符並導致變形。已保留原始縮放。",
+        (
+            "DotAnim",
+            "The copy omits unverified m_ClipBindingConstant rows. Unity may bind curves differently.",
+        ): "副本會省略無法驗證的 m_ClipBindingConstant 項目。Unity 綁定曲線的方式可能會改變。",
+        ("*", "The copy omits unverified m_ClipBindingConstant rows. Unity may bind curves differently."): "副本會省略無法驗證的 m_ClipBindingConstant 項目。Unity 綁定曲線的方式可能會改變。",
         (
             "DotAnim",
             "Invalid source snapshot. The copy uses resampled curves and loses exact source data.",
@@ -1843,6 +1861,15 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "DotAnim",
             "The copy omits skipped sections ({sections}).",
         ): "コピーではスキップしたセクション（{sections}）が省略されます。",
+        (
+            "DotAnim",
+            "Bones with mirrored scale ({count}) may deform if the FBX rest pose differs. Original scale retained.",
+        ): "{count} 本のボーンの反転スケールは FBX のレストポーズとの不一致を示す場合があり、変形の原因になり得ます。元のスケールを保持しました。",
+        (
+            "DotAnim",
+            "The copy omits unverified m_ClipBindingConstant rows. Unity may bind curves differently.",
+        ): "コピーでは検証できない m_ClipBindingConstant の項目を省略します。Unity でのカーブのバインドが変わる可能性があります。",
+        ("*", "The copy omits unverified m_ClipBindingConstant rows. Unity may bind curves differently."): "コピーでは検証できない m_ClipBindingConstant の項目を省略します。Unity でのカーブのバインドが変わる可能性があります。",
         (
             "DotAnim",
             "Invalid source snapshot. The copy uses resampled curves and loses exact source data.",
