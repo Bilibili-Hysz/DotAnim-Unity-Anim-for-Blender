@@ -1,5 +1,12 @@
 # DotAnim changelog
 
+## 1.9.0
+
+- Add optional opt-in Unity Activation Tracks for editing GameObject.m_IsActive binary step timelines through _dotanim_unity_active. The feature defaults OFF, stores timeline data only, and was verified on Unity 6 playback.
+- Give actionable guidance for binary or embedded FBX .anim files, including Force Text and Ctrl+D.
+- Add the optional MIT-licensed Unity Editor helper at unity-helper/DotAnimUnityHelper.cs, verified on Unity 2022.3 LTS and Unity 6. It extracts embedded FBX clips, exports .ht HumanTemplate mappings, preflights .anim files, and launches the offline Studio CLI through dotanim-cli.exe or Python .pyz.
+- Harden internal architecture with typed ObjectRef references, read-only ExportPlan preflight previews, a centralized .blend schema key registry, a digest_version snapshot guard with a 13-condition invalidation matrix, Unity 6 golden muscle dataset verification, and the Blender Extensions Game Engine tag.
+
 ## 1.8.0
 
 - Speed up Unity YAML parsing and writing with a bit-exact fast path verified by 1,008 differential tests. Parsing and writing each took under a second on a 6.83 MB clip with 25,656 keys.

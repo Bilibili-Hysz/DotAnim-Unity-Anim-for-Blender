@@ -319,6 +319,7 @@ namespace HyszStudio.DotAnim
 
             int serializedVersion = 0;
             bool isLegacy = false;
+            bool hasSampleRate = false;
             bool hasHumanoidStream = false;
             int activationTracks = 0;
             var unsupported = new List<string>();
@@ -390,6 +391,10 @@ namespace HyszStudio.DotAnim
                     {
                         serializedVersion = ver;
                     }
+                    else if (key == "m_SampleRate" && !string.IsNullOrEmpty(val))
+                    {
+                        hasSampleRate = true;
+                    }
                     else if (key == "m_Legacy")
                     {
                         isLegacy = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase);
@@ -432,6 +437,20 @@ namespace HyszStudio.DotAnim
             }
 
             flushFloatCurve();
+
+            if (serializedVersion <= 0 || !hasSampleRate)
+            {
+                return new PreflightReport
+                {
+                    IsTextYaml = false,
+                    SerializedVersion = serializedVersion,
+                    ClipType = "Malformed",
+                    ActivationTracks = activationTracks,
+                    UnsupportedSections = unsupported.ToArray(),
+                    UnityOwnedComponents = unityOwned.ToArray(),
+                    Summary = "Incomplete or malformed AnimationClip YAML (missing serializedVersion or m_SampleRate).",
+                };
+            }
 
             string clipType = isLegacy ? "Legacy" : (hasHumanoidStream ? "Humanoid" : "Generic");
             var notes = new List<string>
@@ -493,7 +512,7 @@ namespace HyszStudio.DotAnim
             StudioCliRunnerWindow.ShowWindow();
         }
 
-        public static string BuildCliArguments(string subcommand, string inputPath, string outputPath, string extraArgs)
+        public static string BuildCliArguments(string subcommand, string inputPath, string outputDir, string extraArgs)
         {
             var parts = new List<string>();
             if (!string.IsNullOrWhiteSpace(subcommand))
@@ -504,16 +523,39 @@ namespace HyszStudio.DotAnim
             {
                 parts.Add(QuoteArgument(inputPath.Trim()));
             }
-            if (!string.IsNullOrWhiteSpace(outputPath))
+            if (!string.IsNullOrWhiteSpace(outputDir) &&
+                !string.Equals(subcommand == null ? string.Empty : subcommand.Trim(), "inspect", StringComparison.OrdinalIgnoreCase))
             {
-                parts.Add("-o");
-                parts.Add(QuoteArgument(outputPath.Trim()));
+                parts.Add("--output-dir");
+                parts.Add(QuoteArgument(outputDir.Trim()));
             }
             if (!string.IsNullOrWhiteSpace(extraArgs))
             {
                 parts.Add(extraArgs.Trim());
             }
             return string.Join(" ", parts);
+        }
+
+        public static void BuildCliInvocation(bool useStandaloneExe, string executablePath, string cliEntry,
+            string subcommand, string inputPath, string outputDir, string extraArgs,
+            out string fileName, out string arguments)
+        {
+            string cliArgs = BuildCliArguments(subcommand, inputPath, outputDir, extraArgs);
+            if (useStandaloneExe)
+            {
+                fileName = (executablePath ?? string.Empty).Trim();
+                arguments = cliArgs;
+                return;
+            }
+
+            fileName = string.IsNullOrWhiteSpace(executablePath) ? "python" : executablePath.Trim();
+            string entry = string.IsNullOrWhiteSpace(cliEntry) ? string.Empty : cliEntry.Trim();
+            if (entry.EndsWith(".pyz", StringComparison.OrdinalIgnoreCase) && entry.IndexOf(' ') >= 0 &&
+                !(entry.StartsWith("\"", StringComparison.Ordinal) && entry.EndsWith("\"", StringComparison.Ordinal)))
+            {
+                entry = QuoteArgument(entry);
+            }
+            arguments = string.IsNullOrWhiteSpace(entry) ? cliArgs : entry + " " + cliArgs;
         }
 
         // ---------------------------------------------------------------------
@@ -616,14 +658,40 @@ namespace HyszStudio.DotAnim
             {
                 return "\"\"";
             }
-            return "\"" + value.Replace("\"", "\\\"") + "\"";
+            var quoted = new StringBuilder(value.Length + 2);
+            quoted.Append('\"');
+            int backslashes = 0;
+            foreach (char character in value)
+            {
+                if (character == '\\')
+                {
+                    backslashes++;
+                }
+                else if (character == '\"')
+                {
+                    quoted.Append('\\', backslashes * 2 + 1);
+                    quoted.Append('\"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    quoted.Append('\\', backslashes);
+                    quoted.Append(character);
+                    backslashes = 0;
+                }
+            }
+            quoted.Append('\\', backslashes * 2);
+            quoted.Append('\"');
+            return quoted.ToString();
         }
 
         private sealed class StudioCliRunnerWindow : EditorWindow
         {
             private const string PrefPrefix = "DotAnim.CliRunner.";
-            private static readonly string[] Subcommands = { "inspect", "validate", "retarget", "vrchat-split", "export" };
+            private static readonly string[] Subcommands = { "inspect", "process", "denoise", "split", "split-vrchat", "pose-pack" };
+            private static readonly string[] LauncherModes = { "Standalone CLI (dotanim-cli.exe)", "Python (-m / .pyz)" };
 
+            private bool _useStandaloneExe;
             private string _pythonPath;
             private string _cliEntry;
             private int _subcommandIndex;
@@ -643,6 +711,7 @@ namespace HyszStudio.DotAnim
             private void OnEnable()
             {
                 _pythonPath = EditorPrefs.GetString(PrefPrefix + "pythonPath", "python");
+                _useStandaloneExe = EditorPrefs.GetBool(PrefPrefix + "useStandaloneExe", false);
                 _cliEntry = EditorPrefs.GetString(PrefPrefix + "cliEntry", "-m dotanim_studio.cli");
                 _subcommandIndex = Mathf.Clamp(EditorPrefs.GetInt(PrefPrefix + "subcommandIndex", 0), 0, Subcommands.Length - 1);
                 _inputPath = EditorPrefs.GetString(PrefPrefix + "inputPath", string.Empty);
@@ -657,15 +726,55 @@ namespace HyszStudio.DotAnim
                     MessageType.Info);
 
                 EditorGUI.BeginChangeCheck();
-                _pythonPath = EditorGUILayout.TextField("Python Executable", _pythonPath);
-                _cliEntry = EditorGUILayout.TextField("CLI Entry", _cliEntry);
+                _useStandaloneExe = EditorGUILayout.Popup("Launcher Mode", _useStandaloneExe ? 0 : 1, LauncherModes) == 0;
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    _pythonPath = EditorGUILayout.TextField(_useStandaloneExe ? "CLI Executable" : "Python Executable", _pythonPath);
+                    if (GUILayout.Button(_useStandaloneExe ? "Browse…" : "Browse .pyz…", GUILayout.Width(88f)))
+                    {
+                        string selected = EditorUtility.OpenFilePanel(
+                            _useStandaloneExe ? "Select dotanim-cli executable" : "Select DotAnim Studio CLI .pyz",
+                            "", _useStandaloneExe ? "exe" : "pyz");
+                        if (!string.IsNullOrEmpty(selected))
+                        {
+                            if (_useStandaloneExe) _pythonPath = selected; else _cliEntry = selected;
+                        }
+                    }
+                }
+                if (!_useStandaloneExe)
+                {
+                    _cliEntry = EditorGUILayout.TextField("CLI Entry (-m dotanim_studio.cli or .pyz)", _cliEntry);
+                }
                 _subcommandIndex = EditorGUILayout.Popup("Subcommand", _subcommandIndex, Subcommands);
-                _inputPath = EditorGUILayout.TextField("Input (.anim / Dir)", _inputPath);
-                _outputPath = EditorGUILayout.TextField("Output Path", _outputPath);
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    _inputPath = EditorGUILayout.TextField("Input File / Folder", _inputPath);
+                    if (GUILayout.Button("File…", GUILayout.Width(58f)))
+                    {
+                        string selected = EditorUtility.OpenFilePanel("Select CLI input file", "", "");
+                        if (!string.IsNullOrEmpty(selected)) _inputPath = selected;
+                    }
+                    if (GUILayout.Button("Folder…", GUILayout.Width(70f)))
+                    {
+                        string selected = EditorUtility.OpenFolderPanel("Select CLI input folder", "", "");
+                        if (!string.IsNullOrEmpty(selected)) _inputPath = selected;
+                    }
+                }
+                using (new EditorGUI.DisabledScope(Subcommands[_subcommandIndex] == "inspect"))
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    _outputPath = EditorGUILayout.TextField("Output Directory", _outputPath);
+                    if (GUILayout.Button("Browse…", GUILayout.Width(76f)))
+                    {
+                        string selected = EditorUtility.OpenFolderPanel("Select CLI output directory", "", "");
+                        if (!string.IsNullOrEmpty(selected)) _outputPath = selected;
+                    }
+                }
                 _extraArgs = EditorGUILayout.TextField("Extra Arguments", _extraArgs);
                 if (EditorGUI.EndChangeCheck())
                 {
                     EditorPrefs.SetString(PrefPrefix + "pythonPath", _pythonPath);
+                    EditorPrefs.SetBool(PrefPrefix + "useStandaloneExe", _useStandaloneExe);
                     EditorPrefs.SetString(PrefPrefix + "cliEntry", _cliEntry);
                     EditorPrefs.SetInt(PrefPrefix + "subcommandIndex", _subcommandIndex);
                     EditorPrefs.SetString(PrefPrefix + "inputPath", _inputPath);
@@ -673,9 +782,10 @@ namespace HyszStudio.DotAnim
                     EditorPrefs.SetString(PrefPrefix + "extraArgs", _extraArgs);
                 }
 
-                string cliArgs = BuildCliArguments(Subcommands[_subcommandIndex], _inputPath, _outputPath, _extraArgs);
-                string fullArgs = string.IsNullOrWhiteSpace(_cliEntry) ? cliArgs : _cliEntry.Trim() + " " + cliArgs;
-                string preview = (_pythonPath ?? "python").Trim() + " " + fullArgs;
+                string fileName;
+                string fullArgs;
+                BuildCliInvocation(_useStandaloneExe, _pythonPath, _cliEntry, Subcommands[_subcommandIndex], _inputPath, _outputPath, _extraArgs, out fileName, out fullArgs);
+                string preview = QuoteArgument(fileName) + " " + fullArgs;
 
                 EditorGUILayout.Space(4f);
                 EditorGUILayout.LabelField("Command Preview", EditorStyles.boldLabel);
@@ -690,7 +800,11 @@ namespace HyszStudio.DotAnim
                     }
                     if (GUILayout.Button("Run Offline CLI"))
                     {
-                        RunOfflineProcess(_pythonPath, fullArgs);
+                        RunOfflineProcess(fileName, fullArgs);
+                    }
+                    if (_useStandaloneExe && GUILayout.Button("Check --version"))
+                    {
+                        RunOfflineProcess(_pythonPath, "--version");
                     }
                 }
 
