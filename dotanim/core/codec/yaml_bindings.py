@@ -8,18 +8,19 @@ from zlib import crc32
 from ..humanoid.human_trait import IK_GOALS, MUSCLES, TDOF_BONES
 from ..ir import ClipBinding, FloatTrack, Keyframe, NULL_OBJECT_REF, ObjectRef, TransformTrack
 
-_MOTION_NAMES = ("Motion", "Root", *IK_GOALS)
 _TDOF_START = dict(zip(TDOF_BONES, (140, 143, 146, 152, 164, 176, 188), strict=True))
 
 
-def _motion_binding_names() -> Iterator[str]:
-    for name in _MOTION_NAMES:
+def _motion_binding_names(names: Iterable[str]) -> Iterator[str]:
+    for name in names:
         for kind, axes in (("T", "xyz"), ("Q", "xyzw")):
             yield from (f"{name}{kind}.{axis}" for axis in axes)
 
 
+_SHARED_MOTION_NAMES = tuple(_motion_binding_names(("Motion", "Root")))
 _BINDING_NAMES = (
-    *_motion_binding_names(),
+    *_SHARED_MOTION_NAMES,
+    *_motion_binding_names(IK_GOALS),
     *(spec.name for spec in MUSCLES),
 )
 HUMANOID_ATTRIBUTES = {
@@ -28,6 +29,8 @@ HUMANOID_ATTRIBUTES = {
     "LeftHandTDOF.z": 187,
     "RightHandTDOF.z": 199,
 }
+HUMANOID_MOTION_ATTRIBUTES = frozenset(_SHARED_MOTION_NAMES)
+HUMANOID_EXCLUSIVE_ATTRIBUTES = frozenset(HUMANOID_ATTRIBUTES) - HUMANOID_MOTION_ATTRIBUTES
 TRANSFORM_BINDINGS = {"position": 1, "rotation": 2, "scale": 3, "euler": 4}
 ACTIVATION_ATTRIBUTE = "m_IsActive"
 ACTIVATION_CLASS_ID = 1
@@ -50,6 +53,13 @@ def is_humanoid_float_track(track: FloatTrack) -> bool:
     if track.path or not is_empty_script_ref(track.script) or track.class_id not in (95, 0):
         return False
     return track.attribute in HUMANOID_ATTRIBUTES
+
+
+def is_humanoid_exclusive_float_track(track: FloatTrack) -> bool:
+    """Return True when a scalar curve targets a Humanoid-only muscle, TDoF, or IK goal."""
+    if track.path or not is_empty_script_ref(track.script) or track.class_id not in (95, 0):
+        return False
+    return track.attribute in HUMANOID_EXCLUSIVE_ATTRIBUTES
 
 
 def is_blendshape_float_track(track: FloatTrack) -> bool:

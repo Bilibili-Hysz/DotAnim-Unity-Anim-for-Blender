@@ -30,9 +30,11 @@ from ..core.math_utils import (
     Mat4,
     Quat,
     Vec3,
+    blender_bone_pos_to_unity,
+    blender_bone_quat_to_unity,
+    blender_bone_scale_to_unity,
     blender_local_trs_to_unity,
     blender_pos_to_unity,
-    blender_quat_to_unity,
     blender_scale_to_unity,
     compose_trs,
     decompose_trs,
@@ -43,10 +45,11 @@ from ..core.math_utils import (
     quat_mul,
     quat_normalize,
     quat_to_unity_euler,
+    unity_bone_pos_to_blender,
+    unity_bone_quat_to_blender,
+    unity_bone_scale_to_blender,
     unity_euler_to_quat,
     unity_local_trs_to_blender,
-    unity_pos_to_blender,
-    unity_quat_to_blender,
     unity_scale_to_blender,
 )
 from ..platform.action_io import (
@@ -329,17 +332,17 @@ def _transfer_affine_axes(bag, sections, path, rows, defaults, rate, start):
     del sections[path]
 
 
-def _position_rows(matrix, delta=(0.0, 0.0, 0.0)):
-    return [(blender_pos_to_unity(row[:3]), row[3] - offset) for row, offset in zip(matrix[:3], delta, strict=True)]
+def _position_rows(matrix, delta=(0.0, 0.0, 0.0), *, to_unity=blender_pos_to_unity):
+    return [(to_unity(row[:3]), row[3] - offset) for row, offset in zip(matrix[:3], delta, strict=True)]
 
 
-def _scale_rows(delta=_UNIT_SCALE, original=_UNIT_SCALE, factors=_UNIT_SCALE):
+def _scale_rows(delta=_UNIT_SCALE, original=_UNIT_SCALE, factors=_UNIT_SCALE, *, to_unity=blender_scale_to_unity):
     rows = []
     for i, divisor in enumerate(delta):
         axis = [0.0, 0.0, 0.0]
         if divisor:
             axis[i] = factors[i] / divisor
-        rows.append((blender_scale_to_unity(axis), 0.0 if divisor else original[i]))
+        rows.append((to_unity(axis), 0.0 if divisor else original[i]))
     return rows
 
 
@@ -394,9 +397,9 @@ def _import_transform(
     relative_rest = pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest)
     inverse_rest = local_transform_to_pose_basis(IDENTITY_MAT4, bone.rest_local, parent_rest)
     rest_pos, rest_rot, rest_scale = decompose_trs(relative_rest)
-    default_pos, default_rot = blender_pos_to_unity(rest_pos), blender_quat_to_unity(rest_rot)
+    default_pos, default_rot = blender_bone_pos_to_unity(rest_pos), blender_bone_quat_to_unity(rest_rot)
     default_euler = quat_to_unity_euler(default_rot, euler_order) if euler is not None else (0.0, 0.0, 0.0)
-    default_scale = blender_scale_to_unity(rest_scale)
+    default_scale = blender_bone_scale_to_unity(rest_scale)
     location_path, rotation_path, scale_path = (
         pose_bone.path_from_id(prop) for prop in ("location", rot_channel, "scale")
     )
@@ -412,7 +415,7 @@ def _import_transform(
             quat = unity_euler_to_quat(*read(euler, time, default_euler, "euler"), rotation_order=euler_order)
         else:
             quat = default_rot
-        local = compose_trs(unity_pos_to_blender(pos), unity_quat_to_blender(quat), _UNIT_SCALE)
+        local = compose_trs(unity_bone_pos_to_blender(pos), unity_bone_quat_to_blender(quat), _UNIT_SCALE)
         location, orientation, _ = decompose_trs(mat4_mul(inverse_rest, local))
         channels: PoseChannels = {}
         if has_position:
@@ -420,7 +423,7 @@ def _import_transform(
         if has_rotation:
             channels[rotation_path] = rotation_from_quat(orientation, rot_channel, blender_euler)
         if has_scale:
-            channels[scale_path] = unity_scale_to_blender(scale)
+            channels[scale_path] = unity_bone_scale_to_blender(scale)
         return channels
 
     if assign and has_rotation:
@@ -428,11 +431,11 @@ def _import_transform(
     sections = _transform_sections(track, location_path, rotation_path, scale_path, rotation, euler)
     if not include_integer_ticks and dense_rate is None:
         if has_position and "position" not in axis_modes:
-            _transfer_affine_axes(
-                bag, sections, location_path, _position_rows(inverse_rest), default_pos, rate, frame_start
-            )
+            rows = _position_rows(inverse_rest, to_unity=blender_bone_pos_to_unity)
+            _transfer_affine_axes(bag, sections, location_path, rows, default_pos, rate, frame_start)
         if has_scale and "scale" not in axis_modes:
-            _transfer_affine_axes(bag, sections, scale_path, _scale_rows(), default_scale, rate, frame_start)
+            rows = _scale_rows(to_unity=blender_bone_scale_to_unity)
+            _transfer_affine_axes(bag, sections, scale_path, rows, default_scale, rate, frame_start)
     write_transform(
         bag,
         sections,
@@ -1165,15 +1168,15 @@ def _export_transform(
     def eval_position(frame: float, overrides=None) -> Vec3:
         pos = cast(Vec3, evaluate("location", frame, overrides))
         local = mat4_mul(relative_rest, compose_trs(pos, (1.0, 0.0, 0.0, 0.0), _UNIT_SCALE))
-        return blender_pos_to_unity((local[0][3], local[1][3], local[2][3]))
+        return blender_bone_pos_to_unity((local[0][3], local[1][3], local[2][3]))
 
     def eval_rotation(frame: float, overrides=None) -> Quat:
         quat = basis_rotation(pose_bone, rotation, evaluate(rotation, frame, overrides))
         _, local_rot, _ = decompose_trs(mat4_mul(relative_rest, compose_trs((0.0, 0.0, 0.0), quat, _UNIT_SCALE)))
-        return blender_quat_to_unity(local_rot)
+        return blender_bone_quat_to_unity(local_rot)
 
     def eval_scale(frame: float, overrides=None) -> Vec3:
-        return blender_scale_to_unity(cast(Vec3, evaluate("scale", frame, overrides)))
+        return blender_bone_scale_to_unity(cast(Vec3, evaluate("scale", frame, overrides)))
 
     fields = {
         field: (tuple(curve for curve in groups[channel] if curve is not None), evaluator)

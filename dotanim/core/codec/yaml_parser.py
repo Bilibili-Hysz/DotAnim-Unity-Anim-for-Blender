@@ -63,6 +63,7 @@ from .yaml_bindings import (
     binding_key,
     float_clip_binding,
     is_blendshape_float_track,
+    is_humanoid_exclusive_float_track,
     is_humanoid_float_track,
     script_binding_key,
     transform_clip_bindings,
@@ -487,7 +488,7 @@ def _read_tracks(
 
 _FloatIdentity = tuple[str, str, int, tuple[str, ...]]
 _BINDING_FIELDS = frozenset({
-    "serializedVersion", "path", "attribute", "script", "typeID", "customType",
+    "serializedVersion", "path", "attribute", "script", "typeID", "classID", "customType",
     "isPPtrCurve", "isIntCurve", "isSerializeReferenceCurve", "metaData",
 })
 
@@ -524,13 +525,15 @@ def _read_bindings(lines: Lines, indent: int, unsupported: dict[str, None]) -> I
             if parse_bool(fields.get("isPPtrCurve", "0")):
                 unsupported["m_ClipBindingConstant"] = None
                 continue
-            if not {"path", "attribute", "typeID"}.issubset(fields):
+            has_type = ("typeID" in fields) ^ ("classID" in fields)
+            if not {"path", "attribute"}.issubset(fields) or not has_type:
                 unsupported["m_ClipBindingConstant"] = None
                 continue
+            type_id = _int(fields["typeID"] if "typeID" in fields else fields["classID"])
             yield ClipBinding(
                 _int(fields["path"]) & 0xFFFFFFFF,
                 _int(fields["attribute"]) & 0xFFFFFFFF,
-                _int(fields["typeID"]),
+                type_id,
                 _int(fields.get("customType", "0")),
                 fields.get("script") or "{fileID: 0}",
                 parse_bool(fields.get("isIntCurve", "0")),
@@ -977,6 +980,10 @@ def _restore_binding_metadata(clip: AnimClipIR, bindings: list[ClipBinding], uns
     )
 
 
+def _is_bone_transform_axis(track: FloatTrack) -> bool:
+    return bool(track.path) and track.class_id == 4 and track.attribute in _TRANSFORM_AXES
+
+
 def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy):
     clip.transform_tracks.extend(transforms.values())
     if any(any(track.rotation or ()) and any(track.euler or ()) for track in transforms.values()):
@@ -998,9 +1005,15 @@ def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legac
     _restore_binding_metadata(clip, bindings, unsupported)
     _finalize_editor_backing(clip, editor_bindings, transforms, unsupported)
     clip.unsupported_sections = tuple(unsupported)
+    # Generic clips can carry Animator root motion alongside their skeleton curves.
+    has_bone_transforms = any(track.path for track in clip.transform_tracks) or any(
+        _is_bone_transform_axis(track) for track in clip.float_tracks
+    )
     if legacy:
         clip.clip_type = ClipType.LEGACY
-    elif any(is_humanoid_float_track(track) for track in clip.float_tracks):
+    elif any(is_humanoid_exclusive_float_track(track) for track in clip.float_tracks):
+        clip.clip_type = ClipType.HUMANOID
+    elif not has_bone_transforms and any(is_humanoid_float_track(track) for track in clip.float_tracks):
         clip.clip_type = ClipType.HUMANOID
     return clip
 
@@ -1374,12 +1387,24 @@ class _PreviewState:
     timing: _PreviewTiming = (None, None, None)
     legacy: bool = False
     legacy_seen: bool = False
-    humanoid: bool = False
+    humanoid_exclusive: bool = False
+    humanoid_motion: bool = False
     transforms: bool = False
+    bone_transforms: bool = False
     blendshapes: bool = False
     float_curves_empty: bool = False
     event_count: int = 0
     check_editor_curves: bool = False
+
+    def observe_float(self, track: FloatTrack) -> None:
+        if is_humanoid_exclusive_float_track(track):
+            self.humanoid_exclusive = True
+        elif is_humanoid_float_track(track):
+            self.humanoid_motion = True
+        elif _is_bone_transform_axis(track):
+            self.transforms = self.bone_transforms = True
+        elif is_blendshape_float_track(track):
+            self.blendshapes = True
 
 
 def _preview_windows(source: BinaryIO):
@@ -1451,11 +1476,18 @@ def _read_preview_field(
         state.legacy = parse_bool(value)
         state.legacy_seen = True
     elif key in TRANSFORM_SECTIONS:
-        state.transforms |= _populated_section(value, lines, indent)
+        populated = _populated_section(value, lines, indent)
+        state.transforms |= populated
+        # Only a complete window can distinguish root-only curves from a cut-off skeleton.
+        if populated and size <= _HEADER_SCAN_LIMIT and not state.bone_transforms:
+            state.bone_transforms = any(
+                field == "path" and parse_string(scalar)
+                for depth, first in sequence(lines, indent)
+                for field, scalar in mapping(lines, depth, first)
+            )
     elif key == "m_FloatCurves" and not plain_scalar(value):
         for track in _preview_float_tracks(lines, indent, at_eof=at_eof):
-            state.humanoid |= is_humanoid_float_track(track)
-            state.blendshapes |= is_blendshape_float_track(track)
+            state.observe_float(track)
     elif key == "m_Events" and not plain_scalar(value):
         for depth, first in sequence(lines, indent):
             state.event_count += 1
@@ -1486,11 +1518,10 @@ def _scan_preview_middle(
     curves_in_head = float_in_head or not seen_in_head.isdisjoint(TRANSFORM_SECTIONS)
     if complete or head.current is not None:
         return
-    if float_in_head and not (state.humanoid or state.blendshapes or state.legacy):
+    if float_in_head and not (state.humanoid_exclusive or state.legacy):
         for track in _preview_chunk_tracks(chunk, indent):
-            state.humanoid = is_humanoid_float_track(track)
-            state.blendshapes |= is_blendshape_float_track(track)
-            if state.humanoid:
+            state.observe_float(track)
+            if state.humanoid_exclusive:
                 break
     need_rate = curves_in_head and state.rate is None
     need_settings = curves_in_head and state.timing[:2] == (None, None)
@@ -1501,7 +1532,7 @@ def _scan_preview_middle(
         (need_rate or need_settings)
         and state.legacy_seen
         and state.transforms
-        and not (state.legacy or state.humanoid or state.blendshapes or float_in_head)
+        and not (state.legacy or state.humanoid_exclusive or state.humanoid_motion or state.blendshapes or float_in_head)
     )
     for key, value, lines in _preview_middle_fields(
         source,
@@ -1525,9 +1556,10 @@ def _finish_preview(
     complete: bool,
     unsupported: dict[str, None],
 ) -> AnimHeaderPreview:
+    has_skeleton = state.bone_transforms if complete else state.transforms
     if state.legacy:
         kind = "Legacy"
-    elif state.humanoid and (complete or state.legacy_seen):
+    elif (state.humanoid_exclusive or (state.humanoid_motion and not has_skeleton)) and (complete or state.legacy_seen):
         kind = "Humanoid"
     else:
         kind = "Generic" if complete or state.float_curves_empty else "Type pending import"
@@ -1541,7 +1573,7 @@ def _finish_preview(
         kind,
         state.rate,
         *state.timing,
-        state.transforms or state.humanoid,
+        state.transforms or state.humanoid_exclusive or state.humanoid_motion,
         state.blendshapes,
         state.event_count,
         tuple(unsupported),

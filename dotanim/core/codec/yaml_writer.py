@@ -265,7 +265,9 @@ def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> No
             f"    attribute: {format_scalar(track.attribute)}\n    path: {format_scalar(track.path)}\n"
             f"    classID: {track.class_id}\n    script: {_normalized_script(track.script)}\n"
         )
-        if version >= 7:
+        # Some v6 exporters include explicit flags (notably 0 for RootT/RootQ).
+        # Omitting these would restore FloatTrack's default of 16 on re-import.
+        if version >= 7 or track.flags != 16:
             target.write(f"    flags: {track.flags}\n")
         include_key_times(track.keyframes)
     target.write("  m_PPtrCurves: []\n")

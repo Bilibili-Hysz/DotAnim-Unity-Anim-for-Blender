@@ -42,7 +42,7 @@ def check_sample_count(count: float) -> None:
         raise ValueError(f"Animation export exceeds the sampling limit ({_MAX_EXPORT_SAMPLES} samples)")
 
 
-def sample_frames(key_frames: set[float]) -> list[float]:
+def sample_frames(key_frames: set[float], *, rate: float | None = None, start: float = 1.0) -> list[float]:
     """Include integer frames inside the supplied knots, checking the budget before allocation."""
     if not key_frames:
         return []
@@ -51,8 +51,17 @@ def sample_frames(key_frames: set[float]) -> list[float]:
     first, last = ceil(min(key_frames)), floor(max(key_frames))
     subframes = sum(frame % 1 != 0 for frame in key_frames)
     check_sample_count(max(0, last - first + 1) + subframes)
-    grid = range(first, last + 1)
+    grid: Iterable[float] = range(first, last + 1)
+    if rate is not None and subframes:
+        grid = _additional_ticks(grid, key_frames, rate, start)
     return sorted(key_frames.union(grid))
+
+
+def _additional_ticks(ticks: Iterable[float], knots: set[float], rate: float, start: float) -> Iterable[float]:
+    # A subframe key and the adjacent sampling tick can serialize to the same
+    # Unity second. Keep the authored knot and never merge two authored keys.
+    occupied = {float32((frame - start) / rate) for frame in knots}
+    return (tick for tick in ticks if float32((tick - start) / rate) not in occupied)
 
 
 def quat_to_xyzw(quat: Quat) -> Quat:
@@ -375,7 +384,7 @@ class ExportGrid:
         modifier_only = any(is_modifier_only(curve) for curve in curves)
         if modifier_only and frame_range is not None:
             knots.update(sample_frames(set(frame_range)))
-        frames = sample_frames(knots)
+        frames = sample_frames(knots, rate=rate, start=start)
         # Check segment-start keys rather than trailing endpoints so a single final
         # BEZIER key doesn't push an otherwise linear action onto the probe path.
         cubic = (
@@ -710,7 +719,8 @@ def sampled_range_grid(
                     check_sample_count(len(jumps))
     frames.update(t for curve in curves for t in curve_frames(curve) if first <= t <= last)
     frames.update(t for t in cycle_bounds if first <= t <= last)
-    frames.update((first, last, *jumps, *(t for t in ticks if t < last - 1e-8)))
+    frames.update((first, last, *jumps))
+    frames.update(_additional_ticks((t for t in ticks if t < last - 1e-8), frames, fps, start))
     check_sample_count(3 * (len(frames) - 1) + 1 + 2 * len(jumps))
     knots = sorted(frames)
     if jumps or eval_quat is not None:

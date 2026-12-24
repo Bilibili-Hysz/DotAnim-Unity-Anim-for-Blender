@@ -1674,13 +1674,17 @@ class ClipOperators(unittest.TestCase):
         self.arm.dotanim_settings.auto_tpose = False
         scale = tuple([Keyframe(0, 1), Keyframe(1, 2)] for _ in 'xyz')
         root = FloatTrack('', 'RootT.x', 95, [Keyframe(0, 0), Keyframe(1, 0.25)])
-        self.import_clip(AnimClipIR('Hybrid', ClipType.HUMANOID, 24, [TransformTrack('Hips', scale=scale)], [root]))
+        muscle = FloatTrack('', 'Spine Front-Back', 95, [Keyframe(0, 0), Keyframe(1, 0)])
+        tracks = [TransformTrack('Hips', scale=scale)]
+        self.import_clip(AnimClipIR('Hybrid', ClipType.HUMANOID, 24, tracks, [root, muscle]))
         action = self.arm.animation_data.action
         self.addCleanup(bpy.data.actions.remove, action)
         path = self.directory / 'Generic.anim'
         options = ExportOptions(clip_type=ClipType.GENERIC, include_armature_prefix=True, evaluation_mode='FCURVE')
         export_anim_file(action, self.arm, path, options=options)
-        track, = parse_anim_file(path).transform_tracks
+        exported = parse_anim_file(path).transform_tracks
+        self.assertCountEqual([track.path for track in exported], ['Hero/Hips', 'Hero/Hips/Spine'])
+        track, = (track for track in exported if track.path == 'Hero/Hips')
         self.assertEqual(track.path, 'Hero/Hips')
         self.assertIsNotNone(track.position)
         self.assertEqual(track.scale, scale)
@@ -1694,14 +1698,16 @@ class ClipOperators(unittest.TestCase):
             for path, end in (('Hips', 2), ('Hero/Hips', 9))
         ]
         root = FloatTrack('', 'RootT.x', 95, [Keyframe(0, 0), Keyframe(1, 0.25)])
-        self.import_clip(AnimClipIR('Hybrid', ClipType.HUMANOID, 24, tracks, [root]))
+        muscle = FloatTrack('', 'Spine Front-Back', 95, [Keyframe(0, 0), Keyframe(1, 0)])
+        self.import_clip(AnimClipIR('Hybrid', ClipType.HUMANOID, 24, tracks, [root, muscle]))
         action = self.arm.animation_data.action
         self.addCleanup(bpy.data.actions.remove, action)
         path = self.directory / 'Generic.anim'
         options = ExportOptions(clip_type=ClipType.GENERIC, include_armature_prefix=True, evaluation_mode='FCURVE')
         export_anim_file(action, self.arm, path, options=options)
         exported = parse_anim_file(path).transform_tracks
-        self.assertEqual(len(exported), 2)
+        self.assertCountEqual([track.path for track in exported], ['Hips', 'Hero/Hips', 'Hero/Hips/Spine'])
+        exported = [track for track in exported if track.path != 'Hero/Hips/Spine']
         self.assertEqual({track.path: track.scale[0][-1].value for track in exported}, {'Hips': 2, 'Hero/Hips': 9})
 
     def test_quick_reexport_keeps_distinct_generic_paths_with_the_same_bone_alias(self):
@@ -2077,7 +2083,8 @@ class ClipOperators(unittest.TestCase):
         scale = tuple([Keyframe(0, 1), Keyframe(1, 2)] for _ in range(3))
         hips = TransformTrack('Hips', rotation=rotation, scale=scale, section_meta={'rotation': (2, 2, 3)})
         root = FloatTrack('', 'RootT.x', 95, [Keyframe(0, 0), Keyframe(1, .25)])
-        self.import_clip(AnimClipIR('Hybrid Hips', ClipType.HUMANOID, 24, [hips], [root]))
+        muscle = FloatTrack('', 'Spine Front-Back', 95, [Keyframe(0, 0), Keyframe(1, 0)])
+        self.import_clip(AnimClipIR('Hybrid Hips', ClipType.HUMANOID, 24, [hips], [root, muscle]))
         action = self.arm.animation_data.action
         self.addCleanup(bpy.data.actions.remove, action)
         clip = self.export('AUTO')
@@ -5198,7 +5205,7 @@ class ClipOperators(unittest.TestCase):
         from dotanim.platform.clip_properties import CLIP_FRAME_START_KEY
         from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
 
-        hips = self.arm.pose.bones['Hips']  # Local Y points along Blender Z (Unity Y).
+        hips = self.arm.pose.bones['Hips']  # Rest rotation sends pose Y to bone-local Unity Z.
         for frame, value in ((65535, 0.), (65536, 1.)):
             hips.location = (value, value, 0.)
             hips.keyframe_insert(data_path='location', frame=frame)
@@ -5211,7 +5218,7 @@ class ClipOperators(unittest.TestCase):
             with self.subTest(mode=mode):
                 clip = self.export(mode)
                 track = next(t for t in clip.transform_tracks if t.path == 'Hips')
-                stepped, smooth, _ = track.position
+                stepped, _, smooth = track.position
                 guard, jump = smooth[-2:]
                 guard_frame = unpack('<f', pack('<f', guard.time))[0] * clip.sample_rate
                 self.assertEqual(guard_frame, 65535.99609375)
@@ -5232,7 +5239,7 @@ class ClipOperators(unittest.TestCase):
             with self.subTest(bezier=mode):
                 clip = self.export(mode)
                 track = next(t for t in clip.transform_tracks if t.path == 'Hips')
-                smooth = track.position[1]
+                smooth = track.position[2]
                 guard, jump = smooth[-2:]
                 frame = guard.time * clip.sample_rate
                 self.assertEqual(frame, 65535.99609375)

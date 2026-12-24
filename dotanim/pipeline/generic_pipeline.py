@@ -17,6 +17,9 @@ from ..core.ir import AnimClipIR, ClipType, FloatTrack, TransformTrack
 from ..core.math_utils import (
     Quat,
     Vec3,
+    blender_bone_pos_to_unity,
+    blender_bone_quat_to_unity,
+    blender_bone_scale_to_unity,
     blender_pos_to_unity,
     blender_quat_to_unity,
     blender_scale_to_unity,
@@ -265,19 +268,35 @@ def orthogonal_quaternion(linear: Matrix, scale: float) -> Quat:
     return cast(Quat, tuple(-v for v in q)) if q[component] < 0.0 else q
 
 
-def _visual_trs(matrix: Matrix) -> tuple[Vec3, Quat, Vec3]:
-    position = blender_pos_to_unity(tuple(matrix.translation))
+def _visual_trs(matrix: Matrix, *, bone: bool = False) -> tuple[Vec3, Quat, Vec3]:
+    if bone:
+        to_pos, to_quat, to_scale = blender_bone_pos_to_unity, blender_bone_quat_to_unity, blender_bone_scale_to_unity
+    else:
+        to_pos, to_quat, to_scale = blender_pos_to_unity, blender_quat_to_unity, blender_scale_to_unity
+    position = to_pos(tuple(matrix.translation))
     if (uniform := uniform_rotation(matrix)) is not None:
         linear, scale = uniform
         return (
             position,
-            blender_quat_to_unity(orthogonal_quaternion(linear, scale)),
-            blender_scale_to_unity(tuple(linear.to_scale())),
+            to_quat(orthogonal_quaternion(linear, scale)),
+            to_scale(tuple(linear.to_scale())),
         )
     rotation = mat3_polar_rotation(matrix)
     # The diagonal of RᵀM is the representable signed scale after removing shear.
     scale = tuple(sum(rotation[i][j] * matrix[i][j] for i in range(3)) for j in range(3))
-    return position, blender_quat_to_unity(mat3_to_quat(rotation)), blender_scale_to_unity(scale)
+    return position, to_quat(mat3_to_quat(rotation)), to_scale(scale)
+
+
+def _visual_bone_trs(local: Matrix, pose_scale: Vec3) -> tuple[Vec3, Quat, Vec3]:
+    # Polar decomposition assigns a reflection to X. Move any authored Y/Z
+    # signs there in pairs before decomposition, then restore the signed axes.
+    if pose_scale[1] >= 0 and pose_scale[2] >= 0:
+        return _visual_trs(local, bone=True)
+    y = -1 if pose_scale[1] < 0 else 1
+    z = -1 if pose_scale[2] < 0 else 1
+    signs = (y * z, y, z)
+    position, rotation, scale = _visual_trs(local @ Matrix.Diagonal((*signs, 1)), bone=True)
+    return position, rotation, tuple(s * sign for s, sign in zip(scale, signs, strict=True))
 
 
 _TRS = tuple[Vec3, Quat, Vec3]
@@ -388,7 +407,7 @@ class _VisualTransforms:
         for name, track in self.bones.items():
             pb = evaluated.pose.bones[name]
             local = pb.parent.matrix.inverted_safe() @ pb.matrix if pb.parent else pb.matrix
-            track.append(_visual_trs(local), index)
+            track.append(_visual_bone_trs(local, pb.scale), index)
 
 
 def _visual_transforms(
@@ -429,7 +448,7 @@ def _visual_transforms(
         fields = _transform_fields(pb, paths, properties) | _constraint_fields(pb)
         rest = Matrix(pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest(rig, bone)))
         cyclic = cycles(pb, fields, properties) if preserve_cycles else {}
-        bones[bone.name] = _VisualTrack(_visual_trs(rest), {field: [] for field in fields}, cyclic)
+        bones[bone.name] = _VisualTrack(_visual_trs(rest, bone=True), {field: [] for field in fields}, cyclic)
     base_properties = ("location", rotation_channel(armature), "scale")
     properties = ("location", "scale", "delta_location", "delta_scale", *object_rotation_channels(armature))
     fields = _transform_fields(armature, paths, properties) | _constraint_fields(armature)

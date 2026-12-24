@@ -31,6 +31,91 @@ from dotanim.core.ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, Float
 from dotanim.core.math_utils import compose_trs, quat_dot, unity_keyframes_to_blender_bezier
 
 
+class FbxBoneBasis(unittest.TestCase):
+    def test_bone_mirror_is_an_involution_and_preserves_composition(self):
+        from dotanim.core.math_utils import (
+            blender_bone_pos_to_unity, blender_bone_quat_to_unity, blender_bone_scale_to_unity,
+            mat4_mul, quat_mul, quat_normalize,
+            unity_bone_pos_to_blender, unity_bone_quat_to_blender, unity_bone_scale_to_blender,
+        )
+
+        position = (1.5, -2., 3.)
+        a = quat_normalize((1., 2., -3., 4.))
+        b = quat_normalize((5., -4., 3., 2.))
+        mirror = compose_trs((0., 0., 0.), (1., 0., 0., 0.), (-1., 1., 1.))
+        for to_pos, to_quat, to_scale in (
+            (unity_bone_pos_to_blender, unity_bone_quat_to_blender, unity_bone_scale_to_blender),
+            (blender_bone_pos_to_unity, blender_bone_quat_to_unity, blender_bone_scale_to_unity),
+        ):
+            self.assertEqual(to_pos(position), (-1.5, -2., 3.))
+            self.assertEqual(to_pos(to_pos(position)), position)
+            self.assertEqual(to_quat(a), (a[0], a[1], -a[2], -a[3]))
+            self.assertEqual(to_quat(to_quat(a)), a)
+            self.assertEqual(to_quat(quat_mul(a, b)), quat_mul(to_quat(a), to_quat(b)))
+            for scale in ((.25, 2., 3.), (-1., 2., .75), (1., -2., -3.)):
+                self.assertEqual(to_scale(scale), scale)
+                expected = mat4_mul(mat4_mul(mirror, compose_trs(position, a, scale)), mirror)
+                self.assertEqual(compose_trs(to_pos(position), to_quat(a), to_scale(scale)), expected)
+
+
+class GenericRootMotion(unittest.TestCase):
+    def test_v6_binding_requires_one_class_identifier(self):
+        header = 'AnimationClip:\n  serializedVersion: 6\n  m_ClipBindingConstant:\n    genericBindings:\n'
+        for version in ('', 'serializedVersion: 2\n      '):
+            row = header + f'    - {version}path: 123\n      attribute: 1\n'
+            for ids in ('classID: 4', 'typeID: 4', 'classID: 4\n      typeID: 4', ''):
+                with self.subTest(version=version, ids=ids):
+                    clip = parse_anim_text(row + '      ' + ids + '\n')
+                    if ids in ('classID: 4', 'typeID: 4'):
+                        self.assertEqual(clip.unsupported_sections, ())
+                        binding, = clip.bindings
+                        self.assertEqual((binding.path, binding.attribute, binding.class_id), (123, 1, 4))
+                    else:
+                        self.assertEqual(clip.unsupported_sections, ('m_ClipBindingConstant',))
+                        self.assertFalse(clip.bindings)
+
+    def test_parser_and_preview_classification(self):
+        keys = [Keyframe(0, .25)]
+        root = TransformTrack('', position=(keys, keys, keys))
+        bone = TransformTrack('Hips', position=(keys, keys, keys))
+        scalar = FloatTrack('Hips', 'm_LocalPosition.x', 4, keys)
+        motion = [FloatTrack('', name, 95, keys) for name in ('RootT.x', 'RootQ.w')]
+        generic, human = ClipType.GENERIC, ClipType.HUMANOID
+        cases = [
+            ([bone], motion, generic), ([root, bone], motion, generic), ([root], motion, human),
+            ([], motion, human), ([], [*motion, scalar], generic),
+            ([bone], [FloatTrack('', 'MotionQ.z', 95, keys)], generic),
+            ([bone], [*motion, FloatTrack('', 'Spine Front-Back', 95, keys)], ClipType.LEGACY),
+        ]
+        for name in ('Spine Front-Back', 'LeftFootQ.w', 'ChestTDOF.x'):
+            cases.append(([bone], [*motion, FloatTrack('', name, 95, keys)], human))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'motion.anim')
+            for tracks, floats, expected in cases:
+                text = write_anim_text(AnimClipIR('Motion', expected, 24, tracks, floats))
+                for padded in (False, True):
+                    with self.subTest(paths=[t.path for t in tracks], last=floats[-1].attribute, padded=padded):
+                        data = text + ('# padding\n' * 53000 if padded else '')
+                        path.write_bytes(data.encode())
+                        self.assertEqual(parse_anim_text(data).clip_type, expected)
+                        self.assertEqual(parse_anim_file(path).clip_type, expected)
+                        preview = inspect_anim_preview(path)
+                        self.assertEqual(preview.complete, not padded)
+                        kind = expected.value.title()
+                        if padded and expected != ClipType.LEGACY and (expected == generic or tracks == [root]):
+                            kind = 'Type pending import'
+                        self.assertEqual(preview.clip_type, kind)
+
+    def test_preview_finds_muscle_beyond_first_window_after_root_motion(self):
+        head = ('AnimationClip:\n  m_Legacy: 0\n  m_PositionCurves:\n  - path: Hips\n'
+                '  m_FloatCurves:\n  - attribute: RootT.x\n    classID: 95\n  - curve:\n')
+        middle = '    # padding\n' * 12000 + '    attribute: Spine Front-Back\n    classID: 95\n  m_SampleRate: 24\n'
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'hybrid.anim')
+            path.write_bytes((head + middle + '# padding\n' * 53000).encode())
+            self.assertEqual(inspect_anim_preview(path).clip_type, 'Humanoid')
+
+
 class QuaternionSamplingTests(unittest.TestCase):
     def test_staggered_knots_flip_all_components(self):
         from dotanim.core.evaluator import align_quaternion_keys, evaluate_quaternion_channels

@@ -226,6 +226,37 @@ def quat_to_unity_euler(q: Quat, rotation_order: int = 4) -> Vec3:
     return by_axis[0], by_axis[1], by_axis[2]
 
 
+# FBX carries the up-axis rotation on the object above the skeleton.
+def unity_bone_pos_to_blender(p: Vec3) -> Vec3:
+    """Map a Unity FBX bone-local position to Blender by X-axis mirror."""
+    return -p[0], p[1], p[2]
+
+
+def blender_bone_pos_to_unity(p: Vec3) -> Vec3:
+    """Map a Blender bone-local position to Unity FBX by X-axis mirror."""
+    return -p[0], p[1], p[2]
+
+
+def unity_bone_scale_to_blender(s: Vec3) -> Vec3:
+    """Preserve bone-local scale axes across X-axis mirror."""
+    return s[0], s[1], s[2]
+
+
+def blender_bone_scale_to_unity(s: Vec3) -> Vec3:
+    """Preserve bone-local scale axes across X-axis mirror."""
+    return s[0], s[1], s[2]
+
+
+def unity_bone_quat_to_blender(q: Quat) -> Quat:
+    """Map a Unity FBX bone-local WXYZ rotation to Blender by X-axis mirror."""
+    return q[0], q[1], -q[2], -q[3]
+
+
+def blender_bone_quat_to_unity(q: Quat) -> Quat:
+    """Map a Blender bone-local WXYZ rotation to Unity FBX by X-axis mirror."""
+    return q[0], q[1], -q[2], -q[3]
+
+
 def unity_pos_to_blender(p: Vec3) -> Vec3:
     """Map a Unity position to Blender coordinates."""
     return -p[0], -p[2], p[1]
