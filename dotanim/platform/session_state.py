@@ -19,7 +19,7 @@ from .clip_properties import (
 _cache_revision = 0
 _sync_states: dict[int, dict[str, str]] = {}
 _synced_signatures: dict[int, dict[str, tuple]] = {}
-_slot_counts: dict[int, tuple[tuple[int, ...], int]] = {}
+_slot_counts: dict[int, tuple[int, int, int]] = {}
 _io_directory: Path | None = None
 _approved_exports: dict[tuple[int, str, int], str] = {}
 
@@ -147,18 +147,20 @@ def has_multiple_object_slots(action, *, cached_only=False) -> bool:
     slots = getattr(action, "slots", ())
     if len(slots) <= 1:
         return False
-    handles = tuple(slot.handle for slot in slots)
-    cached = _slot_counts.get(action.session_uid)
     if cached_only:
-        return not cached or cached[0] != handles or cached[1] > 1
+        cached = _slot_counts.get(action.session_uid)
+        if cached is None:
+            return True
+        # Blender appends new slots with fresh handles, even after a removal.
+        size, last_handle, count = cached
+        return size != len(slots) or count > 1 or last_handle != slots[size - 1].handle
     count = object_slot_count(action)
-    _slot_counts[action.session_uid] = handles, count
+    _slot_counts[action.session_uid] = len(slots), slots[len(slots) - 1].handle, count
     return count > 1
 
 
 def index_legacy_snapshot_slots(action) -> None:
-    handles = tuple(slot.handle for slot in getattr(action, "slots", ()))
-    _slot_counts[action.session_uid] = handles, object_slot_count(action)
+    has_multiple_object_slots(action)
 
 
 def cache_revision() -> int:

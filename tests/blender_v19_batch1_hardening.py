@@ -1,27 +1,35 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Regression coverage for packed rotations, pose sampling and operator defaults."""
 
+from dataclasses import replace
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import bpy
+from mathutils import Matrix
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_dotanim_e2e_test as e2e
 from blender_v18_hierarchy_camera import transform
 import dotanim
-from dotanim.core.codec import write_anim_file
+from dotanim.core.codec import parse_anim_file, write_anim_file
+from dotanim.core.codec.yaml_bindings import float_clip_binding, make_activation_float_track
 from dotanim.core.evaluator import evaluate_curve
-from dotanim.core.ir import AnimClipIR, Keyframe
+from dotanim.core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
 from dotanim.pipeline import service, track_codec
+from dotanim.pipeline.activation_tracks import ACTIVATION_DATA_PATH
+from dotanim.pipeline.clip_metadata import protected_components
 from dotanim.pipeline.curve_import import write_pose
 from dotanim.pipeline.export_planner import inspect_export_plan
 from dotanim.pipeline.generic_pipeline import export_generic_clip, import_generic_clip
+from dotanim.pipeline.humanoid_pipeline import import_humanoid_clip
 from dotanim.pipeline.options import ExportOptions
 from dotanim.pipeline.visual_binding import slot_fcurves
-from dotanim.platform.action_io import create_slotted_action, ensure_slot_channelbag, find_action_slot
+from dotanim.platform import session_state
+from dotanim.platform.action_io import active_action_slot, create_slotted_action, ensure_slot_channelbag, find_action_slot
 
 
 def setUpModule():
@@ -44,6 +52,93 @@ class Hardening(unittest.TestCase):
     def setUp(self):
         e2e.ClipOperators.setUp(self)
         self.addCleanup(track_codec.clear_rotation_cache)
+
+    def test_sparse_root_quaternion_import(self):
+        for end in (1, -1):
+            with self.subTest(end=end):
+                track = FloatTrack('', 'RootQ.w', 95, [Keyframe(0, 1), Keyframe(1, end)])
+                clip = AnimClipIR('Sparse', ClipType.HUMANOID, 24, float_tracks=[track])
+                action = import_humanoid_clip(clip, self.arm, auto_tpose=False)
+                self.assertEqual(self.arm.animation_data.action, action)
+                self.assertTrue(slot_fcurves(action, active_action_slot(self.arm)))
+                self.assertEqual(clip.float_tracks, [track])
+
+    def test_parent_inverse_preserves_signed_scale_without_rotation_keys(self):
+        root, child = self.object('Parent'), self.object('Child')
+        child.parent = root
+        scale = tuple([Keyframe(0, 1), Keyframe(1, value)] for value in (1, 1, -1))
+        track = TransformTrack(child.name, scale=scale)
+        clip = AnimClipIR('Reflect', sample_rate=24, transform_tracks=[track])
+        translation = Matrix.Translation((2, -3, 4))
+        for matrix in (translation, translation @ Matrix.Rotation(.5, 4, 'Z')):
+            for dense in (None, 24):
+                with self.subTest(matrix=matrix, dense=dense):
+                    child.matrix_parent_inverse = matrix
+                    import_generic_clip(clip, root, dense_rate=dense)
+                    for frame, sign in ((1, 1), (25, -1)):
+                        self.scene.frame_set(frame)
+                        for actual, expected in zip(child.scale, (1, sign, 1), strict=True):
+                            self.assertAlmostEqual(actual, expected, places=5)
+                        self.assertEqual(tuple(child.rotation_euler), (0, 0, 0))
+
+    def test_protected_component_binding_overrides(self):
+        track = FloatTrack('Child', 'speed', 114, [Keyframe(0, 1)])
+        default = float_clip_binding(track)
+        plain = AnimClipIR('Plain', float_tracks=[track])
+        for changes in ({'is_serialize_reference_curve': True}, {'metadata': 42}, {'custom_type': 0},
+                        {'is_int_curve': True}):
+            with self.subTest(changes=changes):
+                original = replace(plain, bindings=(replace(default, **changes),))
+                self.assertEqual(protected_components(original, preserved_by=plain), ('speed',))
+                self.assertEqual(protected_components(plain, preserved_by=original), ('speed',))
+                self.assertEqual(protected_components(original, preserved_by=replace(original)), ())
+        self.assertEqual(protected_components(plain, preserved_by=replace(plain, bindings=(default,))), ())
+
+    def test_second_hierarchy_clip_keeps_activation_only_child(self):
+        root, child = self.object('Prefab'), self.object('Toggle')
+        child.parent = root
+        previous = None
+        for initial in (0, 1):
+            activation = make_activation_float_track(child.name, [(0, initial), (1, 1 - initial)])
+            clip = AnimClipIR('Toggle', transform_tracks=[transform('')], float_tracks=[activation])
+            import_generic_clip(clip, root, include_activation_tracks=True, scene=self.scene)
+            action = child.animation_data.action
+            self.assertIsNotNone(action)
+            self.assertNotEqual(action, previous)
+            curve = slot_fcurves(action, active_action_slot(child))[ACTIVATION_DATA_PATH, 0]
+            self.assertEqual(curve.evaluate(1), initial)
+            previous = action
+
+    def test_activation_cycles_rejected_unless_muted(self):
+        root = self.object('Prefab')
+        track = make_activation_float_track('', [(0, 0), (1, 1)])
+        clip = AnimClipIR('Toggle', transform_tracks=[transform('')], float_tracks=[track])
+        action = import_generic_clip(clip, root, include_activation_tracks=True, scene=self.scene)
+        curve = slot_fcurves(action, active_action_slot(root))[ACTIVATION_DATA_PATH, 0]
+        modifier = curve.modifiers.new('CYCLES')
+        path = self.directory / 'cycles.anim'
+        options = ExportOptions(include_activation_tracks=True)
+        with self.assertRaisesRegex(ValueError, 'F-Curve modifiers'):
+            service.export_anim_file(action, root, path, options=options, scene=self.scene)
+        self.assertFalse(path.exists())
+        modifier.mute = True
+        service.export_anim_file(action, root, path, options=options, scene=self.scene)
+        self.assertEqual(parse_anim_file(path).float_tracks, [track])
+
+    def test_cached_slot_count_avoids_iteration(self):
+        slots = [SimpleNamespace(handle=i, target_id_type='KEY') for i in range(1000)]
+        slots[0].target_id_type = 'OBJECT'
+        action = SimpleNamespace(session_uid=-1, slots=slots)
+        self.addCleanup(session_state.clear_dirty_actions)
+        self.assertFalse(session_state.has_multiple_object_slots(action))
+        action.slots = MagicMock()
+        action.slots.__len__.return_value = len(slots)
+        action.slots.__getitem__.side_effect = slots.__getitem__
+        action.slots.__iter__.side_effect = AssertionError('Panel redraw scanned slots')
+        self.assertFalse(session_state.has_multiple_object_slots(action, cached_only=True))
+        slots[-1] = SimpleNamespace(handle=1001, target_id_type='OBJECT')
+        self.assertTrue(session_state.has_multiple_object_slots(action, cached_only=True))
+        self.assertLessEqual(action.slots.__getitem__.call_count, 2)
 
     def test_history_handlers_release_packed_keys(self):
         handlers = (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post)

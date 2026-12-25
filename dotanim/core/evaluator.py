@@ -5,7 +5,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from itertools import pairwise
-from math import copysign, isfinite, isinf, sqrt, ulp
+from math import ceil, copysign, isfinite, isinf, sqrt, ulp
 from operator import attrgetter
 
 from .ir import Keyframe
@@ -27,6 +27,7 @@ LOOP = 1
 CONSTANT_INFINITY = 2
 CYCLE_INFINITY = frozenset({LOOP, 3})
 PING_PONG_INFINITY = frozenset({PING_PONG, 4})
+_PERIODIC = CYCLE_INFINITY | PING_PONG_INFINITY
 
 
 def stepped_interval(left: Keyframe, right: Keyframe) -> bool:
@@ -251,9 +252,19 @@ def _alignment_time(time, delta, first, last, pre, post):
 
 def _aligned_handle(keys, times, time, neighbor, pre, post):
     delta = neighbor - time
+    original = time
     time, direction = _alignment_time(time, delta, times[0], times[-1], pre, post)
     if not direction or not delta:
         return 1 / 3, 0.0
+    if original < times[0] or original > times[-1]:
+        # A projected knot may wrap a few ULPs to the wrong side of a split
+        # tangent. Select its incoming and outgoing segments independently.
+        index = bisect_left(times, time)
+        tolerance = 8 * max(ulp(original), ulp(times[0]), ulp(times[-1]), ulp(times[-1] - times[0]))
+        for candidate in (index, index - 1):
+            if 0 < candidate < len(times) - 1 and abs(times[candidate] - time) <= tolerance:
+                time = times[candidate]
+                break
     forward = delta * direction > 0
     index = bisect_right(times, time) if forward else bisect_left(times, time)
     left, right = keys[index - 1], keys[index]
@@ -341,6 +352,77 @@ def packed_rotation_samples(channels):
     return result
 
 
+def _repeated_axis_knots(keys, times, pre, post):
+    """Project the interior knots, turns and one-sided jumps of each exterior period."""
+    first, last = keys[0].time, keys[-1].time
+    span = last - first
+    grid = set(times)
+    jumps = set()
+    repeated_values = {}
+    for mode, direction, extent in ((pre, -1, first - times[0]), (post, 1, times[-1] - last)):
+        if mode not in _PERIODIC or extent <= 0:
+            continue
+        periods = extent / span
+        if not isfinite(periods) or ceil(periods) * len(keys) > 100_000:
+            raise ValueError("Quaternion alignment exceeds the periodic sampling limit")
+        loop_jump = mode in CYCLE_INFINITY and keys[0].value != keys[-1].value
+        if loop_jump:
+            jumps.add((last, 1) if direction > 0 else (first, -1))
+        for cycle in range(1, ceil(periods) + 1):
+            reverse = mode in PING_PONG_INFINITY and cycle % 2
+            boundary = last + cycle * span if direction > 0 else first - cycle * span
+            boundary = min(times[-1], max(times[0], boundary))
+            grid.add(boundary)
+            if loop_jump and _wrap_time(boundary, first, last, mode) == first:
+                jumps.add((boundary, -1))
+            base = last + (cycle - 1) * span if direction > 0 else first - cycle * span
+            for previous, key in pairwise(keys):
+                time = base + (last - key.time if reverse else key.time - first)
+                if not times[0] <= time <= times[-1]:
+                    continue
+                if key.time != last:
+                    grid.add(time)
+                    repeated_values[time] = key.value
+                if reverse and stepped_interval(previous, key):
+                    jumps.add((time, 1))
+    return grid, jumps, repeated_values
+
+
+def _periodic_quaternion_axis(keys, times, pre, post, flips):
+    first, last = keys[0].time, keys[-1].time
+    span = last - first
+    if span <= 0 or (times[0] == first and times[-1] == last):
+        return align_keys(keys, times, pre, post), flips
+
+    # Both endpoints define the period, even for one-sided wrapping. A common
+    # sign lets the sampler repeat the original segments and their exact jumps.
+    # A clamped zero needs no sign correction outside the authored range.
+    start = bisect_left(times, first) if pre not in _PERIODIC and not keys[0].value else 0
+    stop = bisect_right(times, last) if post not in _PERIODIC and not keys[-1].value else len(times)
+    if all((time in flips) == (first in flips) for time in times[start:stop]):
+        native = times[bisect_left(times, first):bisect_right(times, last)]
+        return align_keys(keys, native, pre, post), flips
+
+    # A different hemisphere on another pass needs distinct knots.
+    grid, jumps, repeated_values = _repeated_axis_knots(keys, times, pre, post)
+    guards = set()
+    for seam, side in jumps:
+        # Move past the eight-ULP snap in _wrap_time. Only the authored last
+        # knot belongs to the outgoing period's end instead of the next start.
+        guard = seam + side * 16 * max(ulp(seam), ulp(first), ulp(last), ulp(span))
+        if times[0] <= guard <= times[-1]:
+            grid.update((seam, guard))
+            guards.add(min(seam, guard))
+    aligned = align_keys(keys, sorted(grid), pre, post)
+    for key in aligned:
+        if key.time in repeated_values:
+            key.value = repeated_values[key.time]
+        if key.time in guards:
+            key.out_slope = float("inf")
+    signs = {time for time in grid if times[bisect_right(times, time) - 1] in flips}
+    return aligned, signs
+
+
 def align_quaternion_keys(channels, infinity=None):
     """Choose signs at authored knots before interpolating the component curves."""
     modes = infinity or [(CONSTANT_INFINITY, CONSTANT_INFINITY)] * 4
@@ -372,18 +454,20 @@ def align_quaternion_keys(channels, infinity=None):
             # Keep authored zero keys but do not introduce an artificial zero quaternion.
             authored = {key.time for key in keys}
             target_times = [time for time in times if time not in zero_knots or time in authored]
-        subdivided = (
-            align_keys(keys, target_times, pre, post)
-            if keys
-            else [Keyframe(time, float(i == 3)) for time in target_times]
-        )
+        signs = flips
+        if not keys:
+            subdivided = [Keyframe(time, float(i == 3)) for time in target_times]
+        elif len(keys) > 1 and (pre in _PERIODIC or post in _PERIODIC):
+            subdivided, signs = _periodic_quaternion_axis(keys, target_times, pre, post, flips)
+        else:
+            subdivided = align_keys(keys, target_times, pre, post)
         aligned.append(
             [
                 Keyframe(
                     key.time, -key.value, -key.in_slope, -key.out_slope, key.tangent_mode,
                     key.weighted_mode, key.in_weight, key.out_weight,
                 )
-                if key.time in flips
+                if key.time in signs
                 else key
                 for key in subdivided
             ]

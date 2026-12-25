@@ -691,7 +691,8 @@ def _import_clip(clip: AnimClipIR, armature_obj: bpy.types.Object, request: Huma
                 exact_source=request.exact_source,
                 linear_samples=request.linear_samples,
             )
-            consumed_floats = {id(explicit[name]) for name in consumed | pose.tracks.keys()}
+            # Sign alignment can synthesize missing quaternion components.
+            consumed_floats = {id(explicit[name]) for name in consumed | pose.tracks.keys() if name in explicit}
             unmatched_transforms: list[TransformTrack | FloatTrack] = []
             extra = import_extra_transforms(
                 clip,

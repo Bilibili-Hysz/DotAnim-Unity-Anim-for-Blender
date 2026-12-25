@@ -420,9 +420,9 @@ def _scale_rows(delta=_UNIT_SCALE, original=_UNIT_SCALE, factors=_UNIT_SCALE, *,
     return rows
 
 
-def _parent_scale_factors(matrix, rotation, animated_rotation, channels, defaults):
-    # Column lengths of A @ R @ diag(s) are proportional to |s|. With an animated
-    # R this remains affine only if A is orthogonal up to uniform scale.
+def _parent_scale_factors(matrix, rotation, animated_rotation):
+    # With an animated R the column lengths of A @ R are constant only if
+    # A is orthogonal up to uniform scale.
     if animated_rotation:
         linear = Matrix(matrix).to_3x3()
         gram = linear.transposed() @ linear
@@ -430,15 +430,7 @@ def _parent_scale_factors(matrix, rotation, animated_rotation, channels, default
             abs(gram[i][j] - (gram[0][0] if i == j else 0.0)) > 1e-7 * gram[0][0] for i in range(3) for j in range(3)
         ):
             return None
-    ranges = [
-        curve_value_range(keys) if keys else (default, default)
-        for keys, default in zip(channels, defaults, strict=True)
-    ]
-    if any(low < 0 for low, _ in ranges):
-        return None  # Decomposition assigns reflections to X and can flip signs at zero crossings.
     _, _, factors = decompose_trs(mat4_mul(matrix, compose_trs((0.0, 0.0, 0.0), rotation, _UNIT_SCALE)))
-    if factors[0] < 0 and any(low == 0 for low, _ in ranges):
-        return None
     return factors
 
 
@@ -576,17 +568,26 @@ def _object_import_rotation(obj, assign, has_rot, rotation_mode):
     return mode, delta_rotation
 
 
-def _object_import_defaults(obj, delta_rotation, parent_inv, has_parent_inv, euler, euler_order, camera):
+def _apply_parent_matrix(matrix, has_linear, position, rotation, scale):
+    if not has_linear:
+        translated = tuple(value + row[3] for value, row in zip(position, matrix[:3], strict=True))
+        return translated, rotation, scale
+    # Factor the parent and rotation before applying the signed local scale.
+    # Otherwise decomposition moves reflections to X and adds a half-turn
+    # which cannot be written when the source has no rotation channel.
+    basis = mat4_mul(matrix, compose_trs(position, rotation, _UNIT_SCALE))
+    position, rotation, factors = decompose_trs(basis)
+    return position, rotation, tuple(a * b for a, b in zip(scale, factors, strict=True))
+
+
+def _object_import_defaults(obj, delta_rotation, parent_inv, has_linear, euler, euler_order, camera):
     # Blender builds the basis as T(location + delta) @ R(delta * rotation) @ S(scale * delta).
     delta_location, delta_scale = tuple(obj.delta_location), tuple(obj.delta_scale)
     base_scale = tuple(obj.scale)
     loc_def_b = cast(Vec3, tuple(obj.location + obj.delta_location))
     rot_def_b = quat_mul(delta_rotation, _object_quat_blender(obj))
     scl_def_b = cast(Vec3, tuple(scale * delta for scale, delta in zip(base_scale, delta_scale, strict=True)))
-    if has_parent_inv:
-        loc_def_b, rot_def_b, scl_def_b = decompose_trs(
-            mat4_mul(parent_inv, compose_trs(loc_def_b, rot_def_b, scl_def_b))
-        )
+    loc_def_b, rot_def_b, scl_def_b = _apply_parent_matrix(parent_inv, has_linear, loc_def_b, rot_def_b, scl_def_b)
     default_pos, default_rot, default_scale = blender_local_trs_to_unity(loc_def_b, rot_def_b, scl_def_b, **camera)
     default_euler = quat_to_unity_euler(default_rot, euler_order) if euler is not None else (0.0, 0.0, 0.0)
 
@@ -628,7 +629,7 @@ def _object_transform_sampler(
             quat = default_rot
         b_pos, b_rot, b_scl = unity_local_trs_to_blender(pos, quat, scale, **camera)
         if has_parent_inv:
-            b_pos, b_rot, b_scl = decompose_trs(mat4_mul(inv_parent_inv, compose_trs(b_pos, b_rot, b_scl)))
+            b_pos, b_rot, b_scl = _apply_parent_matrix(inv_parent_inv, has_linear_inverse, b_pos, b_rot, b_scl)
         channels: PoseChannels = {}
         if has_linear_inverse or has_pos:
             channels["location"] = tuple(value - delta for value, delta in zip(b_pos, delta_location, strict=True))
@@ -651,7 +652,7 @@ def _transfer_object_affine_axes(
 ):
     default_pos, default_rot, _, default_scale = defaults
     delta_location, delta_scale, base_scale = offsets
-    inv_parent_inv, has_parent_inv, _ = parent_inverse
+    inv_parent_inv, _, has_linear_inverse = parent_inverse
     has_pos, has_rot, has_scale = enabled
     if has_pos and "position" not in axis_modes:
         matrix = mat4_mul(inv_parent_inv, CAMERA_LOCAL_OFFSET_MAT4) if camera.get("parent_is_camera") else inv_parent_inv
@@ -664,10 +665,8 @@ def _transfer_object_affine_axes(
                 inv_parent_inv,
                 unity_local_trs_to_blender(default_pos, default_rot, default_scale, **camera)[1],
                 has_rot,
-                track.scale,
-                default_scale,
             )
-            if has_parent_inv
+            if has_linear_inverse
             else _UNIT_SCALE
         )
         if factors is not None:
@@ -725,7 +724,9 @@ def _import_object_transform(
     inv_parent_inv = mat4_from_bpy(obj.matrix_parent_inverse.inverted()) if has_parent_inv else IDENTITY_MAT4
 
     parent_inverse = inv_parent_inv, has_parent_inv, has_linear_inverse
-    defaults, offsets = _object_import_defaults(obj, delta_rotation, parent_inv, has_parent_inv, euler, euler_order, camera)
+    defaults, offsets = _object_import_defaults(
+        obj, delta_rotation, parent_inv, has_linear_inverse, euler, euler_order, camera
+    )
     enabled = has_pos, has_rot, has_scale
     sample = _object_transform_sampler(
         track,

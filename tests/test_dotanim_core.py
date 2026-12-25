@@ -59,6 +59,53 @@ class FbxBoneBasis(unittest.TestCase):
 
 
 class GenericRootMotion(unittest.TestCase):
+    def test_mixed_scalar_and_packed_rotation_conflicts_are_path_scoped(self):
+        for field, width, attribute in (('rotation', 4, 'localEulerAnglesRaw.z'),
+                                        ('rotation', 4, 'localEulerAnglesBaked.x'),
+                                        ('euler', 3, 'm_LocalRotation.w')):
+            packed = TransformTrack('Bone', **{field: tuple([Keyframe(0, 1)] for _ in range(width))})
+            for path in ('Bone', 'Other'):
+                with self.subTest(field=field, attribute=attribute, path=path):
+                    scalar = FloatTrack(path, attribute, 4, [Keyframe(0, 1)])
+                    clip = AnimClipIR('Mixed', transform_tracks=[packed], float_tracks=[scalar])
+                    parsed = parse_anim_text(write_anim_text(clip))
+                    self.assertEqual('dual rotation/euler curves' in parsed.unsupported_sections, path == 'Bone')
+        scalars = [FloatTrack('', name, 4, [Keyframe(0, 1)])
+                   for name in ('m_LocalRotation.w', 'localEulerAnglesRaw.x')]
+        parsed = parse_anim_text(write_anim_text(AnimClipIR('Scalar', float_tracks=scalars)))
+        self.assertIn('dual rotation/euler curves', parsed.overwrite_blockers)
+
+    def test_multiline_string_fields_block_overwrite_and_keep_following_fields(self):
+        for start in ('', 'Parent', '|-', '|', '>', '>-'):
+            with self.subTest(start=start):
+                parsed = parse_anim_text(f'''AnimationClip:
+  m_PositionCurves:
+  - path: {start}
+      Child
+  m_FloatCurves:
+  - path: {start}
+      Parent/Child
+    attribute: Skipped
+    classID: 114
+  - path: Sibling
+    attribute: Enabled
+    classID: 114
+  m_Events:
+  - time: 0
+    data: {start}
+      Hello world
+    intParameter: 42
+''')
+                for section in ('m_PositionCurves', 'm_FloatCurves', 'm_Events'):
+                    self.assertIn(section, parsed.overwrite_blockers)
+                self.assertEqual(parsed.events[0].int_parameter, 42)
+                self.assertEqual(parsed.transform_tracks, [])
+                self.assertEqual([track.path for track in parsed.float_tracks], ['Sibling'])
+                self.assertEqual(parsed.float_tracks[0].attribute, 'Enabled')
+        single = parse_anim_text('AnimationClip:\n  m_Events:\n  - data: "|-"\n    time: 0\n')
+        self.assertEqual(single.overwrite_blockers, ())
+        self.assertEqual(single.events[0].data, '|-')
+
     def test_v6_binding_requires_one_class_identifier(self):
         header = 'AnimationClip:\n  serializedVersion: 6\n  m_ClipBindingConstant:\n    genericBindings:\n'
         for version in ('', 'serializedVersion: 2\n      '):
@@ -183,6 +230,53 @@ class GenericRootMotion(unittest.TestCase):
 
 
 class QuaternionSamplingTests(unittest.TestCase):
+    def test_staggered_root_quaternion_keeps_wrapped_component_period(self):
+        from dotanim.core.evaluator import align_quaternion_keys
+        from dotanim.core.math_utils import quat_normalize
+        from math import degrees
+
+        x = [Keyframe(1, 0), Keyframe(2, .6)]
+        w = [Keyframe(t, value) for t, value in enumerate((-1, 1, .8, 1))]
+        channels = (x, [], [], w)
+        for mode in (1, 3, 0, 4):
+            modes = [(2, mode), (2, 2), (2, 2), (2, 2)]
+            aligned = align_quaternion_keys(channels, modes)
+            for time in (0, .5, 1, 1.5, 2, 2.00001, 2.25, 2.50, 2.75, 3, 3.25, 4.75):
+                with self.subTest(mode=mode, time=time):
+                    expected = quat_normalize((evaluate_curve(x, time, 2, mode), 0, 0,
+                                               evaluate_curve(w, time) if time >= 1 else 1))
+                    actual = quat_normalize(tuple(evaluate_curve(keys, time, *wrap)
+                                                  for keys, wrap in zip(aligned, modes, strict=True)))
+                    self.assertLess(degrees(2 * acos(min(1., abs(quat_dot(actual, expected))))), 1e-4)
+
+    def test_exterior_sign_change_keeps_repeated_segments_and_seams(self):
+        from dotanim.core.evaluator import align_quaternion_keys
+
+        x = [Keyframe(1, .1, out_slope=.1, weighted_mode=2, out_weight=.48),
+             Keyframe(1.4, .4, out_slope=.2), Keyframe(2, .6)]
+        w = [Keyframe(t, value) for t, value in enumerate((-1, 1, .8, 1, 1))]
+        for mode in (0, 1):
+            modes = [(2, mode), (2, 2), (2, 2), (2, 2)]
+            aligned = align_quaternion_keys((x, [], [], w), modes)[0]
+            self.assertAlmostEqual(evaluate_curve(aligned, 0), .1)
+            for time in (1, 1.25, 2, 2.001, 2.25, 2.6, 2.99, 3, 3.25, 3.75, 4):
+                with self.subTest(mode=mode, time=time):
+                    self.assertAlmostEqual(evaluate_curve(aligned, time), -evaluate_curve(x, time, 2, mode), places=10)
+
+    def test_fractional_wrapped_knots_keep_split_tangents_and_reversed_steps(self):
+        from dotanim.core.evaluator import align_quaternion_keys
+
+        w = [Keyframe(-.5, 1), Keyframe(-.3, -1), Keyframe(.9, -1)]
+        for mode in (0, 1):
+            for slope in (1.5, inf):
+                x = [Keyframe(.1, .1), Keyframe(.18, .4, out_slope=slope), Keyframe(.3, .6)]
+                modes = [(mode, mode), (2, 2), (2, 2), (2, 2)]
+                aligned = align_quaternion_keys((x, [], [], w), modes)[0]
+                for time in (-.29, -.23, -.15, -.05, .15, .31, .47, .55, .62, .78, .89):
+                    with self.subTest(mode=mode, slope=slope, time=time):
+                        self.assertAlmostEqual(evaluate_curve(aligned, time),
+                                               -evaluate_curve(x, time, mode, mode), places=10)
+
     def test_staggered_knots_flip_all_components(self):
         from dotanim.core.evaluator import align_quaternion_keys, evaluate_quaternion_channels
 

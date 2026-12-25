@@ -2,9 +2,10 @@
 """Unity binding attribute IDs used by AnimationClip YAML."""
 
 from collections.abc import Iterable, Iterator, Sequence
-from math import inf, isfinite, isinf
+from math import inf, isfinite
 from zlib import crc32
 
+from ..evaluator import stepped_interval
 from ..humanoid.human_trait import IK_GOALS, MUSCLES, TDOF_BONES
 from ..ir import ClipBinding, FloatTrack, Keyframe, NULL_OBJECT_REF, ObjectRef, TransformTrack
 from ..math_utils import float32
@@ -146,13 +147,14 @@ def is_valid_binary_activation_track(track: FloatTrack, bindings: Sequence[ClipB
     for key in track.keyframes:
         if not isfinite(key.time) or not is_binary_activation_value(key.value):
             return False
-        value = normalize_binary_activation_value(key.value)
         if previous is not None:
-            if key.time < previous.time or (key.time == previous.time and value != normalize_binary_activation_value(previous.value)):
-                return False
-            if value != normalize_binary_activation_value(previous.value) and not (
-                isinf(previous.out_slope) or isinf(key.in_slope)
+            if key.time < previous.time or (
+                key.time == previous.time
+                and normalize_binary_activation_value(key.value) != normalize_binary_activation_value(previous.value)
             ):
+                return False
+            flat = key.value == previous.value and previous.out_slope == key.in_slope == 0.0
+            if not flat and not stepped_interval(previous, key):
                 return False
         previous = key
     return True

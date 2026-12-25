@@ -155,6 +155,17 @@ def _float_binding(track):
     return track.path, track.attribute, track.class_id, script_binding_key(track.script)
 
 
+def _component_metadata(track, overrides):
+    derived = float_clip_binding(track)
+    binding = overrides.get(binding_key(derived), derived)
+    return (
+        derived.is_int_curve or binding.is_int_curve,
+        binding.is_serialize_reference_curve,
+        binding.metadata,
+        binding.custom_type,
+    )
+
+
 def protected_components(
     clip: AnimClipIR,
     *,
@@ -163,6 +174,8 @@ def protected_components(
 ) -> tuple[str, ...]:
     """Report Unity-owned curves that would lose their binding or opaque payload."""
     outgoing = {} if preserved_by is None else {_float_binding(t): t for t in preserved_by.float_tracks}
+    original_bindings = {binding_key(row): row for row in clip.bindings}
+    outgoing_bindings = {} if preserved_by is None else {binding_key(row): row for row in preserved_by.bindings}
     missing = {}
     for track in clip.float_tracks:
         if is_activation_float_track(track) and track.path in editable_activation_paths:
@@ -179,7 +192,11 @@ def protected_components(
         if not is_component_track(track) or is_humanoid_float_track(track):
             continue
         other = outgoing.get(_float_binding(track))
-        if other is None or replace(other, script=track.script) != track:
+        if (
+            other is None
+            or replace(other, script=track.script, is_int_curve=track.is_int_curve) != track
+            or _component_metadata(other, outgoing_bindings) != _component_metadata(track, original_bindings)
+        ):
             missing[track.attribute] = None
     return tuple(missing)
 

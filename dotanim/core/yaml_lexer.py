@@ -251,6 +251,11 @@ class Lines:
             self.advance()
 
 
+def is_multiline_scalar(text: str, lines: Lines, indent: int) -> bool:
+    """Check a scalar field before mapping skips its indented continuation."""
+    return is_block_scalar(text) or (lines.current is not None and lines.current[0] > indent)
+
+
 def mapping(lines: Lines, indent: int, first: str = "") -> Iterator[tuple[str, str]]:
     """Yield fields at this depth; callers may consume nested blocks."""
     while first or (lines.current is not None and lines.current[0] >= indent):

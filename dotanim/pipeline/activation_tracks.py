@@ -32,7 +32,6 @@ from ..platform.action_io import (
 )
 from ..platform.clip_properties import get_clip_property, set_clip_property
 from ..platform.rig_inspector import RigInfo
-from .track_codec import has_curve_modifiers
 from .visual_binding import active_driver_channels, slot_fcurves
 
 ACTIVATION_PROP = schema.ACTIVATION_PROP
@@ -231,7 +230,7 @@ def import_activation_tracks(
             if transaction is None:
                 _restore_property(obj, had_value, previous)
             raise
-        if assign and obj not in bindings:
+        if assign and bindings.get(obj) is None:
             bindings[obj] = slot
         consumed_floats.add(id(track))
         bridged.add(track.path)
@@ -280,7 +279,7 @@ def export_activation_tracks(
         if (ACTIVATION_DATA_PATH, 0) in drivers or any(channel == ACTIVATION_DATA_PATH for channel, _ in drivers):
             raise ValueError(ACTIVATION_DRIVER_ERROR.format(path=path))
         curve = slot_fcurves(target_action, target_slot).get((ACTIVATION_DATA_PATH, 0))
-        if curve is not None and has_curve_modifiers(curve):
+        if curve is not None and any(not modifier.mute for modifier in curve.modifiers):
             raise ValueError(ACTIVATION_MODIFIER_ERROR.format(path=path))
         if curve is None or curve.is_empty or curve.mute:
             blockers.append(ACTIVATION_MISSING_CURVE.format(path=path))

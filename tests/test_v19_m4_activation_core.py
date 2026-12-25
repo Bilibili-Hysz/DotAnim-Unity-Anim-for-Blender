@@ -40,6 +40,18 @@ def _activation_binding(path="Prop", **changes):
 
 
 class ActivationCoreTests(unittest.TestCase):
+    def test_equal_activation_values_require_flat_or_stepped_intervals(self):
+        track = FloatTrack("Prop", "m_IsActive", 1, [Keyframe(0, 0), Keyframe(1, 0)])
+        left, right = track.keyframes
+        self.assertTrue(is_valid_binary_activation_track(track))
+        for outgoing, incoming in ((4, -4), (4, 0), (0, -4)):
+            left.out_slope, right.in_slope = outgoing, incoming
+            self.assertFalse(is_valid_binary_activation_track(track))
+        left.out_slope = math.inf
+        self.assertTrue(is_valid_binary_activation_track(track))
+        right.value, right.in_slope = 1, math.inf
+        self.assertTrue(is_valid_binary_activation_track(track))
+
     def test_accepts_standard_binary_stepped_and_constant_tracks(self):
         cases = (
             ((0.0, 0.0), (1.0, 1.0)),
@@ -175,6 +187,24 @@ class ActivationCoreTests(unittest.TestCase):
 
 
 class CodecRegressionTests(unittest.TestCase):
+    def test_complete_preview_matches_event_and_document_blockers(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory, 'events.anim')
+            for events, expected in (
+                ('[]', ()),
+                ('\n  - time: 0\n    functionName: Play', ()),
+                ('[{time: 0, functionName: Play}]', ('m_Events',)),
+                ('\n  - time: 0\n    data: >-\n      Hello', ('m_Events',)),
+            ):
+                for extra in ('', '---\nAnimationClip:\n  m_Name: Second\n'):
+                    with self.subTest(events=events, extra=extra):
+                        raw = f'AnimationClip:\n  m_Events: {events}\n{extra}'.encode()
+                        path.write_bytes(raw)
+                        parsed = parse_anim_bytes(raw)
+                        self.assertEqual(parsed.unsupported_sections,
+                                         expected + (('multiple_yaml_documents',) if extra else ()))
+                        self.assertEqual(inspect_anim_preview(path).unsupported_sections, parsed.unsupported_sections)
+
     def test_complete_preview_verifies_binding_and_editor_mirror_above_128_kib(self):
         path = Path(self.enterContext(TemporaryDirectory())) / "metadata.anim"
         runtime = write_anim_text(AnimClipIR("Metadata", float_tracks=[_activation_track(((0.0, 1.0),))]))

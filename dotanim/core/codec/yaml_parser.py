@@ -50,7 +50,7 @@ from ..yaml_lexer import (
     Lines,
     flow_items,
     flow_mapping,
-    is_block_scalar,
+    is_multiline_scalar,
     mapping,
     parse_bool,
     parse_float,
@@ -478,6 +478,7 @@ def _read_tracks(
             unsupported[section] = None
             continue
         track = TransformTrack("") if axes else FloatTrack("", "")
+        valid_binding = True
         components: tuple[list[Keyframe], ...] = tuple([] for _ in range(len(axes) or 1))
         for key, value in mapping(lines, item_indent, first):
             if key == "curve":
@@ -485,7 +486,14 @@ def _read_tracks(
             elif key == "script":
                 track.script = _read_reference(value, lines, item_indent)
             elif key == "path" or (not axes and key in _TRACK_FIELDS):
+                if is_multiline_scalar(value, lines, item_indent):
+                    unsupported[section] = None
+                    valid_binding = False
+                    continue
                 _assign(track, _TRACK_FIELDS.get(key, key), value, lines, item_indent)
+        # An undecoded path must not redirect a child curve to the root.
+        if not valid_binding:
+            continue
         if isinstance(track, FloatTrack):
             track.keyframes = components[0]
             clip.float_tracks.append(track)
@@ -622,6 +630,8 @@ def _editor_entry(fields: Iterable[tuple[str, str]], lines: Lines, indent: int, 
             raise ValueError("Duplicate Unity editor curve field")
         seen.add(key)
         if key == "path" or key in _TRACK_FIELDS:
+            if is_multiline_scalar(value, lines, indent):
+                raise ValueError("Unsupported multiline Unity editor binding")
             _assign(track, _TRACK_FIELDS.get(key, key), value, lines, indent)
         elif key == "script":
             track.script = _read_reference(value, lines, indent)
@@ -934,18 +944,10 @@ def _read_events(key, value, lines, indent, clip, budget, unsupported):
         for field, scalar in mapping(lines, event_indent, first):
             if field not in EVENT_FIELDS:
                 continue
-            if is_block_scalar(scalar):
+            if EVENT_FIELDS[field] not in RAW_REFERENCE_FIELDS and is_multiline_scalar(scalar, lines, event_indent):
                 unsupported[key] = None
                 continue
             _assign(event, EVENT_FIELDS[field], scalar, lines, event_indent)
-            if (
-                lines.current and lines.current[0] > event_indent
-                and plain_scalar(scalar) and not scalar.startswith(('"', "'", "{", "["))
-            ):
-                # A plain scalar can fold subsequent indented lines into its value.
-                unsupported[key] = None
-                while lines.current and lines.current[0] > event_indent:
-                    lines.advance()
         clip.events.append(event)
 
 
@@ -1017,8 +1019,8 @@ def _is_bone_transform_axis(track: FloatTrack) -> bool:
 
 def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy):
     clip.transform_tracks.extend(transforms.values())
-    if any(any(track.rotation or ()) and any(track.euler or ()) for track in transforms.values()):
-        unsupported["dual rotation/euler curves"] = None
+    rotation_paths = {path for path, track in transforms.items() if any(track.rotation or ())}
+    euler_paths = {path for path, track in transforms.items() if any(track.euler or ())}
     populated = {}
     scalar_axes = set()
     for track in clip.float_tracks:
@@ -1028,11 +1030,17 @@ def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legac
             unsupported["m_FloatCurves"] = None
         if track.class_id == 4 and track.attribute in _TRANSFORM_AXES:
             field, index = _TRANSFORM_AXES[track.attribute]
+            if field == "rotation":
+                rotation_paths.add(track.path)
+            elif field == "euler":
+                euler_paths.add(track.path)
             axis = (track.path, field, index)
             channels = getattr(transforms.get(track.path), field, None)
             if axis in scalar_axes or (channels and channels[index]):
                 unsupported["m_FloatCurves"] = None
             scalar_axes.add(axis)
+    if not rotation_paths.isdisjoint(euler_paths):
+        unsupported["dual rotation/euler curves"] = None
     _restore_binding_metadata(clip, bindings, unsupported)
     _finalize_editor_backing(clip, editor_bindings, transforms, unsupported)
     clip.unsupported_sections = tuple(unsupported)
@@ -1064,6 +1072,9 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
                 unsupported[key] = None
             continue
         if key in CLIP_FIELDS:
+            if is_multiline_scalar(value, lines, indent):
+                unsupported[key] = None
+                continue
             _assign(clip, CLIP_FIELDS[key], value, lines, indent)
             if key == "m_SampleRate":
                 has_sample_rate = True
@@ -1416,7 +1427,6 @@ class _PreviewState:
     blendshapes: bool = False
     float_curves_empty: bool = False
     event_count: int = 0
-    check_curve_metadata: bool = False
 
     def observe_float(self, track: FloatTrack) -> None:
         if is_humanoid_exclusive_float_track(track):
@@ -1520,10 +1530,6 @@ def _read_preview_field(
                 pass
     elif key in _UNSUPPORTED_SECTIONS and _populated_section(value, lines, indent):
         unsupported[key] = None
-    elif state.complete and (key in _EDITOR_SECTIONS or key == "m_ClipBindingConstant"):
-        state.check_curve_metadata |= _populated_section(value, lines, indent) or bool(
-            lines.current and lines.current[0] > indent
-        )
     elif key == "m_AnimationClipSettings":
         state.timing = _preview_settings(lines, indent, state.timing)
 
@@ -1581,13 +1587,12 @@ def _finish_preview(
         kind = "Humanoid"
     else:
         kind = "Generic" if complete or state.float_curves_empty else "Type pending import"
-    if state.check_curve_metadata:
-        # The bytes are already in memory. Leave malformed runtime data to full import.
+    sections = tuple(unsupported)
+    if complete:
+        # Complete previews are bounded by _HEADER_SCAN_LIMIT. Retain the
+        # header scan's findings if malformed runtime data prevents decoding.
         with suppress(ValueError):
             sections = parse_anim_bytes(chunk).unsupported_sections
-            unsupported.update(dict.fromkeys(
-                section for section in sections if section in _EDITOR_SECTIONS or section == "m_ClipBindingConstant"
-            ))
     return AnimHeaderPreview(
         state.name,
         kind,
@@ -1596,7 +1601,7 @@ def _finish_preview(
         state.transforms or state.humanoid_exclusive or state.humanoid_motion,
         state.blendshapes,
         state.event_count,
-        tuple(unsupported),
+        sections,
         complete,
     )
 
