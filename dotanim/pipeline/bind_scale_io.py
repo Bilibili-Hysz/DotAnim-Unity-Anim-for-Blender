@@ -23,7 +23,7 @@ from ..platform.clip_properties import (
     BIND_ROT_OFFSET_SNAPSHOT, BIND_SCALE_SNAPSHOT, CLIP_TYPE_KEY, get_clip_property, set_clip_property,
 )
 from ..platform.rig_inspector import (
-    ancestor_unity_prefix, bone_hierarchy_path, bone_unity_name, inspect_armature, mesh_armatures,
+    ancestor_unity_prefix, bone_unity_paths, inspect_armature, mesh_armatures,
 )
 from ..platform.session_state import remember_io_directory, watch_history
 
@@ -191,13 +191,19 @@ def unity_name_objects(target: bpy.types.Object, *, include_ancestors: bool) -> 
     return tuple(group)
 
 
+def _bone_snapshot(bone, editing):
+    head = bone.head if editing else bone.head_local
+    if bone.parent is None:
+        return BlenderBoneSnapshot(bone.name, head=tuple(head))
+    parent = bone.parent.matrix if editing else bone.parent.matrix_local
+    # Both inputs are in armature space. FBX Lcl Translation uses the parent's axes.
+    return BlenderBoneSnapshot(bone.name, bone.parent.name, tuple(head), tuple(parent.inverted_safe() @ head))
+
+
 def _snapshot(obj):
     bones = ()
     if obj.type == "ARMATURE":
-        bones = tuple(BlenderBoneSnapshot(
-            bone.name, bone.parent.name if bone.parent else None,
-            tuple(bone.head if obj.mode == "EDIT" else bone.head_local),
-        ) for bone in _bones(obj))
+        bones = tuple(_bone_snapshot(bone, obj.mode == "EDIT") for bone in _bones(obj))
     return BlenderObjectSnapshot(
         obj.session_uid, obj.name, obj.type, obj.parent.session_uid if obj.parent else None,
         obj.parent_type, obj.parent_bone, tuple(obj.location), bones,
@@ -217,10 +223,10 @@ def apply_fbx_unity_names(objects: Iterable[bpy.types.Object], hierarchy: FbxHie
     object_count = bone_count = synthetic_count = 0
     for obj in objects:
         uid = obj.session_uid
-        if uid in matches.object_names and obj.is_editable:
-            name = matches.object_names[uid]
+        if uid in matches.matched_object_uids and obj.is_editable:
+            name = matches.object_names.get(uid)
             set_object_unity_name(obj, name)
-            object_count += 1
+            object_count += name is not None
             synthetic_count += name == ""
         if obj.type != "ARMATURE" or not obj.data.is_editable:
             continue
@@ -229,6 +235,8 @@ def apply_fbx_unity_names(objects: Iterable[bpy.types.Object], hierarchy: FbxHie
             if name := matches.bone_names.get((uid, bone.name)):
                 bone[UNITY_NAME_KEY] = name
                 bone_count += 1
+            elif (uid, bone.name) in matches.matched_bone_keys and UNITY_NAME_KEY in bone:
+                del bone[UNITY_NAME_KEY]
             value = bone.get(UNITY_NAME_KEY)
             if isinstance(value, str) and value:
                 count += 1
@@ -305,6 +313,7 @@ def apply_bind_scale_table_detailed(
 ) -> BindScaleApplyResult:
     bones = _bones(armature)
     rig = None if armature.mode == "EDIT" else inspect_armature(armature)
+    paths = bone_unity_paths(bones) if rig is None else {name: bone.path for name, bone in rig.bones.items()}
     matches = {}
     offsets = {}
     negative_parents = []
@@ -312,11 +321,11 @@ def apply_bind_scale_table_detailed(
     source_names.update(path.rsplit("/", 1)[-1] for path in table.by_path)
     prefix = ancestor_unity_prefix(armature)
     for bone in bones:
-        if rig is not None and bone.name not in rig.bones:
+        if bone.name not in paths:
             continue
-        bone_path = bone_hierarchy_path(bone) if rig is None else rig.bones[bone.name].path
-        path = f"{prefix}/{bone_path}"
-        scale = table.resolve(path, bone_unity_name(bone))
+        path = f"{prefix}/{paths[bone.name]}"
+        leaf = path.rsplit("/", 1)[-1]
+        scale = table.resolve(path, leaf)
         if not scale or not is_non_unit_bind_scale(scale):
             continue
         matches[bone.name] = scale
@@ -325,7 +334,7 @@ def apply_bind_scale_table_detailed(
             if any(child.name != f"{bone.name}_end" or child.children or child.name in source_names
                    for child in bone.children):
                 negative_parents.append(bone.name)
-            if source := table.resolve_rotation(path, bone_unity_name(bone)):
+            if source := table.resolve_rotation(path, leaf):
                 offsets[bone.name] = compute_bind_rot_offset(source, _rest_rotation(bone, rig))
 
     count = len(matches)

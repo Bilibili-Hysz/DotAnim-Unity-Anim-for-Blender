@@ -46,6 +46,21 @@ class FbxNames(unittest.TestCase):
             self.assertEqual(result.bone_names, {(11, 'Tip.001'): 'Tip'})
             self.assertEqual(result.ambiguous_count, 0)
 
+    def test_reparented_mesh_siblings_and_direct_children(self):
+        for parent in (0, 1):
+            hierarchy = self.hierarchy([
+                ('Prefab', 'Null', 0, 0), ('Rig', 'Null', parent, 0), ('Hip', 'Limb', 2, 0),
+                ('Body', 'Mesh', parent, 0), ('Coat', 'Mesh', 2, 0), ('Coat.001', 'Mesh', parent, 0),
+                ('Other', 'Null', parent, 0), ('OtherHip', 'Limb', 7, 0),
+            ])
+            objects = [Obj(20, 'Rig.001', 'ARMATURE', bones=(Bone('Hip'),)),
+                       Obj(21, 'Body.001', 'MESH', 20), Obj(22, 'Coat.001', 'MESH', 20),
+                       Obj(23, 'Other.001', 'ARMATURE', bones=(Bone('OtherHip'),)),
+                       Obj(24, 'Body.002', 'MESH', 23, location=(1, 0, 0))]
+            result = match_fbx_unity_names(objects, hierarchy)
+            self.assertEqual(result.object_names, {20: 'Rig', 21: 'Body', 22: 'Coat', 23: 'Other'})
+            self.assertNotIn(24, result.matched_object_uids)
+
     def test_synthetic_and_attribute(self):
         data = (b'Model: 1, "Model::Hips", "Null" {} NodeAttribute: 2, "NodeAttribute::", "Limb" {} '
                 b'C: "OO",2,1')
@@ -76,6 +91,32 @@ class FbxNames(unittest.TestCase):
                    Obj(13, 'Ball.001', 'MESH', 12, 'BONE', 'Hip')]
         result = match_fbx_unity_names(objects, hierarchy)
         self.assertEqual(result.object_names, {10: 'Scene', 11: 'Rig', 12: 'Rig', 13: 'Ball'})
+
+    def test_overlap_requires_an_unambiguous_skeleton_root(self):
+        hierarchy = self.hierarchy([('Rig', 'Null', 0, 0), ('Hips', 'Limb', 1, 0),
+                                    ('Spine', 'Limb', 2, 0), ('Tip', 'Limb', 3, 0)])
+        bones = (Bone('Hips'), Bone('Spine.001', 'Hips'))
+        for extras in ((), (Bone('IK'),), (Bone('Tip', 'Spine.001'), Bone('IK', 'Hips'))):
+            arm = Obj(10, 'Rig.001', 'ARMATURE', bones=bones + extras)
+            result = match_fbx_unity_names([arm], hierarchy)
+            self.assertEqual(result.object_names, {10: 'Rig'})
+            self.assertEqual(result.bone_names, {(10, 'Spine.001'): 'Spine'})
+            self.assertIn((10, 'Hips'), result.matched_bone_keys)
+        for trimmed in ((Bone('Spine'), Bone('Tip', 'Spine')), (Bone('Hips'),)):
+            arm = Obj(10, 'Unrelated', 'ARMATURE', bones=trimmed)
+            self.assertFalse(match_fbx_unity_names([arm], hierarchy).matched_object_uids)
+        tied = self.hierarchy([('Rig', 'Null', 0, 0), ('Hips', 'Limb', 1, 0), ('Spine', 'Limb', 2, 0),
+                               ('Rig', 'Null', 0, 0), ('Hips', 'Limb', 4, 0), ('Spine', 'Limb', 5, 0)])
+        arm = Obj(10, 'Rig.001', 'ARMATURE', bones=bones + (Bone('IK'),))
+        self.assertEqual(match_fbx_unity_names([arm], tied).ambiguous_count, 1)
+
+    def test_rotated_parent_local_translation(self):
+        hierarchy = self.hierarchy([('Rig', 'Null', 0, 0), ('Hip', 'Limb', 1, 0),
+                                    ('Tip', 'Limb', 2, 100), ('Tip.001', 'Limb', 2, -100)])
+        bones = (Bone('Hip'), Bone('Tip.001', 'Hip', (-1, 0, 0), (1, 0, 0)),
+                 Bone('Tip.002', 'Hip', (1, 0, 0), (-1, 0, 0)))
+        result = match_fbx_unity_names([Obj(10, 'Rig', 'ARMATURE', bones=bones)], hierarchy)
+        self.assertEqual(result.bone_names, {(10, 'Tip.001'): 'Tip', (10, 'Tip.002'): 'Tip.001'})
 
     def test_hash_and_binary_translation(self):
         original = 'LongName' * 10
@@ -113,6 +154,17 @@ class FbxNames(unittest.TestCase):
 
 
 class Paths(unittest.TestCase):
+    def test_optional_wrapper(self):
+        rig = RigInfo('Rig', {}, {'Hip': 'Hip'}, {}, unity_armature_name='',
+                      ancestor_aliases=(('Model',), ('Rig', '')))
+        for path in ('Model/Hip', 'Model/Rig/Hip', 'Rig/Hip', 'Hip'):
+            self.assertEqual(exact_bone_name(rig, path), 'Hip')
+        self.assertIsNone(exact_bone_name(rig, 'Foreign/Hip'))
+
+    def test_opposite_small_signs_are_ambiguous(self):
+        table = parse_bind_scale_json(json.dumps({'A/R/Tip': [-1e-5, 1, 1], 'B/R/Tip': [1e-5, 1, 1]}))
+        self.assertIsNone(table.resolve('R/Tip', 'Tip'))
+
     def test_ancestor_reservations_and_contradictory_parent(self):
         bones = {}
         for name, parent in [('Bip001', None), ('Spine', 'Bip001'), ('Hair_L', 'Spine'), ('Hair_R', 'Spine'),
@@ -162,6 +214,41 @@ def cluster_binary(links, code='d', compressed=False):
 
 
 class SkinningBind(unittest.TestCase):
+    def test_cluster_signs_inheritance_and_missing_link(self):
+        data = b'''
+        Model: 1, "Model::Root", "LimbNode" {}
+        Model: 2, "Model::Tip", "LimbNode" { P: "InheritType", "enum", "", "", 2 }
+        Model: 3, "Model::Mid", "LimbNode" {}
+        Model: 4, "Model::End", "LimbNode" {}
+        Model: 5, "Model::Mirror", "LimbNode" { P: "Lcl Scaling", "", "", "", -1,-1,1 }
+        C: "OO",2,1 C: "OO",3,1 C: "OO",4,3 C: "OO",5,1
+        Deformer: 11, "", "Cluster" { TransformLink: *16 { a: 2,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+        Deformer: 12, "", "Cluster" { TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+        Deformer: 15, "", "Cluster" { TransformLink: *16 { a: -4,0,0,0,0,-1,0,0,0,0,1,0,0,0,0,1 } }
+        C: "OO",1,11 C: "OO",2,12 C: "OO",4,11 C: "OO",5,15
+        '''
+        table = parse_fbx_bind_scales(data)
+        self.assertEqual(table.resolve('Root', 'Root'), (2, 1, 1))
+        self.assertIsNone(table.resolve('Root/Tip', 'Tip'))
+        self.assertIsNone(table.resolve('Root/Mid/End', 'End'))
+        self.assertEqual(table.resolve('Root/Mirror', 'Mirror'), (-2, -1, 1))
+        self.assertEqual(table.resolve_rotation('Root/Mirror', 'Mirror'), (1, 0, 0, 0))
+
+    def test_same_leaf_null_and_limb_in_different_rigs(self):
+        table = parse_fbx_bind_scales(b'''
+        Model: 1, "Model::RigA", "Null" {}
+        Model: 2, "Model::Tip", "LimbNode" { P: "Lcl Scaling", "", "", "", 2,1,1 }
+        Model: 3, "Model::RigB", "Null" {}
+        Model: 4, "Model::Tip", "Null" { P: "Lcl Scaling", "", "", "", 3,1,1 }
+        Model: 5, "Model::Root", "Null" {}
+        Model: 6, "Model::Root", "LimbNode" { P: "Lcl Scaling", "", "", "", 4,1,1 }
+        C: "OO",2,1 C: "OO",4,3 C: "OO",6,5
+        ''')
+        self.assertEqual(table.resolve('RigA/Tip', 'Tip'), (2, 1, 1))
+        self.assertEqual(table.resolve('RigB/Tip', 'Tip'), (3, 1, 1))
+        self.assertIsNone(table.resolve('Unknown/Tip', 'Tip'))
+        self.assertEqual(table.resolve('Unknown/Root', 'Root'), (4, 1, 1))
+
     def check_mirror(self, table, path):
         for value in table.resolve(path, MIRROR):
             self.assertAlmostEqual(value, -1.1, places=5)

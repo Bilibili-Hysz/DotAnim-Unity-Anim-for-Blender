@@ -18,12 +18,14 @@ from dotanim.core import AnimClipIR, FloatTrack, Keyframe, TransformTrack  # noq
 from dotanim.core.bind_scale import parse_bind_scale_json, parse_fbx_hierarchy  # noqa: E402
 from dotanim.core.codec import parse_anim_file, write_anim_file  # noqa: E402
 from dotanim.core.ir import ClipType  # noqa: E402
-from dotanim.pipeline import activation_tracks, bind_scale_io, service, track_codec  # noqa: E402
+from dotanim.pipeline import activation_tracks, bind_scale_io, clip_metadata, service, track_codec  # noqa: E402
 from dotanim.pipeline.export_planner import inspect_export_plan  # noqa: E402
 from dotanim.pipeline.options import ExportOptions, ImportOptions  # noqa: E402
+from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves  # noqa: E402
 from dotanim.platform.blend_schema import UNITY_NAME_COUNT_KEY, UNITY_NAME_KEY  # noqa: E402
+from dotanim.platform.clip_properties import CONFLICTING_BONE_PATHS, set_clip_property  # noqa: E402
 from dotanim.platform.rig_inspector import (  # noqa: E402
-    inspect_anim_target, inspect_armature, object_unity_name, resolve_mesh_object,
+    exact_bone_name, inspect_anim_target, inspect_armature, object_unity_name, resolve_mesh_object,
 )
 from dotanim.state.session_notice import get_notice  # noqa: E402
 from dotanim.ui import panels  # noqa: E402
@@ -119,6 +121,62 @@ class PathGuards(unittest.TestCase):
             for messages in (plan.warnings, result.warnings):
                 self.assertFalse(any('Blender may have renamed' in warning for warning in messages), messages)
             yield parse_anim_file(output)
+
+    def test_real_rotated_parent_and_recapture(self):
+        bpy.ops.object.mode_set(mode='EDIT')
+        bones = self.arm.data.edit_bones
+        bones.remove(bones['Spine'])
+        hips = bones['Hips']
+        hips.head, hips.tail = (0, 0, 0), (0, -1, 0)
+        for name, x in [('Tip', -1), ('Tip.001', 1)]:
+            bone = bones.new(name)
+            bone.parent = hips
+            bone.head, bone.tail = (x, -1, 0), (x, -2, 0)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        path = self.export_fixture([self.arm])
+        hierarchy = parse_fbx_hierarchy(path.read_bytes())
+        translations = {node.name: node.lcl_translation for node in hierarchy.nodes.values()}
+        arm, = self.import_fixture(path).armatures
+        self.arm.name = 'Original'
+        arm.name = next(node.name for node in hierarchy.nodes.values() if not node.is_limb)
+        arm.data.bones['Hips'][UNITY_NAME_KEY] = 'Stale'
+        arm.data[UNITY_NAME_COUNT_KEY] = 1
+        bind_scale_io.apply_fbx_unity_names([arm], hierarchy)
+        self.assertNotIn(UNITY_NAME_KEY, arm)
+        self.assertNotIn(UNITY_NAME_KEY, arm.data.bones['Hips'])
+        self.assertNotIn(UNITY_NAME_COUNT_KEY, arm.data)
+        self.assertEqual(bind_scale_io.cached_unity_name_count(arm), 0)
+        arm.data.bones['Tip.001'].name = 'Tip.002'
+        arm.data.bones['Tip'].name = 'Tip.001'
+        bpy.context.view_layer.objects.active = arm
+        for mode in ('OBJECT', 'EDIT'):
+            bpy.ops.object.mode_set(mode=mode)
+            snapshot = bind_scale_io._snapshot(arm)
+            for bone in snapshot.bones:
+                if bone.name == 'Hips':
+                    continue
+                source = 'Tip' if bone.name == 'Tip.001' else 'Tip.001'
+                self.assertGreater(bone.local_translation[0] * translations[source][0], 0)
+            applied = bind_scale_io.apply_fbx_unity_names([arm], hierarchy)
+            self.assertEqual(applied.bone_count, 2)
+            bones = arm.data.edit_bones if mode == 'EDIT' else arm.data.bones
+            self.assertEqual(bones['Tip.001'][UNITY_NAME_KEY], 'Tip')
+            self.assertEqual(bones['Tip.002'][UNITY_NAME_KEY], 'Tip.001')
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+    def test_sibling_skin_import(self):
+        body, _ = self.make_face()
+        body.parent = None
+        body.name = 'Body'
+        body.modifiers.new('Skin', 'ARMATURE').object = self.arm
+        body.vertex_groups.new(name='Hips').add([0], 1.0, 'REPLACE')
+        path = self.export_fixture([self.arm, body])
+        hierarchy = parse_fbx_hierarchy(path.read_bytes())
+        nodes = {node.name: node for node in hierarchy.nodes.values()}
+        self.assertEqual(nodes['Body'].parent_uid, nodes[self.arm.name].parent_uid)
+        arm, = self.import_fixture(path).armatures
+        mesh, = inspect_armature(arm).meshes.values()
+        self.assertEqual(mesh[UNITY_NAME_KEY], 'Body')
 
     def test_fbx_duplicate_names_roundtrip(self):
         path = self.duplicate_fbx()
@@ -251,6 +309,121 @@ class PathGuards(unittest.TestCase):
         with self.assertWarns(UserWarning):
             self.assertEqual(len(inspect_armature(self.arm).path_to_bone), 3)
 
+    def test_bind_scale_duplicate_siblings_edit_and_object(self):
+        bpy.ops.object.mode_set(mode='EDIT')
+        bones = self.arm.data.edit_bones
+        other = bones.new('Spine.001')
+        other.head, other.tail, other.parent = (0, 0, 1), (1, 0, 2), bones['Hips']
+        other[UNITY_NAME_KEY] = 'Spine'
+        table = parse_bind_scale_json(json.dumps({'Spine': [2, 1, 1], 'Spine.001': [3, 1, 1]}))
+        for mode in ('EDIT', 'OBJECT'):
+            bpy.ops.object.mode_set(mode=mode)
+            with self.assertWarns(UserWarning):
+                self.assertEqual(bind_scale_io.apply_bind_scale_table(self.arm, table, clear_existing=True), 2)
+            self.assertEqual(bind_scale_io.read_bone_bind_scale(self.arm, 'Spine.001'), (3, 1, 1))
+            self.assertEqual(bind_scale_io.read_bone_bind_scale(self.arm, 'Spine'), (2, 1, 1))
+
+    def test_optional_armature_and_bone_name_namespace(self):
+        self.arm.parent = self.object('Model')
+        self.arm[UNITY_NAME_KEY] = ''
+        self.arm.data.bones['Hips'].name = 'Arm'
+        self.arm.data.bones['Spine'].name = 'Tip'
+        bpy.ops.object.mode_set(mode='EDIT')
+        bone = self.arm.data.edit_bones.new('Tip.001')
+        bone.head, bone.tail = (1, 0, 0), (1, 0, 1)
+        bone[UNITY_NAME_KEY] = 'Tip'
+        bpy.ops.object.mode_set(mode='OBJECT')
+        rig = inspect_armature(self.arm)
+        self.assertEqual(exact_bone_name(rig, 'Model/Tip'), 'Tip.001')
+        self.assertEqual(exact_bone_name(rig, 'Model/' + self.arm.name + '/Tip'), 'Tip.001')
+        for key in ('Tip', 'Arm/Tip'):
+            paths = clip_metadata._resolve_imported_paths({key: 'Arm/Tip'}, rig)
+            self.assertNotIn('Tip', paths)
+        tracks = [self.scale_track('Arm/Tip', 2), self.scale_track('Tip', 7)]
+        self.import_clip(AnimClipIR('Alias', transform_tracks=tracks))
+        action = self.arm.animation_data.action
+        service.quick_reexport_action(action, self.arm, options=ExportOptions())
+        self.assert_scales({'Arm/Tip': 2, 'Tip': 7})
+        set_clip_property(action, active_action_slot(self.arm), CONFLICTING_BONE_PATHS,
+                          json.dumps({'Tip': 'Arm/Tip', 'Tip.001': 'Arm/Tip'}))
+        plan = inspect_export_plan(action, self.arm, self.source, options=ExportOptions(preserve_imported_paths=True))
+        self.assertIn('Conflicting authored Unity path: Arm/Tip', plan.all_blocked_sections)
+        with self.assertRaises(service.ExportBlockedError):
+            service.quick_reexport_action(action, self.arm, options=ExportOptions())
+        self.assert_scales({'Arm/Tip': 2, 'Tip': 7})
+
+    @staticmethod
+    def scale_track(path, value):
+        return TransformTrack(path, scale=tuple([Keyframe(0, value)] for _ in range(3)))
+
+    def assert_scales(self, expected):
+        tracks = parse_anim_file(self.source).transform_tracks
+        self.assertEqual(len(tracks), len(expected))
+        self.assertEqual({track.path: round(track.scale[0][0].value, 4) for track in tracks}, expected)
+
+    def test_renamed_bound_slot_preserves_unmatched_transform(self):
+        root = self.object('Container')
+        prop = self.object('Prop')
+        prop.parent = root
+        for source in ('Prop', 'Wrapper/Prop'):
+            tracks = [self.scale_track(source, 2), self.scale_track('Other', 7)]
+            name = 'Rename' if source == 'Prop' else 'RenameAlias'
+            self.source = self.directory / f'{name}.anim'
+            write_anim_file(AnimClipIR(name, transform_tracks=tracks), self.source)
+            action = service.import_anim_file(self.source, root, scene_fps=24, options=ImportOptions()).action
+            if source == 'Prop':
+                # Legacy clips recorded only non-identical aliases.
+                set_clip_property(action, active_action_slot(root), CONFLICTING_BONE_PATHS, None)
+            prop[UNITY_NAME_KEY] = 'Other'
+            original = self.source.read_bytes()
+            plan = inspect_export_plan(action, root, self.source)
+            self.assertIn('Conflicting passthrough transform: Other', plan.all_blocked_sections)
+            with self.assertRaises(service.ExportBlockedError) as error:
+                service.export_anim_file(action, root, self.source, options=ExportOptions())
+            self.assertEqual(plan.all_blocked_sections, error.exception.plan.all_blocked_sections)
+            self.assertEqual(self.source.read_bytes(), original)
+            for mode in ('FCURVE', 'DEPSGRAPH'):
+                options = ExportOptions(evaluation_mode=mode, preserve_imported_paths=True)
+                self.assertFalse(inspect_export_plan(action, root, self.source, options=options).blockers)
+                service.quick_reexport_action(action, root, options=options)
+                self.assert_scales({source: 2, 'Other': 7})
+            del prop[UNITY_NAME_KEY]
+
+    def test_unbound_new_track_cannot_replace_a_passthrough(self):
+        root = self.object('Container')
+        tracks = [self.scale_track('', 2), self.scale_track('Other', 7)]
+        write_anim_file(AnimClipIR('NewTrack', transform_tracks=tracks), self.source)
+        action = service.import_anim_file(self.source, root, scene_fps=24, options=ImportOptions()).action
+        other = self.object('Other')
+        other.parent = root
+        self.key_location(other)
+        self.assertFalse(inspect_export_plan(action, root, self.source).blockers)
+        service.quick_reexport_action(action, root, options=ExportOptions())
+        merged, = [t for t in parse_anim_file(self.source).transform_tracks if t.path == 'Other']
+        self.assertIsNotNone(merged.position)
+        self.assertEqual(merged.scale[0][0].value, 7)
+        other.scale.x = 3
+        other.keyframe_insert('scale', frame=1)
+        for preserve in (True, False):
+            options = ExportOptions(preserve_imported_paths=preserve)
+            plan = inspect_export_plan(action, root, self.source, options=options)
+            self.assertIn('Conflicting passthrough transform: Other', plan.all_blocked_sections)
+            with self.assertRaises(service.ExportBlockedError):
+                service.export_anim_file(action, root, self.source, options=options)
+            self.assert_scales({'': 2, 'Other': 7})
+
+    def test_bone_unity_name_collision(self):
+        tracks = [self.scale_track('Hips/Spine', 2), self.scale_track('Hips/Other', 7)]
+        self.import_clip(AnimClipIR('BoneRename', transform_tracks=tracks))
+        action = self.arm.animation_data.action
+        self.arm.data.bones['Spine'][UNITY_NAME_KEY] = 'Other'
+        options = ExportOptions(include_armature_prefix=False)
+        self.assertTrue(inspect_export_plan(action, self.arm, self.source, options=options).blockers)
+        with self.assertRaises(service.ExportBlockedError):
+            service.export_anim_file(action, self.arm, self.source, options=options)
+        service.quick_reexport_action(action, self.arm, options=options)
+        self.assert_scales({'Hips/Spine': 2, 'Hips/Other': 7})
+
     def test_ancestor_binding_and_exact_reservation(self):
         self.arm.parent = self.object('Model')
         self.arm.parent.parent = self.object('CharRoot')
@@ -330,6 +503,68 @@ class PathGuards(unittest.TestCase):
         result = service.import_anim_file(self.source, root, scene_fps=24, options=ImportOptions())
         self.assertIsNone(result.suggested_armature_uid)
         self.assertIsNotNone(mesh.animation_data.action)
+
+    def test_bone_leaf_fallback_guard_and_exact_object(self):
+        root = self.object('Container')
+        self.arm.parent = root
+        mesh, _ = self.make_face()
+        mesh.parent = root
+        empty = self.object('Unrelated')
+        empty.parent = root
+        for obj, path in [(mesh, 'Hips/Spine'), (empty, 'Rig/Hips/Spine'), (mesh, 'Rig/Hips/Spine')]:
+            obj.name = 'Spine'
+            if obj == mesh and path.startswith('Rig/'):
+                self.arm.data.bones['Spine'].name = 'Spine.001'
+                self.arm.data.bones['Spine.001'][UNITY_NAME_KEY] = 'Spine'
+            rig = inspect_anim_target(root)
+            self.assertIsNone(rig.object_path(path, transform=True))
+            self.assertEqual(rig.object_path('Spine', transform=True), 'Spine')
+            self.assertEqual(rig.object_path(path), 'Spine')
+            write_anim_file(AnimClipIR('Guard', transform_tracks=[self.scale_track(path, 3)]), self.source)
+            result = service.import_anim_file(self.source, root, scene_fps=24, options=ImportOptions())
+            self.assertEqual(result.suggested_armature_uid, self.arm.session_uid)
+            self.assertIsNone(obj.animation_data)
+            obj.name = 'Unused'
+        mesh.parent = self.object('Hips')
+        mesh.parent.parent = root
+        mesh.name = 'Spine'
+        self.assertEqual(inspect_anim_target(root).object_path('Hips/Spine', transform=True), 'Hips/Spine')
+
+    def test_shared_mesh_names_and_child_only_clear(self):
+        self.object('Body')
+        self.key_location(self.spine)
+        action = self.arm.animation_data.action
+        meshes = {}
+        for name in ('Body.001', 'Body.002'):
+            mesh, smile = self.make_face()
+            mesh.name = name
+            mesh[UNITY_NAME_KEY] = 'Body'
+            smile.keyframe_insert('value', frame=1)
+            meshes[name] = mesh
+        layout = base.RecordingLayout()
+        panels._draw_unity_names(layout, self.arm, armature=True)
+        self.assertIn('dotanim.clear_unity_names', layout.operators)
+        with self.assertWarnsRegex(UserWarning, 'Duplicate Unity'):
+            rig = inspect_armature(self.arm)
+            candidates = activation_tracks.activation_target_objects(self.arm, rig)
+        self.assertNotIn('Body', candidates)
+        for name, mesh in meshes.items():
+            self.assertEqual(candidates[name], mesh)
+            self.assertEqual(resolve_mesh_object(rig, name), mesh)
+        for mode in ('FCURVE', 'DEPSGRAPH'):
+            if mode == 'DEPSGRAPH':
+                # Force the visual shape encoder as well as the direct F-Curve encoder.
+                for mesh in meshes.values():
+                    keys = mesh.data.shape_keys
+                    curve, = iter_slot_fcurves(keys.animation_data.action, active_action_slot(keys))
+                    modifier = curve.modifiers.new('GENERATOR')
+                    modifier.use_additive = True
+                    modifier.coefficients = (0, 0)
+            with self.assertWarnsRegex(UserWarning, 'Duplicate Unity'):
+                self.check_risks(action, self.arm, list(meshes), evaluation_mode=mode)
+            output = self.directory / ('export0.anim' if mode == 'FCURVE' else 'export1.anim')
+            self.assertCountEqual([(t.path, t.attribute) for t in parse_anim_file(output).float_tracks],
+                                  [(name, 'blendShape.Smile') for name in meshes])
 
     def test_scalar_multiple_candidates(self):
         root = self.object('Container')

@@ -89,7 +89,6 @@ from ..platform.rig_inspector import (
     RigInfo,
     bone_export_path,
     exact_bone_name,
-    mesh_unity_name,
     resolve_bone_name,
     resolve_mesh_object,
     shared_shape_keys,
@@ -1142,11 +1141,11 @@ def import_hierarchy_transforms(
                 assign=assign, rotation_mode=rotation_mode, dense_rate=dense_rate,
                 include_integer_ticks=not exact_source, linear_samples=linear_samples, hierarchy_root=root,
             )
-    aliases = {path: source for path, source in paths.items() if path != source}
-    if aliases:
-        set_clip_property(action, root_slot, CONFLICTING_BONE_PATHS, json.dumps(aliases))
-        for path, source in aliases.items():
-            warnings.warn(f"Bound Unity path '{source}' to hierarchy object '{path}' by name", stacklevel=2)
+    if paths:
+        set_clip_property(action, root_slot, CONFLICTING_BONE_PATHS, json.dumps(paths))
+        for path, source in paths.items():
+            if path != source:
+                warnings.warn(f"Bound Unity path '{source}' to hierarchy object '{path}' by name", stacklevel=2)
     return root_slot
 
 
@@ -1536,7 +1535,6 @@ def export_blendshapes(
         return []
     tracks = []
     represented = set()
-    object_paths = {obj: path for path, obj in rig.objects.items()}
     sampled_by_key = {mesh.data.shape_keys: names for mesh, names in (sampled_shapes or {}).items()}
     for mesh in sorted(rig.meshes.values(), key=lambda obj: obj.name):
         keys = mesh.data.shape_keys
@@ -1561,7 +1559,7 @@ def export_blendshapes(
                     modifier_frame_range=modifier_frame_range,
                 )
                 if keyframes:
-                    unity_path = unity_paths.get(path, object_paths.get(mesh, mesh_unity_name(mesh)))
+                    unity_path = unity_paths.get(path, rig.mesh_paths[mesh.name])
                     infinity = curve_infinity(curve, for_sampling=sample_cycles) or CLAMPED
                     tracks.append(FloatTrack(unity_path, f"blendShape.{block.name}", 137, keyframes, *infinity))
     return tracks

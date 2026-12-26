@@ -859,7 +859,7 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
                 clip_type, overwriting_source=True,
                 removed_humanoid_mappings=context.removed_humanoid_mappings,
                 missing_hierarchy_paths=context.missing_hierarchy_paths,
-                unsupported_sections=tuple(clip.unsupported_sections),
+                unsupported_sections=blockers,
             ))
         warnings.append(f"The copy has unsupported sections ({', '.join(blockers)}).")
     if options.loop_mode in {"ON", "OFF"}:

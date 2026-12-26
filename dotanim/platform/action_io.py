@@ -249,6 +249,12 @@ def ensure_hierarchy_slot(action, obj, path):
     return slot, bag
 
 
+def _hierarchy_slot_key(action, target, slot):
+    if SUPPORTS_SLOTTED_ACTIONS and target == action:
+        return str(slot.handle)
+    return target.get(LEGACY_SLOT_NAME)
+
+
 def hierarchy_bindings(action, objects, root_slot, *, include_live=False):
     """Match actual owners first, then recorded relative paths or named slots, never a lone unrelated slot."""
     bindings = {objects[""]: (action, root_slot)}
@@ -260,7 +266,7 @@ def hierarchy_bindings(action, objects, root_slot, *, include_live=False):
             continue
         bound = target if SUPPORTS_SLOTTED_ACTIONS else slot.target
         named[slot.name_display] = bound, slot
-        key = str(slot.handle) if SUPPORTS_SLOTTED_ACTIONS and target == action else bound.get(LEGACY_SLOT_NAME)
+        key = _hierarchy_slot_key(action, bound, slot)
         if key and (path := paths.get(key)):
             recorded[path] = bound, slot
     for path, obj in objects.items():
@@ -276,14 +282,26 @@ def hierarchy_bindings(action, objects, root_slot, *, include_live=False):
     return bindings
 
 
+def hierarchy_slot_paths(action, bindings):
+    """Recover the stable import path for each bound object, including flat companions."""
+    paths = action.get(_HIERARCHY_SLOTS, {})
+    result = {}
+    for obj, (target, slot) in bindings.items():
+        if slot is None or slot.target_id_type != "OBJECT":
+            continue
+        key = _hierarchy_slot_key(action, target, slot)
+        if key and key in paths:
+            result[obj] = paths[key]
+    return result
+
+
 def missing_hierarchy_paths(action, bindings, *, published=(), authored=()):
     """Check slot ownership and the last published paths, including independent child Actions."""
     paths = action.get(_HIERARCHY_SLOTS, {})
     resolved = set()
     for target, slot in bindings.values():
-        if slot is not None:
-            key = str(slot.handle) if SUPPORTS_SLOTTED_ACTIONS and target == action else target.get(LEGACY_SLOT_NAME)
-            resolved.add(key)
+        if slot is not None and slot.target_id_type == "OBJECT":
+            resolved.add(_hierarchy_slot_key(action, target, slot))
     missing = {path for key, path in paths.items() if path and key not in resolved}
     missing.update(set(published).difference(authored, {""}))
     return sorted(missing)

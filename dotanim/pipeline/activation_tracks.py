@@ -32,7 +32,7 @@ from ..platform.action_io import (
     set_fcurve_constant_keys,
 )
 from ..platform.clip_properties import get_clip_property, set_clip_property
-from ..platform.rig_inspector import RigInfo, mesh_unity_name, object_unity_name, sibling_unity_names
+from ..platform.rig_inspector import RigInfo, object_unity_name, sibling_unity_names
 from .visual_binding import active_driver_channels, slot_fcurves
 
 ACTIVATION_PROP = schema.ACTIVATION_PROP
@@ -50,14 +50,14 @@ ACTIVATION_INTERPOLATION_ERROR = "Activation track '{path}' must use CONSTANT in
 ACTIVATION_WRITE_ERROR = "Activation track {path!r} could not be written as CONSTANT keys"
 
 
-def _relative_path(obj: bpy.types.Object, ancestor: bpy.types.Object | None) -> str:
-    names = []
-    current = obj
+def _relative_path(obj: bpy.types.Object, ancestor: bpy.types.Object, leaf: str) -> str:
+    names = [leaf]
+    current = obj.parent
     while current is not None and current != ancestor:
         if name := object_unity_name(current):
             names.append(name)
         current = current.parent
-    return "/".join(reversed(names)) if current == ancestor else object_unity_name(obj) or obj.name
+    return "/".join(reversed(names)) if current == ancestor else leaf
 
 
 def activation_target_objects(
@@ -70,13 +70,14 @@ def activation_target_objects(
     while pending:
         obj, path = pending.pop()
         children = obj.children
-        segments = sibling_unity_names(children)
+        segments = sibling_unity_names(children, resolved=rig.mesh_paths)
         for child in children:
             child_path = normalize_unity_path(f"{path}/{segments[child.name]}")
             candidates[child_path] = child
             pending.append((child, child_path))
     for mesh in rig.meshes.values():
-        path = _relative_path(mesh, root.parent) if root.parent is not None else mesh_unity_name(mesh)
+        leaf = rig.mesh_paths[mesh.name]
+        path = _relative_path(mesh, root.parent, leaf) if root.parent is not None else leaf
         candidates.setdefault(normalize_unity_path(path), mesh)
     return candidates
 

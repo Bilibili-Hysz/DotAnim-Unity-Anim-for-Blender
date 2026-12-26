@@ -350,6 +350,7 @@ def export_hierarchy_clip(
         action,
         clip,
         slot=slot,
+        rig=rig,
         hierarchy_bindings=bindings,
         preserve_imported_paths=preserve_imported_paths,
         include_transforms=include_extra_transforms,

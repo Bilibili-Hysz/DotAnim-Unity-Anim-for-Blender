@@ -301,8 +301,7 @@ def _draw_unity_names(layout, rig, *, armature):
     if count:
         row.label(text=bpy.app.translations.pgettext_iface("{count} bones", CONTEXT).format(count=count), translate=False)
     row.operator("dotanim.edit_unity_name", text="", icon="GREASEPENCIL")
-    if isinstance(name, str) or count:
-        row.operator("dotanim.clear_unity_names", text="", icon="TRASH")
+    row.operator("dotanim.clear_unity_names", text="", icon="TRASH")
     box.operator("dotanim.capture_fbx_names", text="Capture Names from FBX…", text_ctxt=CONTEXT, icon="EYEDROPPER")
 
 

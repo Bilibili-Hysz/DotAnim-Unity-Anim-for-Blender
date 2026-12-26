@@ -133,12 +133,14 @@ def _same_bind_value(first, second):
     for left, right in zip(first, second):
         if left == right:
             continue
-        if left is None or right is None or any(abs(a - b) > UNIT_SCALE_TOL for a, b in zip(left, right)):
+        if left is None or right is None or any(
+            (a < 0) != (b < 0) or abs(a - b) > UNIT_SCALE_TOL for a, b in zip(left, right)
+        ):
             return False
     return True
 
 
-def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str) -> BindScaleTable:
+def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str, *, wrapper_paths=()) -> BindScaleTable:
     paths = {}
     names = {}
     relative = {}
@@ -154,9 +156,13 @@ def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str) -> BindS
             rotation if rotation is not None and has_negative_bind_scale(scale) else None,
         )
         leaf = path.rsplit("/", 1)[-1]
-        if leaf in names:
-            ambiguous.add(leaf)
-        names[leaf] = value
+        if path not in wrapper_paths or value[0] is not None:
+            if leaf in names:
+                ambiguous.add(leaf)
+            names[leaf] = value
+        elif path == leaf:
+            # An unqualified unit wrapper must not shadow a same-named limb.
+            continue
         paths[path] = (None, None) if path in paths else value
         suffix = path.partition("/")[2]
         while "/" in suffix:
@@ -207,7 +213,7 @@ def denormalize_scale_sample(sample: Vec3, bind_scale: Vec3) -> Vec3:
     return tuple(v * s for v, s in zip(sample, bind_scale, strict=True))
 
 
-def _hierarchy(names, parents, scales, rotations, kind, *, included=None):
+def _hierarchy(names, parents, scales, rotations, kind, *, included=None, wrappers=()):
     paths = {}
     depths = {}
     # A long shared prefix can expand to many times the source size.
@@ -229,7 +235,8 @@ def _hierarchy(names, parents, scales, rotations, kind, *, included=None):
         return paths[uid]
 
     return _table(((path_for(uid), scales.get(uid, _UNIT), rotations.get(uid)) for uid in names
-                   if included is None or uid in included), kind)
+                   if included is None or uid in included), kind,
+                  wrapper_paths={normalize_unity_path(path_for(uid)) for uid in wrappers})
 
 
 _NUMBERS = {
@@ -274,7 +281,7 @@ def _fbx_euler_to_quat(rx_deg: float, ry_deg: float, rz_deg: float, order: int =
     return unity_euler_to_quat(rx_deg, ry_deg, rz_deg, rotation_order=order)
 
 
-_FBX_FLAGS = {b"RotationOrder", b"RotationActive"}
+_FBX_FLAGS = {b"RotationOrder", b"RotationActive", b"InheritType"}
 _FBX_FIELDS = {b"Lcl Translation", b"Lcl Scaling", b"Lcl Rotation", b"PreRotation", b"PostRotation", *_FBX_FLAGS}
 _FBX_LIMBS = {b"LimbNode", b"Limb"}
 _FBX_BONE_TYPES = {b"", b"Null", b"Root", *_FBX_LIMBS}
@@ -334,24 +341,30 @@ def _cluster_components(matrix: Mat4, model_scale: Vec3) -> tuple[Vec3, Quat | N
     a, b, c = (divide(col, length) for col, length in zip(columns, scale))
     if max(abs(dot(a, b)), abs(dot(b, c)), abs(dot(c, a))) > 0.05:
         return None
-    if dot(a, cross(b, c)) >= 0:
-        return scale, None
-    # Use Blender's X reflection convention unless the model specifies the mirror axes.
-    signs = (-1, 1, 1)
-    if is_valid_bind_scale(model_scale) and model_scale[0] * model_scale[1] * model_scale[2] < 0:
+    reflected = dot(a, cross(b, c)) < 0
+    if has_negative_bind_scale(model_scale) and (model_scale[0] * model_scale[1] * model_scale[2] < 0) == reflected:
         signs = model_scale
+    elif reflected:
+        signs = (-1, 1, 1)
+    else:
+        return scale, None
     signed = tuple(copysign(length, sign) for length, sign in zip(scale, signs))
     axes = (divide(col, length) for col, length in zip(columns, signed))
     return signed, mat3_to_quat(tuple(zip(*axes)))
 
 
-def _unit_ancestors(parent, parents, scales):
+def _unit_ancestors(parent, parents, scales, links):
     for _ in range(_MAX_DEPTH):
         if parent is None:
             return True
         scale = scales.get(parent, _UNIT)
         if not is_valid_bind_scale(scale) or is_non_unit_bind_scale(scale):
             return False
+        if parent in links:
+            matrix = links[parent]
+            components = _cluster_components(matrix, scale) if matrix is not None else None
+            if components is None or is_non_unit_bind_scale(components[0]):
+                return False
         parent = parents.get(parent)
     return False
 
@@ -363,13 +376,21 @@ def _apply_cluster_links(links, parents, properties, scales, rotations):
             continue
         parent = parents.get(uid)
         if parent in links:
-            if links[parent] is None:
+            parent_matrix = links[parent]
+            if parent_matrix is None:
                 continue
+            if properties.get(uid, {}).get(b"InheritType", (0,))[0] == 2:
+                # Rrs inherits the parent's rotation but not its scale.
+                components = _cluster_components(parent_matrix, model_scales.get(parent, _UNIT))
+                if components is None:
+                    continue
+                divisors = (*components[0], 1.0)
+                parent_matrix = tuple(tuple(x / s for x, s in zip(row, divisors)) for row in parent_matrix)
             try:
-                matrix = mat4_mul(mat4_inv_trs(links[parent]), matrix)
+                matrix = mat4_mul(mat4_inv_trs(parent_matrix), matrix)
             except ValueError:  # Singular parent bind matrix.
                 continue
-        elif not _unit_ancestors(parent, parents, model_scales):
+        elif not _unit_ancestors(parent, parents, model_scales, links):
             continue
         components = _cluster_components(matrix, model_scales.get(uid, _UNIT))
         if components is None:
@@ -414,13 +435,17 @@ def _fbx_metadata(names, subclasses, connections, properties, attributes, cluste
                 links[child] = None
     limbs.update(links)
     limb_names = {names[uid] for uid in limbs}
-    included = {uid for uid, kind in subclasses.items() if kind in _FBX_BONE_TYPES
-                and (uid in limbs or names[uid] not in limb_names)}
+    included = {uid for uid, kind in subclasses.items() if kind in _FBX_BONE_TYPES}
     scales = {uid: fields[b"Lcl Scaling"] for uid, fields in properties.items() if b"Lcl Scaling" in fields}
     rotations = {uid: _fbx_rest_rotation(properties[uid]) for uid, scale in scales.items()
                  if has_negative_bind_scale(scale)}
     _apply_cluster_links(links, parents, properties, scales, rotations)
-    table = _hierarchy(names, parents, scales, rotations, "fbx", included=included)
+    wrappers = {
+        uid for uid in included - limbs
+        if subclasses[uid] == b"Null" and names[uid] in limb_names
+        and is_valid_bind_scale(scales.get(uid, _UNIT)) and not is_non_unit_bind_scale(scales.get(uid, _UNIT))
+    }
+    table = _hierarchy(names, parents, scales, rotations, "fbx", included=included, wrappers=wrappers)
     nodes = {}
     children = defaultdict(list)
     for uid, name in names.items():
@@ -525,7 +550,7 @@ _ASCII_TOKEN = re.compile(
     rb';[^\r\n]*|Model:\s*(-?\d+)\s*,\s*"Model::([^"\r\n]+)"\s*,\s*"([^"\r\n]*)"\s*\{'
     rb'|P:\s*"(Lcl Translation|Lcl Scaling|Lcl Rotation|PreRotation|PostRotation)"\s*,(?:\s*"[^"\r\n]*"\s*,){3}'
     rb'\s*([+\d.eE-]+)\s*,\s*([+\d.eE-]+)\s*,\s*([+\d.eE-]+)'
-    rb'|P:\s*"(RotationOrder|RotationActive)"\s*,(?:\s*"[^"\r\n]*"\s*,){3}\s*(-?\d+)'
+    rb'|P:\s*"(RotationOrder|RotationActive|InheritType)"\s*,(?:\s*"[^"\r\n]*"\s*,){3}\s*(-?\d+)'
     rb'|C:\s*"OO"\s*,\s*(-?\d+)\s*,\s*(-?\d+)'
     rb'|(?P<tag>Deformer|NodeAttribute):\s*(-?\d+)\s*,\s*"[^"\r\n]*"\s*,\s*"([^"\r\n]*)"\s*\{'
     rb'|TransformLink:\s*\*16\s*\{\s*a:\s*(?P<link>[+\d.eE,\s-]{1,2048})\}'
@@ -606,6 +631,7 @@ class BlenderBoneSnapshot:
     name: str
     parent_name: str | None = None
     head: Vec3 = _ZERO
+    local_translation: Vec3 | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,6 +651,8 @@ class FbxNameMatchResult:
     object_names: dict[int, str]
     bone_names: dict[tuple[int, str], str]
     ambiguous_count: int
+    matched_object_uids: frozenset[int] = frozenset()
+    matched_bone_keys: frozenset[tuple[int, str]] = frozenset()
 
 
 _SUFFIX = re.compile(r"\.\d{3,}$")
@@ -743,7 +771,7 @@ def _match_siblings(items, nodes, positions, *, bone_shapes=None, limb_shapes=No
     return _unique_pairs(scores)
 
 
-def _match_bone_tree(children, positions, owner, limbs, bone_shapes, limb_shapes):
+def _match_bone_tree(children, positions, owner, limbs, bone_shapes=None, limb_shapes=None):
     matched = {}
     ambiguous = 0
     pending = [(None, owner)]
@@ -754,12 +782,22 @@ def _match_bone_tree(children, positions, owner, limbs, bone_shapes, limb_shapes
         if not bones:
             continue
         pairs, ties = _match_siblings(bones, nodes, positions, bone_shapes=bone_shapes, limb_shapes=limb_shapes)
-        if len(pairs) + ties != len(bones):
+        if bone_shapes is not None and len(pairs) + ties != len(bones):
             return None
         ambiguous += ties
         matched.update(pairs)
         pending.extend(pairs.items())
     return matched, ambiguous
+
+
+def _limb_count(owner, limbs):
+    pending = [owner]
+    count = 0
+    while pending:
+        children = limbs.get(pending.pop(), ())
+        count += len(children)
+        pending.extend(node.uid for node in children)
+    return count
 
 
 def _ancestor_score(arm, owner, objects, nodes):
@@ -793,8 +831,12 @@ def match_fbx_unity_names(
     # 1. Compare whole skeletons, then use the owner chain to break ties between rigs.
     limb_shapes = _branch_shapes(limbs, attrgetter("uid"))
     owners = defaultdict(list)
+    sizes = {}
     for owner in limbs:
+        if owner is not None and nodes[owner].is_limb:
+            continue
         owners[limb_shapes[owner]].append(owner)
+        sizes[owner] = _limb_count(owner, limbs)
     scores = {}
     trees = {}
     for arm in objects.values():
@@ -806,17 +848,33 @@ def match_fbx_unity_names(
         for bone in arm.bones:
             children[bone.parent_name].append(bone)
             origin = heads.get(bone.parent_name, _ZERO)
-            positions[bone.name] = tuple(x - y for x, y in zip(bone.head, origin))
+            positions[bone.name] = bone.local_translation or tuple(x - y for x, y in zip(bone.head, origin))
         bone_shapes = _branch_shapes(children, attrgetter("name"))
+        candidates = {}
         for owner in owners.get(bone_shapes.get(None), ()):
-            tree = _match_bone_tree(children, positions, owner, limbs, bone_shapes, limb_shapes)
-            if tree is None:
+            if len(arm.bones) == 1 and owner is not None and not _name_rank(arm.name, nodes[owner].name):
                 continue
-            matched, ties = tree
+            tree = _match_bone_tree(children, positions, owner, limbs, bone_shapes, limb_shapes)
+            if tree is not None:
+                candidates[owner] = tree
+        exact_shape = bool(candidates)
+        if not exact_shape:
+            # Extra controls and omitted end bones leave the shared parent chains intact.
+            for owner, size in sizes.items():
+                tree = _match_bone_tree(children, positions, owner, limbs)
+                matched, _ = tree
+                if not matched or 2 * len(matched) < min(size, len(arm.bones)):
+                    continue
+                if len(matched) == 1 and (owner is None or not _name_rank(arm.name, nodes[owner].name)):
+                    continue
+                candidates[owner] = tree
+        for owner, tree in candidates.items():
+            matched, _ = tree
             exact = sum(name == nodes[uid].name for name, uid in matched.items())
             distance = sum(_unit_distance(positions[name], nodes[uid].lcl_translation)
                            for name, uid in matched.items())
-            scores[arm.uid, owner] = len(matched), exact, _ancestor_score(arm, owner, objects, nodes), -distance
+            ancestry = _ancestor_score(arm, owner, objects, nodes)
+            scores[arm.uid, owner] = exact_shape, len(matched), exact, ancestry, -distance
             trees[arm.uid, owner] = tree
 
     anchors, ambiguous = _unique_pairs(scores)
@@ -859,14 +917,18 @@ def match_fbx_unity_names(
         else:
             key = obj.parent_uid
         children[key].append(obj)
+    # Pool reparented skins by FBX parent so sibling rigs compete for each mesh only once.
+    skins = defaultdict(list)
     pending = [(None, None), *anchors.items(), *bone_ids.items()]
-    while pending:
-        parent, owner = pending.pop()
-        if parent not in children:
-            continue
+    while pending or skins:
         kinds = defaultdict(list)
-        for obj in children[parent]:
-            kinds[obj.type].append(obj)
+        if pending:
+            parent, owner = pending.pop()
+            for obj in children.get(parent, ()):
+                kinds[obj.type].append(obj)
+        else:
+            parent = None
+            owner, kinds["MESH"] = skins.popitem()
         for kind, siblings in kinds.items():
             candidates = [nodes[uid] for uid in hierarchy.children.get(owner, ())
                           if uid not in used and not nodes[uid].is_limb
@@ -880,10 +942,13 @@ def match_fbx_unity_names(
                     anchors[obj.uid] = uid
                     used.add(uid)
                     pending.append((obj.uid, uid))
+            if (kind == "MESH" and owner is not None and parent in objects
+                    and objects[parent].type == "ARMATURE" and len(pairs) < len(siblings)):
+                skins[nodes[owner].parent_uid].extend(obj for obj in siblings if obj.name not in pairs)
     for uid, owner in anchors.items():
         if owner is not None and nodes[owner].name and objects[uid].name != nodes[owner].name:
             object_names[uid] = nodes[owner].name
-    return FbxNameMatchResult(object_names, bone_names, ambiguous)
+    return FbxNameMatchResult(object_names, bone_names, ambiguous, frozenset(anchors), frozenset(bone_ids))
 
 
 def parse_unity_prefab_bind_scales(text: str) -> BindScaleTable:

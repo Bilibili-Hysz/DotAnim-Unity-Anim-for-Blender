@@ -54,7 +54,9 @@ from ..core.ir import (
 )
 from ..core.yaml_lexer import RAW_REFERENCE_FIELDS
 from ..platform import blend_schema as schema
-from ..platform.action_io import is_hierarchy_action, iter_action_slots, iter_slot_fcurves, missing_hierarchy_paths
+from ..platform.action_io import (
+    hierarchy_slot_paths, is_hierarchy_action, iter_action_slots, iter_slot_fcurves, missing_hierarchy_paths,
+)
 from ..platform.backup_store import SyncStamp
 from ..platform.clip_properties import (
     BINDING_METADATA,
@@ -689,6 +691,7 @@ def restore_clip_metadata(
     slot=None,
     rig=None,
     hierarchy_bindings=None,
+    planned_fields=None,
     preserve_imported_paths: bool = False,
     include_transforms: bool = True,
     include_blendshapes: bool = True,
@@ -701,7 +704,7 @@ def restore_clip_metadata(
 ) -> None:
     clip.events = list(_inspector_events(action, slot, clip=clip))
     path_changes = _restore_transforms(
-        action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings, context
+        action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings, context, planned_fields
     )
     _restore_floats(
         action,
@@ -799,23 +802,20 @@ def _bone_path_aliases(rig, bone):
 
 
 def _resolve_imported_paths(paths, rig):
-    legacy = {}
-    for path, source in paths.items():
-        relative = path.partition("/")[2]
-        if relative in rig.path_to_bone:
-            legacy.setdefault(relative, source)
+    # Current imports key by Blender name. Only unclaimed keys can be legacy
+    # Unity paths, and a full relative path takes priority over stripping a prefix.
+    legacy = {path: source for path, source in paths.items() if path not in rig.bones}
+    for path, source in tuple(legacy.items()):
+        if path not in rig.path_to_bone and "/" in path:
+            legacy.setdefault(path.partition("/")[2], source)
     resolved = {}
     for bone in rig.bones.values():
         aliases = _bone_path_aliases(rig, bone)
-        for key in (bone.name, *aliases):
-            if key in paths:
-                source = paths[key]
-                break
-        else:
-            source = legacy.get(bone.path)
+        source = paths.get(bone.name, legacy.get(bone.path))
         if source is not None:
             for alias in aliases:
-                resolved[alias] = (source, source in aliases)
+                if rig.path_to_bone.get(alias, bone.name) == bone.name:
+                    resolved[alias] = (source, source in aliases)
     return resolved
 
 
@@ -870,36 +870,58 @@ def _exported_bone_paths(action, slot, clip, rig, include_armature_prefix):
     return paths
 
 
+def _transform_fields(track):
+    fields = {name for name in ("position", "scale", "rotation") if any(getattr(track, name) or ())}
+    if any(track.euler or ()):
+        fields.add("rotation")
+    return fields
+
+
 def _restore_transforms(
     action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings,
-    context: ExportBuildContext | None = None,
+    context: ExportBuildContext | None = None, planned_fields=None,
 ):
     stored = list(_stored_tracks(action, PASSTHROUGH_TRANSFORMS, slot, clip, transform=True))
-    occupied = {track.path for track in stored}
+    occupied = {}
+    if include_transforms:
+        for track in stored:
+            occupied.setdefault(track.path, set()).update(_transform_fields(track))
     paths = _read_imported_paths(action, clip, slot)
+    original = {}
     if hierarchy_bindings is not None:
+        slots = hierarchy_slot_paths(action, hierarchy_bindings)
+        if rig is not None:
+            original = {path: slots[obj] for path, obj in rig.objects.items() if obj in slots}
         # Check only authored objects here, before adding unbound Unity tracks.
         missing = missing_hierarchy_paths(
-            action, hierarchy_bindings, published=paths, authored=(track.path for track in clip.transform_tracks)
+            action, hierarchy_bindings, published=paths,
+            authored=(original.get(track.path, track.path) for track in clip.transform_tracks),
         )
         if context is not None:
             context.missing_hierarchy_paths = tuple(missing)
         for path in missing:
-            blocker = f"Missing object: {path}"
-            if context is None:
-                clip.unsupported_sections += (blocker,)
-            else:
-                context.add_blocker(blocker)
+            _transform_blocker(clip, context, f"Missing object: {path}")
         paths = {key: (source, True) for key, source in paths.items()}
+        for key in original.values():
+            paths.setdefault(key, (key, True))
     elif rig is not None:
         paths = _resolve_imported_paths(paths, rig)
     else:
         paths = {key: (source, False) for key, source in paths.items()}
     path_changes = {}
+    by_path = {}
     for track in clip.transform_tracks:
         local_path = track.path
-        source, exact = paths.get(track.path, (track.path, True))
-        if preserve_imported_paths or not exact or track.path in occupied:
+        key = original.get(local_path, local_path)
+        source, exact = paths.get(key, (local_path, True))
+        # Publishing a position channel at this path does not transfer ownership
+        # of a previously unmatched scale or rotation channel.
+        requested = source if preserve_imported_paths else local_path
+        if requested in occupied:
+            fields = planned_fields[local_path] if planned_fields is not None else _transform_fields(track)
+            if fields & occupied[requested]:
+                _transform_blocker(clip, context, f"Conflicting passthrough transform: {requested}")
+        if preserve_imported_paths or not exact or local_path in occupied:
             track.path = source
         elif source != track.path:
             new_path = binding_hash(track.path)
@@ -907,14 +929,16 @@ def _restore_transforms(
                 old_binding = replace(binding, path=binding_hash(source))
                 path_changes[binding_key(old_binding)] = new_path
         if hierarchy_bindings is not None and context is not None:
-            context.hierarchy_paths[local_path] = track.path
-    by_path = {track.path: track for track in clip.transform_tracks}
-    if hierarchy_bindings is not None and len(by_path) != len(clip.transform_tracks):
-        raise ValueError("Conflicting Unity paths for animated hierarchy objects")
+            context.hierarchy_paths[key] = track.path
+        if track.path in by_path:
+            _transform_blocker(clip, context, f"Conflicting authored Unity path: {track.path}")
+            continue
+        by_path[track.path] = track
+    clip.transform_tracks[:] = by_path.values()
     by_bone = {}
     bone_counts = Counter()
     if (
-        rig is not None
+        rig is not None and hierarchy_bindings is None
         and clip.clip_type is not ClipType.HUMANOID
         and export_clip_type(action, None, slot=slot) is ClipType.HUMANOID
     ):
@@ -940,6 +964,13 @@ def _restore_transforms(
         else:
             _restore_transform_channels(existing, track, context)
     return path_changes
+
+
+def _transform_blocker(clip, context, message):
+    if context is None:
+        clip.unsupported_sections += (message,)
+    else:
+        context.add_blocker(message)
 
 
 def _restore_transform_channels(existing, track, context):

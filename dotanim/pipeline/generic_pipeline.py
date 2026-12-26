@@ -38,7 +38,7 @@ from ..platform.action_io import (
     object_slot_for_export,
 )
 from ..platform.rig_inspector import (
-    RigInfo, bone_export_path, inspect_anim_target, inspect_armature, mesh_unity_name,
+    RigInfo, bone_export_path, inspect_anim_target, inspect_armature,
 )
 from .bind_scale_io import export_bind_compensation, read_rig_bind_compensation, resolve_bind_compensation
 from .clip_metadata import (
@@ -523,6 +523,7 @@ def _encode_visual_transforms(
 
 
 def _encode_visual_shapes(
+    rig: RigInfo,
     shape_samples: _ShapeSamples,
     source_paths: dict[bpy.types.Object, dict[str, str]],
     grid: ExportGrid,
@@ -533,7 +534,7 @@ def _encode_visual_shapes(
     for mesh, names in shape_samples.items():
         blocks = mesh.data.shape_keys.key_blocks
         for name, values in names.items():
-            path = source_paths[mesh].get(blocks[name].path_from_id("value"), mesh_unity_name(mesh))
+            path = source_paths[mesh].get(blocks[name].path_from_id("value"), rig.mesh_paths[mesh.name])
             keys = encode_scalar(grid, values, fps, start)
             result.append(FloatTrack(path, f"blendShape.{name}", 137, keys))
     return result
@@ -688,6 +689,7 @@ def sample_visual_export(
         )
         clip.float_tracks.extend(
             _encode_visual_shapes(
+                rig,
                 shape_samples,
                 shape_paths,
                 grid,
@@ -698,7 +700,7 @@ def sample_visual_export(
     return grid
 
 
-def planned_bone_paths(target, rig, curves, options, *, visual, human_transforms=None):
+def planned_bone_channels(target, rig, curves, options, *, visual, human_transforms=None):
     """Mirror extra-transform channel selection without evaluating the scene."""
     if not options.include_extra_transforms:
         return
@@ -710,8 +712,10 @@ def planned_bone_paths(target, rig, curves, options, *, visual, human_transforms
             continue
         pose = target.pose.bones[bone.name]
         keyed = _transform_fields(pose, paths, ("location", rotation_channel(pose), "scale"))
-        if keyed or (visual and human_transforms is None and _constraint_fields(pose)):
-            yield bone_export_path(rig, bone, options.include_armature_prefix)
+        if visual and human_transforms is None:
+            keyed.update(_constraint_fields(pose))
+        if keyed:
+            yield bone_export_path(rig, bone, options.include_armature_prefix), keyed
 
 
 def inspect_generic_channels(action, target, rig, slot, options):
@@ -723,7 +727,7 @@ def inspect_generic_channels(action, target, rig, slot, options):
         )
         object_slot = object_slot_for_export(action, target, meshes=rig.meshes.values())
         curves = slot_fcurves(action, object_slot)
-        return visual, None, tuple(planned_bone_paths(target, rig, curves, options, visual=visual))
+        return visual, None, tuple(planned_bone_channels(target, rig, curves, options, visual=visual))
     _, bindings, curves, objects, shapes = hierarchy_export_channels(
         action, target, rig, slot, options.evaluation_mode, options.include_extra_transforms,
         options.include_blendshapes, options.include_live_shapekeys,
@@ -731,9 +735,13 @@ def inspect_generic_channels(action, target, rig, slot, options):
     paths = []
     if options.include_extra_transforms:
         for path, obj in rig.objects.items():
-            channels = ("location", rotation_channel(obj), "scale")
-            if obj in objects or any(name in channels for name, _ in curves.get(obj, ())):
-                paths.append(path)
+            if obj in objects:
+                fields = set(objects[obj][1])
+            else:
+                channels = ("location", rotation_channel(obj), "scale")
+                fields = {_TRANSFORM_FIELD[name] for name, _ in curves.get(obj, ()) if name in channels}
+            if fields:
+                paths.append((path, fields))
     return bool(objects or shapes), bindings, paths
 
 
