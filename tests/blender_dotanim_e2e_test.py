@@ -1216,6 +1216,66 @@ class ClipOperators(unittest.TestCase):
         face.shape_key_add(name='Basis')
         return face, face.shape_key_add(name='Smile')
 
+    def test_exact_source_long_clip_integer_frame(self):
+        from dotanim.core.codec.yaml_bindings import make_activation_float_track
+        from dotanim.pipeline.activation_tracks import ACTIVATION_DATA_PATH
+        from dotanim.pipeline.generic_pipeline import export_generic_clip, import_generic_clip
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+
+        bpy.ops.object.mode_set(mode='EDIT')
+        neck = self.arm.data.edit_bones.new('Bip001 Neck')
+        neck.head, neck.tail = (0, 0, 0), (0, 1, 0)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bone = self.arm.pose.bones['Bip001 Neck']
+        times = (16.950005, 17.300003, 17.916668)
+        angles = tuple(radians(angle) / 2 for angle in (9, 10, 11))
+
+        def keys(values):
+            return [Keyframe(t, v) for t, v in zip(times, values, strict=True)]
+
+        rotation = (keys(map(sin, angles)), keys((0,) * 3), keys((0,) * 3), keys(map(cos, angles)))
+        scale = (keys((1., 1.25, .9)), keys((1.,) * 3), keys((1.,) * 3))
+        track = TransformTrack(bone.name, rotation=rotation, scale=scale)
+        active = make_activation_float_track('', list(zip(times, (0, 1, 0), strict=True)))
+        clip = AnimClipIR('Long Clip', ClipType.GENERIC, 60, [track], [active])
+        action = import_generic_clip(clip, self.arm, exact_source=True, rotation_mode='QUATERNION',
+                                     include_activation_tracks=True)
+        self.addCleanup(bpy.data.actions.remove, action)
+        curves = {(c.data_path, c.array_index): c for c in iter_slot_fcurves(action, active_action_slot(self.arm))}
+        self.scene.frame_set(1039)
+        rotation_path = bone.path_from_id('rotation_quaternion')
+        evaluated = tuple(curves[rotation_path, i].evaluate(1039) for i in range(4))
+        for w, x, y, z in (evaluated, bone.rotation_quaternion):
+            self.assertGreater(abs(w), .9)
+            # Tangent and normal components relative to the expected X rotation.
+            c, s = cos(angles[1]), sin(angles[1])
+            error = 2 * atan2(hypot(x * c - w * s, y, z), abs(w * c + x * s))
+            self.assertLess(degrees(error), .01)
+        scalar = curves[bone.path_from_id('scale'), 0]
+        self.assertLess(abs(scalar.evaluate(1039) - 1.25), 1e-4)
+        self.assertEqual(curves[ACTIVATION_DATA_PATH, 0].evaluate(1039), 1.)
+        for curve in curves.values():
+            self.assertTrue({1018., 1039., 1076.} <= {p.co.x for p in curve.keyframe_points}, curve.data_path)
+
+        exported = export_generic_clip(action, self.arm, evaluation_mode='FCURVE', include_armature_prefix=False,
+                                       include_activation_tracks=True)
+        path = self.directory / 'long.anim'
+        write_anim_file(exported, path)
+        result, = parse_anim_file(path).transform_tracks
+        self.assertEqual(result.path, track.path)
+        for source, output in zip((*rotation, *scale), (*result.rotation, *result.scale), strict=True):
+            for key in source:
+                self.assertLess(abs(evaluate_curve(output, key.time) - key.value), 1e-4)
+
+    def test_exact_source_keeps_jump_limits_and_distinct_neighbor(self):
+        from dotanim.pipeline.curve_import import _import_frame_knots
+
+        low = 17.300003
+        high = low + 1e-9  # Same Blender coordinate, opposite sides of a jump.
+        neighbor = (1038 + 2 ** -12) / 60
+        knots = _import_frame_knots({low, high, neighbor}, {high}, 60, 1, None, False)
+        self.assertEqual(knots, [(1039., low, high, True), (1039 + 2 ** -12, neighbor, neighbor, False)])
+
     def test_face_slot_cannot_publish_through_another_rigs_object_slot(self):
         from dotanim.pipeline import clip_metadata as meta, service
         from dotanim.platform import action_io

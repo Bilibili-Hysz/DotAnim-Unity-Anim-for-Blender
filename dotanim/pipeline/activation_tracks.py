@@ -19,6 +19,7 @@ from ..core.codec.yaml_bindings import (
 )
 from ..core.hierarchy import normalize_unity_path
 from ..core.ir import FloatTrack
+from ..core.math_utils import snap_near_integer_frames
 from ..platform import blend_schema as schema
 from ..platform.action_io import (
     action_owns_binding,
@@ -219,9 +220,11 @@ def import_activation_tracks(
                 step=1,
                 description="Unity GameObject.m_IsActive (timeline only)",
             )
+            raw_frames = [frame_start + key.time * rate for key in track.keyframes]
+            frames = snap_near_integer_frames(raw_frames, fps=rate, frame_start=frame_start)
             points = [
-                (frame_start + key.time * rate, normalize_binary_activation_value(key.value))
-                for key in track.keyframes
+                (frame, normalize_binary_activation_value(key.value))
+                for frame, key in zip(frames, track.keyframes, strict=True)
             ]
             curve = set_fcurve_constant_keys(bag, ACTIVATION_DATA_PATH, 0, points)
             if any(key.interpolation != "CONSTANT" for key in curve.keyframe_points):

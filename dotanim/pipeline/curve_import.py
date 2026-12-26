@@ -27,6 +27,7 @@ from ..core.math_utils import (
     Quat,
     cubic_bezier_controls,
     quat_dot,
+    snap_near_integer_frames,
     split_bezier,
     unity_keyframes_to_blender_bezier,
 )
@@ -220,7 +221,10 @@ def _import_frame_knots(source, jumps, rate, start, dense_rate, include_integer_
             knots.append((frame if frame.is_integer() else prev, low, t, jump or t in jumps))
         else:
             knots.append((frame, t, t, t in jumps))
-    return knots
+    # Only move Blender coordinates. Both sides of each knot must still be
+    # sampled at their original Unity times, including discontinuities.
+    frames = snap_near_integer_frames([k[0] for k in knots], fps=rate, frame_start=start)
+    return [(frame, low, high, jump) for frame, (_, low, high, jump) in zip(frames, knots, strict=True)]
 
 
 def _needs_pose_subdivision(

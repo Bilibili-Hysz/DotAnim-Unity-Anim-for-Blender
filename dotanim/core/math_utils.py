@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Unity and Blender coordinate, rotation, and curve conversion math."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from math import atan2, cos, degrees, hypot, inf, isfinite, isinf, radians, sin, sqrt
 from struct import pack, unpack
@@ -370,6 +371,71 @@ def float32(value: float) -> float:
     return unpack("<f", pack("<f", value))[0]
 
 
+def float32_ulp(value: float) -> float:
+    """Return the spacing at the magnitude of a binary32 value, including subnormals."""
+    if not isfinite(value):
+        return abs(value)
+    try:
+        bits = unpack("<I", pack("<f", abs(value)))[0]
+    except OverflowError:
+        return inf
+    exponent = bits >> 23
+    return 2.0 ** (max(1, exponent) - 127 - 23)
+
+
+def _integer_frame_candidate(frame: float, fps: float | None, frame_start: float) -> float:
+    if not isfinite(frame):
+        return frame
+    rounded = float(round(frame))
+    distance = abs(frame - rounded)
+    if not 0.0 < distance <= 0.01:
+        return frame
+    step = float32_ulp(max(1.0, abs(rounded)))
+    tolerance = min(0.01, 4.0 * step)
+    if distance <= tolerance:
+        return rounded
+
+    # A decimal Unity time can round one ULP farther out than the binary32
+    # time projected to a binary32 frame (16.950005 at 60 Hz).
+    if fps is None or distance > tolerance + step:
+        return frame
+    try:
+        time = float32((frame - frame_start) / fps)
+        projected = float32(frame_start + time * fps)
+    except OverflowError:
+        return frame
+    return rounded if abs(projected - rounded) <= tolerance else frame
+
+
+def snap_near_integer_frames(
+    frames: Sequence[float], *, fps: float | None = None, frame_start: float = 1.0
+) -> list[float]:
+    """Snap sorted frame coordinates within four ULPs, preserving distinct knots.
+
+    With a Unity time base, also check the binary32 projection of decimal
+    timestamps at the tolerance boundary. Keep the original sampling times.
+    """
+    result = list(frames)
+    for index, frame in enumerate(frames):
+        if index and frame == frames[index - 1]:
+            result[index] = result[index - 1]
+            continue
+        rounded = _integer_frame_candidate(frame, fps, frame_start)
+        if rounded == frame:
+            continue
+        # Blender stores key coordinates in binary32. A distinct neighbor
+        # can already occupy the target integer after that conversion.
+        if index and float32(result[index - 1]) >= rounded:
+            continue
+        following = index + 1
+        while following < len(frames) and frames[following] == frame:
+            following += 1
+        if following < len(frames) and float32(frames[following]) <= rounded:
+            continue
+        result[index] = rounded
+    return result
+
+
 def unity_handle(dx: float, dy: float, span: float) -> tuple[float, float]:
     """Return weight and slope, retaining the height of vertical Bezier handles."""
     if dx == 0 and dy:
@@ -427,11 +493,12 @@ def unity_keyframes_to_blender_bezier(
 ) -> list[BezierPoint]:
     """Convert sorted Unity keys into Blender frame/value points and handles."""
     _validate_curve_units(fps, value_scale)
-    times = [key.time for key in keyframes]
+    raw_frames = [frame_start + key.time * fps for key in keyframes]
+    frames = snap_near_integer_frames(raw_frames, fps=fps, frame_start=frame_start)
     points = []
     for index, key in enumerate(keyframes):
-        before, after = _neighbor_spans(times, index, 1 / fps)
-        frame, value = frame_start + key.time * fps, key.value * value_scale
+        before, after = _neighbor_spans(frames, index, 1.0)
+        frame, value = frames[index], key.value * value_scale
         left_delta = -before * key_weight(key, 1)
         right_delta = after * key_weight(key, 2)
         left_slope = key.in_slope if not isinf(key.in_slope) else 0.0
@@ -440,8 +507,8 @@ def unity_keyframes_to_blender_bezier(
         point = BezierPoint(
             frame,
             value,
-            (frame + left_delta * fps, value + left_delta * left_slope * value_scale),
-            (frame + right_delta * fps, value + right_delta * right_slope * value_scale),
+            (frame + left_delta, value + left_delta / fps * left_slope * value_scale),
+            (frame + right_delta, value + right_delta / fps * right_slope * value_scale),
             "CONSTANT" if stepped else "BEZIER",
         )
         if (
