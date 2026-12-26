@@ -131,6 +131,7 @@ def import_generic_clip(
     transaction: ExitStack | None = None,
     scene: bpy.types.Scene | None = None,
     include_activation_tracks: bool = False,
+    unmatched_paths: set[str] | None = None,
 ) -> bpy.types.Action:
     """Import a Legacy or Generic clip as an Action with object and ShapeKey slots."""
     validate_target(armature_obj, clip.clip_type)
@@ -143,6 +144,7 @@ def import_generic_clip(
             rotation_mode=rotation_mode, dense_rate=dense_rate, exact_source=exact_source,
             linear_samples=linear_samples, transaction=transaction, scene=scene,
             include_activation_tracks=include_activation_tracks,
+            unmatched_paths=unmatched_paths,
         )
     ensure_armature_pose(armature_obj)
     rig = inspect_armature(armature_obj, scene=scene)
@@ -694,6 +696,22 @@ def sample_visual_export(
     return grid
 
 
+def planned_bone_paths(target, rig, curves, options, *, visual, human_transforms=None):
+    """Mirror extra-transform channel selection without evaluating the scene."""
+    if not options.include_extra_transforms:
+        return
+    paths = {path for path, _ in curves}
+    if visual and human_transforms is None:
+        paths.update(path for path, _ in active_driver_channels(target.animation_data))
+    for bone in rig.bones.values():
+        if human_transforms is not None and bone.name in human_transforms:
+            continue
+        pose = target.pose.bones[bone.name]
+        keyed = _transform_fields(pose, paths, ("location", rotation_channel(pose), "scale"))
+        if keyed or (visual and human_transforms is None and _constraint_fields(pose)):
+            yield f"{rig.armature_name}/{bone.path}" if options.include_armature_prefix else bone.path
+
+
 def inspect_generic_channels(action, target, rig, slot, options):
     """Return visual mode and authored hierarchy paths for a metadata-only export."""
     if not rig.objects:
@@ -701,7 +719,9 @@ def inspect_generic_channels(action, target, rig, slot, options):
             options.evaluation_mode, target, rig, action, include_blendshapes=options.include_blendshapes,
             include_live_shapekeys=options.include_live_shapekeys,
         )
-        return visual, None, ()
+        object_slot = object_slot_for_export(action, target, meshes=rig.meshes.values())
+        curves = slot_fcurves(action, object_slot)
+        return visual, None, tuple(planned_bone_paths(target, rig, curves, options, visual=visual))
     _, bindings, curves, objects, shapes = hierarchy_export_channels(
         action, target, rig, slot, options.evaluation_mode, options.include_extra_transforms,
         options.include_blendshapes, options.include_live_shapekeys,

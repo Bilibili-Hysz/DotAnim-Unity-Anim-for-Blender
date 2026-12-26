@@ -75,6 +75,8 @@ class ImportResult:
     event_count: int = 0
     key_count: int = 0
     bind_scale_warning: str = ""
+    suggested_armature_uid: int | None = None
+    suggested_armature_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)

@@ -87,6 +87,7 @@ from ..platform.clip_properties import (
 from ..platform.rig_inspector import (
     BoneInfo,
     RigInfo,
+    exact_bone_name,
     resolve_bone_name,
     resolve_mesh_object,
     shared_shape_keys,
@@ -802,7 +803,7 @@ def _import_object_transform(
 
 def _transform_target(rig: RigInfo | None, path, import_root_object):
     if rig is not None and rig.objects:
-        return rig.object_path(path)
+        return rig.object_path(path, transform=True)
     if not path and import_root_object:
         return ""
     return resolve_bone_name(rig, path) if rig is not None else None
@@ -814,7 +815,7 @@ def _scalar_float_transform_tracks(
     import_root_object: bool,
     exclude: set[str],
     consumed_floats: set[int] | None,
-    claim: Callable[[str, FloatTrack], bool],
+    claim: Callable[[str | None, FloatTrack], bool],
     by_bone: dict[str, TransformTrack],
 ) -> list[tuple[str, TransformTrack, dict[str, tuple[Infinity | None, ...]]]]:
     by_path: dict[tuple[str, str], dict[str, dict[int, FloatTrack]]] = {}
@@ -822,7 +823,7 @@ def _scalar_float_transform_tracks(
         if track.class_id != 4 or not track.keyframes or track.attribute not in TRANSFORM_FLOAT_ATTRS:
             continue
         name = _transform_target(rig, track.path, import_root_object)
-        if name is None or name in exclude or not claim(name, track):
+        if name in exclude or not claim(name, track):
             continue
         field, index = TRANSFORM_FLOAT_ATTRS[track.attribute]
         channels = getattr(by_bone.get(name), field, None)
@@ -884,7 +885,7 @@ def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floa
     by_bone: dict[str, TransformTrack] = {}
     mixed_sources = {}
     claimed_paths: dict[str, str] = {}
-    if rig is not None and rig.objects:
+    if rig is not None:
         # Reserve exact matches across both Unity encodings before resolving any leaf aliases.
         scalar_tracks = (
             track for track in clip.float_tracks
@@ -892,10 +893,16 @@ def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floa
         )
         for track in chain(clip.transform_tracks, scalar_tracks):
             path = normalize_unity_path(track.path)
-            if path in rig.nodes:
+            if rig.objects and path in rig.nodes:
                 claimed_paths.setdefault(rig.nodes[path].path, track.path)
+            elif not rig.objects and (name := exact_bone_name(rig, path)) and name not in exclude:
+                claimed_paths.setdefault(name, track.path)
 
     def claim(name, track):
+        if name is None:
+            if unmatched_transforms is not None:
+                unmatched_transforms.append(track)
+            return False
         existing = claimed_paths.setdefault(name, track.path)
         if existing != track.path:
             if unmatched_transforms is not None:
@@ -916,10 +923,6 @@ def _bind_extra_transforms(clip, rig, import_root_object, exclude, consumed_floa
         name = _transform_target(rig, track.path, import_root_object)
         if name in exclude:
             _preserve_excluded_transform(track, unmatched_transforms)
-            continue
-        if name is None:
-            if unmatched_transforms is not None:
-                unmatched_transforms.append(track)
             continue
         if claim(name, track):
             # Only the vector source proves packing. Scalar axes merged below

@@ -68,6 +68,7 @@ def import_hierarchy_clip(
     transaction,
     scene,
     include_activation_tracks=False,
+    unmatched_paths=None,
 ):
     """Create transactional OBJECT and KEY bindings in a single logical clip."""
     rig = inspect_anim_target(root, scene=scene)
@@ -92,6 +93,8 @@ def import_hierarchy_clip(
             exact_source=exact_source,
             linear_samples=linear_samples,
         )
+        if unmatched_paths is not None:
+            unmatched_paths.update(track.path for track in unmatched)
         if assign and previous:
             for obj in rig.objects.values():
                 if obj not in bindings and action_owns_binding(previous, obj):

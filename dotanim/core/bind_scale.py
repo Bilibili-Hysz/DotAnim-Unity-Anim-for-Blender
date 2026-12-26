@@ -5,19 +5,21 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from io import BytesIO, SEEK_END
 import json
-from math import acos, hypot, isfinite
+from math import acos, copysign, hypot, isfinite
 from operator import mul, truediv
 from pathlib import Path
 import re
 from struct import Struct, unpack_from
 from typing import BinaryIO
+import zlib
 
 from .codec import DEFAULT_MAX_ANIM_BYTES, parse_anim_file
 from .evaluator import align_quaternion_keys, evaluate_curve, packed_rotation_samples
 from .hierarchy import normalize_unity_path
 from .ir import AnimClipIR, Keyframe, TransformTrack
 from .math_utils import (
-    Quat, Vec3, blender_bone_quat_to_unity, quat_conjugate, quat_mul, quat_normalize,
+    Mat4, Quat, Vec3, blender_bone_quat_to_unity, cross, divide, dot, mat3_to_quat, mat4_inv_trs, mat4_mul,
+    quat_conjugate, quat_mul, quat_normalize,
     unity_bone_quat_to_blender, unity_euler_to_quat,
 )
 from .yaml_lexer import flow_mapping, parse_string, parse_vector, read_bounded_text, regular_file_size
@@ -112,16 +114,26 @@ class BindScaleTable:
 
     def _resolve(self, path, leaf_name, by_path, by_name, relative_paths):
         path = normalize_unity_path(path)
-        if path in by_path:
-            return by_path[path]
-        if path in relative_paths:
-            return relative_paths[path]
-        relative = path.partition("/")[2]
-        if relative and relative in by_path:
-            return by_path[relative]
+        while path:
+            if path in by_path:
+                return by_path[path]
+            if path in relative_paths:
+                return relative_paths[path]
+            path = path.partition("/")[2]
+            if "/" not in path:
+                break
         if leaf_name not in self.ambiguous_names:
             return by_name.get(leaf_name)
         return None
+
+
+def _same_bind_value(first, second):
+    for left, right in zip(first, second):
+        if left == right:
+            continue
+        if left is None or right is None or any(abs(a - b) > UNIT_SCALE_TOL for a, b in zip(left, right)):
+            return False
+    return True
 
 
 def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str) -> BindScaleTable:
@@ -129,6 +141,7 @@ def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str) -> BindS
     names = {}
     relative = {}
     ambiguous = set()
+    remaining_chars = 64 << 20
     for path, scale, rotation in entries:
         path = normalize_unity_path(path)
         if not path:
@@ -144,8 +157,14 @@ def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str) -> BindS
         names[leaf] = value
         paths[path] = (None, None) if path in paths else value
         suffix = path.partition("/")[2]
-        if suffix:
-            relative[suffix] = (None, None) if suffix in relative else value
+        while "/" in suffix:
+            remaining_chars -= len(suffix)
+            if remaining_chars < 0:
+                raise ValueError("Bind scale suffix index exceeds the limit")
+            previous = relative.setdefault(suffix, value)
+            if not _same_bind_value(previous, value):
+                relative[suffix] = (None, None)
+            suffix = suffix.partition("/")[2]
     # An exact path also wins when a component is absent or ambiguous.
     relative_scales = {path: scale for path, (scale, _) in relative.items()}
     relative_scales.update((path, None) for path, (scale, _) in paths.items() if scale is None)
@@ -255,7 +274,8 @@ def _fbx_euler_to_quat(rx_deg: float, ry_deg: float, rz_deg: float, order: int =
 
 _FBX_FLAGS = {b"RotationOrder", b"RotationActive"}
 _FBX_FIELDS = {b"Lcl Scaling", b"Lcl Rotation", b"PreRotation", b"PostRotation", *_FBX_FLAGS}
-_FBX_BONE_TYPES = {b"", b"LimbNode", b"Limb", b"Null", b"Root"}
+_FBX_LIMBS = {b"LimbNode", b"Limb"}
+_FBX_BONE_TYPES = {b"", b"Null", b"Root", *_FBX_LIMBS}
 
 
 def _fbx_rest_rotation(fields) -> Quat | None:
@@ -273,12 +293,112 @@ def _fbx_rest_rotation(fields) -> Quat | None:
     return quat_normalize(quat_mul(quat_mul(pre, local), quat_conjugate(post)))
 
 
-def _fbx_table(names, included, connections, properties):
+def _link_matrix(values) -> Mat4 | None:
+    if len(values) != 16 or not all(map(isfinite, values)):
+        return None
+    rows = tuple((values[i], values[i + 4], values[i + 8], values[i + 12]) for i in range(3))
+    return (*rows, (0.0, 0.0, 0.0, 1.0))
+
+
+def _binary_link(stream, end) -> Mat4 | None:
+    if end - stream.tell() < 13:
+        return None
+    code, length, encoding, size = unpack_from("<cIII", _read_exact(stream, 13))
+    if code not in (b"d", b"f") or length != 16 or encoding not in (0, 1) or stream.tell() + size != end:
+        return None
+    array = Struct(b"<16" + code)
+    if encoding == 0:
+        if size != array.size:
+            return None
+        raw = _read_exact(stream, size)
+    else:
+        if size > 1024:
+            return None
+        decoder = zlib.decompressobj()
+        try:
+            raw = decoder.decompress(_read_exact(stream, size), 129)
+        except zlib.error:
+            return None
+        if len(raw) != array.size or not decoder.eof or decoder.unused_data:
+            return None
+    return _link_matrix(array.unpack(raw))
+
+
+def _cluster_components(matrix: Mat4, model_scale: Vec3) -> tuple[Vec3, Quat | None] | None:
+    columns = tuple(zip(*matrix[:3]))[:3]
+    scale = tuple(hypot(*col) for col in columns)
+    if not is_valid_bind_scale(scale):
+        return None
+    a, b, c = (divide(col, length) for col, length in zip(columns, scale))
+    if max(abs(dot(a, b)), abs(dot(b, c)), abs(dot(c, a))) > 0.05:
+        return None
+    if dot(a, cross(b, c)) >= 0:
+        return scale, None
+    # Use Blender's X reflection convention unless the model specifies the mirror axes.
+    signs = (-1, 1, 1)
+    if is_valid_bind_scale(model_scale) and model_scale[0] * model_scale[1] * model_scale[2] < 0:
+        signs = model_scale
+    signed = tuple(copysign(length, sign) for length, sign in zip(scale, signs))
+    axes = (divide(col, length) for col, length in zip(columns, signed))
+    return signed, mat3_to_quat(tuple(zip(*axes)))
+
+
+def _unit_ancestors(parent, parents, scales):
+    for _ in range(_MAX_DEPTH):
+        if parent is None:
+            return True
+        scale = scales.get(parent, _UNIT)
+        if not is_valid_bind_scale(scale) or is_non_unit_bind_scale(scale):
+            return False
+        parent = parents.get(parent)
+    return False
+
+
+def _apply_cluster_links(links, parents, properties, scales, rotations):
+    model_scales = scales.copy()
+    for uid, matrix in links.items():
+        if matrix is None:
+            continue
+        parent = parents.get(uid)
+        if parent in links:
+            if links[parent] is None:
+                continue
+            try:
+                matrix = mat4_mul(mat4_inv_trs(links[parent]), matrix)
+            except ValueError:  # Singular parent bind matrix.
+                continue
+        elif not _unit_ancestors(parent, parents, model_scales):
+            continue
+        components = _cluster_components(matrix, model_scales.get(uid, _UNIT))
+        if components is None:
+            continue
+        scales[uid], rotation = components
+        if rotation is not None:
+            # World rotation is never a substitute for a local rest rotation.
+            rotations[uid] = rotation if parent in links else _fbx_rest_rotation(properties.get(uid, {}))
+
+
+def _fbx_table(names, subclasses, connections, properties, attributes, clusters):
     # A skinned Model can also have OO links to non-Model nodes such as Clusters.
     parents = {child: parent for child, parent in connections if child in names and parent in names}
+    limbs = {uid for uid, kind in subclasses.items() if kind in _FBX_LIMBS}
+    links = {}
+    for child, parent in connections:
+        if child in attributes and parent in names:
+            limbs.add(parent)
+        if child in names and parent in clusters:
+            matrix = clusters[parent]
+            previous = links.setdefault(child, matrix)
+            if previous is not None and any(abs(x - y) > 1e-2 for a, b in zip(previous, matrix) for x, y in zip(a, b)):
+                links[child] = None
+    limbs.update(links)
+    limb_names = {names[uid] for uid in limbs}
+    included = {uid for uid, kind in subclasses.items() if kind in _FBX_BONE_TYPES
+                and (uid in limbs or names[uid] not in limb_names)}
     scales = {uid: fields[b"Lcl Scaling"] for uid, fields in properties.items() if b"Lcl Scaling" in fields}
     rotations = {uid: _fbx_rest_rotation(properties[uid]) for uid, scale in scales.items()
                  if has_negative_bind_scale(scale)}
+    _apply_cluster_links(links, parents, properties, scales, rotations)
     return _hierarchy(names, parents, scales, rotations, "fbx", included=included)
 
 
@@ -292,7 +412,8 @@ def _binary_fbx_stream(stream: BinaryIO, size: int) -> BindScaleTable:
     version, = unpack_from("<I", data, 23)
     header = Struct("<QQQB" if version >= 7500 else "<IIIB")
     remaining = _MAX_NODES
-    names, properties, included, connections = {}, {}, set(), []
+    names, properties, subclasses, connections = {}, {}, {}, []
+    attributes, clusters = set(), {}
 
     def nodes(pos, limit, *, root=False):
         """Yield with the stream at the property list. Skip unread subtrees on resume."""
@@ -317,7 +438,7 @@ def _binary_fbx_stream(stream: BinaryIO, size: int) -> BindScaleTable:
         if root:
             raise ValueError("Missing FBX terminator")
 
-    # Fixed descent: Objects/Model/Properties70/P or Connections/C only.
+    # Fixed descent skips Geometry and all arrays except Cluster/TransformLink.
     found_objects = False
     for section, children, limit, _ in nodes(27, size, root=True):
         if section not in (b"Objects", b"Connections"):
@@ -331,14 +452,24 @@ def _binary_fbx_stream(stream: BinaryIO, size: int) -> BindScaleTable:
                     if relation == b"OO" and type(child) is int and type(parent) is int:
                         connections.append((child, parent))
                 continue
+            if tag in (b"Deformer", b"NodeAttribute") and count >= 3:
+                uid, _, kind = _properties(stream, body, 3)
+                if type(uid) is not int:
+                    continue
+                if tag == b"NodeAttribute" and kind in _FBX_LIMBS:
+                    attributes.add(uid)
+                elif tag == b"Deformer" and kind == b"Cluster":
+                    for key, last, _, length in nodes(body, end):
+                        if key == b"TransformLink" and length == 1 and (matrix := _binary_link(stream, last)):
+                            clusters[uid] = matrix
+                continue
             if tag != b"Model":
                 continue
             uid, name, *subclass = _properties(stream, body, 3 if count >= 3 else 2)
             if count < 2 or type(uid) is not int or not isinstance(name, bytes):
                 raise ValueError("Invalid FBX model")
             names[uid] = name.removesuffix(b"\x00\x01Model").removeprefix(b"Model::").decode("utf-8", errors="replace")
-            if not subclass or subclass[0] in _FBX_BONE_TYPES:
-                included.add(uid)
+            subclasses[uid] = subclass[0] if subclass else b""
             for block, props, stop, _ in nodes(body, end):
                 if block != b"Properties70":
                     continue
@@ -357,7 +488,7 @@ def _binary_fbx_stream(stream: BinaryIO, size: int) -> BindScaleTable:
                     properties.setdefault(uid, {})[field_name] = values
     if not found_objects:
         raise ValueError("Missing FBX Objects section")
-    return _fbx_table(names, included, connections, properties)
+    return _fbx_table(names, subclasses, connections, properties, attributes, clusters)
 
 
 _ASCII_TOKEN = re.compile(
@@ -365,7 +496,10 @@ _ASCII_TOKEN = re.compile(
     rb'|P:\s*"(Lcl Scaling|Lcl Rotation|PreRotation|PostRotation)"\s*,(?:\s*"[^"\r\n]*"\s*,){3}'
     rb'\s*([+\d.eE-]+)\s*,\s*([+\d.eE-]+)\s*,\s*([+\d.eE-]+)'
     rb'|P:\s*"(RotationOrder|RotationActive)"\s*,(?:\s*"[^"\r\n]*"\s*,){3}\s*(-?\d+)'
-    rb'|C:\s*"OO"\s*,\s*(-?\d+)\s*,\s*(-?\d+)|\b(?:Model|P|C):|"[^"\r\n]*"|[{}]'
+    rb'|C:\s*"OO"\s*,\s*(-?\d+)\s*,\s*(-?\d+)'
+    rb'|(?P<tag>Deformer|NodeAttribute):\s*(-?\d+)\s*,\s*"[^"\r\n]*"\s*,\s*"([^"\r\n]*)"\s*\{'
+    rb'|TransformLink:\s*\*16\s*\{\s*a:\s*(?P<link>[+\d.eE,\s-]{1,2048})\}'
+    rb'|\b(?:Model|P|C|Deformer|NodeAttribute|TransformLink):|"[^"\r\n]*"|[{}]'
 )
 
 
@@ -374,20 +508,22 @@ def parse_fbx_bind_scales(data: bytes) -> BindScaleTable:
         raise ValueError("FBX exceeds the size limit")
     if data.startswith(_BINARY):
         return _binary_fbx_stream(BytesIO(data), len(data))
-    names, properties, included, connections = {}, {}, set(), []
+    names, properties, subclasses, connections = {}, {}, {}, []
+    attributes, clusters = set(), {}
+    cluster = None
+    cluster_depth = 0
     depth = model_depth = 0
     uid = None
     remaining = _MAX_NODES
     for match in _ASCII_TOKEN.finditer(data):
-        if match[0].startswith((b"Model:", b"P:", b"C:")):
+        if match[0].startswith((b"Model:", b"P:", b"C:", b"Deformer:", b"NodeAttribute:", b"TransformLink:")):
             remaining -= 1
         if remaining < 0 or depth > _MAX_DEPTH:
             raise ValueError("FBX node limit exceeded")
         if match[1]:
             uid = int(match[1])
             names[uid] = match[2].decode("utf-8", errors="replace")
-            if match[3] in _FBX_BONE_TYPES:
-                included.add(uid)
+            subclasses[uid] = match[3]
             depth += 1
             model_depth = depth
         elif match[4] and uid is not None:
@@ -399,9 +535,24 @@ def parse_fbx_bind_scales(data: bytes) -> BindScaleTable:
             properties.setdefault(uid, {})[match[8]] = (int(match[9]),)
         elif match[10]:
             connections.append((int(match[10]), int(match[11])))
+        elif match["tag"]:
+            depth += 1
+            if match["tag"] == b"NodeAttribute" and match[14] in _FBX_LIMBS:
+                attributes.add(int(match[13]))
+            elif match["tag"] == b"Deformer" and match[14] == b"Cluster":
+                cluster, cluster_depth = int(match[13]), depth
+        elif match["link"] and cluster is not None and depth == cluster_depth:
+            try:
+                matrix = _link_matrix(tuple(map(float, match["link"].split(b","))))
+            except ValueError:
+                continue
+            if matrix is not None:
+                clusters[cluster] = matrix
         elif match[0] == b"{":
             depth += 1
         elif match[0] == b"}":
+            if depth == cluster_depth:
+                cluster = None
             if depth == model_depth:
                 uid = None
             depth -= 1
@@ -409,7 +560,7 @@ def parse_fbx_bind_scales(data: bytes) -> BindScaleTable:
                 raise ValueError("Unexpected FBX closing brace")
     if depth or not names:
         raise ValueError("Invalid ASCII FBX models")
-    return _fbx_table(names, included, connections, properties)
+    return _fbx_table(names, subclasses, connections, properties, attributes, clusters)
 
 
 def parse_unity_prefab_bind_scales(text: str) -> BindScaleTable:

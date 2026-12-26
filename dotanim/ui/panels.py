@@ -257,7 +257,12 @@ def _draw_notice(layout, context):
         _draw_wrapped(box, context, notice.sections, translate=False)
     for action in notice.actions:
         box.operator_context = "INVOKE_DEFAULT"
-        if action == "CAPTURE_BIND_SCALE":
+        if action == "SELECT_OBJECT" and notice.target_uid is not None:
+            op = box.operator(
+                "dotanim.select_notice_target", text="Select Child Armature", text_ctxt=CONTEXT, icon="ARMATURE_DATA",
+            )
+            op.target_uid = notice.target_uid
+        elif action == "CAPTURE_BIND_SCALE":
             box.operator("dotanim.capture_bind_scale", text="Capture Bind Scale…", text_ctxt=CONTEXT, icon="EYEDROPPER")
         elif action == "CLEAR_SNAPSHOT":
             box.operator("dotanim.clear_source_snapshot", text="Clear Snapshot", text_ctxt=CONTEXT)

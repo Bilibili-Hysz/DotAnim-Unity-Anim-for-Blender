@@ -7,6 +7,12 @@ CONTEXT = "DotAnim"
 
 TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
     "zh_HANS": {
+        ("DotAnim", "Select Child Armature"): "选择子骨架",
+        ("*", "Select the child Armature suggested by the last import"): "选择上次导入时建议的子骨架",
+        ("*", "The suggested Armature is unavailable in this view layer"): "当前视图层中无法使用建议的骨架",
+        ("DotAnim", "Humanoid clips require an Armature. Select a child Armature and import again: {names}"): "人形剪辑需要骨架。请选择子骨架并重新导入：{names}",
+        ("DotAnim", "Unmatched transforms match bones on a child Armature. Select it and import again: {names}"): "未匹配的变换对应子骨架中的骨骼。请选择该骨架并重新导入：{names}",
+        ("DotAnim", "Blender may have renamed objects in exported Unity paths. Check these names: {names}"): "Blender 可能重命名了导出的 Unity 路径中的对象。请检查这些名称：{names}",
         ("DotAnim", "Max .anim File Size (MiB)"): ".anim 文件大小上限 (MiB)",
         ("*", "Safety limit for importing, overwriting, backing up and restoring .anim files"): "导入、覆盖、备份和恢复 .anim 文件时的安全大小上限",
         ("DotAnim", "Dense animation may exceed {limit} MiB. Check Max .anim File Size (MiB) in Preferences."): "密集动画可能超过 {limit} MiB。请检查偏好设置中的“.anim 文件大小上限 (MiB)”。",
@@ -921,6 +927,12 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "zh_HANT": {
+        ("DotAnim", "Select Child Armature"): "選取子骨架",
+        ("*", "Select the child Armature suggested by the last import"): "選取上次匯入時建議的子骨架",
+        ("*", "The suggested Armature is unavailable in this view layer"): "目前的視圖層無法使用建議的骨架",
+        ("DotAnim", "Humanoid clips require an Armature. Select a child Armature and import again: {names}"): "人形剪輯需要骨架。請選取子骨架並重新匯入：{names}",
+        ("DotAnim", "Unmatched transforms match bones on a child Armature. Select it and import again: {names}"): "未匹配的變換對應子骨架中的骨骼。請選取該骨架並重新匯入：{names}",
+        ("DotAnim", "Blender may have renamed objects in exported Unity paths. Check these names: {names}"): "Blender 可能重新命名了匯出的 Unity 路徑中的物件。請檢查這些名稱：{names}",
         ("DotAnim", "Max .anim File Size (MiB)"): ".anim 檔案大小上限 (MiB)",
         ("*", "Safety limit for importing, overwriting, backing up and restoring .anim files"): "匯入、覆寫、備份和還原 .anim 檔案時的安全大小上限",
         ("DotAnim", "Dense animation may exceed {limit} MiB. Check Max .anim File Size (MiB) in Preferences."): "密集動畫可能超過 {limit} MiB。請檢查偏好設定中的「.anim 檔案大小上限 (MiB)」。",
@@ -1834,6 +1846,12 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "ja_JP": {
+        ("DotAnim", "Select Child Armature"): "子アーマチュアを選択",
+        ("*", "Select the child Armature suggested by the last import"): "前回のインポートで提案された子アーマチュアを選択します",
+        ("*", "The suggested Armature is unavailable in this view layer"): "このビューレイヤーでは提案されたアーマチュアを使用できません",
+        ("DotAnim", "Humanoid clips require an Armature. Select a child Armature and import again: {names}"): "ヒューマノイドクリップにはアーマチュアが必要です。子アーマチュアを選択して再度インポートしてください：{names}",
+        ("DotAnim", "Unmatched transforms match bones on a child Armature. Select it and import again: {names}"): "未割り当てのトランスフォームが子アーマチュアのボーンに一致します。選択して再度インポートしてください：{names}",
+        ("DotAnim", "Blender may have renamed objects in exported Unity paths. Check these names: {names}"): "書き出す Unity パスのオブジェクト名が Blender で変更された可能性があります。名前を確認してください：{names}",
         ("DotAnim", "Max .anim File Size (MiB)"): ".anim ファイルの最大サイズ (MiB)",
         ("*", "Safety limit for importing, overwriting, backing up and restoring .anim files"): ".anim ファイルの読み込み、上書き、バックアップ、復元時の安全のためのサイズ上限",
         ("DotAnim", "Dense animation may exceed {limit} MiB. Check Max .anim File Size (MiB) in Preferences."): "高密度のアニメーションは {limit} MiB を超える可能性があります。プリファレンスの「.anim ファイルの最大サイズ (MiB)」を確認してください。",

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from itertools import pairwise
+from itertools import chain, pairwise
 from dataclasses import replace
 from pathlib import Path
 
@@ -30,7 +30,7 @@ from ..platform.action_io import (
 from ..platform.backup_store import capture_sync_stamp, configured_max_anim_bytes
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import stored_rig_options
-from ..platform.rig_inspector import inspect_anim_target
+from ..platform.rig_inspector import clip_object_paths, find_blender_rename_risks, inspect_anim_target
 from .clip_metadata import (
     CLIP_METADATA_SCHEMA_VERSION,
     export_clip_type,
@@ -52,7 +52,7 @@ from .activation_tracks import (
 )
 from .curve_export import direct_frame_range
 from .curve_infinity import CLAMPED
-from .generic_pipeline import action_rate, inspect_generic_channels, validate_rate
+from .generic_pipeline import action_rate, inspect_generic_channels, planned_bone_paths, validate_rate
 from .humanoid_calibration import calibrate_rig
 from .humanoid_pipeline import (
     can_reuse_group,
@@ -64,7 +64,7 @@ from .humanoid_pipeline import (
 )
 from .options import ExportBuildContext, ExportOptions
 from .source_fidelity import inspect_source_fidelity, load_humanoid_source_fidelity
-from .track_codec import shape_key_binding
+from .track_codec import blendshape_paths, shape_key_binding
 from .visual_binding import slot_fcurves, visual_channels
 
 
@@ -209,7 +209,7 @@ def _group_entry(group, record, pose, curves, fingerprints, projected):
     return GroupPlanEntry(group, "RESOLVE_CURVES", "Modified curves or calibration")
 
 
-def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, frames):
+def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, frames, metadata):
     calibration, rest = calibrate_rig(rig, target, None, None, None, hydrate_profile=False)
     object_slot = object_slot_for_export(action, target, meshes=rig.meshes.values())
     curves = slot_fcurves(action, object_slot)
@@ -222,6 +222,9 @@ def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, f
         include_ik_goals=options.include_ik_goals, warn=None,
     )
     inputs = replace(inputs, evaluation_mode="VISUAL" if visual else "FCURVE")
+    metadata.transform_tracks = [TransformTrack(path) for path in planned_bone_paths(
+        target, rig, curves, options, visual=visual, human_transforms=pose.human_transforms,
+    )]
     snapshot = load_humanoid_source_fidelity(action, slot)
     if snapshot is None:
         return inputs
@@ -346,6 +349,28 @@ def _dense_size_warning(action, target, rig, slot, bindings, options, frames, sc
     return None
 
 
+def _planned_shape_paths(action, target, rig, slot, options, visual):
+    if not options.include_blendshapes:
+        return
+    active = options.include_live_shapekeys and is_active_action(target, action, slot)
+    object_paths = {obj: path for path, obj in rig.objects.items()}
+    represented = set()
+    for mesh in sorted(rig.meshes.values(), key=lambda obj: obj.name):
+        keys = mesh.data.shape_keys
+        if keys is None or keys in represented:
+            continue
+        represented.add(keys)
+        binding = shape_key_binding(action, keys, is_active=active)
+        channels = slot_fcurves(*binding)
+        if visual and options.include_live_shapekeys:
+            channels = visual_channels(keys.animation_data, channels)
+        sources = blendshape_paths(*binding)
+        for block in keys.key_blocks:
+            path = block.path_from_id("value")
+            if (path, 0) in channels:
+                yield sources.get(path, object_paths.get(mesh, mesh.name))
+
+
 def inspect_export_plan(
     action, target_obj, target_path: Path | None = None, *, options: ExportOptions | None = None, scene=None,
 ) -> ExportPlan:
@@ -369,7 +394,7 @@ def inspect_export_plan(
     bindings = None
     metadata = AnimClipIR(action.name, clip_type, rate)
     if clip_type is ClipType.HUMANOID:
-        inputs = _inspect_humanoid(action, target_obj, rig, slot, scene, options, inputs, rate, frames)
+        inputs = _inspect_humanoid(action, target_obj, rig, slot, scene, options, inputs, rate, frames, metadata)
     else:
         visual, bindings, paths = inspect_generic_channels(action, target_obj, rig, slot, options)
         inputs = replace(inputs, evaluation_mode="VISUAL" if visual else "FCURVE")
@@ -385,10 +410,13 @@ def inspect_export_plan(
         inputs = replace(inputs, has_source_snapshot=status.state != "NONE", snapshot_valid=status.state == "ACTIVE")
     context = ExportBuildContext()
     restore_clip_metadata(
-        action, metadata, slot=slot, hierarchy_bindings=bindings, context=context,
+        action, metadata, slot=slot, rig=None if rig.objects else rig, hierarchy_bindings=bindings, context=context,
         include_transforms=options.include_extra_transforms, include_blendshapes=options.include_blendshapes,
         include_ik_goals=options.include_ik_goals, preserve_imported_paths=options.preserve_imported_paths,
     )
+    shapes = _planned_shape_paths(action, target_obj, rig, slot, options, inputs.evaluation_mode == "VISUAL")
+    risks = find_blender_rename_risks(target_obj, rig, chain(clip_object_paths(metadata), shapes), scene=scene)
+    inputs = replace(inputs, extra_warnings=(*inputs.extra_warnings, *risks))
     activation, editable, blockers = export_activation_tracks(
         action, target_obj, rig, slot, rate=rate, frame_start=export_origin(action, 1.0, slot),
         include_activation_tracks=options.include_activation_tracks, scene=scene,

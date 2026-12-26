@@ -81,7 +81,9 @@ from ..platform.backup_store import (
     restore_backup_with_stamp,
     temporary_file,
 )
-from ..platform.rig_inspector import inspect_anim_target
+from ..platform.rig_inspector import (
+    clip_object_paths, find_blender_rename_risks, inspect_anim_target, inspect_armature, resolve_bone_name,
+)
 from ..platform.session_state import (
     approve_export_path,
     bump_cache_revision,
@@ -262,6 +264,37 @@ def _apply_decompiler_slope_policy(clip: AnimClipIR, mode: str) -> AnimClipIR:
     return clip
 
 
+class DescendantArmatureHintError(ValueError):
+    def __init__(self, candidates):
+        self.suggested_armature_uid = candidates[0].session_uid if len(candidates) == 1 else None
+        message = bpy.app.translations.pgettext_iface(
+            "Humanoid clips require an Armature. Select a child Armature and import again: {names}",
+            edition_hooks.I18N_CONTEXT,
+        )
+        super().__init__(message.format(names=", ".join(obj.name for obj in candidates)))
+
+
+def _find_descendant_armatures(obj):
+    return [child for child in obj.children_recursive if child.type == "ARMATURE"]
+
+
+def _matching_armatures(candidates, paths, scene):
+    matches = []
+    for candidate in candidates:
+        rig = inspect_armature(candidate, scene=scene)
+        if any(resolve_bone_name(rig, path) for path in paths):
+            matches.append(candidate)
+    return matches
+
+
+def armature_import_hint(names: str) -> str:
+    message = bpy.app.translations.pgettext_iface(
+        "Unmatched transforms match bones on a child Armature. Select it and import again: {names}",
+        edition_hooks.I18N_CONTEXT,
+    )
+    return message.format(names=names)
+
+
 def import_anim_file(
     path: Path,
     armature: bpy.types.Object,
@@ -273,6 +306,7 @@ def import_anim_file(
     """Import one clip. Failures retain any prior messages in ``warnings`` and ``info``."""
     info: tuple[str, ...] = ()
     frame_range = None
+    suggested = None
     with ExitStack() as rollback, warnings.catch_warnings(record=True) as captured:
         warnings.simplefilter("always", UserWarning)
         try:
@@ -282,6 +316,9 @@ def import_anim_file(
                 )
                 raise ValueError(message)
             clip, stamp = _load_clip(path, max_bytes=options.max_bytes)
+            candidates = _find_descendant_armatures(armature) if armature.type != "ARMATURE" else []
+            if candidates and clip.clip_type is ClipType.HUMANOID:
+                raise DescendantArmatureHintError(candidates)
             validate_target(armature, clip.clip_type)
             clip = _apply_decompiler_slope_policy(clip, options.repair_decompiler_slopes)
             source = path.resolve()
@@ -317,7 +354,12 @@ def import_anim_file(
                 if (message := _passthrough_goals_info(clip, action)) is not None:
                     info = (message,)
             else:
-                action = import_generic_clip(clip, armature, **import_options)
+                unmatched = set() if candidates else None
+                action = import_generic_clip(clip, armature, unmatched_paths=unmatched, **import_options)
+                if unmatched and (matches := _matching_armatures(candidates, unmatched, scene)):
+                    warnings.warn(armature_import_hint(", ".join(obj.name for obj in matches)), UserWarning, stacklevel=2)
+                    if len(matches) == 1:
+                        suggested = matches[0]
             if options.keep_actions:
                 action.use_fake_user = True
             if options.set_frame_range and (bounds := action_frame_range(action)) is not None:
@@ -357,6 +399,8 @@ def import_anim_file(
         len(clip.events),
         key_count,
         bind_scale_warning=next((str(w.message) for w in captured if isinstance(w.message, BindScaleWarning)), ""),
+        suggested_armature_uid=suggested.session_uid if suggested else None,
+        suggested_armature_name=suggested.name if suggested else "",
     )
 
 
@@ -936,6 +980,8 @@ def export_anim_file(
         if (warning := _empty_export_warning(clip, target, new_file=_batch_names is not None)) is not None:
             warnings.append(warning)
         _check_integer_curve_downgrade(clip, options.yaml_version, warnings, overwrites_source=overwriting)
+        rig = inspect_anim_target(armature, scene=scene)
+        warnings.extend(find_blender_rename_risks(armature, rig, clip_object_paths(clip), scene=scene))
         del existing_clip
         with temporary_file(target.parent, prefix=".dotanim_", suffix=".tmp") as payload:
             with payload.open("w", encoding="utf-8", newline="\n") as stream:
@@ -975,7 +1021,7 @@ def export_anim_file(
                 target,
                 result.stamp,
                 clip,
-                inspect_anim_target(armature, scene=scene),
+                rig,
                 include_armature_prefix=options.include_armature_prefix,
                 context=context,
             )

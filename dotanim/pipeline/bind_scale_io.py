@@ -19,7 +19,7 @@ from ..platform.blend_schema import UNITY_BIND_ROT_OFFSET_KEY, UNITY_BIND_SCALE_
 from ..platform.clip_properties import (
     BIND_ROT_OFFSET_SNAPSHOT, BIND_SCALE_SNAPSHOT, CLIP_TYPE_KEY, get_clip_property, set_clip_property,
 )
-from ..platform.rig_inspector import bone_hierarchy_path, inspect_armature
+from ..platform.rig_inspector import ancestor_unity_prefix, bone_hierarchy_path, inspect_armature
 from ..platform.session_state import remember_io_directory, watch_history
 
 _counts: dict[int, int] = {}
@@ -200,10 +200,12 @@ def apply_bind_scale_table_detailed(
     negative_parents = []
     source_names = set(table.by_name) | table.ambiguous_names
     source_names.update(path.rsplit("/", 1)[-1] for path in table.by_path)
+    prefix = ancestor_unity_prefix(armature)
     for bone in bones:
         if rig is not None and bone.name not in rig.bones:
             continue
-        path = bone_hierarchy_path(bone) if rig is None else rig.bones[bone.name].path
+        bone_path = bone_hierarchy_path(bone) if rig is None else rig.bones[bone.name].path
+        path = f"{prefix}/{bone_path}"
         scale = table.resolve(path, bone.name)
         if not scale or not is_non_unit_bind_scale(scale):
             continue

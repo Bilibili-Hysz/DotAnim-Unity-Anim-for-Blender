@@ -6,13 +6,17 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from math import isfinite
+import re
 from typing import cast
 
 import bpy
 from mathutils import Matrix, Vector
 
-from ..core.hierarchy import HierarchyNode, build_hierarchy_index, resolve_hierarchy_node
+from ..core.codec.yaml_bindings import is_blendshape_float_track
+from ..core.hierarchy import HierarchyNode, build_hierarchy_index, normalize_unity_path, resolve_hierarchy_node
+from ..core.ir import AnimClipIR
 from ..core.math_utils import Mat4
+from .i18n_catalog import CONTEXT
 
 SUPPORTED_OBJECT_TYPES = frozenset({"ARMATURE", "EMPTY", "MESH", "CAMERA", "LIGHT"})
 
@@ -53,10 +57,23 @@ class RigInfo:
     objects: dict[str, bpy.types.Object] = field(default_factory=dict)
     nodes: dict[str, HierarchyNode] = field(default_factory=dict)
     leaves: dict[str, HierarchyNode | None] = field(default_factory=dict)
+    ancestor_names: tuple[str, ...] = ()
 
-    def object_path(self, path: str) -> str | None:
+    def object_path(self, path: str, *, transform: bool = False) -> str | None:
         node = resolve_hierarchy_node(path, self.nodes, self.leaves)
-        return node.path if node is not None else None
+        if node is None:
+            return None
+        if transform and self.objects[node.path].type in {"ARMATURE", "MESH"}:
+            normalized = normalize_unity_path(path)
+            if "/" in normalized and normalized not in self.nodes:
+                # Keep exact object paths, but don't redirect a child rig's bone onto a namesake mesh.
+                *parents, leaf = normalized.split("/")
+                for segment in parents:
+                    if ancestor := self.leaves.get(segment):
+                        owner = self.objects[ancestor.path]
+                        if owner.type == "ARMATURE" and leaf in owner.data.bones:
+                            return None
+        return node.path
 
     @property
     def humanoid_unit_scale(self) -> float:
@@ -149,6 +166,14 @@ def bone_hierarchy_path(bone: bpy.types.Bone | bpy.types.EditBone) -> str:
     return "/".join([*(parent.name for parent in reversed(bone.parent_recursive)), bone.name])
 
 
+def ancestor_unity_prefix(obj: bpy.types.Object) -> str:
+    names = []
+    while obj is not None:
+        names.append(obj.name)
+        obj = obj.parent
+    return normalize_unity_path("/".join(reversed(names)))
+
+
 def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene | None = None) -> RigInfo:
     """Collect bone rest matrices, hierarchy paths, and linked meshes."""
     if armature_obj.type != "ARMATURE":
@@ -174,6 +199,7 @@ def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene |
         {bone.path: bone.name for bone in bones.values()},
         meshes,
         humanoid_basis=_humanoid_basis(armature_obj.matrix_world),
+        ancestor_names=tuple(ancestor_unity_prefix(armature_obj).split("/")),
     )
 
 
@@ -320,16 +346,74 @@ def estimate_mesh_origin_y_unity(
     return 0.0 if len(skins) >= 2 and max(heights) - min(heights) <= tolerance else None
 
 
+def exact_bone_name(rig: RigInfo, path: str) -> str | None:
+    """Resolve a normalized path using only the rig and its known object prefixes."""
+    if not path:
+        return None
+    if exact := rig.path_to_bone.get(path):
+        return exact
+    for index in range(len(rig.ancestor_names)):
+        prefix = "/".join(rig.ancestor_names[index:]) + "/"
+        if path.startswith(prefix) and (name := rig.path_to_bone.get(path[len(prefix):])):
+            return name
+    prefix, _, relative = path.partition("/")
+    if prefix in {rig.armature_name, "Armature"}:
+        return rig.path_to_bone.get(relative)
+    return None
+
+
 def resolve_bone_name(rig_info: RigInfo, unity_path: str) -> str | None:
-    """Resolve an exact, armature-prefixed, or unambiguous leaf bone path."""
-    if exact := rig_info.path_to_bone.get(unity_path):
+    """Prefer known object prefixes and complete bone chains over leaf aliases."""
+    path = normalize_unity_path(unity_path)
+    if not path:
+        return None
+    if exact := exact_bone_name(rig_info, path):
         return exact
-    prefix, separator, relative = unity_path.partition("/")
-    if separator and prefix in {rig_info.armature_name, "Armature"} and (exact := rig_info.path_to_bone.get(relative)):
-        return exact
-    leaf = unity_path.rsplit("/", 1)[-1]
-    matches = [bone.name for bone in rig_info.bones.values() if bone.path.rsplit("/", 1)[-1] == leaf]
-    return matches[0] if len(matches) == 1 else None
+    candidate = path.partition("/")[2]
+    while "/" in candidate:
+        if name := rig_info.path_to_bone.get(candidate):
+            return name
+        candidate = candidate.partition("/")[2]
+    prefix, _, leaf = path.rpartition("/")
+    matches = [bone for bone in rig_info.bones.values() if bone.path.rsplit("/", 1)[-1] == leaf]
+    if len(matches) != 1:
+        return None
+    bone = matches[0]
+    parent = prefix.rsplit("/", 1)[-1]
+    if (
+        bone.parent_name and parent and parent != bone.parent_name
+        and parent not in {rig_info.armature_name, "Armature", *rig_info.ancestor_names}
+        and parent in rig_info.bones
+    ):
+        return None
+    return bone.name
+
+
+def clip_object_paths(clip: AnimClipIR) -> Iterable[str]:
+    yield from (track.path for track in clip.transform_tracks)
+    yield from (track.path for track in clip.float_tracks if is_blendshape_float_track(track))
+
+
+def find_blender_rename_risks(
+    target_obj, rig_info: RigInfo, planned_paths: Iterable[str], *, scene=None,
+) -> tuple[str, ...]:
+    """Warn only for exported object names with an existing unsuffixed counterpart."""
+    segments = {
+        part for path in planned_paths for part in normalize_unity_path(path).split("/")
+        if re.fullmatch(r".+\.\d{3}", part)
+    }
+    if not segments:
+        return ()
+    names = set(ancestor_unity_prefix(target_obj).split("/"))
+    names.update(rig_info.meshes)
+    names.update(obj.name for obj in rig_info.objects.values())
+    risks = sorted(name for name in segments & names if name[:-4] in bpy.data.objects)
+    if not risks:
+        return ()
+    message = bpy.app.translations.pgettext_iface(
+        "Blender may have renamed objects in exported Unity paths. Check these names: {names}", CONTEXT,
+    )
+    return (message.format(names=", ".join(risks)),)
 
 
 def resolve_mesh_object(rig_info: RigInfo, unity_path: str, *, shape_key: str | None = None) -> bpy.types.Object | None:

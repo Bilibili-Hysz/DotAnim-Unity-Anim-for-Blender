@@ -73,6 +73,7 @@ from ..state.rig_settings import (
 from ..state.session_notice import clear_notice, get_notice, set_notice
 from .common import (
     accepts_rig_drop,
+    activate_object,
     active_anim_target,
     active_clip_binding,
     label_joined,
@@ -206,13 +207,17 @@ def _import_paths(
     ranges = []
     notice = None
     bind_scale_warning = ""
+    target_uid = None
     with _batch_progress(context, len(paths)) as progress:
         for index, path in enumerate(paths, 1):
             try:
                 result = service.import_anim_file(path, armature, scene_fps=fps, options=options, scene=context.scene)
                 _report_messages(operator, result.warnings, result.info)
                 bind_scale_warning = bind_scale_warning or result.bind_scale_warning
-                if notice is None and result.warnings:
+                if result.suggested_armature_uid is not None and (notice is None or notice[0] != "ERROR"):
+                    target_uid = result.suggested_armature_uid
+                    notice = ("WARNING", service.armature_import_hint(result.suggested_armature_name))
+                elif notice is None and result.warnings:
                     notice = ("WARNING", result.warnings[0])
                 if not multiple:
                     details = [
@@ -242,14 +247,19 @@ def _import_paths(
                 record_error("Import", error)
                 level = {"WARNING"} if multiple else {"ERROR"}
                 operator.report(level, str(error))
-                if isinstance(error, MissingHumanoidHipsError) or notice is None or notice[0] != "ERROR":
+                suggested_uid = getattr(error, "suggested_armature_uid", None)
+                if (suggested_uid is not None or isinstance(error, MissingHumanoidHipsError)
+                        or notice is None or notice[0] != "ERROR"):
                     notice = ("ERROR", str(error))
+                    target_uid = suggested_uid
             if progress is not None:
                 progress(index)
     if notice is not None:
         level, text = notice
         summary = "Import failed\n{details}" if level == "ERROR" else "Import warning\n{details}"
-        if level == "WARNING" and bind_scale_warning:
+        if target_uid is not None:
+            set_notice(level, summary, details=text, actions=("SELECT_OBJECT",), target_uid=target_uid)
+        elif level == "WARNING" and bind_scale_warning:
             set_notice(level, summary, details=bind_scale_warning, actions=("CAPTURE_BIND_SCALE",))
         else:
             _set_io_notice(level, text, summary=summary)
@@ -1166,6 +1176,28 @@ class DOTANIM_OT_batch_export_clips(_TargetOperator, bpy.types.Operator):
         return {"FINISHED"}
 
 
+class DOTANIM_OT_select_notice_target(bpy.types.Operator):
+    bl_idname = "dotanim.select_notice_target"
+    bl_label = "Select Child Armature"
+    bl_description = "Select the child Armature suggested by the last import"
+    bl_translation_context = CONTEXT
+
+    target_uid: bpy.props.IntProperty(options={"SKIP_SAVE"})
+
+    def execute(self, context):
+        target = next((obj for obj in context.view_layer.objects if obj.session_uid == self.target_uid), None)
+        if target is None or target.type != "ARMATURE":
+            self.report({"WARNING"}, "The suggested Armature is unavailable in this view layer")
+            return {"CANCELLED"}
+        try:
+            activate_object(context, target)
+        except (ValueError, RuntimeError) as error:
+            self.report({"WARNING"}, str(error))
+            return {"CANCELLED"}
+        clear_notice()
+        return {"FINISHED"}
+
+
 class DOTANIM_OT_dismiss_notice(bpy.types.Operator):
     bl_idname = "dotanim.dismiss_notice"
     bl_label = "DotAnim: Dismiss Notice"
@@ -1297,6 +1329,7 @@ CLASSES = (
     DOTANIM_OT_restore_previous_export,
     DOTANIM_OT_batch_export_clips,
     DOTANIM_OT_dismiss_notice,
+    DOTANIM_OT_select_notice_target,
     DOTANIM_OT_import_drop_dispatch,
     DOTANIM_FH_anim_import,
 )
