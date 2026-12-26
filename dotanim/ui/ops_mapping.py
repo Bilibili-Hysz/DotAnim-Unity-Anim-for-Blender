@@ -27,7 +27,7 @@ from ..core.humanoid import (
 )
 from ..core.humanoid.bone_mapper import BoneHierarchyIssue, DuplicateBoneBinding
 from ..pipeline.bind_scale_io import apply_bind_scale_table_detailed, clear_rig_bind_scales
-from ..pipeline.clip_inspector import inspect_rig_clip, refresh_clip_list_cache
+from ..pipeline.clip_inspector import inspect_rig_clip, refresh_clip_list_cache, visible_rig_action_mask
 from ..pipeline.clip_metadata import get_source_path
 from ..pipeline.clip_switcher import preview_tpose_snapshot
 from ..pipeline.humanoid_calibration import (
@@ -51,6 +51,7 @@ from ..state.rig_profile import (
     set_stored_bone_map,
     validate_utf8_strings,
 )
+from ..state.session_notice import clear_notice, get_notice
 from . import support
 from .common import (
     active_anim_target,
@@ -102,8 +103,14 @@ def report_negative_bind_parents(operator, bones: tuple[str, ...]) -> None:
 class _BindScaleOperator:
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
-        return bool(obj and obj.type == "ARMATURE" and obj.is_editable and obj.data.is_editable)
+        rig = active_armature(context)
+        if rig is None:
+            cls.poll_message_set("Select an armature")
+            return False
+        if not (rig.is_editable and rig.data.is_editable):
+            cls.poll_message_set("The armature is not editable")
+            return False
+        return True
 
 
 class DOTANIM_OT_capture_bind_scale(_BindScaleOperator, FilePicker, bpy.types.Operator):
@@ -121,15 +128,20 @@ class DOTANIM_OT_capture_bind_scale(_BindScaleOperator, FilePicker, bpy.types.Op
     filter_glob: bpy.props.StringProperty(default="*.fbx;*.prefab;*.unity;*.anim;*.json", options={"HIDDEN", "SKIP_SAVE"})
 
     def execute(self, context):
-        if not revalidate_picker(self, context):
+        rig = active_armature(context)
+        if rig is None or not revalidate_picker(self, context):
             return {"CANCELLED"}
         try:
             table = load_bind_scales_from_file(Path(bpy.path.abspath(self.filepath)))
-            result = apply_bind_scale_table_detailed(context.active_object, table, clear_existing=True)
+            result = apply_bind_scale_table_detailed(rig, table, clear_existing=True)
         except (OSError, ValueError, RuntimeError, OverflowError, TypeError) as error:
             record_error("Mapping", error)
-            self.report({"ERROR"}, "Could not capture bind scales from this file")
+            message = bpy.app.translations.pgettext_rpt("Could not capture bind scales from this file: {error}", CONTEXT)
+            self.report({"ERROR"}, message.format(error=support.error_detail(error)))
             return {"CANCELLED"}
+        notice = get_notice()
+        if notice and "CAPTURE_BIND_SCALE" in notice.actions and notice.binding in (None, picker_binding(context)):
+            clear_notice()
         if result.bind_scale_count:
             message = bpy.app.translations.pgettext_rpt(
                 "Recorded bind scales for {count} bones ({rot} mirrored rotations)" if result.rot_offset_count
@@ -137,6 +149,10 @@ class DOTANIM_OT_capture_bind_scale(_BindScaleOperator, FilePicker, bpy.types.Op
             )
             self.report({"INFO"}, message.format(count=result.bind_scale_count, rot=result.rot_offset_count))
             report_negative_bind_parents(self, result.non_leaf_negative_bones)
+            if rig_action(rig) is not None or any(
+                visible_rig_action_mask(rig, bpy.data.actions, filter_mode="IMPORTED", scene=context.scene)
+            ):
+                self.report({"INFO"}, "Re-import existing .anim clips to apply the captured bind scales.")
         else:
             self.report({"INFO"}, "No matching bones with non-unit bind scale")
         return {"FINISHED"}
@@ -152,7 +168,10 @@ class DOTANIM_OT_clear_bind_scale(_BindScaleOperator, bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        count = clear_rig_bind_scales(context.active_object)
+        rig = active_armature(context)
+        if rig is None:
+            return {"CANCELLED"}
+        count = clear_rig_bind_scales(rig)
         message = bpy.app.translations.pgettext_iface("Cleared bind scales for {count} bones", CONTEXT)
         self.report({"INFO"}, message.format(count=count))
         return {"FINISHED"}

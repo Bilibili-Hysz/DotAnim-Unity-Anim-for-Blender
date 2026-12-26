@@ -397,7 +397,13 @@ def _integer_frame_candidate(frame: float, fps: float | None, frame_start: float
 
     # A decimal Unity time can round one ULP farther out than the binary32
     # time projected to a binary32 frame (16.950005 at 60 Hz).
-    if fps is None or distance > tolerance + step:
+    if not fps or not isfinite(fps):
+        return frame
+    if distance <= 0.002:
+        decimal_time = float(f"{(rounded - frame_start) / fps:.7g}")
+        if abs(frame_start + decimal_time * fps - frame) <= tolerance:
+            return rounded
+    if distance > tolerance + step:
         return frame
     try:
         time = float32((frame - frame_start) / fps)
@@ -416,23 +422,30 @@ def snap_near_integer_frames(
     timestamps at the tolerance boundary. Keep the original sampling times.
     """
     result = list(frames)
+    winners = {}
     for index, frame in enumerate(frames):
         if index and frame == frames[index - 1]:
-            result[index] = result[index - 1]
             continue
         rounded = _integer_frame_candidate(frame, fps, frame_start)
         if rounded == frame:
             continue
-        # Blender stores key coordinates in binary32. A distinct neighbor
-        # can already occupy the target integer after that conversion.
-        if index and float32(result[index - 1]) >= rounded:
-            continue
+        distance = abs(frame - rounded)
+        if rounded not in winners or distance <= winners[rounded][0]:
+            winners[rounded] = distance, index
+
+    for rounded, (_, index) in winners.items():
         following = index + 1
-        while following < len(frames) and frames[following] == frame:
+        while following < len(frames) and frames[following] == frames[index]:
             following += 1
-        if following < len(frames) and float32(frames[following]) <= rounded:
+        try:
+            if index and float32(result[index - 1]) >= rounded:
+                continue
+            if following < len(frames) and float32(frames[following]) <= rounded:
+                continue
+        except OverflowError:
             continue
-        result[index] = rounded
+        for i in range(index, following):
+            result[i] = rounded
     return result
 
 

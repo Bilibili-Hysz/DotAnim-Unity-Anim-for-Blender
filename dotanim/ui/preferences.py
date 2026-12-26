@@ -97,6 +97,14 @@ class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
     bl_idname = EXTENSION_MODULE
     bl_translation_context = CONTEXT
 
+    max_anim_file_mb: bpy.props.IntProperty(
+        name="Max .anim File Size (MiB)",
+        translation_context=CONTEXT,
+        description="Safety limit for importing, overwriting, backing up and restoring .anim files",
+        default=1024,
+        min=64,
+        max=4096,
+    )
     default_yaml_version: bpy.props.EnumProperty(
         name="Unity YAML Version",
         translation_context=CONTEXT,
@@ -123,6 +131,7 @@ class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
     )
 
     def draw(self, context) -> None:
+        self.layout.prop(self, "max_anim_file_mb")
         defaults = self.layout.box()
         defaults.label(text="New Rig Defaults", text_ctxt=CONTEXT)
         for name in (

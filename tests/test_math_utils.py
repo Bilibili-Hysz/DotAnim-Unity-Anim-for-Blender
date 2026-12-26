@@ -40,7 +40,14 @@ class FramePrecision(unittest.TestCase):
         self.assertEqual(snap_near_integer_frames([1039 - step, 1039 + 1e-6]), [1039 - step, 1039.])
         repeated = [1039 - step, 1039 - step, 1039., 1039 + step, 1039 + step]
         self.assertEqual(snap_near_integer_frames(repeated), repeated)
-        self.assertEqual(snap_near_integer_frames([1039 - step, 1039 + step]), [1039., 1039 + step])
+        self.assertEqual(snap_near_integer_frames([1039 - step, 1039 + step]), [1039 - step, 1039.])
+
+    def test_decimal_frames_and_closest_snap(self):
+        self.assertEqual(snap_near_integer_frames([4095.999, 4096.00048828125], fps=60), [4095.999, 4096.])
+        for frames in ([-1e100, 1039.0001], [1039.0001, 1e100]):
+            self.assertLess(*snap_near_integer_frames(frames))
+        frames = [1 + float(f'{n / 23.976:.7g}') * 23.976 for n in range(1000, 2501)]
+        self.assertEqual(snap_near_integer_frames(frames, fps=23.976), list(range(1001, 2502)))
 
     def test_serialized_times_preserve_hermite_tangents(self):
         for mode in (0, 3):

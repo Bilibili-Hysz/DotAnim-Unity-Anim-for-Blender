@@ -17,7 +17,7 @@ from ..core.bind_scale import (
 from ..core.math_utils import IDENTITY_MAT4, Quat, Vec3, decompose_trs, pose_basis_to_local_transform
 from ..platform.blend_schema import UNITY_BIND_ROT_OFFSET_KEY, UNITY_BIND_SCALE_COUNT_KEY, UNITY_BIND_SCALE_KEY
 from ..platform.clip_properties import (
-    BIND_ROT_OFFSET_SNAPSHOT, BIND_SCALE_SNAPSHOT, get_clip_property, set_clip_property,
+    BIND_ROT_OFFSET_SNAPSHOT, BIND_SCALE_SNAPSHOT, CLIP_TYPE_KEY, get_clip_property, set_clip_property,
 )
 from ..platform.rig_inspector import bone_hierarchy_path, inspect_armature
 from ..platform.session_state import remember_io_directory, watch_history
@@ -55,6 +55,14 @@ def _fbx_importer():
 
 def fbx_importer_available() -> bool:
     return _fbx_importer() is not None
+
+
+def fbx_importer_supports_bone_axes() -> bool:
+    op = _fbx_importer()
+    if op is None:
+        return False
+    properties = op.get_rna_type().properties
+    return "primary_bone_axis" in properties and "secondary_bone_axis" in properties
 
 
 def import_unity_fbx_file(
@@ -184,6 +192,8 @@ def apply_bind_scale_table_detailed(
     matches = {}
     offsets = {}
     negative_parents = []
+    source_names = set(table.by_name) | table.ambiguous_names
+    source_names.update(path.rsplit("/", 1)[-1] for path in table.by_path)
     for bone in bones:
         if rig is not None and bone.name not in rig.bones:
             continue
@@ -192,10 +202,10 @@ def apply_bind_scale_table_detailed(
         if not scale or not is_non_unit_bind_scale(scale):
             continue
         matches[bone.name] = scale
-        if not has_negative_bind_scale(scale):
-            offsets[bone.name] = None
-        else:
-            if bone.children:
+        offsets[bone.name] = None
+        if has_negative_bind_scale(scale):
+            if any(child.name != f"{bone.name}_end" or child.children or child.name in source_names
+                   for child in bone.children):
                 negative_parents.append(bone.name)
             if source := table.resolve_rotation(path, bone.name):
                 offsets[bone.name] = compute_bind_rot_offset(source, _rest_rotation(bone, rig))
@@ -242,9 +252,7 @@ def _get_snapshot(action, slot, key, valid):
 
 
 def _set_snapshot(action, slot, key, values):
-    if not values and get_clip_property(action, slot, key) is None:
-        return
-    value = json.dumps(dict(values), allow_nan=False, separators=(",", ":")) if values else None
+    value = json.dumps(dict(values), allow_nan=False, separators=(",", ":"))
     set_clip_property(action, slot, key, value)
 
 
@@ -270,9 +278,20 @@ def set_bind_compensation_snapshot(action, comp: BindCompensation, slot=None) ->
 
 
 def export_bind_compensation(action, armature_obj, slot=None) -> BindCompensation:
+    has_snapshot = any(get_clip_property(action, slot, key) is not None
+                       for key in (BIND_SCALE_SNAPSHOT, BIND_ROT_OFFSET_SNAPSHOT))
+    if not has_snapshot:
+        return read_rig_bind_compensation(armature_obj)
+    snapshot = BindCompensation(get_bind_scale_snapshot(action, slot), get_bind_rot_offset_snapshot(action, slot))
+    if snapshot.empty or get_clip_property(action, slot, CLIP_TYPE_KEY) is not None:
+        return snapshot
+    # Manually authored Actions can have partial overrides. A scale override
+    # also owns its (possibly absent) rotation offset.
     comp = read_rig_bind_compensation(armature_obj)
-    comp.scales.update(get_bind_scale_snapshot(action, slot))
-    comp.rot_offsets.update(get_bind_rot_offset_snapshot(action, slot))
+    comp.scales.update(snapshot.scales)
+    for name in snapshot.scales:
+        comp.rot_offsets.pop(name, None)
+    comp.rot_offsets.update(snapshot.rot_offsets)
     return comp
 
 

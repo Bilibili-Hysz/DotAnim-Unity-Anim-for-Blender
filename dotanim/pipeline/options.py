@@ -8,8 +8,8 @@ from pathlib import Path
 
 import bpy
 
-from ..core.codec import DEFAULT_MAX_ANIM_BYTES
 from ..core.ir import AnimClipIR, FloatTrack, TransformTrack
+from ..platform.backup_store import configured_max_anim_bytes
 
 
 @dataclass(slots=True)
@@ -34,7 +34,7 @@ class ImportOptions:
     frame_start: float = 1.0
     set_frame_range: bool = False
     keep_actions: bool = False
-    max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES
+    max_bytes: int | None = field(default_factory=configured_max_anim_bytes)
     auto_map_unmapped: bool = True
     include_activation_tracks: bool = False
     repair_decompiler_slopes: str = "AUTO"

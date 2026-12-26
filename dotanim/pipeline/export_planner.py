@@ -10,7 +10,7 @@ from pathlib import Path
 
 import bpy
 
-from ..core.codec import DEFAULT_MAX_ANIM_BYTES, parse_anim_bytes, read_anim_bytes
+from ..core.codec import DEFAULT_MAX_ANIM_BYTES, parse_anim_file
 from ..core.codec.yaml_bindings import is_activation_float_track
 from ..core.evaluator import stepped_interval
 from ..core.export_plan import ExportBlocker, ExportPlan, ExportPlanInputs, GroupPlanEntry, build_export_plan
@@ -27,7 +27,8 @@ from ..platform.action_io import (
     rig_key_action_slots,
     supports_slotted_actions,
 )
-from ..platform.backup_store import capture_sync_stamp_from_bytes
+from ..platform.backup_store import capture_sync_stamp, configured_max_anim_bytes
+from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import stored_rig_options
 from ..platform.rig_inspector import inspect_anim_target
 from .clip_metadata import (
@@ -257,16 +258,17 @@ def _inspect_destination(action, slot, target, inputs, preserved, editable_activ
             skipped.extend(sections)
     inputs = replace(inputs, overwriting_source=linked, skipped_sections=tuple(skipped))
     baseline = get_sync_stamp(action, slot) if linked else None
-    try:
-        raw, stat = read_anim_bytes(target, max_bytes=DEFAULT_MAX_ANIM_BYTES)
-    except FileNotFoundError:
+    max_bytes = configured_max_anim_bytes()
+    if not target.exists():
         return replace(inputs, external_conflict=linked and baseline is not None)
     if linked:
-        live = capture_sync_stamp_from_bytes(target, raw, stat)
+        live = capture_sync_stamp(target, max_bytes=max_bytes)
+        if live is None:
+            return replace(inputs, external_conflict=True)
         changed = baseline is None or Path(baseline.source_path) != target or baseline.sha256 != live.sha256
         inputs = replace(inputs, external_conflict=changed)
     try:
-        existing = parse_anim_bytes(raw)
+        existing = parse_anim_file(target, max_bytes=max_bytes)
     except ValueError:
         # The conflict dialog still needs to review an externally replaced file.
         if inputs.external_conflict:
@@ -284,25 +286,42 @@ def _inspect_destination(action, slot, target, inputs, preserved, editable_activ
     )
 
 
-def _dense_size_warning(action, target, rig, slot, bindings, options, frames, scene, clip_type):
+def _fcurve_size(curves):
+    # A packed vector shares one YAML key across its synchronized axes.
+    vectors = {}
+    scalars = 0
+    for (path, _), curve in curves.items():
+        count = len(curve.keyframe_points) + len(curve.sampled_points)
+        if path.endswith(("location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle", "scale")):
+            vectors[path] = max(vectors.get(path, 0), count)
+        else:
+            scalars += count
+    return 384 * sum(vectors.values()) + 224 * scalars
+
+
+def _dense_size_warning(action, target, rig, slot, bindings, options, frames, scene, clip_type, *, mode):
     """Estimate one YAML key per sampled field and frame without building the sample grid."""
-    if frames is None:
+    if mode == "VISUAL" and frames is None:
         bounds = action_frame_range(action) if bindings else action_frame_range(action, object_slot=slot)
         frames = bounds or direct_frame_range(action, slot, scene)
     # Vector components share a single YAML row. Include tangents, weights and indentation.
-    vectors = scalars = 0
+    vectors = scalars = estimate = 0
     if options.include_extra_transforms or clip_type is ClipType.HUMANOID:
         for owner, binding in (bindings or {target: (action, slot)}).items():
             if isinstance(owner, bpy.types.Key):
                 continue
-            channels = visual_channels(owner.animation_data, slot_fcurves(*binding))
+            curves = slot_fcurves(*binding)
+            if mode == "FCURVE":
+                estimate += _fcurve_size(curves)
+                continue
+            channels = visual_channels(owner.animation_data, curves)
             fields = {
                 path for path, _ in channels
                 if path.endswith(("location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle", "scale"))
             }
             vectors += max(len(fields), 3 if any(not c.mute for c in owner.constraints) else 0)
-        if target.type == "ARMATURE":
-            vectors += sum(any(not c.mute for c in bone.constraints) for bone in target.pose.bones)
+        if mode == "VISUAL" and target.type == "ARMATURE":
+            vectors += 3 * sum(any(not c.mute for c in bone.constraints) for bone in target.pose.bones)
     if clip_type is ClipType.HUMANOID:
         # Root translation/quaternion and up to three muscle axes per mapped bone.
         scalars = 7 + min(95, 3 * len(rig.bones))
@@ -311,11 +330,19 @@ def _dense_size_warning(action, target, rig, slot, bindings, options, frames, sc
         shape_keys = {mesh.data.shape_keys for mesh in rig.meshes.values()}
         for keys in shape_keys - {None}:
             binding = shape_key_binding(action, keys, is_active=active)
-            scalars += len(visual_channels(keys.animation_data if active else None, slot_fcurves(*binding)))
-    estimate = (frames[1] - frames[0] + 1) * (384 * vectors + 224 * scalars)
-    if estimate > DEFAULT_MAX_ANIM_BYTES:
-        limit = DEFAULT_MAX_ANIM_BYTES // (1024 * 1024)
-        return f"Dense sampled YAML may exceed the default import size limit ({limit} MiB)."
+            curves = slot_fcurves(*binding)
+            if mode == "FCURVE":
+                estimate += _fcurve_size(curves)
+            else:
+                scalars += len(visual_channels(keys.animation_data if active else None, curves))
+    if mode == "VISUAL":
+        estimate = (frames[1] - frames[0] + 1) * (384 * vectors + 224 * scalars)
+    limit = min(configured_max_anim_bytes(), DEFAULT_MAX_ANIM_BYTES)
+    if estimate > limit:
+        message = bpy.app.translations.pgettext_iface(
+            "Dense animation may exceed {limit} MiB. Check Max .anim File Size (MiB) in Preferences.", CONTEXT,
+        )
+        return message.format(limit=limit // (1024 * 1024))
     return None
 
 
@@ -347,8 +374,10 @@ def inspect_export_plan(
         visual, bindings, paths = inspect_generic_channels(action, target_obj, rig, slot, options)
         inputs = replace(inputs, evaluation_mode="VISUAL" if visual else "FCURVE")
         metadata.transform_tracks = [TransformTrack(path) for path in paths]
-    if inputs.evaluation_mode == "VISUAL":
-        warning = _dense_size_warning(action, target_obj, rig, slot, bindings, options, frames, scene, clip_type)
+    if inputs.evaluation_mode in {"VISUAL", "FCURVE"}:
+        warning = _dense_size_warning(
+            action, target_obj, rig, slot, bindings, options, frames, scene, clip_type, mode=inputs.evaluation_mode,
+        )
         if warning:
             inputs = replace(inputs, extra_warnings=(*inputs.extra_warnings, warning))
     if not inputs.snapshot_valid:

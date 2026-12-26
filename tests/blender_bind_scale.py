@@ -20,7 +20,7 @@ from dotanim.core import AnimClipIR, Keyframe, TransformTrack  # noqa: E402
 from dotanim.core.bind_scale import BindCompensation, BindScaleTable, parse_fbx_bind_scales  # noqa: E402
 from dotanim.core.codec import parse_anim_file, write_anim_file  # noqa: E402
 from dotanim.core.evaluator import evaluate_curve  # noqa: E402
-from dotanim.pipeline import bind_scale_io, service, source_fidelity  # noqa: E402
+from dotanim.pipeline import bind_scale_io, service, source_fidelity, track_codec  # noqa: E402
 from dotanim.platform.action_io import active_action_slot, ensure_slot_channelbag  # noqa: E402
 from dotanim.platform.blend_schema import UNITY_BIND_SCALE_COUNT_KEY  # noqa: E402
 from dotanim.platform.rig_inspector import inspect_armature  # noqa: E402
@@ -115,6 +115,47 @@ class BindScale(ClipOperators):
         parent = bind_scale_io.apply_bind_scale_table_detailed(self.arm, table)
         self.assertEqual(parent, bind_scale_io.BindScaleApplyResult(1, 0, (MUSCLE,)))
         self.assertEqual(bind_scale_io.cached_bind_scale_count(self.arm), 2)
+
+    def test_synthetic_tip_and_missing_offset(self):
+        self.capture('fbx')
+        bone = self.arm.data.bones[MIRROR]
+        bind_scale_io.apply_bind_scale_table(self.arm, BindScaleTable({}, SCALES, frozenset(), 'json'))
+        self.assertNotIn('unity_bind_rot_offset', bone)
+        tip = MUSCLE + '_end'
+        bone.name = tip
+        for paths, names, ambiguous, expected in (
+            ({}, {}, (), ()), ({'Root/' + tip: BIND}, {}, (), (MUSCLE,)),
+            ({}, {tip: BIND}, (), (MUSCLE,)), ({}, {}, (tip,), (MUSCLE,)),
+        ):
+            table = BindScaleTable(paths, {MUSCLE: NEGATIVE, **names}, frozenset(ambiguous), 'json')
+            result = bind_scale_io.apply_bind_scale_table_detailed(self.arm, table)
+            self.assertEqual(result.non_leaf_negative_bones, expected)
+
+    def test_empty_transform_channels_apply_no_factors(self):
+        self.capture('fbx')
+        track = TransformTrack(MIRROR, scale=([], [], []), rotation=([], [], [], []), euler=([], [], []))
+        with (patch.object(track_codec, '_bind_extra_transforms', return_value=({MIRROR: track}, {}, {}, {})),
+              patch.object(track_codec, 'normalize_scale_channels', side_effect=AssertionError),
+              patch.object(track_codec, '_write_extra_transforms') as write):
+            track_codec.import_extra_transforms(AnimClipIR('Empty'), self.arm, inspect_armature(self.arm), None, 24, 1)
+        self.assertTrue(write.call_args.kwargs['bind_compensation'].empty)
+
+    def test_import_snapshot_precedes_capture(self):
+        path = self.directory / 'before.anim'
+        write_anim_file(clip(START), path)
+        action = service.import_anim_file(path, self.arm, scene_fps=24, options=service.ImportOptions()).action
+        self.addCleanup(bpy.data.actions.remove, action)
+        slot = active_action_slot(self.arm)
+        for key in (bind_scale_io.BIND_SCALE_SNAPSHOT, bind_scale_io.BIND_ROT_OFFSET_SNAPSHOT):
+            self.assertEqual(bind_scale_io.get_clip_property(action, slot, key), '{}')
+        self.capture('fbx')
+        self.assertTrue(bind_scale_io.export_bind_compensation(action, self.arm, slot).empty)
+        for mode in ('FCURVE', 'DEPSGRAPH'):
+            self.check_vector([axis[0].value for axis in self.exported(action, mode, 'before')[MIRROR]], NEGATIVE)
+        bind_scale_io.set_bind_compensation_snapshot(action, BindCompensation({MIRROR: NEGATIVE}), slot)
+        self.assertEqual(bind_scale_io.export_bind_compensation(action, self.arm, slot), BindCompensation({MIRROR: NEGATIVE}))
+        bind_scale_io.set_clip_property(action, slot, bind_scale_io.BIND_ROT_OFFSET_SNAPSHOT, None)
+        self.assertFalse(bind_scale_io.export_bind_rot_offsets(action, self.arm, slot))
 
     def test_compensation_snapshot_compatibility(self):
         self.capture('fbx')
@@ -263,7 +304,7 @@ class BindScale(ClipOperators):
         snapshot = bind_scale_io.get_bind_rot_offset_snapshot(action, slot)
         self.assertEqual(set(snapshot), {MIRROR})
         self.check_rotation(snapshot[MIRROR], Quaternion(flip))
-        self.assertEqual(bind_scale_io.get_bind_scale_snapshot(action, slot), {MIRROR: NEGATIVE} if include_scale else {})
+        self.assertEqual(bind_scale_io.get_bind_scale_snapshot(action, slot), {**SCALES, 'Tip': BIND})
         pose = self.arm.pose.bones[MIRROR]
         self.scene.frame_set(1)
         self.check_rotation(pose.rotation_quaternion, Quaternion())

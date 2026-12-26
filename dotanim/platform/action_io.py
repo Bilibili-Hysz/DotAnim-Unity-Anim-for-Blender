@@ -390,11 +390,20 @@ def set_fcurve_constant_keys(
 ) -> bpy.types.FCurve:
     """Replace a scalar F-Curve with exact constant-interpolation keyframes."""
     fcurve = _reset_fcurve(channelbag, data_path, index, len(points))
-    if points:
-        keys = fcurve.keyframe_points
+    keys = fcurve.keyframe_points
+
+    def write_points():
         keys.foreach_set("co", array("f", [value for point in points for value in point]))
         keys.foreach_set("interpolation", array("i", [_KEY_ENUMS["interpolation"]["CONSTANT"]] * len(points)))
+
+    if points:
+        write_points()
     fcurve.update()
+    if len(keys) < len(points) and all(a[0] < b[0] for a, b in zip(points, points[1:])):
+        keys.add(len(points) - len(keys))
+        write_points()
+        if recalc := getattr(keys, "handles_recalc", None):
+            recalc()
     return fcurve
 
 

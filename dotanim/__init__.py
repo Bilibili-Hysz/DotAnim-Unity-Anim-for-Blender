@@ -89,10 +89,12 @@ def register() -> None:
         bpy.utils.register_class(cls)
     bpy.types.Object.dotanim_settings = bpy.props.PointerProperty(
         type=state.rig_settings.DOTANIM_PG_rig_settings,
+        override={"LIBRARY_OVERRIDABLE"},
     )
     bpy.types.TOPBAR_MT_file_import.append(ui.ops_io.draw_import_menu)
     bpy.types.TOPBAR_MT_file_export.append(ui.ops_io.draw_export_menu)
     bpy.app.handlers.load_post.append(_on_load_post)
+    _watch_history()
     platform.session_state.set_history_hook(_watch_history)
     pipeline.track_codec.set_rotation_cache_hook(platform.session_state.watch_history)
 

@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
+from hashlib import sha256
 from io import BufferedReader, BytesIO, RawIOBase, TextIOWrapper
 from itertools import pairwise
 from math import inf, isfinite, isinf, remainder
@@ -1158,13 +1159,14 @@ def parse_anim_text(text: str) -> AnimClipIR:
     return _parse_lines(text)
 
 
-def _check_size(size: int, limit: int) -> None:
-    if size > limit:
+def _check_size(size: int, limit: int | None) -> None:
+    if limit is not None and size > limit:
         raise ValueError(f"AnimationClip file exceeds the size limit ({size} > {limit} bytes)")
 
 
 class _SizeLimitedReader(RawIOBase):
-    def __init__(self, source: RawIOBase, limit: int) -> None:
+    def __init__(self, source: RawIOBase, limit: int | None, *, digest=None) -> None:
+        self.digest = digest
         self.source = source
         self.limit = limit
         self.size = 0
@@ -1173,11 +1175,16 @@ class _SizeLimitedReader(RawIOBase):
         return True
 
     def readinto(self, buffer: bytearray | memoryview) -> int:
-        count = self.source.readinto(memoryview(buffer)[: self.limit - self.size + 1])
-        _check_size(self.size, self.limit)
+        view = memoryview(buffer)
+        if self.limit is not None:
+            view = view[: self.limit - self.size + 1]
+        count = self.source.readinto(view)
         _check_size(self.size + count, self.limit)
-        if b"\x00" in memoryview(buffer)[:count]:
+        chunk = view[:count]
+        if b"\x00" in chunk.tobytes():
             raise ValueError(_BINARY_ANIM_ERROR)
+        if self.digest is not None:
+            self.digest.update(chunk)
         self.size += count
         return count
 
@@ -1190,8 +1197,6 @@ def read_anim_bytes(path: Path, *, max_bytes: int | None):
         info = fstat(stream.fileno())
         if not S_ISREG(info.st_mode):
             raise ValueError(_REGULAR_FILE_ERROR)
-        if max_bytes is None:
-            return stream.read(), info
         _check_size(info.st_size, max_bytes)
         with BufferedReader(_SizeLimitedReader(stream, max_bytes)) as bounded:
             return bounded.read(), info
@@ -1212,18 +1217,32 @@ def parse_anim_file(path: str | PathLike[str], *, max_bytes: int | None = DEFAUL
     validate_byte_limit(max_bytes)
     path = Path(path)
     size = regular_file_size(path, error=_REGULAR_FILE_ERROR)
-    if max_bytes is None:
-        raw, _ = read_anim_bytes(path, max_bytes=None)
-        return parse_anim_bytes(raw)
     _check_size(size, max_bytes)
+    return _parse_file_stream(path, max_bytes)[0]
+
+
+def parse_anim_snapshot(path: Path, *, max_bytes: int | None):
+    """Parse and fingerprint the same bytes, including any trailing YAML documents."""
+    validate_byte_limit(max_bytes)
+    _check_size(regular_file_size(path, error=_REGULAR_FILE_ERROR), max_bytes)
+    digest = sha256()
+    clip, info, size = _parse_file_stream(path, max_bytes, digest=digest)
+    return clip, info, size, digest.hexdigest()
+
+
+def _parse_file_stream(path, max_bytes, *, digest=None):
     with path.open("rb", buffering=0) as source:
-        content = BufferedReader(_SizeLimitedReader(source, max_bytes))
+        info = fstat(source.fileno())
+        if not S_ISREG(info.st_mode):
+            raise ValueError(_REGULAR_FILE_ERROR)
+        reader = _SizeLimitedReader(source, max_bytes, digest=digest)
+        content = BufferedReader(reader)
         try:
             with TextIOWrapper(content, encoding="utf-8-sig") as text:
                 clip = _parse_lines(text)
                 while content.read(64 * 1024):
                     pass
-                return clip
+                return clip, info, reader.size
         except UnicodeDecodeError as error:
             raise ValueError(_BINARY_ANIM_ERROR) from error
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Standalone core tests. Run with python -m unittest discover -s tests."""
 
-from io import BytesIO
+from io import BytesIO, StringIO
 from math import acos, inf, isfinite, isnan
 import os
 from pathlib import Path
@@ -15,7 +15,7 @@ import _core_import  # noqa: F401 - expose standalone modules before importing d
 
 from dotanim.core.codec import (
     AnimHeaderPreview, inspect_anim_header, inspect_anim_preview, parse_anim_file, parse_anim_text, parse_clip,
-    write_anim_file, write_anim_text,
+    write_anim_file, write_anim_stream, write_anim_text,
 )
 from dotanim.core.yaml_lexer import parse_bool, parse_float, parse_vector, read_bounded_text
 from dotanim.core.evaluator import align_keys, bezier_parameter, evaluate_curve
@@ -470,6 +470,26 @@ class CoreRoundTrips(unittest.TestCase):
     def test_invalid_yaml_version_raises_value_error(self):
         with self.assertRaisesRegex(ValueError, r'serializedVersion must be an integer.*oops'):
             parse_anim_text('AnimationClip:\n  serializedVersion: oops\n')
+
+    def test_unlimited_streaming_and_overwrite_limit(self):
+        clip = AnimClipIR('Streaming')
+        stream = StringIO()
+        write_anim_stream(clip, stream)
+        self.assertEqual(stream.getvalue(), write_anim_text(clip))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'stream.anim')
+            write_anim_file(clip, path)
+            original = path.read_bytes()
+            with self.assertRaisesRegex(ValueError, 'size limit'):
+                write_anim_file(AnimClipIR('Too small'), path, max_bytes=len(original) - 1)
+            self.assertEqual(path.read_bytes(), original)
+            with patch('dotanim.core.codec.yaml_parser.read_anim_bytes', side_effect=AssertionError):
+                write_anim_file(clip, path, max_bytes=None)
+                self.assertEqual(parse_anim_file(path, max_bytes=None).name, clip.name)
+                path.write_bytes(original + b'--- !u!1 &1\n' + b'# comment\n' * 16000 + b'\0')
+                for limit in (None, path.stat().st_size):
+                    with self.assertRaises(ValueError):
+                        parse_anim_file(path, max_bytes=limit)
 
     def test_parse_anim_file_size_limit(self):
         text = b'AnimationClip:\n  m_Name: Sized Clip\n'

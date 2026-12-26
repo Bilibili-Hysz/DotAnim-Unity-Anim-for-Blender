@@ -173,7 +173,7 @@ def _hierarchy_matrix(evaluated, is_root):
         basis = evaluated.matrix_basis
         return basis if is_root else inverse @ basis
     local = evaluated.matrix_local
-    return inverse.inverted() @ local if is_root else local
+    return inverse.inverted_safe() @ local if is_root else local
 
 
 def _signed_scale(evaluated, matrix, is_root):

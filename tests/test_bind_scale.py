@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import _core_import  # noqa: F401
-from dotanim.core import AnimClipIR, Keyframe, TransformTrack, bind_scale
+from dotanim.core import AnimClipIR, FloatTrack, Keyframe, TransformTrack, bind_scale
 from dotanim.core.codec import write_anim_file
 from dotanim.core.math_utils import blender_bone_quat_to_unity, quat_mul, unity_euler_to_quat
 
@@ -30,10 +30,10 @@ def rotation_fields(name):
     if name == MIRROR:
         return {'Lcl Rotation': REST_ANGLES}
     return {'PreRotation': (10., -20., 30.), 'Lcl Rotation': (23., -31., 51.),
-            'PostRotation': (12., 23., -34.), 'RotationOrder': (3,)}
+            'PostRotation': (12., 23., -34.), 'RotationOrder': (3,), 'RotationActive': (1,)}
 
 
-def binary_fbx(version=7500, precision='D', *, geometry_bytes=0):
+def binary_fbx(version=7500, precision='D', *, geometry_bytes=0, extra_models=(), extra_links=()):
     header = Struct('<QQQB' if version >= 7500 else '<IIIB')
     data = bytearray(b'Kaydara FBX Binary  \x00\x1a\x00' + pack('<I', version))
 
@@ -67,6 +67,8 @@ def binary_fbx(version=7500, precision='D', *, geometry_bytes=0):
             fields.append((b'Properties70', (), props))
         models.append((b'Model', [uid, name.encode() + b'\x00\x01Model', b'LimbNode'], fields))
         links.append((b'C', [b'OO', uid, parent]))
+    models.extend(extra_models)
+    links.extend(extra_links)
     node(b'Objects', children=models)
     node(b'Connections', children=links)
     return bytes(data) + bytes(header.size)
@@ -180,6 +182,55 @@ class BindScaleTests(unittest.TestCase):
             sample = bind_scale.denormalize_rot_sample(blender_bone_quat_to_unity(local), offset)
             self.check_quat(sample, blender_bone_quat_to_unity(rotation))
 
+    def test_model_links_and_nonbone_names(self):
+        fields = [(b'Properties70', (), [
+            (b'P', [b'Lcl Scaling', b'', b'', b'', -1., 2., 3.]),
+            (b'P', [b'Lcl Scaling', b'', b'', b'']),
+        ])]
+        models = [(b'Model', [20, b'GeoSphere002', b'Mesh'], fields),
+                  (b'Model', [21, b'Bad\xff', b'Camera'], fields),
+                  (b'Model', [22, b'Child'], fields)]
+        links = [(b'C', [b'OO', 3, 99]), (b'C', [b'OO', 22, 21])]
+        binary = binary_fbx(extra_models=models, extra_links=links)
+        ascii_data = ascii_fbx() + (
+            b'\nC: "OO", 3, 99\nC: "OO", 22, 21\n'
+            b'Model: 20, "Model::GeoSphere002", "Mesh" {P: "Lcl Scaling", "", "", "", -1,2,3}\n'
+            b'Model: 21, "Model::Bad\xff", "Camera" {P: "Lcl Scaling", "", "", "", -1,2,3}\n'
+            b'Model: 22, "Model::Child", "Limb" {P: "Lcl Scaling", "", "", "", -1,2,3}'
+        )
+        for data in (binary, ascii_data):
+            table = bind_scale.parse_fbx_bind_scales(data)
+            self.assertIn(f'Root/{MUSCLE}/{MIRROR}', table.by_path)
+            self.assertNotIn(MIRROR, table.by_path)
+            self.assertIn(MIRROR, table.by_name)
+            self.assertNotIn(MIRROR, table.ambiguous_names)
+            self.assertNotIn('Bad\ufffd', table.by_name)
+            self.assertEqual(table.by_path['Bad\ufffd/Child'], (-1, 2, 3))
+
+    def test_rotation_active_and_ascii_limits(self):
+        for flag in (b'', b'P: "RotationActive", "bool", "", "", 0'):
+            data = (b'; ignore {}\n"P:" {} Model: 1, "Model::Bone", "Null" {'
+                    b'P: "Lcl Scaling", "", "", "", -1,2,3 P: "PreRotation", "", "", "", 45,0,0 '
+                    b'P: "RotationOrder", "", "", "", 3 P: "Lcl Rotation", "", "", "", 10,20,30 ' + flag + b'}')
+            with patch.object(bind_scale, '_MAX_NODES', 5 + bool(flag)):
+                table = bind_scale.parse_fbx_bind_scales(data)
+                self.check_quat(table.rotations_by_name['Bone'], unity_euler_to_quat(10, 20, 30, rotation_order=0))
+                with self.assertRaisesRegex(ValueError, 'node limit'):
+                    bind_scale.parse_fbx_bind_scales(data + b' P: "irrelevant"')
+            with self.assertRaisesRegex(ValueError, 'Invalid FBX transform'):
+                bind_scale.parse_fbx_bind_scales(data.replace(b'-1,2,3', b'1e999,2,3'))
+
+    def test_scalar_scale_and_external_prefab_parent(self):
+        clip = AnimClipIR('Scalar', float_tracks=[
+            FloatTrack('A', 'm_LocalScale.' + axis, 4, [Keyframe(0, 1), Keyframe(1, value)])
+            for axis, value in zip('xyz', NEGATIVE, strict=True)
+        ] + [FloatTrack('A', 'm_LocalScale.x', 1, [Keyframe(0, 3)]),
+             FloatTrack('B', 'm_LocalScale.z', 4, [Keyframe(0, 2)])])
+        clip.settings.start_time = 1
+        self.assertEqual(bind_scale.extract_anim_bind_scales(clip).by_name, {'A': NEGATIVE, 'B': (1, 1, 2)})
+        data = prefab().replace('m_Father: {fileID: 2}', 'm_Father: {fileID: 2, guid: abcd, type: 3}')
+        self.assertIn(MIRROR, bind_scale.parse_unity_prefab_bind_scales(data).by_path)
+
     def test_fbx(self):
         for data in (binary_fbx(7300), binary_fbx(7500, 'F'), ascii_fbx()):
             with self.subTest(header=data[:28]), patch('zlib.decompress', side_effect=AssertionError):
@@ -223,7 +274,7 @@ class BindScaleTests(unittest.TestCase):
                 self.check_quat(table.resolve_rotation(MIRROR, MIRROR), (.8, 0, -.6, 0))
                 self.assertNotIn(MUSCLE, table.rotations_by_name)
 
-    def test_reference_anim_rotation_at_zero(self):
+    def test_reference_anim_rotation_at_clip_start(self):
         def channels(values):
             return tuple([Keyframe(0, v), Keyframe(1, 0)] for v in values)
 
@@ -239,7 +290,7 @@ class BindScaleTests(unittest.TestCase):
             write_anim_file(clip, path)
             table = bind_scale.load_bind_scales_from_file(path)
         self.check_quat(table.rotations_by_name['Quaternion'], (.8, 0, -.6, 0))
-        self.check_quat(table.rotations_by_name['Euler'], (.87523508, .28614143, .15365463, -.35843667))
+        self.check_quat(table.rotations_by_name['Euler'], (.96455257, .12643660, .10895477, -.20440395))
         self.assertNotIn('NoRotation', table.rotations_by_name)
 
     def test_anim_start_and_fallback(self):

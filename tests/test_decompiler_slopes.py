@@ -69,7 +69,7 @@ class DecompilerSlopes(unittest.TestCase):
         track = TransformTrack('Bip001 L Forearm', rotation=rotation)
         clip = AnimClipIR('Arm', transform_tracks=[track], has_unicode_infinity=True)
         original = deepcopy(clip)
-        expected = DecompilerSlopeReport(partial_rotation_holds=1, initial_key_sentinels=4,
+        expected = DecompilerSlopeReport(partial_rotation_holds=1, affected_rotation_tracks=1, initial_key_sentinels=4,
                                          affected_tracks=1, has_unicode_infinity=True)
         self.assertEqual(inspect_decompiler_sentinel_slopes(clip), expected)
         repaired, report = sanitize_decompiler_sentinel_slopes(clip)
@@ -95,7 +95,7 @@ class DecompilerSlopes(unittest.TestCase):
             keys.append(Keyframe(2, value, inf))
         clip = AnimClipIR('Mixed', transform_tracks=[TransformTrack('Arm', rotation=rotation)])
         repaired, report = sanitize_decompiler_sentinel_slopes(clip)
-        self.assertEqual(report, DecompilerSlopeReport(partial_rotation_holds=1, affected_tracks=1))
+        self.assertEqual(report, DecompilerSlopeReport(partial_rotation_holds=1, affected_rotation_tracks=1, affected_tracks=1))
         clean = repaired.transform_tracks[0].rotation
         self.assertEqual(clean[2:], rotation[2:])
         self.assertTrue(all(keys[2].in_slope == inf for keys in clean))
@@ -132,7 +132,7 @@ class DecompilerSlopes(unittest.TestCase):
                 self.assertEqual(result, original)
                 self.assertEqual(report, DecompilerSlopeReport())
 
-    def test_vector_channels_count_separately_and_float_tracks_are_opaque(self):
+    def test_vector_channels_and_float_tracks_count_separately(self):
         def vector():
             return (
                 [Keyframe(0, 0, -inf), Keyframe(1, 1e-6, inf)],
@@ -145,14 +145,28 @@ class DecompilerSlopes(unittest.TestCase):
         clip = AnimClipIR('Vectors', transform_tracks=tracks, float_tracks=[scalar])
         original = deepcopy(clip)
         clean, report = sanitize_decompiler_sentinel_slopes(clip)
-        self.assertEqual(report, DecompilerSlopeReport(constant_vector_sentinels=3, initial_key_sentinels=3,
-                                                       affected_tracks=2))
+        self.assertEqual(report, DecompilerSlopeReport(constant_vector_sentinels=4, initial_key_sentinels=4,
+                                                       affected_tracks=3))
         self.assertEqual(clip, original)
-        self.assertEqual(clean.float_tracks, original.float_tracks)
+        self.assertEqual([k.in_slope for k in clean.float_tracks[0].keyframes], [0, 0])
         one, two = clean.transform_tracks
         for channels in (one.position, one.scale, two.euler):
             self.assertEqual([key.in_slope for key in channels[0]], [0, 0])
             self.assertEqual(channels[1:], vector()[1:])
+
+    def test_nonzero_outgoing_holds_and_mixed_counts(self):
+        rotation = forearm()
+        rotation[0][0].out_slope = .1
+        hold = [Keyframe(0, 2, out_slope=.5), Keyframe(1, 2, inf)]
+        clip = AnimClipIR('Mixed', transform_tracks=[TransformTrack('Hold', rotation=rotation, scale=(hold, [], [])),
+                          TransformTrack('Repair', rotation=forearm())], float_tracks=[
+            FloatTrack('A', 'weight', 4, hold), FloatTrack('B', 'weight', 4, [Keyframe(0, 1, inf)]),
+        ])
+        clean, report = sanitize_decompiler_sentinel_slopes(clip)
+        self.assertEqual((report.affected_tracks, report.affected_rotation_tracks), (2, 1))
+        self.assertIs(clean.transform_tracks[0], clip.transform_tracks[0])
+        self.assertIs(clean.float_tracks[0], clip.float_tracks[0])
+        self.assertIsNot(clean.float_tracks[1], clip.float_tracks[1])
 
     def test_initial_only_is_not_a_hold(self):
         clip = AnimClipIR('Initial', transform_tracks=[TransformTrack('Bone', scale=([Keyframe(0, 1, inf)], [], []))])

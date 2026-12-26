@@ -128,6 +128,15 @@ class DOTANIM_OT_refresh_clip_summary(_ClipCommand, bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _snapshot_binding(context, rig):
+    action, slot = active_clip_binding(context, rig)
+    # Combined facial exports use action-wide metadata even with a single KEY slot.
+    if slot is None and action is not None and len(getattr(action, "slots", ())) == 1:
+        if action.slots[0].target_id_type == "KEY":
+            slot = action.slots[0]
+    return action, slot
+
+
 class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
     bl_idname = "dotanim.clear_source_snapshot"
     bl_label = "DotAnim: Clear Source Snapshot"
@@ -139,11 +148,13 @@ class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
         if not super().poll(context):
             return False
         rig = active_anim_target(context)
-        action = rig_action(rig)
+        action, slot = _snapshot_binding(context, rig)
         if action is None:
             cls.poll_message_set("Assign an Action to the target")
             return False
-        slot = active_action_slot(rig)
+        if not action.is_editable:
+            cls.poll_message_set("The Action is not editable")
+            return False
         if slot is None and hasattr(action, "slots"):
             cls.poll_message_set("Select an Action slot")
             return False
@@ -153,12 +164,17 @@ class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
         return True
 
     def run(self, context, rig):
-        action, slot = _named_action("", rig), active_action_slot(rig)
+        action, slot = _snapshot_binding(context, rig)
+        if action is None:
+            raise ValueError("Assign an Action to the target")
+        if not action.is_editable:
+            raise ValueError("The Action is not editable")
         if not clear_source_fidelity(action, slot):
             raise ValueError("Select an Action slot")
         mark_action_dirty(action, slot)
         bump_cache_revision()
         clear_inspector_cache()
+        refresh_clip_list_cache(rig, scene=context.scene)
         inspect_rig_clip(rig, action, scene_fps=scene_fps(context.scene))
         notice = get_notice()
         if notice and "CLEAR_SNAPSHOT" in notice.actions and notice.binding == picker_binding(context):

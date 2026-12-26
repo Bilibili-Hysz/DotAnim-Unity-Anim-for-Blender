@@ -231,6 +231,7 @@ def _draw_advanced(layout, settings, clip_type, *, is_rig=True):
     box.prop(settings, "export_yaml_version")
     box.prop(settings, "export_include_extra_transforms", text=transform_export_label(clip_type), text_ctxt=CONTEXT)
     box.prop(settings, "export_include_blendshapes")
+    box.prop(settings, "include_activation_tracks")
     if is_rig:
         box.prop(settings, "export_include_armature_prefix")
     if humanoid:
@@ -305,6 +306,8 @@ class DOTANIM_PT_main(bpy.types.Panel):
         action, slot = active_clip_binding(context, rig)
         # Use cached_only=True for constant-time clip, sync, and backup reads without disk I/O or F-Curve scans.
         is_rig = rig.type == "ARMATURE"
+        if not is_rig:
+            layout.operator("dotanim.import_unity_fbx", text="Import Unity FBX…", text_ctxt=CONTEXT, icon="IMPORT")
         selection = "export_clip_type" if is_rig else "object_clip_type"
         override = getattr(settings, selection, "AUTO")
         clip_type = export_clip_type(action, settings, slot=slot, override=override, cached_only=True)
@@ -387,7 +390,10 @@ class DOTANIM_UL_rig_clips(bpy.types.UIList):
         if rig is None:
             return [0] * len(actions), []
         # Key the search by viewport area so two 3D Views of the same rig can filter independently.
-        mask = cached_rig_action_mask(rig, actions, query=self.filter_name, scene=context.scene, area=context.area)
+        mask = cached_rig_action_mask(
+            rig, actions, query=self.filter_name, scene=context.scene, area=context.area,
+            active_object=context.active_object,
+        )
         return [self.bitflag_filter_item if show else 0 for show in mask], []
 
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index, flt_flag):

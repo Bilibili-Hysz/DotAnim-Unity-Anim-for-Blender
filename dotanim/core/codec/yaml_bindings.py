@@ -217,9 +217,9 @@ def crop_activation_track(track: FloatTrack, t_start: float, t_end: float, *, of
     for key in track.keyframes:
         if t_start + epsilon < key.time <= t_end + epsilon:
             point = (key.time - offset, normalize_binary_activation_value(key.value))
-            if point[0] == points[-1][0]:
+            if float32(point[0]) == float32(points[-1][0]):
                 points[-1] = point
-            elif point[1] != points[-1][1] or point[0] != points[-1][0]:
+            else:
                 points.append(point)
     return make_activation_float_track(track.path, points)
 

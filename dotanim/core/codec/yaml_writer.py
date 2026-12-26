@@ -30,13 +30,14 @@ from ..yaml_lexer import (
     TRANSFORM_SECTIONS,
     format_float,
     format_scalar,
+    validate_byte_limit,
 )
 from .yaml_bindings import (
     binding_key,
     float_clip_binding,
     transform_clip_bindings,
 )
-from .yaml_parser import parse_anim_file, validate_key_numbers, validate_key_time
+from .yaml_parser import DEFAULT_MAX_ANIM_BYTES, parse_anim_file, validate_key_numbers, validate_key_time
 
 _DEFAULT_WEIGHTS = f"        inWeight: {format_float(1 / 3)}\n        outWeight: {format_float(1 / 3)}\n"
 
@@ -202,7 +203,7 @@ def _emit_bindings(target: TextIO, clip: AnimClipIR, version: int) -> None:
     target.write("    pptrCurveMapping: []\n")
 
 
-def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> None:
+def write_anim_stream(clip: AnimClipIR, target: TextIO, *, yaml_version: int | None = None) -> None:
     version = clip.yaml_version if yaml_version is None else yaml_version
     if version not in (6, 7, 8):
         raise ValueError(f"Unsupported Unity YAML version: {version}")
@@ -302,12 +303,16 @@ def _emit_clip(target: TextIO, clip: AnimClipIR, yaml_version: int | None) -> No
 def write_anim_text(clip: AnimClipIR, *, yaml_version: int | None = None) -> str:
     """Serialize a clip as Unity YAML text with LF endings."""
     target = StringIO()
-    _emit_clip(target, clip, yaml_version)
+    write_anim_stream(clip, target, yaml_version=yaml_version)
     return target.getvalue()
 
 
-def write_anim_file(clip: AnimClipIR, path: str | os.PathLike[str], *, yaml_version: int | None = None) -> None:
+def write_anim_file(
+    clip: AnimClipIR, path: str | os.PathLike[str], *, yaml_version: int | None = None,
+    max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES,
+) -> None:
     """Atomically replace a .anim file with a UTF-8, LF-terminated clip."""
+    validate_byte_limit(max_bytes)
     destination = Path(os.path.abspath(path))
     temporary = None
     try:
@@ -319,11 +324,11 @@ def write_anim_file(clip: AnimClipIR, path: str | os.PathLike[str], *, yaml_vers
             dir=destination.parent,
         ) as target:
             temporary = Path(target.name)
-            _emit_clip(target, clip, yaml_version)
+            write_anim_stream(clip, target, yaml_version=yaml_version)
         if destination.exists():
             if destination.suffix.casefold() != ".anim" or destination.is_symlink():
                 raise ValueError("Expected a regular .anim destination")
-            if skipped := parse_anim_file(destination).overwrite_blockers:
+            if skipped := parse_anim_file(destination, max_bytes=max_bytes).overwrite_blockers:
                 raise ValueError(f"Cannot overwrite a clip with skipped sections ({', '.join(skipped)})")
         os.replace(temporary, destination)
     finally:

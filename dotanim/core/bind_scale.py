@@ -186,7 +186,7 @@ def denormalize_scale_sample(sample: Vec3, bind_scale: Vec3) -> Vec3:
     return tuple(v * s for v, s in zip(sample, bind_scale, strict=True))
 
 
-def _hierarchy(names, parents, scales, rotations, kind):
+def _hierarchy(names, parents, scales, rotations, kind, *, included=None):
     paths = {}
     depths = {}
     # A long shared prefix can expand to many times the source size.
@@ -207,12 +207,13 @@ def _hierarchy(names, parents, scales, rotations, kind):
             paths[uid] = prefix + names[uid]
         return paths[uid]
 
-    return _table(((path_for(uid), scales.get(uid, _UNIT), rotations.get(uid)) for uid in names), kind)
+    return _table(((path_for(uid), scales.get(uid, _UNIT), rotations.get(uid)) for uid in names
+                   if included is None or uid in included), kind)
 
 
 _NUMBERS = {
     ord("Y"): Struct("<h"), ord("I"): Struct("<i"), ord("L"): Struct("<q"),
-    ord("F"): Struct("<f"), ord("D"): Struct("<d"),
+    ord("C"): Struct("<B"), ord("F"): Struct("<f"), ord("D"): Struct("<d"),
 }
 
 
@@ -252,12 +253,18 @@ def _fbx_euler_to_quat(rx_deg: float, ry_deg: float, rz_deg: float, order: int =
     return unity_euler_to_quat(rx_deg, ry_deg, rz_deg, rotation_order=order)
 
 
-_FBX_FIELDS = {b"Lcl Scaling", b"Lcl Rotation", b"PreRotation", b"PostRotation", b"RotationOrder"}
+_FBX_FLAGS = {b"RotationOrder", b"RotationActive"}
+_FBX_FIELDS = {b"Lcl Scaling", b"Lcl Rotation", b"PreRotation", b"PostRotation", *_FBX_FLAGS}
+_FBX_BONE_TYPES = {b"", b"LimbNode", b"Limb", b"Null", b"Root"}
 
 
 def _fbx_rest_rotation(fields) -> Quat | None:
     zero = (0.0, 0.0, 0.0)
+    if not fields.get(b"RotationActive", (0,))[0]:
+        return _fbx_euler_to_quat(*fields.get(b"Lcl Rotation", zero))
     order, = fields.get(b"RotationOrder", (0,))
+    if order == 6:
+        order = 0
     if order not in range(6):
         return None
     pre = _fbx_euler_to_quat(*fields.get(b"PreRotation", zero))
@@ -266,11 +273,13 @@ def _fbx_rest_rotation(fields) -> Quat | None:
     return quat_normalize(quat_mul(quat_mul(pre, local), quat_conjugate(post)))
 
 
-def _fbx_table(names, parents, properties):
+def _fbx_table(names, included, connections, properties):
+    # A skinned Model can also have OO links to non-Model nodes such as Clusters.
+    parents = {child: parent for child, parent in connections if child in names and parent in names}
     scales = {uid: fields[b"Lcl Scaling"] for uid, fields in properties.items() if b"Lcl Scaling" in fields}
     rotations = {uid: _fbx_rest_rotation(properties[uid]) for uid, scale in scales.items()
                  if has_negative_bind_scale(scale)}
-    return _hierarchy(names, parents, scales, rotations, "fbx")
+    return _hierarchy(names, parents, scales, rotations, "fbx", included=included)
 
 
 def _binary_fbx_stream(stream: BinaryIO, size: int) -> BindScaleTable:
@@ -283,7 +292,7 @@ def _binary_fbx_stream(stream: BinaryIO, size: int) -> BindScaleTable:
     version, = unpack_from("<I", data, 23)
     header = Struct("<QQQB" if version >= 7500 else "<IIIB")
     remaining = _MAX_NODES
-    names, properties, parents = {}, {}, {}
+    names, properties, included, connections = {}, {}, set(), []
 
     def nodes(pos, limit, *, root=False):
         """Yield with the stream at the property list. Skip unread subtrees on resume."""
@@ -320,41 +329,43 @@ def _binary_fbx_stream(stream: BinaryIO, size: int) -> BindScaleTable:
                 if tag == b"C" and count >= 3:
                     relation, child, parent = _properties(stream, body, 3)
                     if relation == b"OO" and type(child) is int and type(parent) is int:
-                        parents[child] = parent
+                        connections.append((child, parent))
                 continue
             if tag != b"Model":
                 continue
-            uid, name = _properties(stream, body, 2)
+            uid, name, *subclass = _properties(stream, body, 3 if count >= 3 else 2)
             if count < 2 or type(uid) is not int or not isinstance(name, bytes):
                 raise ValueError("Invalid FBX model")
-            names[uid] = name.removesuffix(b"\x00\x01Model").removeprefix(b"Model::").decode("utf-8")
+            names[uid] = name.removesuffix(b"\x00\x01Model").removeprefix(b"Model::").decode("utf-8", errors="replace")
+            if not subclass or subclass[0] in _FBX_BONE_TYPES:
+                included.add(uid)
             for block, props, stop, _ in nodes(body, end):
                 if block != b"Properties70":
                     continue
                 for key, last, _, length in nodes(props, stop):
-                    if key != b"P":
+                    if key != b"P" or length < 5:
                         continue
                     field_name, = _properties(stream, last, 1)
                     if field_name not in _FBX_FIELDS:
                         continue
-                    required = 5 if field_name == b"RotationOrder" else 7
+                    required = 5 if field_name in _FBX_FLAGS else 7
                     if length < required:
-                        raise ValueError("Incomplete FBX transform property")
+                        continue
                     values = tuple(_properties(stream, last, required - 1)[3:])
                     if not all(isinstance(v, (float, int)) and isfinite(v) for v in values):
                         raise ValueError("Invalid FBX transform property")
                     properties.setdefault(uid, {})[field_name] = values
     if not found_objects:
         raise ValueError("Missing FBX Objects section")
-    return _fbx_table(names, parents, properties)
+    return _fbx_table(names, included, connections, properties)
 
 
 _ASCII_TOKEN = re.compile(
-    rb';[^\r\n]*|Model:\s*(-?\d+)\s*,\s*"Model::([^"\r\n]+)"\s*,\s*"[^"\r\n]*"\s*\{'
+    rb';[^\r\n]*|Model:\s*(-?\d+)\s*,\s*"Model::([^"\r\n]+)"\s*,\s*"([^"\r\n]*)"\s*\{'
     rb'|P:\s*"(Lcl Scaling|Lcl Rotation|PreRotation|PostRotation)"\s*,(?:\s*"[^"\r\n]*"\s*,){3}'
     rb'\s*([+\d.eE-]+)\s*,\s*([+\d.eE-]+)\s*,\s*([+\d.eE-]+)'
-    rb'|P:\s*"RotationOrder"\s*,(?:\s*"[^"\r\n]*"\s*,){3}\s*(-?\d+)'
-    rb'|C:\s*"OO"\s*,\s*(-?\d+)\s*,\s*(-?\d+)|"[^"\r\n]*"|[{}]'
+    rb'|P:\s*"(RotationOrder|RotationActive)"\s*,(?:\s*"[^"\r\n]*"\s*,){3}\s*(-?\d+)'
+    rb'|C:\s*"OO"\s*,\s*(-?\d+)\s*,\s*(-?\d+)|\b(?:Model|P|C):|"[^"\r\n]*"|[{}]'
 )
 
 
@@ -363,23 +374,31 @@ def parse_fbx_bind_scales(data: bytes) -> BindScaleTable:
         raise ValueError("FBX exceeds the size limit")
     if data.startswith(_BINARY):
         return _binary_fbx_stream(BytesIO(data), len(data))
-    names, properties, parents = {}, {}, {}
+    names, properties, included, connections = {}, {}, set(), []
     depth = model_depth = 0
     uid = None
-    for index, match in enumerate(_ASCII_TOKEN.finditer(data)):
-        if index >= _MAX_NODES or depth > _MAX_DEPTH:
+    remaining = _MAX_NODES
+    for match in _ASCII_TOKEN.finditer(data):
+        if match[0].startswith((b"Model:", b"P:", b"C:")):
+            remaining -= 1
+        if remaining < 0 or depth > _MAX_DEPTH:
             raise ValueError("FBX node limit exceeded")
         if match[1]:
             uid = int(match[1])
-            names[uid] = match[2].decode("utf-8")
+            names[uid] = match[2].decode("utf-8", errors="replace")
+            if match[3] in _FBX_BONE_TYPES:
+                included.add(uid)
             depth += 1
             model_depth = depth
-        elif match[3] and uid is not None:
-            properties.setdefault(uid, {})[match[3]] = tuple(map(float, match.group(4, 5, 6)))
-        elif match[7] and uid is not None:
-            properties.setdefault(uid, {})[b"RotationOrder"] = (int(match[7]),)
-        elif match[8]:
-            parents[int(match[8])] = int(match[9])
+        elif match[4] and uid is not None:
+            values = tuple(map(float, match.group(5, 6, 7)))
+            if not all(isfinite(v) for v in values):
+                raise ValueError("Invalid FBX transform property")
+            properties.setdefault(uid, {})[match[4]] = values
+        elif match[8] and uid is not None:
+            properties.setdefault(uid, {})[match[8]] = (int(match[9]),)
+        elif match[10]:
+            connections.append((int(match[10]), int(match[11])))
         elif match[0] == b"{":
             depth += 1
         elif match[0] == b"}":
@@ -390,7 +409,7 @@ def parse_fbx_bind_scales(data: bytes) -> BindScaleTable:
                 raise ValueError("Unexpected FBX closing brace")
     if depth or not names:
         raise ValueError("Invalid ASCII FBX models")
-    return _fbx_table(names, parents, properties)
+    return _fbx_table(names, included, connections, properties)
 
 
 def parse_unity_prefab_bind_scales(text: str) -> BindScaleTable:
@@ -411,7 +430,10 @@ def parse_unity_prefab_bind_scales(text: str) -> BindScaleTable:
             objects[uid] = parse_string(value)
         elif kind == "4" and key in ("m_GameObject", "m_Father"):
             target = transforms if key == "m_GameObject" else parents
-            target[uid] = int(dict(flow_mapping(value)).get("fileID", "0"))
+            reference = dict(flow_mapping(value))
+            if key == "m_Father" and "guid" in reference:
+                continue
+            target[uid] = int(reference.get("fileID", "0"))
         elif kind == "4" and key == "m_LocalScale":
             scales[uid] = parse_vector(value, "xyz")
         elif kind == "4" and key == "m_LocalRotation":
@@ -424,15 +446,15 @@ def parse_unity_prefab_bind_scales(text: str) -> BindScaleTable:
     return _hierarchy(names, parents, scales, rotations, "prefab")
 
 
-def _anim_rest_rotation(track: TransformTrack) -> Quat | None:
+def _anim_rest_rotation(track: TransformTrack, start: float) -> Quat | None:
     if track.rotation and all(track.rotation):
         modes = track.curve_meta("rotation")[:2]
         channels = align_quaternion_keys(packed_rotation_samples(track.rotation), [modes] * 4)
-        x, y, z, w = (evaluate_curve(keys, 0.0, *modes) for keys in channels)
+        x, y, z, w = (evaluate_curve(keys, start, *modes) for keys in channels)
         rotation = (w, x, y, z)
     elif track.euler and all(track.euler):
         pre, post, order = track.curve_meta("euler")
-        angles = tuple(evaluate_curve(keys, 0.0, pre, post) for keys in track.euler)
+        angles = tuple(evaluate_curve(keys, start, pre, post) for keys in track.euler)
         rotation = unity_euler_to_quat(*angles, rotation_order=order if 0 <= order < 6 else 4)
     else:
         return None
@@ -448,19 +470,26 @@ def extract_anim_bind_scales(clip: AnimClipIR) -> BindScaleTable:
         time = start if keys[0].time <= start <= keys[-1].time else keys[0].time
         return evaluate_curve(keys, time)
 
+    scalar_scales = {}
+    for track in clip.float_tracks:
+        if track.class_id != 4 or not track.keyframes:
+            continue
+        prefix, _, axis = track.attribute.partition(".")
+        if prefix == "m_LocalScale" and axis in ("x", "y", "z"):
+            scalar_scales.setdefault(track.path, {})[axis] = sample(track.keyframes)
+
     def entries():
         for track in clip.transform_tracks:
-            if not track.scale or not all(track.scale):
+            axes = scalar_scales.pop(track.path, {})
+            if not axes and not (track.scale and all(track.scale)):
                 continue
-            scale = tuple(map(sample, track.scale))
-            rotation = None
-            if has_negative_bind_scale(scale) and (track.rotation or track.euler):
-                # Scale capture follows clip start, while reference rotation is authored at zero.
-                modes = track.curve_meta("scale")[:2]
-                at_zero = tuple(evaluate_curve(keys, 0.0, *modes) for keys in track.scale)
-                if has_negative_bind_scale(at_zero):
-                    rotation = _anim_rest_rotation(track)
+            channels = track.scale or ([], [], [])
+            scale = tuple(sample(keys) if keys else axes.get(axis, 1.0)
+                          for axis, keys in zip("xyz", channels, strict=True))
+            rotation = _anim_rest_rotation(track, start) if has_negative_bind_scale(scale) else None
             yield track.path, scale, rotation
+        for path, axes in scalar_scales.items():
+            yield path, tuple(axes.get(axis, 1.0) for axis in "xyz"), None
 
     return _table(entries(), "anim")
 

@@ -28,7 +28,7 @@ from ..platform.action_io import (
     slot_binding_key,
     supports_slotted_actions,
 )
-from ..platform.clip_properties import CLIP_TYPE_KEY, get_clip_property, key_slot_count
+from ..platform.clip_properties import CLIP_TYPE_KEY, get_binding_property, get_clip_property, key_slot_count
 from ..platform.namespace import RIG_PROPERTY, rig_options
 from ..platform.rig_inspector import inspect_anim_target, inspect_armature
 from ..platform.session_state import cache_revision, refresh_action_sync_status, watch_history
@@ -240,8 +240,12 @@ def _scan_visibility(armature, actions, *, scene=None):
             slot = find_action_slot(action, armature, "OBJECT", bindings=bindings)
             if get_clip_property(action, slot, CLIP_TYPE_KEY) is not None:
                 imported.add(uid)
-    identities = tuple((mesh.name, mesh.session_uid, keys.session_uid) for mesh, keys in mesh_keys)
-    return visible, imported, identities
+    # Keep an animated mesh first for a single live binding lookup on a redraw cache miss.
+    animated, idle = [], []
+    for mesh, keys in mesh_keys:
+        group = animated if keys.animation_data and keys.animation_data.action else idle
+        group.append((mesh.name, mesh.session_uid, keys.session_uid))
+    return visible, imported, tuple(animated + idle)
 
 
 def _filter_visibility(actions, visibility, mode, query):
@@ -350,18 +354,53 @@ def refresh_clip_list_cache(rig, *, scene=None) -> None:
         _inspected_rig_keys.popitem(last=False)
 
 
-def cached_rig_action_mask(rig, actions, *, query=None, scene=None, area=None) -> list[bool]:
+def _active_list_animation(rig, scene, active_object):
+    if rig.animation_data and rig.animation_data.action:
+        return rig.animation_data
+    mesh = rig if rig.type == "MESH" else active_object
+    if mesh is not None and mesh.type == "MESH":
+        keys = mesh.data.shape_keys
+        if keys and keys.animation_data and keys.animation_data.action:
+            return keys.animation_data
+    inspected = _inspected_rig_keys.get((rig.session_uid, scene.session_uid if scene else 0))
+    if inspected:
+        name, mesh_uid, keys_uid = inspected[0]
+        mesh = bpy.data.objects.get(name)
+        if mesh and mesh.session_uid == mesh_uid and mesh.type == "MESH":
+            keys = mesh.data.shape_keys
+            if keys and keys.session_uid == keys_uid and keys.animation_data:
+                return keys.animation_data
+    return None
+
+
+def cached_rig_action_mask(rig, actions, *, query=None, scene=None, area=None, active_object=None) -> list[bool]:
     """Filter the live Action names using cached rig compatibility."""
     scene = scene if scene is not None else getattr(bpy.context, "scene", None)
     if query is not None:
         watch_history()
         _clip_queries[_query_key(rig, scene, area)] = query.casefold()
-    if query is not None and rig.type != "ARMATURE":
         # Native UIList filtering also runs during redraw. Leave scene scans to explicit refresh operations.
         entry = _clip_visibility.get(_visibility_key(rig, actions, scene))
         if entry is None:
-            active = rig.animation_data.action if rig.animation_data else None
-            return [action == active and query.casefold() in action.name.casefold() for action in actions]
+            animation = _active_list_animation(rig, scene, active_object)
+            active = animation.action if animation else None
+            mask = [False] * len(actions)
+            if active is None or query.casefold() not in active.name.casefold():
+                return mask
+            if rig_options(rig).clip_list_filter == "IMPORTED" and CLIP_TYPE_KEY not in active:
+                slot = getattr(animation, "action_slot", None)
+                if slot is None or get_binding_property(
+                    active, slot, CLIP_TYPE_KEY, allow_legacy=False, cached_only=True,
+                ) is None:
+                    return mask
+            # Blender requires one flag per row. Use its native name lookup for the active row.
+            if hasattr(actions, "find"):
+                index = actions.find(active.name)
+                if index >= 0 and actions[index] == active:
+                    mask[index] = True
+            elif active in actions:
+                mask[actions.index(active)] = True
+            return mask
     else:
         entry = _visibility_entry(rig, actions, scene)
     return _filter_visibility(

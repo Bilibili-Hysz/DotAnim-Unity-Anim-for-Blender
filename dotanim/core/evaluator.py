@@ -344,6 +344,7 @@ class DecompilerSlopeReport:
     initial_key_sentinels: int = 0
     affected_tracks: int = 0
     has_unicode_infinity: bool = False
+    affected_rotation_tracks: int = 0
 
     @property
     def has_false_holds(self) -> bool:
@@ -359,7 +360,7 @@ def _sentinel_intervals(channels, *, rotation: bool) -> Iterator[tuple[int, tupl
             yield 0, (axis,)
         if not rotation:
             for index, (left, right) in enumerate(pairwise(keys), 1):
-                if isinf(right.in_slope) and isfinite(left.out_slope) and abs(left.value - right.value) <= 1e-6:
+                if isinf(right.in_slope) and abs(left.out_slope) <= 1e-6 and abs(left.value - right.value) <= 1e-6:
                     yield index, (axis,)
     if not rotation:
         return
@@ -368,18 +369,19 @@ def _sentinel_intervals(channels, *, rotation: bool) -> Iterator[tuple[int, tupl
         axes = tuple(i for i, key in enumerate(right) if isinf(key.in_slope))
         if not axes or len(axes) == 4 or not all(isfinite(key.out_slope) for key in left):
             continue
-        if not all(abs(left[i].value - right[i].value) <= 1e-6 for i in axes):
+        if not all(abs(left[i].out_slope) <= 1e-6 and abs(left[i].value - right[i].value) <= 1e-6 for i in axes):
             continue
         if any(abs(left[i].value - right[i].value) > 1e-5 for i in range(4) if i not in axes):
             yield index, axes
 
 
 def _decompiler_slopes(clip: AnimClipIR, *, repair: bool) -> tuple[AnimClipIR, DecompilerSlopeReport]:
-    rotations = vectors = initial = affected = 0
+    rotations = vectors = initial = affected = rotation_tracks = 0
     tracks = clip.transform_tracks
     for track_index, track in enumerate(clip.transform_tracks):
         changes = {}
         matched = False
+        previous_rotations = rotations
         for field in ("rotation", "position", "euler", "scale"):
             channels = getattr(track, field)
             if not channels:
@@ -398,15 +400,37 @@ def _decompiler_slopes(clip: AnimClipIR, *, repair: bool) -> tuple[AnimClipIR, D
                         changes[field] = tuple(keys.copy() for keys in channels)
                     for axis in axes:
                         changes[field][axis][index] = replace(channels[axis][index], in_slope=0.0)
+        if rotations > previous_rotations:
+            rotation_tracks += 1
         if matched:
             affected += 1
         if changes:
             if tracks is clip.transform_tracks:
                 tracks = tracks.copy()
             tracks[track_index] = replace(track, **changes)
-    if tracks is not clip.transform_tracks:
-        clip = replace(clip, transform_tracks=tracks)
-    return clip, DecompilerSlopeReport(rotations, vectors, initial, affected, clip.has_unicode_infinity)
+    floats = clip.float_tracks
+    for track_index, track in enumerate(clip.float_tracks):
+        keys = track.keyframes
+        matched = False
+        for index, _ in _sentinel_intervals((keys,), rotation=False):
+            if index == 0:
+                initial += 1
+            else:
+                vectors += 1
+            if repair:
+                if not matched:
+                    keys = keys.copy()
+                keys[index] = replace(keys[index], in_slope=0.0)
+            matched = True
+        if matched:
+            affected += 1
+            if repair:
+                if floats is clip.float_tracks:
+                    floats = floats.copy()
+                floats[track_index] = replace(track, keyframes=keys)
+    if tracks is not clip.transform_tracks or floats is not clip.float_tracks:
+        clip = replace(clip, transform_tracks=tracks, float_tracks=floats)
+    return clip, DecompilerSlopeReport(rotations, vectors, initial, affected, clip.has_unicode_infinity, rotation_tracks)
 
 
 def inspect_decompiler_sentinel_slopes(clip: AnimClipIR) -> DecompilerSlopeReport:
@@ -415,7 +439,7 @@ def inspect_decompiler_sentinel_slopes(clip: AnimClipIR) -> DecompilerSlopeRepor
 
 
 def sanitize_decompiler_sentinel_slopes(clip: AnimClipIR) -> tuple[AnimClipIR, DecompilerSlopeReport]:
-    """Clear only matched incoming tangents, copying affected transform data on write."""
+    """Clear only matched incoming tangents, copying affected curves on write."""
     return _decompiler_slopes(clip, repair=True)
 
 

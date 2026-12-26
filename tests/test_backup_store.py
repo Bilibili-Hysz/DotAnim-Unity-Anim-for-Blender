@@ -32,6 +32,23 @@ class BackupStoreTests(unittest.TestCase):
         self.source.write_bytes(data)
         return store.commit_file_with_backup(self.source, data, max_backups=limit, root=self.root).backup
 
+    def test_streamed_publish_custom_caps_and_restore(self):
+        payload = self.source.with_suffix('.tmp')
+        payload.write_bytes(b'new' * 30000)
+        self.source.write_bytes(b'original')
+        with self.assertRaisesRegex(OSError, 'size limit'):
+            store.commit_file_from_path_with_backup(self.source, payload, root=self.root, max_bytes=7)
+        self.assertEqual(self.source.read_bytes(), b'original')
+        with patch.object(Path, 'read_bytes', side_effect=AssertionError):
+            result = store.commit_file_from_path_with_backup(self.source, payload, root=self.root, max_bytes=8)
+            self.assertEqual(result.stamp, store.capture_sync_stamp(self.source, max_bytes=None))
+            self.assertEqual(result.stamp.sha256, store.file_sha256(payload, max_bytes=None))
+            with self.assertRaisesRegex(OSError, 'size limit'):
+                store.restore_backup_with_stamp(self.source, root=self.root, max_bytes=8)
+            store.restore_backup_with_stamp(self.source, root=self.root, max_bytes=None)
+        self.assertEqual(self.source.read_bytes(), b'original')
+        self.assertEqual(store.latest_backup(self.source, root=self.root).path.read_bytes(), payload.read_bytes())
+
     def test_shared_storage_api(self):
         with patch.dict(os.environ, {'DOTANIM_LOCK_ROOT': str(self.root)}):
             self.assertEqual(store.lock_directory(), self.root / 'locks')

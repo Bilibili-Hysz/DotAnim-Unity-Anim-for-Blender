@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Import and export Unity AnimationClips through Blender's file browser."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
@@ -12,7 +13,11 @@ import bpy
 
 from ..core.ir import ClipType
 from ..pipeline import service
-from ..pipeline.bind_scale_io import fbx_importer_available, import_unity_fbx_file
+from ..pipeline.bind_scale_io import (
+    fbx_importer_available,
+    fbx_importer_supports_bone_axes,
+    import_unity_fbx_file,
+)
 from ..pipeline.clip_inspector import (
     cached_rig_action_mask,
     inspect_rig_clip,
@@ -37,6 +42,7 @@ from ..platform.action_io import active_action_slot, slot_binding_key
 from ..platform.backup_store import (
     capture_sync_stamp,
     check_external_conflict,
+    configured_max_anim_bytes,
     has_backup,
     latest_backup,
 )
@@ -92,7 +98,7 @@ from .preferences import (
     new_rig_defaults,
     prepare_rig,
 )
-from .support import record_error
+from .support import error_detail, record_error
 
 
 @dataclass(frozen=True)
@@ -147,6 +153,19 @@ def _set_io_notice(level: str, text: str, *, summary: str) -> None:
         set_notice(level, text)
 
 
+@contextmanager
+def _batch_progress(context, total):
+    wm = getattr(context, "window_manager", None)
+    if total <= 1 or bpy.app.background or wm is None:
+        yield None
+        return
+    wm.progress_begin(0, total)
+    try:
+        yield wm.progress_update
+    finally:
+        wm.progress_end()
+
+
 def _import_paths(
     operator: bpy.types.Operator,
     context: bpy.types.Context,
@@ -187,43 +206,46 @@ def _import_paths(
     ranges = []
     notice = None
     bind_scale_warning = ""
-    for path in paths:
-        try:
-            result = service.import_anim_file(path, armature, scene_fps=fps, options=options, scene=context.scene)
-            _report_messages(operator, result.warnings, result.info)
-            bind_scale_warning = bind_scale_warning or result.bind_scale_warning
-            if notice is None and result.warnings:
-                notice = ("WARNING", result.warnings[0])
-            if not multiple:
-                details = [
-                    bpy.app.translations.pgettext_rpt(label, CONTEXT).format(count=count)
-                    for label, count in (
-                        ("{count} bones", result.bone_count),
-                        ("{count} BlendShapes", result.blendshape_count),
-                        ("{count} events", result.event_count),
+    with _batch_progress(context, len(paths)) as progress:
+        for index, path in enumerate(paths, 1):
+            try:
+                result = service.import_anim_file(path, armature, scene_fps=fps, options=options, scene=context.scene)
+                _report_messages(operator, result.warnings, result.info)
+                bind_scale_warning = bind_scale_warning or result.bind_scale_warning
+                if notice is None and result.warnings:
+                    notice = ("WARNING", result.warnings[0])
+                if not multiple:
+                    details = [
+                        bpy.app.translations.pgettext_rpt(label, CONTEXT).format(count=count)
+                        for label, count in (
+                            ("{count} bones", result.bone_count),
+                            ("{count} BlendShapes", result.blendshape_count),
+                            ("{count} events", result.event_count),
+                        )
+                        if count
+                    ]
+                    message = (
+                        bpy.app.translations.pgettext_rpt("Imported '{name}' ({content})", CONTEXT).format(
+                            name=result.action.name, content=", ".join(details)
+                        )
+                        if details
+                        else bpy.app.translations.pgettext_rpt("Imported '{name}'", CONTEXT).format(name=result.action.name)
                     )
-                    if count
-                ]
-                message = (
-                    bpy.app.translations.pgettext_rpt("Imported '{name}' ({content})", CONTEXT).format(
-                        name=result.action.name, content=", ".join(details)
-                    )
-                    if details
-                    else bpy.app.translations.pgettext_rpt("Imported '{name}'", CONTEXT).format(name=result.action.name)
-                )
-                operator.report({"INFO"}, message)
-            if result.frame_range is not None:
-                ranges.append(result.frame_range)
-            actions.append((result.action.name, result.action.session_uid))
-            keys += result.key_count
-            imported_paths.append(path)
-        except (OSError, ValueError, OverflowError, RuntimeError) as error:
-            _report_messages(operator, getattr(error, "warnings", ()), getattr(error, "info", ()))
-            record_error("Import", error)
-            level = {"WARNING"} if multiple else {"ERROR"}
-            operator.report(level, str(error))
-            if isinstance(error, MissingHumanoidHipsError) or notice is None or notice[0] != "ERROR":
-                notice = ("ERROR", str(error))
+                    operator.report({"INFO"}, message)
+                if result.frame_range is not None:
+                    ranges.append(result.frame_range)
+                actions.append((result.action.name, result.action.session_uid))
+                keys += result.key_count
+                imported_paths.append(path)
+            except (OSError, ValueError, OverflowError, RuntimeError) as error:
+                _report_messages(operator, getattr(error, "warnings", ()), getattr(error, "info", ()))
+                record_error("Import", error)
+                level = {"WARNING"} if multiple else {"ERROR"}
+                operator.report(level, str(error))
+                if isinstance(error, MissingHumanoidHipsError) or notice is None or notice[0] != "ERROR":
+                    notice = ("ERROR", str(error))
+            if progress is not None:
+                progress(index)
     if notice is not None:
         level, text = notice
         summary = "Import failed\n{details}" if level == "ERROR" else "Import warning\n{details}"
@@ -356,6 +378,20 @@ class DOTANIM_OT_import_unity_fbx(FilePicker, bpy.types.Operator):
             return False
         return True
 
+    def invoke(self, context, event):
+        if self.properties.is_property_set("filepath") and self.filepath:
+            return self.execute(context)
+        if (folder := preferred_io_directory()) is not None:
+            self.filepath = join(folder, "")
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def draw(self, context):
+        if fbx_importer_supports_bone_axes():
+            self.layout.prop(self, "primary_bone_axis")
+            self.layout.prop(self, "secondary_bone_axis")
+        self.layout.prop(self, "use_anim")
+
     def execute(self, context):
         path = Path(bpy.path.abspath(self.filepath))
         if path.suffix.lower() != ".fbx" or not path.is_file():
@@ -368,7 +404,8 @@ class DOTANIM_OT_import_unity_fbx(FilePicker, bpy.types.Operator):
             )
         except (RuntimeError, OSError, ValueError) as error:
             record_error("Import", error)
-            self.report({"ERROR"}, "FBX import failed")
+            message = bpy.app.translations.pgettext_rpt("FBX import failed: {error}", CONTEXT)
+            self.report({"ERROR"}, message.format(error=error_detail(error)))
             return {"CANCELLED"}
         if result is None:
             return {"CANCELLED"}
@@ -902,11 +939,13 @@ class DOTANIM_OT_quick_reexport(bpy.types.Operator):
             if displayed is not None and Path(bpy.path.abspath(str(displayed))).resolve() != target:
                 approved = False
             newer = read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION
-            changed, live = check_external_conflict(target, get_sync_stamp(action, slot), verify_hash=True)
+            changed, live = check_external_conflict(
+                target, get_sync_stamp(action, slot), verify_hash=True, max_bytes=configured_max_anim_bytes(),
+            )
             copied = is_copied_or_renamed_action(action, slot)
             if approved and live is not None and not (newer or changed or copied):
                 return self.execute(context)
-            self._reviewed_stamp = capture_sync_stamp(target) if live is None else live
+            self._reviewed_stamp = capture_sync_stamp(target, max_bytes=configured_max_anim_bytes()) if live is None else live
         except (OSError, ValueError, RuntimeError) as error:
             _export_messages(self, (), error=error, context=context)
             return {"CANCELLED"}
@@ -982,7 +1021,7 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
             slot = service.resolve_export_slot(action, rig, scene=getattr(context, "scene", None))
             target = service.resolve_linked_export_path(action, slot)
             self._selected = latest_backup(target)
-            self._reviewed_stamp = capture_sync_stamp(target)
+            self._reviewed_stamp = capture_sync_stamp(target, max_bytes=configured_max_anim_bytes())
             if self._reviewed_stamp is None:
                 raise ValueError("The linked file has changed or has no verified baseline")
             baseline = get_sync_stamp(action, slot)
@@ -1102,9 +1141,11 @@ class DOTANIM_OT_batch_export_clips(_TargetOperator, bpy.types.Operator):
                 rig, candidates, filter_mode=rig_options(rig).clip_list_filter, scene=context.scene
             )
         actions = [action for action, show in zip(candidates, visible, strict=True) if show]
-        result = service.batch_export_actions(
-            actions, rig, target, options=options, scene=context.scene, report_warnings=partial(_export_messages, self)
-        )
+        with _batch_progress(context, len(actions)) as progress:
+            result = service.batch_export_actions(
+                actions, rig, target, options=options, scene=context.scene,
+                report_warnings=partial(_export_messages, self), progress=progress,
+            )
         for name, error in result.failed:
             self.report(
                 {"WARNING"},
@@ -1230,6 +1271,7 @@ class DOTANIM_FH_anim_import(bpy.types.FileHandler):
 
 def draw_import_menu(menu: bpy.types.Menu, context: bpy.types.Context) -> None:
     """Expose Unity import in Blender's File menu."""
+    menu.layout.operator("dotanim.import_unity_fbx", text="Unity FBX (.fbx)", text_ctxt=CONTEXT)
     menu.layout.operator(
         "dotanim.import_clip",
         text="Unity AnimationClip (.anim)",

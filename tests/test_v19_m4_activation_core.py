@@ -40,6 +40,12 @@ def _activation_binding(path="Prop", **changes):
 
 
 class ActivationCoreTests(unittest.TestCase):
+    def test_toggle_near_crop_boundary_overrides_first_float32_time(self):
+        track = make_activation_float_track('Child', [(0, 0), (100 + 1e-6, 1), (101, 0)])
+        self.assertEqual([k.value for k in crop_activation_track(track, 100, 102).keyframes], [1, 0])
+        shifted = crop_activation_track(track, 100, 102, offset=100)
+        self.assertEqual([k.value for k in shifted.keyframes], [0, 1, 0])
+
     def test_equal_activation_values_require_flat_or_stepped_intervals(self):
         track = FloatTrack("Prop", "m_IsActive", 1, [Keyframe(0, 0), Keyframe(1, 0)])
         left, right = track.keyframes

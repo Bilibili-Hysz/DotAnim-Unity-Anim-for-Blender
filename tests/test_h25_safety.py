@@ -14,7 +14,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import _core_import  # noqa: F401 - load the standalone package without Blender
-from dotanim.core.codec import parse_anim_text, write_anim_file, write_anim_text
+from dotanim.core.codec import parse_anim_text, write_anim_file, write_anim_stream, write_anim_text
 from dotanim.core.ir import AnimClipIR, AnimEvent, FloatTrack, Keyframe, TransformTrack
 from dotanim.platform import backup_store, managed_storage
 
@@ -78,6 +78,16 @@ class ExportSafetyTests(unittest.TestCase):
         for name in ('store_exported_transform_bindings', 'mark_action_synced', 'approve_export_path',
                      'refresh_action_sync_status'):
             self.enterContext(patch.object(service, name))
+
+    def test_size_warning_and_streaming_import(self):
+        with (patch.object(service, 'configured_max_anim_bytes', return_value=64),
+              patch.object(service.bpy.app.translations, 'pgettext_iface', side_effect=lambda text, *_: text)):
+            result = self.export(self.copy)
+        self.assertTrue(any('Max .anim File Size (MiB)' in message for message in result.warnings))
+        with patch.object(service, 'read_anim_bytes', side_effect=AssertionError):
+            clip, stamp = service._load_clip(self.copy, max_bytes=None)
+        self.assertEqual(stamp, backup_store.capture_sync_stamp(self.copy))
+        self.assertEqual(clip.name, 'Test')
 
     def link(self, data):
         self.source.write_bytes(data)
@@ -145,9 +155,9 @@ class ExportSafetyTests(unittest.TestCase):
         for target in (self.source, self.copy):
             def race(*args, **kwargs):
                 target.write_bytes(external)
-                return write_anim_text(*args, **kwargs)
+                return write_anim_stream(*args, **kwargs)
 
-            with patch.object(service, 'write_anim_text', side_effect=race), self.assertRaises(
+            with patch.object(service, 'write_anim_stream', side_effect=race), self.assertRaises(
                 backup_store.ExternalConflictError
             ):
                 self.export(target)
@@ -247,10 +257,10 @@ class ExportSafetyTests(unittest.TestCase):
 
         def relink(*args, **kwargs):
             metadata.set_source_path(self.action, self.source, self.slot)
-            return write_anim_text(*args, **kwargs)
+            return write_anim_stream(*args, **kwargs)
 
         before = backup_store.latest_backup(self.copy)
-        with patch.object(service, 'write_anim_text', side_effect=relink), self.assertRaises(
+        with patch.object(service, 'write_anim_stream', side_effect=relink), self.assertRaises(
             backup_store.ExternalConflictError
         ):
             self.quick()

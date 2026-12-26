@@ -1055,13 +1055,14 @@ def import_extra_transforms(
         for name, track in by_bone.items():
             if not name or name not in rig.bones:
                 continue
-            if (track.rotation or track.euler) and (offset := bind_compensation.rot_offsets.get(name)):
+            if (any(track.rotation or ()) or any(track.euler or ())) and (
+                offset := bind_compensation.rot_offsets.get(name)
+            ):
                 applied.rot_offsets[name] = offset
-            if not track.scale:
+            if not any(track.scale or ()):
                 continue
             if bind := bind_compensation.scales.get(name):
                 by_bone[name] = replace(track, scale=normalize_scale_channels(track.scale, bind))
-                applied.scales[name] = bind
                 continue
             scale = _constant_bone_scale(track.scale)
             if scale and sum(value < 0 for value in scale) % 2:
@@ -1070,7 +1071,7 @@ def import_extra_transforms(
                      for keys in track.scale):
                 non_unit += 1
         if action is not None:
-            set_bind_compensation_snapshot(action, applied, slot)
+            set_bind_compensation_snapshot(action, bind_compensation, slot)
         if mirrored:
             message = bpy.app.translations.pgettext_iface(
                 "Bones with mirrored scale ({count}) may deform if the FBX rest pose differs. Original scale retained. "

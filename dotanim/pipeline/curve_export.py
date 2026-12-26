@@ -232,19 +232,36 @@ def humanoid_sample_frames(
     return [frame for frame in frames if frame not in removed]
 
 
+_MIN_NORMAL_F32_BITS = 0x00800000
+_NEG_MIN_NORMAL_F32_BITS = 0x80800000
+
+
 def _previous_float32(value: float) -> float:
-    (bits,) = unpack("<I", pack("<f", value))
-    previous = 0x80000001 if float32(value) == 0 else bits + (1 if value < 0 else -1)
-    return unpack("<f", pack("<I", previous))[0]
+    """Step in the normal binary32 range shared by Unity and Blender with FTZ/DAZ."""
+    bits, = unpack("<I", pack("<f", value))
+    if bits & 0x7FFFFFFF < _MIN_NORMAL_F32_BITS:
+        previous = _NEG_MIN_NORMAL_F32_BITS
+    elif bits == _MIN_NORMAL_F32_BITS:
+        return 0.0
+    else:
+        previous = bits + 1 if value < 0 else bits - 1
+    result, = unpack("<f", pack("<I", previous))
+    if not result < float32(value):
+        raise ValueError("No smaller binary32 frame")
+    return result
+
+
+def _next_float32(value: float) -> float:
+    return -_previous_float32(-value) or 0.0
 
 
 def jump_guard_time(start: float, end: float, rate: float) -> float | None:
     """Place the approach key strictly between its neighbors at Unity's time precision."""
     guard = end - min(1e-3 / rate, 0.05 * (end - start))
     guard32 = float32(guard)
-    if guard32 == float32(end):
+    if guard32 == float32(end) or 0.0 < abs(guard32) < 2.0 ** -126:
         guard32 = _previous_float32(end)
-    return guard32 if float32(start) < guard32 else None
+    return guard32 if float32(start) < guard32 < float32(end) and end - guard32 > 0.0 else None
 
 
 def _probe_controls(v, one, two, w, x1, x2):
@@ -775,7 +792,7 @@ def _set_jump_probes(grid: ExportGrid, seams: set[float], reflections: set[float
     # output knot fixed and evaluate the next representable frame on its right.
     for index, frame in enumerate(knots):
         if frame in seams or (frame in reflections and frame < last):
-            after = -_previous_float32(-frame)
+            after = _next_float32(frame)
             if frame in reflections:
                 # Cross Blender's snap tolerance on backwards CONSTANT intervals.
                 after = max(after, frame + 5e-4)
