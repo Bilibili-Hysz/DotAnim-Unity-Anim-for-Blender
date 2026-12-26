@@ -42,8 +42,14 @@ class FbxImportResult:
 
 
 def _fbx_importer():
+    version = getattr(getattr(bpy, "app", None), "version", (0, 0, 0))
+    # Blender 5's native importer avoids mapping Phong reflection to metallic.
+    if isinstance(version, tuple) and version >= (5, 0, 0):
+        importers = (("wm", "fbx_import"), ("import_scene", "fbx"))
+    else:
+        importers = (("import_scene", "fbx"), ("wm", "fbx_import"))
     # An unregistered Blender operator can still expose a proxy that fails on poll().
-    for namespace, name in (("import_scene", "fbx"), ("wm", "fbx_import")):
+    for namespace, name in importers:
         try:
             op = getattr(getattr(bpy.ops, namespace), name)
             if op.poll():

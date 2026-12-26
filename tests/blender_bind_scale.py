@@ -410,9 +410,27 @@ class BindScale(ClipOperators):
         self.check_vector(bind_scale_io.read_bone_bind_scale(imported, MUSCLE), BIND)
         self.assertFalse(bind_scale_io.read_rig_bind_scales(self.arm))
 
+    def test_fbx_importer_version_priority(self):
+        with patch.object(bind_scale_io, 'bpy') as api:
+            legacy = api.ops.import_scene.fbx
+            native = api.ops.wm.fbx_import
+            for version, preferred, fallback in (
+                ((4, 5, 0), legacy, native),
+                ((5, 0, 0), native, legacy),
+                ((5, 3, 0), native, legacy),
+            ):
+                with self.subTest(version=version):
+                    api.app.version = version
+                    preferred.poll.return_value = True
+                    fallback.poll.return_value = True
+                    self.assertIs(bind_scale_io._fbx_importer(), preferred)
+                    preferred.poll.return_value = False
+                    self.assertIs(bind_scale_io._fbx_importer(), fallback)
+
     def test_fbx_importer_availability_and_cancel(self):
         path = self.directory / 'cancelled.fbx'
         with patch.object(bind_scale_io, 'bpy', Mock(data=bpy.data)) as api:
+            api.app.version = (4, 5, 0)
             api.ops.import_scene.fbx.poll.side_effect = AttributeError('disabled')
             fallback = api.ops.wm.fbx_import
             fallback.poll.return_value = False
@@ -455,6 +473,7 @@ class BindScale(ClipOperators):
             }
             fallback.get_rna_type.return_value.properties = common
             with patch.object(bind_scale_io, 'bpy', Mock(data=bpy.data)) as api:
+                api.app.version = (4, 5, 0)
                 api.ops.import_scene.fbx = importer
                 api.ops.wm.fbx_import = fallback
                 self.assertEqual(bpy.ops.dotanim.import_unity_fbx(filepath=str(path)), {'FINISHED'})
