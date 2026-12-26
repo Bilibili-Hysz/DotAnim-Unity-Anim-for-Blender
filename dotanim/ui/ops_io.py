@@ -10,10 +10,9 @@ from pathlib import Path
 
 import bpy
 
-from ..core.bind_scale import load_bind_scales_from_file
 from ..core.ir import ClipType
 from ..pipeline import service
-from ..pipeline.bind_scale_io import apply_bind_scale_table
+from ..pipeline.bind_scale_io import fbx_importer_available, import_unity_fbx_file
 from ..pipeline.clip_inspector import (
     cached_rig_action_mask,
     inspect_rig_clip,
@@ -86,7 +85,7 @@ from .file_browser import (
     revalidate_picker,
     selected_paths,
 )
-from .ops_mapping import load_avatar_mapping
+from .ops_mapping import load_avatar_mapping, report_negative_bind_parents
 from .preferences import (
     export_defaults,
     import_frame_defaults,
@@ -187,10 +186,12 @@ def _import_paths(
     imported_paths = []
     ranges = []
     notice = None
+    bind_scale_warning = ""
     for path in paths:
         try:
             result = service.import_anim_file(path, armature, scene_fps=fps, options=options, scene=context.scene)
             _report_messages(operator, result.warnings, result.info)
+            bind_scale_warning = bind_scale_warning or result.bind_scale_warning
             if notice is None and result.warnings:
                 notice = ("WARNING", result.warnings[0])
             if not multiple:
@@ -226,7 +227,10 @@ def _import_paths(
     if notice is not None:
         level, text = notice
         summary = "Import failed\n{details}" if level == "ERROR" else "Import warning\n{details}"
-        _set_io_notice(level, text, summary=summary)
+        if level == "WARNING" and bind_scale_warning:
+            set_notice(level, summary, details=bind_scale_warning, actions=("CAPTURE_BIND_SCALE",))
+        else:
+            _set_io_notice(level, text, summary=summary)
     if ranges:
         set_scene_frame_range(context.scene, min(start for start, _ in ranges), max(end for _, end in ranges))
     if multiple:
@@ -321,12 +325,7 @@ class _ImportSettings:
             )
 
 
-def _fbx_import_available(namespace, name):
-    # Blender may return an operator proxy even when the importer is disabled.
-    try:
-        return hasattr(namespace, name) and getattr(namespace, name).poll()
-    except (AttributeError, RuntimeError):
-        return False
+_BONE_AXES = tuple((axis, axis, "") for axis in ["X", "Y", "Z", "-X", "-Y", "-Z"])
 
 
 class DOTANIM_OT_import_unity_fbx(FilePicker, bpy.types.Operator):
@@ -342,50 +341,52 @@ class DOTANIM_OT_import_unity_fbx(FilePicker, bpy.types.Operator):
         name="File Path", translation_context=CONTEXT, subtype="FILE_PATH", options={"SKIP_SAVE"}
     )
     filter_glob: bpy.props.StringProperty(default="*.fbx", options={"HIDDEN", "SKIP_SAVE"})
-    ignore_leaf_bones: bpy.props.BoolProperty(name="Ignore Leaf Bones", translation_context=CONTEXT, default=False)
-    automatic_bone_orientation: bpy.props.BoolProperty(
-        name="Automatic Bone Orientation", translation_context=CONTEXT, default=False
+    primary_bone_axis: bpy.props.EnumProperty(
+        name="Primary Bone Axis", translation_context=CONTEXT, items=_BONE_AXES, default="Y",
     )
-    import_animations: bpy.props.BoolProperty(name="Import Animations", translation_context=CONTEXT, default=False)
+    secondary_bone_axis: bpy.props.EnumProperty(
+        name="Secondary Bone Axis", translation_context=CONTEXT, items=_BONE_AXES, default="X",
+    )
+    use_anim: bpy.props.BoolProperty(name="Import Animations", translation_context=CONTEXT, default=False)
+
+    @classmethod
+    def poll(cls, context):
+        if not fbx_importer_available():
+            cls.poll_message_set("Blender's FBX importer is unavailable")
+            return False
+        return True
 
     def execute(self, context):
         path = Path(bpy.path.abspath(self.filepath))
         if path.suffix.lower() != ".fbx" or not path.is_file():
             self.report({"ERROR"}, "Select an FBX file")
             return {"CANCELLED"}
-        before = {obj.session_uid for obj in bpy.data.objects if obj.type == "ARMATURE"}
         try:
-            if _fbx_import_available(bpy.ops.import_scene, "fbx"):
-                result = bpy.ops.import_scene.fbx(
-                    filepath=str(path), ignore_leaf_bones=self.ignore_leaf_bones,
-                    automatic_bone_orientation=self.automatic_bone_orientation, use_anim=self.import_animations,
-                )
-            elif _fbx_import_available(bpy.ops.wm, "fbx_import"):
-                result = bpy.ops.wm.fbx_import(filepath=str(path))
-            else:
-                self.report({"ERROR"}, "Blender's FBX importer is unavailable")
-                return {"CANCELLED"}
+            result = import_unity_fbx_file(
+                context, path, primary_bone_axis=self.primary_bone_axis,
+                secondary_bone_axis=self.secondary_bone_axis, use_anim=self.use_anim,
+            )
         except (RuntimeError, OSError, ValueError) as error:
             record_error("Import", error)
             self.report({"ERROR"}, "FBX import failed")
             return {"CANCELLED"}
-        if "FINISHED" not in result:
+        if result is None:
             return {"CANCELLED"}
-        rigs = [obj for obj in bpy.data.objects if obj.type == "ARMATURE" and obj.session_uid not in before]
-        if not rigs:
+        if not result.armatures:
             self.report({"INFO"}, "Imported FBX without armatures")
             return {"FINISHED"}
-        rigs[0].select_set(True)
-        context.view_layer.objects.active = rigs[0]
-        try:
-            table = load_bind_scales_from_file(path)
-            count = sum(apply_bind_scale_table(rig, table) for rig in rigs)
-        except (OSError, ValueError, RuntimeError, OverflowError, TypeError) as error:
-            record_error("Import", error)
+        report_negative_bind_parents(self, result.non_leaf_negative_bones)
+        if result.capture_error is not None:
+            record_error("Import", result.capture_error)
             self.report({"WARNING"}, "FBX imported, but bind scale capture failed")
             return {"FINISHED"}
-        message = bpy.app.translations.pgettext_iface("Imported {rigs} armatures. Recorded {count} bind scales.", CONTEXT)
-        self.report({"INFO"}, message.format(rigs=len(rigs), count=count))
+        message = bpy.app.translations.pgettext_rpt(
+            "Imported {rigs} armatures. Recorded {count} bind scales ({rot} mirrored rotations)." if result.rot_offset_count
+            else "Imported {rigs} armatures. Recorded {count} bind scales.", CONTEXT,
+        )
+        self.report({"INFO"}, message.format(
+            rigs=len(result.armatures), count=result.bind_scale_count, rot=result.rot_offset_count,
+        ))
         return {"FINISHED"}
 
 

@@ -46,6 +46,7 @@ SETTINGS = "unity_anim_clip_settings"
 METADATA = "unity_anim_clip_metadata"
 BLENDSHAPE_PATHS = "unity_anim_clip_blendshape_paths"
 UNITY_BIND_SCALE_KEY = "unity_bind_scale"
+UNITY_BIND_SCALE_COUNT_KEY = "unity_bind_scale_count"
 UNITY_BIND_ROT_OFFSET_KEY = "unity_bind_rot_offset"
 BIND_SCALE_SNAPSHOT = "unity_anim_bind_scale_snapshot"
 BIND_ROT_OFFSET_SNAPSHOT = "unity_anim_bind_rot_offset_snapshot"
@@ -76,6 +77,7 @@ MOTION_PROPERTIES = {"MotionT": MOTION_T, "MotionQ": MOTION_Q}
 
 BLEND_PROPERTY_SPECS: tuple[BlendPropertySpec, ...] = (
     BlendPropertySpec(UNITY_BIND_SCALE_KEY, "Bone", 1, "metadata_json", True, "Original Unity bind local scale"),
+    BlendPropertySpec(UNITY_BIND_SCALE_COUNT_KEY, "Armature", 1, "scalar_flag", True, "Cached count of bones with stored bind scales"),
     BlendPropertySpec(UNITY_BIND_ROT_OFFSET_KEY, "Bone", 1, "metadata_json", True, "Mirrored bone rest rotation offset"),
     BlendPropertySpec(BIND_SCALE_SNAPSHOT, "Action/Slot", 1, "metadata_json", True, "Bind scales applied during scale import"),
     BlendPropertySpec(BIND_ROT_OFFSET_SNAPSHOT, "Action/Slot", 1, "metadata_json", True, "Applied rest rotation offsets"),

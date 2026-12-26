@@ -3,12 +3,14 @@
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from io import BytesIO, SEEK_END
 import json
 from math import acos, hypot, isfinite
 from operator import mul, truediv
 from pathlib import Path
 import re
 from struct import Struct, unpack_from
+from typing import BinaryIO
 
 from .codec import DEFAULT_MAX_ANIM_BYTES, parse_anim_file
 from .evaluator import align_quaternion_keys, evaluate_curve, packed_rotation_samples
@@ -79,6 +81,16 @@ def remove_bind_rot_offset(local_rot_blender: Quat, offset: Quat) -> Quat:
 
 def denormalize_rot_sample(unity_rot: Quat, offset_blender: Quat) -> Quat:
     return quat_normalize(quat_mul(unity_rot, blender_bone_quat_to_unity(quat_conjugate(offset_blender))))
+
+
+@dataclass(frozen=True, slots=True)
+class BindCompensation:
+    scales: dict[str, Vec3] = field(default_factory=dict)
+    rot_offsets: dict[str, Quat] = field(default_factory=dict)
+
+    @property
+    def empty(self) -> bool:
+        return not self.scales and not self.rot_offsets
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,23 +216,31 @@ _NUMBERS = {
 }
 
 
-def _properties(data, pos, end, count):
+def _read_exact(stream: BinaryIO, size: int) -> bytes:
+    data = stream.read(size)
+    if len(data) != size:
+        raise ValueError("Truncated FBX data")
+    return data
+
+
+def _properties(stream: BinaryIO, end: int, count: int):
     """Decode only the needed scalar prefix. Never unpack array properties."""
+    pos = stream.tell()
     values = []
     for _ in range(count):
         if pos >= end:
             raise ValueError("Missing FBX property")
-        code = data[pos]
+        code = _read_exact(stream, 1)[0]
         pos += 1
         if code == ord("S") and pos + 4 <= end:
-            size, = unpack_from("<I", data, pos)
+            size, = unpack_from("<I", _read_exact(stream, 4))
             pos += 4
             if size > _MAX_PATH or pos + size > end:
                 raise ValueError("Invalid FBX string length")
-            values.append(data[pos:pos + size])
+            values.append(_read_exact(stream, size))
             pos += size
         elif (number := _NUMBERS.get(code)) and pos + number.size <= end:
-            values.append(number.unpack_from(data, pos)[0])
+            values.append(number.unpack(_read_exact(stream, number.size))[0])
             pos += number.size
         else:
             raise ValueError("Invalid FBX scalar property")
@@ -253,8 +273,12 @@ def _fbx_table(names, parents, properties):
     return _hierarchy(names, parents, scales, rotations, "fbx")
 
 
-def _binary_fbx(data):
-    if len(data) < 27 or data[21:23] != b"\x1a\x00":
+def _binary_fbx_stream(stream: BinaryIO, size: int) -> BindScaleTable:
+    if size > _MAX_FBX_BYTES:
+        raise ValueError("FBX exceeds the size limit")
+    stream.seek(0)
+    data = _read_exact(stream, 27)
+    if size < 27 or not data.startswith(_BINARY + b"\x1a\x00"):
         raise ValueError("Invalid FBX header")
     version, = unpack_from("<I", data, 23)
     header = Struct("<QQQB" if version >= 7500 else "<IIIB")
@@ -262,58 +286,61 @@ def _binary_fbx(data):
     names, properties, parents = {}, {}, {}
 
     def nodes(pos, limit, *, root=False):
+        """Yield with the stream at the property list. Skip unread subtrees on resume."""
         nonlocal remaining
+        stream.seek(pos)
         while pos < limit:
             if pos + header.size > limit:
                 raise ValueError("Truncated FBX node")
-            end, count, size, length = header.unpack_from(data, pos)
+            end, count, prop_size, length = header.unpack(_read_exact(stream, header.size))
             pos += header.size
-            if end == count == size == length == 0:
+            if end == count == prop_size == length == 0:
                 if not root and pos != limit:
                     raise ValueError("Invalid FBX terminator")
                 return
             remaining -= 1
-            start = pos + length
-            if remaining < 0 or not length or end > limit or start + size > end or count > size:
+            body = pos + length + prop_size
+            if remaining < 0 or not length or end > limit or body > end or count > prop_size:
                 raise ValueError("Invalid FBX node bounds or node limit exceeded")
-            yield data[pos:start], start, start + size, end, count
+            yield _read_exact(stream, length), body, end, count
+            stream.seek(end)
             pos = end
         if root:
             raise ValueError("Missing FBX terminator")
 
     # Fixed descent: Objects/Model/Properties70/P or Connections/C only.
     found_objects = False
-    for section, _, children, limit, _ in nodes(27, len(data), root=True):
+    for section, children, limit, _ in nodes(27, size, root=True):
         if section not in (b"Objects", b"Connections"):
             continue
         if section == b"Objects":
             found_objects = True
-        for tag, start, body, end, count in nodes(children, limit):
+        for tag, body, end, count in nodes(children, limit):
             if section == b"Connections":
                 if tag == b"C" and count >= 3:
-                    relation, child, parent = _properties(data, start, body, 3)
+                    relation, child, parent = _properties(stream, body, 3)
                     if relation == b"OO" and type(child) is int and type(parent) is int:
                         parents[child] = parent
                 continue
             if tag != b"Model":
                 continue
-            uid, name = _properties(data, start, body, 2)
+            uid, name = _properties(stream, body, 2)
             if count < 2 or type(uid) is not int or not isinstance(name, bytes):
                 raise ValueError("Invalid FBX model")
             names[uid] = name.removesuffix(b"\x00\x01Model").removeprefix(b"Model::").decode("utf-8")
-            for block, _, props, stop, _ in nodes(body, end):
+            for block, props, stop, _ in nodes(body, end):
                 if block != b"Properties70":
                     continue
-                for key, first, last, _, length in nodes(props, stop):
+                for key, last, _, length in nodes(props, stop):
                     if key != b"P":
                         continue
-                    field_name, = _properties(data, first, last, 1)
+                    field_name, = _properties(stream, last, 1)
                     if field_name not in _FBX_FIELDS:
                         continue
                     required = 5 if field_name == b"RotationOrder" else 7
                     if length < required:
                         raise ValueError("Incomplete FBX transform property")
-                    values = tuple(_properties(data, first, last, required)[4:])
+                    values = tuple(_properties(stream, last, required - 1)[3:])
                     if not all(isinstance(v, (float, int)) and isfinite(v) for v in values):
                         raise ValueError("Invalid FBX transform property")
                     properties.setdefault(uid, {})[field_name] = values
@@ -335,7 +362,7 @@ def parse_fbx_bind_scales(data: bytes) -> BindScaleTable:
     if len(data) > _MAX_FBX_BYTES:
         raise ValueError("FBX exceeds the size limit")
     if data.startswith(_BINARY):
-        return _binary_fbx(data)
+        return _binary_fbx_stream(BytesIO(data), len(data))
     names, properties, parents = {}, {}, {}
     depth = model_depth = 0
     uid = None
@@ -462,6 +489,12 @@ def load_bind_scales_from_file(path: Path) -> BindScaleTable:
         if size > _MAX_FBX_BYTES:
             raise ValueError("FBX exceeds the size limit")
         with path.open("rb") as source:
+            if source.read(27).startswith(_BINARY):
+                table = _binary_fbx_stream(source, size)
+                if source.seek(0, SEEK_END) != size:
+                    raise ValueError("FBX size changed while reading")
+                return table
+            source.seek(0)
             data = source.read(size + 1)
         if len(data) != size:
             raise ValueError("FBX size changed while reading")

@@ -267,11 +267,15 @@ def _source_group(attribute, calibration):
     return None
 
 
-def sampled_rotation_digest(armature, rig, name, fcurves, rate, start):
+def sampled_rotation_digest(armature, rig, name, fcurves, rate, start, bind_rot_offset=None):
     """Bind packed tangents to the sampled pose curves, rest basis and timebase."""
     bone = rig.bones[name]
     curves = _bone_digest(armature, name, fcurves, _curve_digest, location=False, is_active=False)
-    return sha256(_bytes((curves, bone.rest_local, parent_rest(rig, bone), float(rate), float(start)))).hexdigest()
+    basis = (curves, bone.rest_local, parent_rest(rig, bone), float(rate), float(start))
+    # Preserve the original digest for clips without mirrored rotation compensation.
+    if bind_rot_offset is not None:
+        basis += (bind_rot_offset,)
+    return sha256(_bytes(basis)).hexdigest()
 
 
 def location_digest(bone, fcurves):

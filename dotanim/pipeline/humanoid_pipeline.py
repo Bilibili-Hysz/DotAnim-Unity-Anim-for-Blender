@@ -14,6 +14,7 @@ from math import ceil, pi
 import bpy
 from mathutils import Matrix
 
+from ..core.bind_scale import BindCompensation
 from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.evaluator import CYCLE_INFINITY
 from ..core.humanoid import (
@@ -67,7 +68,7 @@ from ..platform.clip_properties import (
 )
 from ..platform.rig_inspector import RigInfo, inspect_armature, resolve_bone_name
 from ..state import rig_profile
-from .bind_scale_io import export_bind_rot_offsets, export_bind_scales
+from .bind_scale_io import export_bind_compensation
 from .clip_metadata import (
     IK_GOAL_ATTRS,
     MOTION_CHANNELS,
@@ -384,8 +385,7 @@ def _export_keyed_extras(
     bounds,
     *,
     sample_cycles,
-    bind_scales,
-    bind_rot_offsets,
+    bind_compensation: BindCompensation,
     include_extra_transforms,
     include_armature_prefix,
     include_blendshapes,
@@ -399,8 +399,7 @@ def _export_keyed_extras(
             rate,
             frame_start,
             include_armature_prefix,
-            bind_scales=bind_scales,
-            bind_rot_offsets=bind_rot_offsets,
+            bind_compensation=bind_compensation,
             exclude=pose.human_transforms,
             is_active=pose.is_active,
             frame_range=bounds,
@@ -641,8 +640,9 @@ def export_humanoid_clip(
         and rig_profile.peek_calibration_source(armature_obj) in (None, "AUTO_VIRTUAL")
     )
     extra_options = dict(
-        bind_scales=export_bind_scales(action, armature_obj, metadata_slot) if include_extra_transforms else {},
-        bind_rot_offsets=export_bind_rot_offsets(action, armature_obj, metadata_slot) if include_extra_transforms else {},
+        bind_compensation=(
+            export_bind_compensation(action, armature_obj, metadata_slot) if include_extra_transforms else BindCompensation()
+        ),
         include_armature_prefix=include_armature_prefix,
         include_extra_transforms=include_extra_transforms,
         include_blendshapes=include_blendshapes,
@@ -823,8 +823,7 @@ def _sample_visual_humanoid(
     fps: float,
     start: float,
     *,
-    bind_scales: dict[str, Vec3],
-    bind_rot_offsets: dict[str, Quat],
+    bind_compensation: BindCompensation,
     include_armature_prefix: bool,
     include_extra_transforms: bool,
     include_blendshapes: bool,
@@ -897,8 +896,7 @@ def _sample_visual_humanoid(
         include_armature_prefix,
         include_extra_transforms,
         include_blendshapes,
-        bind_scales=bind_scales,
-        bind_rot_offsets=bind_rot_offsets,
+        bind_compensation=bind_compensation,
         frame_start=start,
         fps=fps,
         exclude=pose.human_transforms,

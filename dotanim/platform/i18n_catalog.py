@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Static translation dictionary registered via bpy.app.translations in __init__.py.
+# Blender uses the source message keys directly for en_US.
 # Use "DotAnim" for UI strings and "*" for default-context operator reports, descriptions, and poll messages.
 
 CONTEXT = "DotAnim"
@@ -12,8 +13,17 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "Import Unity FBX…"): "导入 Unity FBX…",
         ("DotAnim", "Capture Bind Scale…"): "采集绑定缩放…",
         ("DotAnim", "Bind Scale"): "绑定缩放",
-        ("DotAnim", "Ignore Leaf Bones"): "忽略末端骨骼",
-        ("DotAnim", "Automatic Bone Orientation"): "自动调整骨骼朝向",
+        ("DotAnim", "Primary Bone Axis"): "骨骼主轴",
+        ("DotAnim", "Secondary Bone Axis"): "骨骼次轴",
+        (
+            "DotAnim", "Imported {rigs} armatures. Recorded {count} bind scales ({rot} mirrored rotations).",
+        ): "已导入 {rigs} 个骨架，记录了 {count} 根骨骼的绑定缩放（含 {rot} 个镜像旋转偏移）。",
+        (
+            "DotAnim", "Recorded bind scales for {count} bones ({rot} mirrored rotations)",
+        ): "已记录 {count} 根骨骼的绑定缩放（含 {rot} 个镜像旋转偏移）",
+        (
+            "DotAnim", "Negative bind scale on parent bones ({count}) may affect child orientation in Blender.",
+        ): "{count} 根父骨骼的绑定缩放为负值，可能影响 Blender 中子骨骼的朝向。",
         ("DotAnim", "Import Animations"): "导入动画",
         ("DotAnim", "Imported {rigs} armatures. Recorded {count} bind scales."): "已导入 {rigs} 个骨架，记录了 {count} 根骨骼的绑定缩放。",
         ("DotAnim", "Recorded bind scales for {count} bones"): "已记录 {count} 根骨骼的绑定缩放",
@@ -910,8 +920,17 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "Import Unity FBX…"): "匯入 Unity FBX…",
         ("DotAnim", "Capture Bind Scale…"): "擷取綁定縮放…",
         ("DotAnim", "Bind Scale"): "綁定縮放",
-        ("DotAnim", "Ignore Leaf Bones"): "忽略末端骨骼",
-        ("DotAnim", "Automatic Bone Orientation"): "自動調整骨骼方向",
+        ("DotAnim", "Primary Bone Axis"): "骨骼主軸",
+        ("DotAnim", "Secondary Bone Axis"): "骨骼次軸",
+        (
+            "DotAnim", "Imported {rigs} armatures. Recorded {count} bind scales ({rot} mirrored rotations).",
+        ): "已匯入 {rigs} 個骨架，記錄了 {count} 根骨骼的綁定縮放（含 {rot} 個鏡像旋轉偏移）。",
+        (
+            "DotAnim", "Recorded bind scales for {count} bones ({rot} mirrored rotations)",
+        ): "已記錄 {count} 根骨骼的綁定縮放（含 {rot} 個鏡像旋轉偏移）",
+        (
+            "DotAnim", "Negative bind scale on parent bones ({count}) may affect child orientation in Blender.",
+        ): "{count} 根父骨骼的綁定縮放為負值，可能影響 Blender 中子骨骼的朝向。",
         ("DotAnim", "Import Animations"): "匯入動畫",
         ("DotAnim", "Imported {rigs} armatures. Recorded {count} bind scales."): "已匯入 {rigs} 個骨架，記錄了 {count} 根骨骼的綁定縮放。",
         ("DotAnim", "Recorded bind scales for {count} bones"): "已記錄 {count} 根骨骼的綁定縮放",
@@ -1807,8 +1826,17 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "Import Unity FBX…"): "Unity FBX をインポート…",
         ("DotAnim", "Capture Bind Scale…"): "バインドスケールを取得…",
         ("DotAnim", "Bind Scale"): "バインドスケール",
-        ("DotAnim", "Ignore Leaf Bones"): "末端ボーンを無視",
-        ("DotAnim", "Automatic Bone Orientation"): "ボーンの向きを自動調整",
+        ("DotAnim", "Primary Bone Axis"): "ボーンの主軸",
+        ("DotAnim", "Secondary Bone Axis"): "ボーンの副軸",
+        (
+            "DotAnim", "Imported {rigs} armatures. Recorded {count} bind scales ({rot} mirrored rotations).",
+        ): "アーマチュアを {rigs} 個読み込み、{count} 本のバインドスケールと {rot} 件のミラー回転補正を記録しました。",
+        (
+            "DotAnim", "Recorded bind scales for {count} bones ({rot} mirrored rotations)",
+        ): "{count} 本のバインドスケールと {rot} 件のミラー回転補正を記録しました",
+        (
+            "DotAnim", "Negative bind scale on parent bones ({count}) may affect child orientation in Blender.",
+        ): "親ボーン {count} 本のバインドスケールが負のため、Blender で子ボーンの向きに影響する場合があります。",
         ("DotAnim", "Import Animations"): "アニメーションをインポート",
         ("DotAnim", "Imported {rigs} armatures. Recorded {count} bind scales."): "アーマチュアを {rigs} 個読み込み、{count} 本のバインドスケールを記録しました。",
         ("DotAnim", "Recorded bind scales for {count} bones"): "{count} 本のバインドスケールを記録しました",

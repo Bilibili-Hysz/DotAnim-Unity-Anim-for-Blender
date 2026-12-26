@@ -59,6 +59,10 @@ class ExportOptions:
     include_activation_tracks: bool = False
 
 
+class BindScaleWarning(UserWarning):
+    """A clip needs bind scale capture before reimport."""
+
+
 @dataclass(frozen=True, slots=True)
 class ImportResult:
     action: bpy.types.Action
@@ -70,6 +74,7 @@ class ImportResult:
     blendshape_count: int = 0
     event_count: int = 0
     key_count: int = 0
+    bind_scale_warning: str = ""
 
 
 @dataclass(frozen=True, slots=True)

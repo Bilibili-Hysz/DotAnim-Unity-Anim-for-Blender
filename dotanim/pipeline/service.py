@@ -129,6 +129,7 @@ from .generic_pipeline import export_generic_clip, import_generic_clip
 from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
 from .options import (
     BatchExportResult,
+    BindScaleWarning,
     ExportBuildContext,
     ExportOptions,
     ExportResult,
@@ -343,6 +344,7 @@ def import_anim_file(
         len(channels.shapekeys),
         len(clip.events),
         key_count,
+        bind_scale_warning=next((str(w.message) for w in captured if isinstance(w.message, BindScaleWarning)), ""),
     )
 
 

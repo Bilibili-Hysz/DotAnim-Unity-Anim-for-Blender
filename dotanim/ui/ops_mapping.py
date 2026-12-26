@@ -26,7 +26,7 @@ from ..core.humanoid import (
     write_human_template_file,
 )
 from ..core.humanoid.bone_mapper import BoneHierarchyIssue, DuplicateBoneBinding
-from ..pipeline.bind_scale_io import apply_bind_scale_table, clear_rig_bind_scales
+from ..pipeline.bind_scale_io import apply_bind_scale_table_detailed, clear_rig_bind_scales
 from ..pipeline.clip_inspector import inspect_rig_clip, refresh_clip_list_cache
 from ..pipeline.clip_metadata import get_source_path
 from ..pipeline.clip_switcher import preview_tpose_snapshot
@@ -91,6 +91,14 @@ class EditableMappingOperator(MappingOperator):
         return True
 
 
+def report_negative_bind_parents(operator, bones: tuple[str, ...]) -> None:
+    if bones:
+        message = bpy.app.translations.pgettext_rpt(
+            "Negative bind scale on parent bones ({count}) may affect child orientation in Blender.", CONTEXT,
+        )
+        operator.report({"WARNING"}, message.format(count=len(bones)))
+
+
 class _BindScaleOperator:
     @classmethod
     def poll(cls, context):
@@ -117,14 +125,18 @@ class DOTANIM_OT_capture_bind_scale(_BindScaleOperator, FilePicker, bpy.types.Op
             return {"CANCELLED"}
         try:
             table = load_bind_scales_from_file(Path(bpy.path.abspath(self.filepath)))
-            count = apply_bind_scale_table(context.active_object, table, clear_existing=True)
+            result = apply_bind_scale_table_detailed(context.active_object, table, clear_existing=True)
         except (OSError, ValueError, RuntimeError, OverflowError, TypeError) as error:
             record_error("Mapping", error)
             self.report({"ERROR"}, "Could not capture bind scales from this file")
             return {"CANCELLED"}
-        if count:
-            message = bpy.app.translations.pgettext_iface("Recorded bind scales for {count} bones", CONTEXT)
-            self.report({"INFO"}, message.format(count=count))
+        if result.bind_scale_count:
+            message = bpy.app.translations.pgettext_rpt(
+                "Recorded bind scales for {count} bones ({rot} mirrored rotations)" if result.rot_offset_count
+                else "Recorded bind scales for {count} bones", CONTEXT,
+            )
+            self.report({"INFO"}, message.format(count=result.bind_scale_count, rot=result.rot_offset_count))
+            report_negative_bind_parents(self, result.non_leaf_negative_bones)
         else:
             self.report({"INFO"}, "No matching bones with non-unit bind scale")
         return {"FINISHED"}

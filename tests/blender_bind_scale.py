@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run with blender --background --factory-startup --python tests/blender_bind_scale.py."""
 
+from hashlib import sha256
 import json
 from math import inf
 from pathlib import Path
@@ -16,12 +17,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from blender_dotanim_e2e_test import ClipOperators, RecordingLayout, setUpModule  # noqa: E402, F401
 from test_bind_scale import BIND, MIRROR, MUSCLE, NEGATIVE, REST_QUAT, binary_fbx, prefab  # noqa: E402
 from dotanim.core import AnimClipIR, Keyframe, TransformTrack  # noqa: E402
-from dotanim.core.bind_scale import BindScaleTable, parse_fbx_bind_scales  # noqa: E402
+from dotanim.core.bind_scale import BindCompensation, BindScaleTable, parse_fbx_bind_scales  # noqa: E402
 from dotanim.core.codec import parse_anim_file, write_anim_file  # noqa: E402
 from dotanim.core.evaluator import evaluate_curve  # noqa: E402
-from dotanim.pipeline import bind_scale_io, service  # noqa: E402
+from dotanim.pipeline import bind_scale_io, service, source_fidelity  # noqa: E402
 from dotanim.platform.action_io import active_action_slot, ensure_slot_channelbag  # noqa: E402
-from dotanim.ui import ops_io, panels  # noqa: E402
+from dotanim.platform.blend_schema import UNITY_BIND_SCALE_COUNT_KEY  # noqa: E402
+from dotanim.platform.rig_inspector import inspect_armature  # noqa: E402
+from dotanim.state.session_notice import clear_notice, get_notice  # noqa: E402
+from dotanim.ui import panels  # noqa: E402
 
 START = (8.1285, 4.3839, 4.3839)
 SCALES = {MUSCLE: BIND, MIRROR: NEGATIVE}
@@ -78,6 +82,80 @@ class BindScale(ClipOperators):
             self.assertEqual(bpy.ops.dotanim.clear_bind_scale(), {'FINISHED'})
             self.assertEqual(bind_scale_io.cached_bind_scale_count(self.arm), 0)
             self.assertFalse(any('unity_bind_scale' in bone for bone in self.arm.data.bones))
+
+    def test_persisted_count_and_single_pass(self):
+        table = parse_fbx_bind_scales(binary_fbx())
+        self.assertEqual(bind_scale_io.apply_bind_scale_table(self.arm, table), 2)
+        self.assertEqual(self.arm.data[UNITY_BIND_SCALE_COUNT_KEY], 2)
+        bind_scale_io.clear_bind_scale_cache()
+        with (patch.object(bind_scale_io, '_bones', side_effect=AssertionError),
+              patch.object(bind_scale_io, 'read_rig_bind_scales', side_effect=AssertionError)):
+            self.assertEqual(bind_scale_io.cached_bind_scale_count(self.arm), 2)
+            panel = SimpleNamespace(layout=RecordingLayout())
+            panels.DOTANIM_PT_rig_setup.draw(panel, bpy.context)
+            self.assertIn('dotanim.clear_bind_scale', panel.layout.operators)
+        with patch.object(bind_scale_io, '_bones', return_value=iter(self.arm.data.bones)) as bones:
+            comp = bind_scale_io.read_rig_bind_compensation(self.arm)
+            bones.assert_called_once_with(self.arm)
+        self.assertEqual(comp.scales, SCALES)
+        self.assertEqual(set(comp.rot_offsets), {MIRROR})
+        self.assertEqual(comp.rot_offsets, bind_scale_io.read_rig_bind_rot_offsets(self.arm))
+        self.assertEqual(bind_scale_io.clear_rig_bind_scales(self.arm), 2)
+        self.assertNotIn(UNITY_BIND_SCALE_COUNT_KEY, self.arm.data)
+        bind_scale_io.clear_bind_scale_cache()
+        self.assertEqual(bind_scale_io.cached_bind_scale_count(self.arm), 0)
+        for bad in (-1, 1.5, '2'):
+            self.arm.data[UNITY_BIND_SCALE_COUNT_KEY] = bad
+            self.assertEqual(bind_scale_io.cached_bind_scale_count(self.arm), 0)
+
+    def test_negative_parent_advisory(self):
+        leaf = bind_scale_io.apply_bind_scale_table_detailed(self.arm, parse_fbx_bind_scales(binary_fbx()))
+        self.assertEqual(leaf, bind_scale_io.BindScaleApplyResult(2, 1, ()))
+        table = BindScaleTable({}, {MUSCLE: NEGATIVE}, frozenset(), 'json')
+        parent = bind_scale_io.apply_bind_scale_table_detailed(self.arm, table)
+        self.assertEqual(parent, bind_scale_io.BindScaleApplyResult(1, 0, (MUSCLE,)))
+        self.assertEqual(bind_scale_io.cached_bind_scale_count(self.arm), 2)
+
+    def test_compensation_snapshot_compatibility(self):
+        self.capture('fbx')
+        self.arm.pose.bones[MUSCLE].keyframe_insert('scale', frame=1)
+        action = self.arm.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, action)
+        slot = active_action_slot(self.arm)
+        snap = BindCompensation({MUSCLE: START}, {MIRROR: (0., 0., 0., 1.)})
+        bind_scale_io.set_bind_compensation_snapshot(action, snap, slot)
+        merged = bind_scale_io.export_bind_compensation(action, self.arm, slot)
+        self.assertEqual(merged.scales, {MUSCLE: START, MIRROR: NEGATIVE})
+        self.assertEqual(merged.rot_offsets, snap.rot_offsets)
+        self.assertEqual(bind_scale_io.export_bind_scales(action, self.arm, slot), merged.scales)
+        self.assertEqual(bind_scale_io.export_bind_rot_offsets(action, self.arm, slot), merged.rot_offsets)
+
+    def test_sampled_rotation_digest(self):
+        rig = inspect_armature(self.arm)
+        args = (self.arm, rig, MIRROR, {}, 24, 1)
+        digest = source_fidelity.sampled_rotation_digest
+        curve_hash = source_fidelity._bone_digest(
+            self.arm, MIRROR, {}, source_fidelity._curve_digest, location=False, is_active=False,
+        )
+        basis = (curve_hash, rig.bones[MIRROR].rest_local, rig.bones[MUSCLE].rest_local, 24., 1.)
+        self.assertEqual(digest(*args), sha256(source_fidelity._bytes(basis)).hexdigest())
+        self.assertEqual(digest(*args), digest(*args, bind_rot_offset=None))
+        mirrored = digest(*args, bind_rot_offset=REST_QUAT)
+        self.assertNotEqual(mirrored, digest(*args))
+        self.assertNotEqual(mirrored, digest(*args, bind_rot_offset=(0, 0, 1, 0)))
+
+    def test_capture_notice_action(self):
+        self.addCleanup(clear_notice)
+        for index in (0, 1):
+            clear_notice()
+            source = clip(START)
+            source.transform_tracks = [source.transform_tracks[index]]
+            self.import_clip(source)
+            self.addCleanup(bpy.data.actions.remove, self.arm.animation_data.action)
+            self.assertEqual(get_notice().actions, ('CAPTURE_BIND_SCALE',))
+            layout = RecordingLayout()
+            panels._draw_notice(layout, bpy.context)
+            self.assertIn('dotanim.capture_bind_scale', layout.operators)
 
     def test_edit_mode_capture_and_clear(self):
         path = self.directory / 'source.json'
@@ -291,6 +369,26 @@ class BindScale(ClipOperators):
         self.check_vector(bind_scale_io.read_bone_bind_scale(imported, MUSCLE), BIND)
         self.assertFalse(bind_scale_io.read_rig_bind_scales(self.arm))
 
+    def test_fbx_importer_availability_and_cancel(self):
+        path = self.directory / 'cancelled.fbx'
+        with patch.object(bind_scale_io, 'bpy', Mock(data=bpy.data)) as api:
+            api.ops.import_scene.fbx.poll.side_effect = AttributeError('disabled')
+            fallback = api.ops.wm.fbx_import
+            fallback.poll.return_value = False
+            self.assertFalse(bind_scale_io.fbx_importer_available())
+            with self.assertRaisesRegex(RuntimeError, "Blender's FBX importer is unavailable"):
+                bind_scale_io.import_unity_fbx_file(bpy.context, path)
+            fallback.poll.return_value = True
+            fallback.get_rna_type.return_value.properties = {'filepath', 'use_anim', 'ignore_leaf_bones'}
+            fallback.return_value = {'CANCELLED'}
+            self.assertTrue(bind_scale_io.fbx_importer_available())
+            with patch.object(bind_scale_io, 'remember_io_directory') as remember:
+                self.assertIsNone(bind_scale_io.import_unity_fbx_file(bpy.context, path))
+                remember.assert_not_called()
+            fallback.assert_called_once_with(filepath=str(path), use_anim=False, ignore_leaf_bones=False)
+            bind_scale_io.import_unity_fbx_file(bpy.context, path, use_anim=True)
+            fallback.assert_called_with(filepath=str(path), use_anim=True, ignore_leaf_bones=False)
+
     def test_import_unity_fbx_operators(self):
         path = self.directory / 'model.fbx'
         path.write_bytes(binary_fbx())
@@ -310,16 +408,22 @@ class BindScale(ClipOperators):
                 importer.poll.side_effect = AttributeError('unregistered importer')
             fallback = Mock(side_effect=import_model)
             fallback.poll.return_value = True
-            with patch.object(ops_io, 'bpy', Mock(wraps=bpy, path=bpy.path, app=bpy.app, data=bpy.data)) as api:
+            common = {'filepath', 'use_anim', 'ignore_leaf_bones'}
+            importer.get_rna_type.return_value.properties = common | {
+                'automatic_bone_orientation', 'primary_bone_axis', 'secondary_bone_axis',
+            }
+            fallback.get_rna_type.return_value.properties = common
+            with patch.object(bind_scale_io, 'bpy', Mock(data=bpy.data)) as api:
                 api.ops.import_scene.fbx = importer
                 api.ops.wm.fbx_import = fallback
                 self.assertEqual(bpy.ops.dotanim.import_unity_fbx(filepath=str(path)), {'FINISHED'})
             if standard:
                 importer.assert_called_once_with(filepath=str(path), ignore_leaf_bones=False,
-                                                 automatic_bone_orientation=False, use_anim=False)
+                                                 automatic_bone_orientation=False, use_anim=False,
+                                                 primary_bone_axis='Y', secondary_bone_axis='X')
                 fallback.assert_not_called()
             else:
-                fallback.assert_called_once_with(filepath=str(path))
+                fallback.assert_called_once_with(filepath=str(path), use_anim=False, ignore_leaf_bones=False)
             rig = bpy.context.active_object
             self.assertNotEqual(rig, self.arm)
             self.assertTrue(rig.select_get())

@@ -256,7 +256,9 @@ def _draw_notice(layout, context):
         _draw_wrapped(box, context, notice.sections, translate=False)
     for action in notice.actions:
         box.operator_context = "INVOKE_DEFAULT"
-        if action == "CLEAR_SNAPSHOT":
+        if action == "CAPTURE_BIND_SCALE":
+            box.operator("dotanim.capture_bind_scale", text="Capture Bind Scale…", text_ctxt=CONTEXT, icon="EYEDROPPER")
+        elif action == "CLEAR_SNAPSHOT":
             box.operator("dotanim.clear_source_snapshot", text="Clear Snapshot", text_ctxt=CONTEXT)
         elif action == "SAVE_AS_COPY":
             copy = box.operator("dotanim.export_clip", text="Save as Copy…", text_ctxt=CONTEXT)

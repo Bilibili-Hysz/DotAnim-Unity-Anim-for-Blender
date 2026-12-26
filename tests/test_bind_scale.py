@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Signed Unity bind scales, bounded FBX metadata and immutable curve conversion."""
 
+from dataclasses import FrozenInstanceError
+from io import BytesIO
 import json
 from math import inf
 from pathlib import Path
@@ -31,7 +33,7 @@ def rotation_fields(name):
             'PostRotation': (12., 23., -34.), 'RotationOrder': (3,)}
 
 
-def binary_fbx(version=7500, precision='D'):
+def binary_fbx(version=7500, precision='D', *, geometry_bytes=0):
     header = Struct('<QQQB' if version >= 7500 else '<IIIB')
     data = bytearray(b'Kaydara FBX Binary  \x00\x1a\x00' + pack('<I', version))
 
@@ -53,7 +55,7 @@ def binary_fbx(version=7500, precision='D'):
         header.pack_into(data, start, len(data), len(values) or int(bool(raw)), len(props), len(tag))
 
     # This array declares zlib encoding but deliberately contains invalid compressed bytes.
-    array = b'd' + pack('<III', 9000, 1, 3) + b'bad'
+    array = b'd' + pack('<III', 9000, 1, 3 + geometry_bytes) + b'bad' + bytes(geometry_bytes)
     models = [(b'Geometry', (), [(b'Vertices', (), (), array)])]
     links = []
     for uid, name, parent, scale in MODELS:
@@ -100,6 +102,44 @@ Transform:
 
 
 class BindScaleTests(unittest.TestCase):
+    def test_bind_compensation(self):
+        empty = bind_scale.BindCompensation()
+        self.assertTrue(empty.empty)
+        self.assertFalse(bind_scale.BindCompensation(scales={MUSCLE: BIND}).empty)
+        self.assertFalse(bind_scale.BindCompensation(rot_offsets={MIRROR: REST_QUAT}).empty)
+        self.assertIsNot(empty.scales, bind_scale.BindCompensation().scales)
+        self.assertIsNot(empty.rot_offsets, bind_scale.BindCompensation().rot_offsets)
+        with self.assertRaises(FrozenInstanceError):
+            empty.scales = {}
+
+    def test_binary_file_skips_geometry(self):
+        class TrackingStream(BytesIO):
+            bytes_read = 0
+            skipped = 0
+
+            def read(self, size=-1):
+                chunk = super().read(size)
+                self.bytes_read += len(chunk)
+                return chunk
+
+            def seek(self, offset, whence=0):
+                start = self.tell()
+                pos = super().seek(offset, whence)
+                self.skipped = max(self.skipped, pos - start)
+                return pos
+
+        for version in (7300, 7500):
+            with self.subTest(version=version), TemporaryDirectory() as tmp:
+                data = binary_fbx(version, geometry_bytes=2 << 20)
+                path = Path(tmp, 'large.fbx')
+                path.write_bytes(data)
+                stream = TrackingStream(data)
+                with patch.object(Path, 'open', return_value=stream):
+                    table = bind_scale.load_bind_scales_from_file(path)
+                self.assertEqual(table, bind_scale.parse_fbx_bind_scales(binary_fbx(version)))
+                self.assertLess(stream.bytes_read, 8192)
+                self.assertGreaterEqual(stream.skipped, 2 << 20)
+
     def check_quat(self, actual, expected):
         for a, b in zip(actual, expected, strict=True):
             self.assertAlmostEqual(a, b, delta=1e-6)
