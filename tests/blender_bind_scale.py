@@ -10,11 +10,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 import bpy
+from mathutils import Quaternion
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from blender_dotanim_e2e_test import ClipOperators, RecordingLayout, setUpModule  # noqa: E402, F401
-from test_bind_scale import BIND, MIRROR, MUSCLE, NEGATIVE, binary_fbx, prefab  # noqa: E402
+from test_bind_scale import BIND, MIRROR, MUSCLE, NEGATIVE, REST_QUAT, binary_fbx, prefab  # noqa: E402
 from dotanim.core import AnimClipIR, Keyframe, TransformTrack  # noqa: E402
+from dotanim.core.bind_scale import BindScaleTable, parse_fbx_bind_scales  # noqa: E402
 from dotanim.core.codec import parse_anim_file, write_anim_file  # noqa: E402
 from dotanim.core.evaluator import evaluate_curve  # noqa: E402
 from dotanim.pipeline import bind_scale_io, service  # noqa: E402
@@ -128,6 +130,110 @@ class BindScale(ClipOperators):
                         self.assertAlmostEqual(keys[0].out_slope, 2, delta=.002)
                         self.assertAlmostEqual(keys[-1].in_slope, -1, delta=.002)
 
+    def check_rotation(self, actual, expected):
+        # A quaternion and its negative encode the same orientation.
+        actual = Quaternion(actual)
+        if actual.dot(expected) < 0:
+            actual.negate()
+        self.check_vector(actual, expected)
+
+    def test_mirror_x(self):
+        self.check_mirror((0, 1, 0, 0), capture_in_edit=True, include_scale=True)
+
+    def test_mirror_z(self):
+        self.check_mirror((0, 0, 0, 1), capture_in_edit=False, include_scale=True)
+
+    def test_mirror_rotation_only(self):
+        self.check_mirror((0, 0, 0, 1), capture_in_edit=False, include_scale=False)
+
+    def check_mirror(self, flip, *, capture_in_edit, include_scale):
+        table = parse_fbx_bind_scales(binary_fbx())
+        rest = Quaternion(REST_QUAT).normalized()
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            bones = self.arm.data.edit_bones
+            mirror = bones[MIRROR]
+            local = (rest @ Quaternion(flip)).to_matrix().to_4x4()
+            local.translation.y = 1.0
+            mirror.matrix = mirror.parent.matrix @ local
+            sibling = bones.new('Tip')
+            sibling.parent = mirror.parent
+            sibling.head, sibling.tail = (0, 0, 1), (1, 0, 1)
+            if capture_in_edit:
+                self.assertEqual(bind_scale_io.apply_bind_scale_table(self.arm, table), 3)
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        if not capture_in_edit:
+            self.assertEqual(bind_scale_io.apply_bind_scale_table(self.arm, table), 3)
+        bones = self.arm.data.bones
+        self.check_vector(bones[MIRROR]['unity_bind_scale'], NEGATIVE)
+        self.check_rotation(bones[MIRROR]['unity_bind_rot_offset'], Quaternion(flip))
+        self.check_vector(bones['Tip']['unity_bind_scale'], BIND)
+        for name in (MUSCLE, 'Tip'):
+            self.assertNotIn('unity_bind_rot_offset', bones[name])
+
+        animated = Quaternion((.3, .8, -.2), .75) @ rest
+        unity = [Quaternion((q.w, q.x, -q.y, -q.z)) for q in (rest, animated)]
+        rotation = tuple([Keyframe(0, unity[0][i]), Keyframe(1, unity[1][i])] for i in (1, 2, 3, 0))
+        scale = tuple([Keyframe(0, v), Keyframe(1, v)] for v in NEGATIVE) if include_scale else None
+        track = TransformTrack(f'{MUSCLE}/{MIRROR}', rotation=rotation, scale=scale)
+        path = self.directory / 'rotation.anim'
+        write_anim_file(AnimClipIR('Rotation', sample_rate=24, transform_tracks=[track]), path)
+        action = service.import_anim_file(path, self.arm, scene_fps=24, options=service.ImportOptions()).action
+        self.addCleanup(bpy.data.actions.remove, action)
+        slot = active_action_slot(self.arm)
+        snapshot = bind_scale_io.get_bind_rot_offset_snapshot(action, slot)
+        self.assertEqual(set(snapshot), {MIRROR})
+        self.check_rotation(snapshot[MIRROR], Quaternion(flip))
+        self.assertEqual(bind_scale_io.get_bind_scale_snapshot(action, slot), {MIRROR: NEGATIVE} if include_scale else {})
+        pose = self.arm.pose.bones[MIRROR]
+        self.scene.frame_set(1)
+        self.check_rotation(pose.rotation_quaternion, Quaternion())
+        self.scene.frame_set(25)
+        self.check_vector(pose.scale, (1, 1, 1))
+        local_pose = pose.parent.matrix.inverted() @ pose.matrix
+        local_rest = pose.parent.bone.matrix_local.inverted() @ pose.bone.matrix_local
+        skinning = (local_pose @ local_rest.inverted()).to_quaternion()
+        self.check_rotation(skinning, animated @ rest.inverted())
+
+        for state in ('captured', 'recaptured', 'cleared'):
+            if state == 'recaptured':
+                changed = BindScaleTable({}, {MIRROR: (-2.,) * 3}, frozenset(), 'fbx',
+                                         rotations_by_name={MIRROR: tuple(animated)})
+                bind_scale_io.apply_bind_scale_table(self.arm, changed, clear_existing=True)
+                self.assertNotEqual(bind_scale_io.read_rig_bind_rot_offsets(self.arm), snapshot)
+            if state == 'cleared':
+                bind_scale_io.clear_rig_bind_scales(self.arm)
+                self.assertNotIn('unity_bind_rot_offset', bones[MIRROR])
+            for mode in ('FCURVE', 'DEPSGRAPH'):
+                with self.subTest(mode=mode, state=state):
+                    path = self.directory / f'{state}-{mode}.anim'
+                    options = service.ExportOptions(evaluation_mode=mode, include_armature_prefix=False)
+                    service.export_anim_file(action, self.arm, path, options=options, update_source_link=False)
+                    result = next(t for t in parse_anim_file(path).transform_tracks if t.path == track.path)
+                    for time, expected in enumerate(unity):
+                        x, y, z, w = (evaluate_curve(keys, time) for keys in result.rotation)
+                        self.check_rotation((w, x, y, z), expected)
+                    if include_scale:
+                        for keys, expected in zip(result.scale, NEGATIVE, strict=True):
+                            error = max(abs(evaluate_curve(keys, i / 24) - expected) for i in range(25))
+                            self.assertLess(error, 1e-4)
+                    else:
+                        self.assertIsNone(result.scale)
+
+    def test_stale_rotation_offset(self):
+        self.capture('fbx')
+        mirror = self.arm.data.bones[MIRROR]
+        self.assertIn('unity_bind_rot_offset', mirror)
+        local = mirror.parent.matrix_local.inverted() @ mirror.matrix_local
+        same = BindScaleTable({}, SCALES, frozenset(), 'fbx', rotations_by_name={MIRROR: tuple(local.to_quaternion())})
+        bind_scale_io.apply_bind_scale_table(self.arm, same)
+        self.assertNotIn('unity_bind_rot_offset', mirror)
+        self.capture('fbx')
+        positive = BindScaleTable({}, {MIRROR: BIND}, frozenset(), 'fbx', rotations_by_name={MIRROR: REST_QUAT})
+        bind_scale_io.apply_bind_scale_table(self.arm, positive)
+        self.assertNotIn('unity_bind_rot_offset', mirror)
+
     def test_packed_rotation_and_repeated_import(self):
         self.capture('json')
         source = clip(START)
@@ -159,8 +265,13 @@ class BindScale(ClipOperators):
         if hasattr(action, 'slots'):
             first = active_action_slot(self.arm)
             bind_scale_io.set_bind_scale_snapshot(action, SCALES, first)
+            offsets = {MIRROR: (0, 1, 0, 0)}
+            bind_scale_io.set_bind_rot_offset_snapshot(action, offsets, first)
             second, _ = ensure_slot_channelbag(action, 'OBJECT', 'Second')
             self.assertFalse(bind_scale_io.get_bind_scale_snapshot(action, second))
+            self.assertFalse(bind_scale_io.get_bind_rot_offset_snapshot(action, second))
+            bind_scale_io.set_bind_rot_offset_snapshot(action, {MIRROR: (0, 0, 0, 1)}, second)
+            self.assertEqual(bind_scale_io.get_bind_rot_offset_snapshot(action, first), offsets)
             bind_scale_io.set_bind_scale_snapshot(action, {MUSCLE: NEGATIVE}, second)
             self.assertEqual(bind_scale_io.get_bind_scale_snapshot(action, first), SCALES)
             self.assertEqual(bind_scale_io.get_bind_scale_snapshot(action, second), {MUSCLE: NEGATIVE})

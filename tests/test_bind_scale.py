@@ -11,13 +11,24 @@ from unittest.mock import patch
 
 import _core_import  # noqa: F401
 from dotanim.core import AnimClipIR, Keyframe, TransformTrack, bind_scale
+from dotanim.core.codec import write_anim_file
+from dotanim.core.math_utils import blender_bone_quat_to_unity, quat_mul, unity_euler_to_quat
 
 MUSCLE = 'Muscle Strand'
 MIRROR = 'GeoSphere002'
 BIND = (11.4556, 3.1106, 3.1106)
 NEGATIVE = (-1.133,) * 3
+REST_ANGLES = (5.49524, -0.53993, 0.88016)
+REST_QUAT = (0.99880809, 0.04797084, -0.00433802, 0.00789771)
 MODELS = [(1, 'Root', 0, None), (2, MUSCLE, 1, BIND), (3, MIRROR, 2, NEGATIVE),
           (4, 'Tip', 2, BIND), (5, 'Tip', 3, NEGATIVE)]
+
+
+def rotation_fields(name):
+    if name == MIRROR:
+        return {'Lcl Rotation': REST_ANGLES}
+    return {'PreRotation': (10., -20., 30.), 'Lcl Rotation': (23., -31., 51.),
+            'PostRotation': (12., 23., -34.), 'RotationOrder': (3,)}
 
 
 def binary_fbx(version=7500, precision='D'):
@@ -48,7 +59,10 @@ def binary_fbx(version=7500, precision='D'):
     for uid, name, parent, scale in MODELS:
         fields = []
         if scale:
-            fields.append((b'Properties70', (), [(b'P', [b'Lcl Scaling', b'Lcl Scaling', b'', b'A', *scale])]))
+            props = [(b'P', [key.encode(), b'enum' if len(values) == 1 else b'Vector3D', b'', b'', *values])
+                     for key, values in rotation_fields(name).items()]
+            props.append((b'P', [b'Lcl Scaling', b'Lcl Scaling', b'', b'A', *scale]))
+            fields.append((b'Properties70', (), props))
         models.append((b'Model', [uid, name.encode() + b'\x00\x01Model', b'LimbNode'], fields))
         links.append((b'C', [b'OO', uid, parent]))
     node(b'Objects', children=models)
@@ -61,7 +75,11 @@ def ascii_fbx():
     for uid, name, parent, scale in MODELS:
         lines.append(f'Model: {uid}, "Model::{name}", "LimbNode" {{')
         if scale:
-            lines.extend(['Properties70: {', f'P: "Lcl Scaling", "Lcl Scaling", "", "A", {scale[0]}, {scale[1]}, {scale[2]}', '}'])
+            lines.extend(['Properties70: {', f'P: "Lcl Scaling", "Lcl Scaling", "", "A", {scale[0]}, {scale[1]}, {scale[2]}'])
+            for key, values in rotation_fields(name).items():
+                kind = 'enum' if len(values) == 1 else 'Vector3D'
+                lines.append(f'P: "{key}", "{kind}", "", "", ' + ', '.join(map(str, values)))
+            lines.append('}')
         lines.append('}')
     lines.extend(['}', 'Connections: {'])
     lines.extend(f'C: "OO", {uid}, {parent}' for uid, _, parent, _ in MODELS)
@@ -76,11 +94,52 @@ GameObject:
 Transform:
   m_GameObject: {{fileID: {uid + 100}}}
   m_Father: {{fileID: {parent}}}
+  m_LocalRotation: {{x: 0, y: 0.6, z: 0, w: 0.8}}
   m_LocalScale: {{x: {x}, y: {y}, z: {z}}}
 ''' for uid, name, parent, (x, y, z) in MODELS[1:])
 
 
 class BindScaleTests(unittest.TestCase):
+    def check_quat(self, actual, expected):
+        for a, b in zip(actual, expected, strict=True):
+            self.assertAlmostEqual(a, b, delta=1e-6)
+
+    def test_fbx_rotation_orders(self):
+        # Reference WXYZ values from Blender Euler.to_quaternion().
+        expected = (
+            (.82936090, .28614143, -.15365463, .45461392),  # XYZ
+            (.87523508, .06066255, -.15365463, .45461392),  # XZY
+            (.82936090, .28614143, -.31907165, .35843667),  # YZX
+            (.87523508, .28614143, -.15365463, .35843667),  # YXZ
+            (.82936090, .06066255, -.31907165, .45461392),  # ZXY
+            (.87523508, .06066255, -.31907165, .35843667),  # ZYX
+        )
+        for order, quat in enumerate(expected):
+            self.check_quat(bind_scale._fbx_euler_to_quat(23, -31, 51, order), quat)
+        self.check_quat(bind_scale._fbx_euler_to_quat(*REST_ANGLES), REST_QUAT)
+
+    def test_rotation_offset_conversion(self):
+        for value in (None, (), (0, 0, 0, 0), (0, 1e-7, 0, 0), (True, 0, 0, 0),
+                      (0, inf, 0, 1), (1, 0, 0, '0'), (1, 0, 0, float('nan'))):
+            self.assertFalse(bind_scale.is_valid_bind_rot_offset(value))
+        self.assertTrue(bind_scale.is_valid_bind_rot_offset((0, 1e-6, 0, 0)))
+        self.assertTrue(bind_scale.has_negative_bind_scale((1, -1, -1)))
+        self.assertFalse(bind_scale.has_negative_bind_scale((0, -1, 1)))
+        rest = bind_scale._fbx_euler_to_quat(*REST_ANGLES)
+        self.assertIsNone(bind_scale.compute_bind_rot_offset(rest, rest))
+        self.assertIsNone(bind_scale.compute_bind_rot_offset(rest, tuple(-v for v in rest)))
+        drift = quat_mul(rest, unity_euler_to_quat(.05, 0, 0))
+        self.assertIsNone(bind_scale.compute_bind_rot_offset(rest, drift))
+        rotation = unity_euler_to_quat(19, -29, 22)
+        for flip in ((0, 1, 0, 0), (0, 0, 0, 1), unity_euler_to_quat(74, 35, -22)):
+            offset = bind_scale.compute_bind_rot_offset(rest, quat_mul(rest, flip))
+            self.assertGreaterEqual(offset[0], 0)
+            self.assertAlmostEqual(offset[0], flip[0])
+            local = bind_scale.apply_bind_rot_offset(rotation, offset)
+            self.check_quat(bind_scale.remove_bind_rot_offset(local, offset), rotation)
+            sample = bind_scale.denormalize_rot_sample(blender_bone_quat_to_unity(local), offset)
+            self.check_quat(sample, blender_bone_quat_to_unity(rotation))
+
     def test_fbx(self):
         for data in (binary_fbx(7300), binary_fbx(7500, 'F'), ascii_fbx()):
             with self.subTest(header=data[:28]), patch('zlib.decompress', side_effect=AssertionError):
@@ -89,6 +148,14 @@ class BindScaleTests(unittest.TestCase):
                 self.assertEqual(len(table.by_path), 4)
                 self.assertEqual(table.ambiguous_names, {'Tip'})
                 self.assertIsNone(table.resolve('Other/Tip', 'Tip'))
+                self.assertIsNone(table.resolve_rotation('Other/Tip', 'Tip'))
+                self.assertIsNone(table.resolve_rotation(f'{MUSCLE}/Tip', 'Tip'))
+                self.assertIsNone(table.resolve_rotation(MUSCLE, MUSCLE))
+                self.check_quat(table.resolve_rotation(MIRROR, MIRROR), REST_QUAT)
+                # XYZ pre * YXZ local * inverse(XYZ post), independently evaluated in Blender.
+                for prefix in ('', 'Root/', 'Arm/Root/'):
+                    path = f'{prefix}{MUSCLE}/{MIRROR}/Tip'
+                    self.check_quat(table.resolve_rotation(path, 'Tip'), (.45919156, .26062745, -.53594875, .65876818))
                 for path, expected in [(f'{MUSCLE}/Tip', BIND), (f'Root/{MUSCLE}/{MIRROR}/Tip', NEGATIVE),
                                        (f'Arm/Root/{MUSCLE}/Tip', BIND), (MIRROR, NEGATIVE)]:
                     v = table.resolve(path, path.rsplit('/', 1)[-1])
@@ -113,6 +180,27 @@ class BindScaleTests(unittest.TestCase):
                 self.assertEqual(table.source_kind, 'prefab')
                 self.assertEqual(table.by_path[f'{MUSCLE}/{MIRROR}'], NEGATIVE)
                 self.assertNotIn('Tip', table.by_name)
+                self.check_quat(table.resolve_rotation(MIRROR, MIRROR), (.8, 0, -.6, 0))
+                self.assertNotIn(MUSCLE, table.rotations_by_name)
+
+    def test_reference_anim_rotation_at_zero(self):
+        def channels(values):
+            return tuple([Keyframe(0, v), Keyframe(1, 0)] for v in values)
+
+        scale = tuple([Keyframe(0, v), Keyframe(1, v)] for v in NEGATIVE)
+        clip = AnimClipIR('Ref', transform_tracks=[
+            TransformTrack('Quaternion', rotation=channels((0, .6, 0, .8)), scale=scale),
+            TransformTrack('Euler', euler=channels((23, -31, 51)), scale=scale, rotation_order=3),
+            TransformTrack('NoRotation', scale=scale),
+        ])
+        clip.settings.start_time = .5
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'reference.anim')
+            write_anim_file(clip, path)
+            table = bind_scale.load_bind_scales_from_file(path)
+        self.check_quat(table.rotations_by_name['Quaternion'], (.8, 0, -.6, 0))
+        self.check_quat(table.rotations_by_name['Euler'], (.87523508, .28614143, .15365463, -.35843667))
+        self.assertNotIn('NoRotation', table.rotations_by_name)
 
     def test_anim_start_and_fallback(self):
         axes = tuple([Keyframe(1, a), Keyframe(3, a + 2)] for a in BIND)

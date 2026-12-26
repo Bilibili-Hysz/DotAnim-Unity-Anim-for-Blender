@@ -12,9 +12,10 @@ from typing import TYPE_CHECKING, cast
 import bpy
 from mathutils import Matrix
 
-from ..core.bind_scale import denormalize_scale_sample
+from ..core.bind_scale import denormalize_rot_sample, denormalize_scale_sample
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, TransformTrack
 from ..core.math_utils import (
+    IDENTITY_MAT4,
     Quat,
     Vec3,
     blender_bone_pos_to_unity,
@@ -37,7 +38,7 @@ from ..platform.action_io import (
     object_slot_for_export,
 )
 from ..platform.rig_inspector import RigInfo, inspect_anim_target, inspect_armature
-from .bind_scale_io import export_bind_scales
+from .bind_scale_io import export_bind_rot_offsets, export_bind_scales
 from .clip_metadata import (
     BLENDSHAPE_TO_UNITY,
     export_origin,
@@ -64,7 +65,6 @@ from .options import ExportBuildContext
 from .source_fidelity import sampled_rotation_digest
 from .track_codec import (
     BONE_CHANNELS,
-    IDENTITY_MAT4,
     ROTATION_CHANNELS,
     blendshape_paths,
     export_blendshapes,
@@ -478,13 +478,16 @@ def _visual_transforms(
 def _encode_visual_transforms(
     transforms: _VisualTransforms,
     bind_scales: dict[str, Vec3],
+    bind_rot_offsets: dict[str, Quat],
     rig: RigInfo,
     include_prefix: bool,
     grid: ExportGrid,
     fps: float,
     start: float,
 ) -> list[TransformTrack]:
-    def track(path: str, samples: _VisualTrack, bind: Vec3 | None = None) -> TransformTrack:
+    def track(
+        path: str, samples: _VisualTrack, bind: Vec3 | None = None, rot_offset: Quat | None = None,
+    ) -> TransformTrack:
         output = TransformTrack(path)
         for field, values in samples.channels.items():
             field_grid = grid
@@ -495,6 +498,8 @@ def _encode_visual_transforms(
                 output.section_meta[field] = (*infinity, output.rotation_order)
             if field == "scale" and bind:
                 values = [denormalize_scale_sample(value, bind) for value in values]
+            elif field == "rotation" and rot_offset:
+                values = [denormalize_rot_sample(value, rot_offset) for value in values]
             setattr(output, field, encode_curve(field_grid, values, fps, start, quaternion=field == "rotation"))
         return output
 
@@ -506,7 +511,7 @@ def _encode_visual_transforms(
         if samples.channels:
             bone = rig.bones[name]
             path = f"{rig.armature_name}/{bone.path}" if include_prefix else bone.path
-            result.append(track(path, samples, bind_scales.get(name)))
+            result.append(track(path, samples, bind_scales.get(name), bind_rot_offsets.get(name)))
     return result
 
 
@@ -553,6 +558,7 @@ def sample_visual_export(
     include_shapes: bool,
     *,
     bind_scales: dict[str, Vec3] | None = None,
+    bind_rot_offsets: dict[str, Quat] | None = None,
     frame_start: float,
     fps: float,
     include_live_shapekeys: bool = True,
@@ -568,6 +574,8 @@ def sample_visual_export(
     slot = object_slot_for_export(action, armature, meshes=rig.meshes.values())
     if bind_scales is None:
         bind_scales = export_bind_scales(action, armature, slot) if include_transforms else {}
+    if bind_rot_offsets is None:
+        bind_rot_offsets = export_bind_rot_offsets(action, armature, slot) if include_transforms else {}
     strips = edition_hooks.active_combine_strips(armature, action)
     curves, strip_bounds = edition_hooks.visual_combine_curves(
         armature, action, slot, _visual_object_curves(action, armature, slot), strips,
@@ -649,6 +657,7 @@ def sample_visual_export(
         _encode_visual_transforms(
             transforms,
             bind_scales,
+            bind_rot_offsets,
             rig,
             include_armature_prefix,
             grid,
@@ -747,6 +756,7 @@ def export_generic_clip(
         )
     clip = AnimClipIR(action.name, clip_type, rate)
     bind_scales = export_bind_scales(action, armature_obj, metadata_slot) if include_extra_transforms else {}
+    bind_rot_offsets = export_bind_rot_offsets(action, armature_obj, metadata_slot) if include_extra_transforms else {}
     visual = use_visual_export(
         evaluation_mode,
         armature_obj,
@@ -767,6 +777,7 @@ def export_generic_clip(
             include_extra_transforms,
             include_blendshapes,
             bind_scales=bind_scales,
+            bind_rot_offsets=bind_rot_offsets,
             frame_start=frame_start,
             fps=fps,
             include_live_shapekeys=include_live_shapekeys,
@@ -792,6 +803,7 @@ def export_generic_clip(
                 frame_start,
                 include_armature_prefix,
                 bind_scales=bind_scales,
+                bind_rot_offsets=bind_rot_offsets,
                 is_active=is_active,
                 frame_range=bounds,
                 sample_cycles=sample_cycles,

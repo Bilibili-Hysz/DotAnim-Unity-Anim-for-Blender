@@ -17,7 +17,9 @@ from typing import cast
 import bpy
 from mathutils import Euler, Matrix, Quaternion
 
-from ..core.bind_scale import denormalize_scale_channels, normalize_scale_channels
+from ..core.bind_scale import (
+    apply_bind_rot_offset, denormalize_scale_channels, normalize_scale_channels, remove_bind_rot_offset,
+)
 from ..core.codec.yaml_bindings import is_blendshape_float_track
 from ..core.evaluator import align_quaternion_keys, curve_value_range, evaluate_curve, packed_rotation_samples
 from ..core.hierarchy import normalize_unity_path
@@ -31,6 +33,7 @@ from ..core.ir import (
 )
 from ..core.math_utils import (
     CAMERA_LOCAL_OFFSET_MAT4,
+    IDENTITY_MAT4,
     Mat4,
     Quat,
     Vec3,
@@ -88,7 +91,9 @@ from ..platform.rig_inspector import (
     resolve_mesh_object,
     shared_shape_keys,
 )
-from .bind_scale_io import read_rig_bind_scales, set_bind_scale_snapshot
+from .bind_scale_io import (
+    read_rig_bind_rot_offsets, read_rig_bind_scales, set_bind_rot_offset_snapshot, set_bind_scale_snapshot,
+)
 from .clip_metadata import BLENDSHAPE_FROM_UNITY, TRANSFORM_FLOAT_ATTRS
 from .curve_export import ExportGrid, encode_curve, encode_scalar_fcurve, quat_to_xyzw, sampled_range_grid
 from .curve_import import (
@@ -106,7 +111,6 @@ from .curve_infinity import CLAMPED, Infinity, curve_infinity, shared_curve_infi
 from .visual_binding import FCurves, active_driver_channels, object_delta_channels, slot_fcurves
 
 _UNIT_SCALE: Vec3 = (1.0, 1.0, 1.0)
-IDENTITY_MAT4: Mat4 = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
 ROTATION_CHANNELS = {"rotation_quaternion": 4, "rotation_euler": 3, "rotation_axis_angle": 4}
 BONE_CHANNELS = {"location": 3, **ROTATION_CHANNELS, "scale": 3}
 OBJECT_DELTA_CHANNELS = frozenset(
@@ -446,6 +450,7 @@ def _import_transform(
     frame_start: float,
     clip_bounds: tuple[float, float],
     *,
+    bind_rot_offset: Quat | None = None,
     mixed_source,
     axis_modes: dict[str, tuple[Infinity | None, ...]],
     assign: bool,
@@ -466,6 +471,8 @@ def _import_transform(
     relative_rest = pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest)
     inverse_rest = local_transform_to_pose_basis(IDENTITY_MAT4, bone.rest_local, parent_rest)
     rest_pos, rest_rot, rest_scale = decompose_trs(relative_rest)
+    if bind_rot_offset is not None:
+        rest_rot = remove_bind_rot_offset(rest_rot, bind_rot_offset)
     default_pos, default_rot = blender_bone_pos_to_unity(rest_pos), blender_bone_quat_to_unity(rest_rot)
     default_euler = quat_to_unity_euler(default_rot, euler_order) if euler is not None else (0.0, 0.0, 0.0)
     default_scale = blender_bone_scale_to_unity(rest_scale)
@@ -484,7 +491,10 @@ def _import_transform(
             quat = unity_euler_to_quat(*read(euler, time, default_euler, "euler"), rotation_order=euler_order)
         else:
             quat = default_rot
-        local = compose_trs(unity_bone_pos_to_blender(pos), unity_bone_quat_to_blender(quat), _UNIT_SCALE)
+        rot_bl = unity_bone_quat_to_blender(quat)
+        if bind_rot_offset is not None:
+            rot_bl = apply_bind_rot_offset(rot_bl, bind_rot_offset)
+        local = compose_trs(unity_bone_pos_to_blender(pos), rot_bl, _UNIT_SCALE)
         location, orientation, _ = decompose_trs(mat4_mul(inverse_rest, local))
         channels: PoseChannels = {}
         if has_position:
@@ -520,7 +530,8 @@ def _import_transform(
         axis_modes=_section_axis_modes(axis_modes, location_path, rotation_path, scale_path, euler=euler is not None),
     )
     if mixed_source is not None:
-        _remember_rotation(mixed_source, bag, rotation_path, mode, relative_rest, rate, frame_start)
+        rot_basis = (relative_rest, bind_rot_offset) if bind_rot_offset else relative_rest
+        _remember_rotation(mixed_source, bag, rotation_path, mode, rot_basis, rate, frame_start)
 
 
 def _resolve_euler_order(track: TransformTrack) -> int:
@@ -942,7 +953,8 @@ def _extra_transform_bounds(clip, differing_modes):
 
 
 def _write_extra_transforms(
-    by_bone, armature_obj, rig, bag, rate, frame_start, clip_bounds, differing_modes, mixed_sources, **options
+    by_bone, armature_obj, rig, bag, rate, frame_start, clip_bounds, differing_modes, mixed_sources,
+    *, bind_rot_offsets, **options,
 ):
     for name, track in by_bone.items():
         axis_modes = differing_modes.get(name, {})
@@ -969,6 +981,7 @@ def _write_extra_transforms(
                 rate,
                 frame_start,
                 clip_bounds,
+                bind_rot_offset=bind_rot_offsets.get(name),
                 mixed_source=mixed_sources.get(name),
                 axis_modes=axis_modes,
                 **options,
@@ -1032,12 +1045,19 @@ def import_extra_transforms(
                     )
                     remaining -= len(source.rotation[0])
         mixed_sources.clear()
+    rig_bind_rot_offsets = {}
     if rig is not None and not rig.objects:
         rig_bind_scales = read_rig_bind_scales(armature_obj)
+        rig_bind_rot_offsets = read_rig_bind_rot_offsets(armature_obj)
         applied_bind_scales = {}
+        applied_bind_rot_offsets: dict[str, Quat] = {}
         mirrored = non_unit = 0
         for name, track in by_bone.items():
-            if not name or name not in rig.bones or not track.scale:
+            if not name or name not in rig.bones:
+                continue
+            if (track.rotation or track.euler) and (offset := rig_bind_rot_offsets.get(name)):
+                applied_bind_rot_offsets[name] = offset
+            if not track.scale:
                 continue
             if bind := rig_bind_scales.get(name):
                 by_bone[name] = replace(track, scale=normalize_scale_channels(track.scale, bind))
@@ -1051,6 +1071,7 @@ def import_extra_transforms(
                 non_unit += 1
         if action is not None:
             set_bind_scale_snapshot(action, applied_bind_scales, slot)
+            set_bind_rot_offset_snapshot(action, applied_bind_rot_offsets, slot)
         if mirrored:
             message = bpy.app.translations.pgettext_iface(
                 "Bones with mirrored scale ({count}) may deform if the FBX rest pose differs. Original scale retained. "
@@ -1079,6 +1100,7 @@ def import_extra_transforms(
         clip_bounds,
         differing_modes,
         mixed_sources,
+        bind_rot_offsets=rig_bind_rot_offsets,
         assign=assign,
         rotation_mode=rotation_mode,
         dense_rate=dense_rate,
@@ -1303,6 +1325,7 @@ def _export_transform(
     path: str,
     frame_range: tuple[float, float] | None,
     *,
+    bind_rot_offset: Quat | None = None,
     is_active: bool,
     sample_cycles: bool,
 ) -> TransformTrack | None:
@@ -1327,6 +1350,8 @@ def _export_transform(
     def eval_rotation(frame: float, overrides=None) -> Quat:
         quat = basis_rotation(pose_bone, rotation, evaluate(rotation, frame, overrides))
         _, local_rot, _ = decompose_trs(mat4_mul(relative_rest, compose_trs((0.0, 0.0, 0.0), quat, _UNIT_SCALE)))
+        if bind_rot_offset is not None:
+            local_rot = remove_bind_rot_offset(local_rot, bind_rot_offset)
         return blender_bone_quat_to_unity(local_rot)
 
     def eval_scale(frame: float, overrides=None) -> Vec3:
@@ -1345,7 +1370,8 @@ def _export_transform(
         return None
     track = _encode_transform_fields(path, fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles)
     if has_rot and not sample_cycles:
-        _restore_rotation(track, groups[rotation], pose_bone.rotation_mode, relative_rest, rate, start)
+        rot_basis = (relative_rest, bind_rot_offset) if bind_rot_offset else relative_rest
+        _restore_rotation(track, groups[rotation], pose_bone.rotation_mode, rot_basis, rate, start)
     return track
 
 
@@ -1454,6 +1480,7 @@ def export_extra_transforms(
     include_armature_prefix: bool,
     *,
     bind_scales: dict[str, Vec3] | None = None,
+    bind_rot_offsets: dict[str, Quat] | None = None,
     is_active: bool = True,
     exclude: set[str] | None = None,
     frame_range: tuple[float, float] | None = None,
@@ -1461,6 +1488,8 @@ def export_extra_transforms(
 ) -> list[TransformTrack]:
     if bind_scales is None:
         bind_scales = read_rig_bind_scales(armature_obj)
+    if bind_rot_offsets is None:
+        bind_rot_offsets = read_rig_bind_rot_offsets(armature_obj)
     tracks = []
     for bone in rig.bones.values():
         if exclude is not None and bone.name in exclude:
@@ -1475,6 +1504,7 @@ def export_extra_transforms(
             frame_start,
             path,
             frame_range,
+            bind_rot_offset=bind_rot_offsets.get(bone.name),
             is_active=is_active,
             sample_cycles=sample_cycles,
         )

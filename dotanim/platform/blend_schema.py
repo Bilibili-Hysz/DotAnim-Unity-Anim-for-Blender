@@ -46,7 +46,9 @@ SETTINGS = "unity_anim_clip_settings"
 METADATA = "unity_anim_clip_metadata"
 BLENDSHAPE_PATHS = "unity_anim_clip_blendshape_paths"
 UNITY_BIND_SCALE_KEY = "unity_bind_scale"
+UNITY_BIND_ROT_OFFSET_KEY = "unity_bind_rot_offset"
 BIND_SCALE_SNAPSHOT = "unity_anim_bind_scale_snapshot"
+BIND_ROT_OFFSET_SNAPSHOT = "unity_anim_bind_rot_offset_snapshot"
 EXTRA_MAPPED = "unity_anim_clip_extra_mapped"
 TRANSLATED_BONES = "unity_anim_clip_translated_human_bones"
 EVENTS = "unity_anim_clip_events"
@@ -74,7 +76,9 @@ MOTION_PROPERTIES = {"MotionT": MOTION_T, "MotionQ": MOTION_Q}
 
 BLEND_PROPERTY_SPECS: tuple[BlendPropertySpec, ...] = (
     BlendPropertySpec(UNITY_BIND_SCALE_KEY, "Bone", 1, "metadata_json", True, "Original Unity bind local scale"),
+    BlendPropertySpec(UNITY_BIND_ROT_OFFSET_KEY, "Bone", 1, "metadata_json", True, "Mirrored bone rest rotation offset"),
     BlendPropertySpec(BIND_SCALE_SNAPSHOT, "Action/Slot", 1, "metadata_json", True, "Bind scales applied during scale import"),
+    BlendPropertySpec(BIND_ROT_OFFSET_SNAPSHOT, "Action/Slot", 1, "metadata_json", True, "Applied rest rotation offsets"),
     BlendPropertySpec(SOURCE_PATH_KEY, "Action/Slot", 0, "scalar_flag", True, "Linked Unity clip path"),
     BlendPropertySpec(SYNC_STAMP_KEY, "Action/Slot", 0, "metadata_json", True, "Last synchronized file stamp"),
     BlendPropertySpec(SKIPPED_SECTIONS_KEY, "Action/Slot", 0, "scalar_flag", True, "Sections omitted during import"),

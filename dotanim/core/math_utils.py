@@ -13,6 +13,7 @@ Mat4 = tuple[Quat, Quat, Quat, Quat]
 _Mat3 = tuple[Vec3, Vec3, Vec3]
 _IDENTITY_QUAT: Quat = (1.0, 0.0, 0.0, 0.0)
 _AFFINE_ROW: Quat = (0.0, 0.0, 0.0, 1.0)
+IDENTITY_MAT4: Mat4 = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), _AFFINE_ROW)
 _BASIS: Mat4 = ((-1, 0, 0, 0), (0, 0, -1, 0), (0, 1, 0, 0), _AFFINE_ROW)
 _BASIS_INV: Mat4 = ((-1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), _AFFINE_ROW)
 CAMERA_LOCAL_OFFSET_MAT4: Mat4 = (
