@@ -22,8 +22,9 @@ from . import managed_storage
 from .managed_storage import extension_user_root, managed_path
 from .namespace import EXTENSION_ID
 
-_MAX_INDEX_BYTES = 1024 * 1024
-_MAX_ENTRIES = 256
+# Limits shared by index readers and publishers.
+MAX_INDEX_BYTES = 1024 * 1024
+MAX_ENTRIES = 256
 _MAX_FILE_BYTES = 256 * 1024 * 1024
 _MIN_TIMESTAMP_NS = 86_400_000_000_000
 _MAX_TIMESTAMP_NS = 32503680000_000_000_000
@@ -92,10 +93,14 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _copy_bounded(source, target):
+def copy_bounded(source: Path, target: Path) -> None:
+    """Stream a regular file to a staging path, enforcing the backup size limit."""
     with target.open("wb") as output:
         for chunk in _bounded_chunks(source):
             output.write(chunk)
+
+
+_copy_bounded = copy_bounded
 
 
 def _preserve_mode(temporary, destination):
@@ -104,7 +109,8 @@ def _preserve_mode(temporary, destination):
             os.chmod(temporary, S_IMODE(destination.stat().st_mode))
 
 
-def _dos_path(name: str) -> str:
+def dos_path(name: str) -> str:
+    """Normalize extended Windows drive and UNC paths for storage and comparison."""
     if name[:8].lower() == "\\\\?\\unc\\":
         return "\\\\" + name[8:]
     if name.startswith("\\\\?\\") and name[5:7] == ":\\":
@@ -113,11 +119,12 @@ def _dos_path(name: str) -> str:
 
 
 def canonical_path_str(path: Path) -> str:
-    return os.path.normcase(_dos_path(str(Path(_dos_path(str(path))).resolve())))
+    return os.path.normcase(dos_path(str(Path(dos_path(str(path))).resolve())))
 
 
-def _export_path(path, root, *, new_file=False):
-    resolved = Path(_dos_path(str(path.resolve())))
+def export_path(path: Path, root: Path | None = None, *, new_file=False) -> Path:
+    """Resolve a destination and reject exports into managed backup storage."""
+    resolved = Path(dos_path(str(path.resolve())))
     standalone = new_file and root is None and managed_storage.EXTENSION_MODULE == EXTENSION_ID
     if standalone and not hasattr(getattr(managed_storage.bpy, "utils", None), "extension_path_user"):
         return resolved
@@ -182,13 +189,22 @@ def _bucket(source: Path, root: Path | None, *, create=False) -> Path:
     return preferred
 
 
-@contextmanager
-def _destination_lock(destination, root):
+def lock_directory(root: Path | None = None) -> Path:
+    """Create the locks folder under the explicit root, DOTANIM_LOCK_ROOT or extension storage."""
+    if root is None and (shared := os.environ.get("DOTANIM_LOCK_ROOT")):
+        root = Path(shared)
     trusted = _storage_root(root, create=True)
     directory = managed_path(trusted, trusted / "locks", directory=True)
     directory.mkdir(exist_ok=True, mode=0o700)
+    return directory
+
+
+@contextmanager
+def destination_lock(destination: Path, root: Path | None = None):
+    """Hold the canonical destination's interprocess lock until context exit."""
+    directory = lock_directory(root)
     key = sha256(canonical_path_str(destination).encode("utf-8")).hexdigest()
-    path = managed_path(trusted, directory / key)
+    path = managed_path(directory.parent, directory / key)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags, 0o600), "r+b") as stream:
         deadline = monotonic() + _LOCK_TIMEOUT
@@ -209,8 +225,12 @@ def _destination_lock(destination, root):
         yield
 
 
+_destination_lock = destination_lock
+
+
 @contextmanager
-def _temporary(directory, *, prefix=None, suffix=None):
+def temporary_file(directory: Path, *, prefix=None, suffix=None):
+    """Yield a closed staging file and remove it on exit unless already moved."""
     with NamedTemporaryFile(dir=directory, prefix=prefix, suffix=suffix, delete=False) as stream:
         path = Path(stream.name)
     try:
@@ -219,20 +239,21 @@ def _temporary(directory, *, prefix=None, suffix=None):
         path.unlink(missing_ok=True)
 
 
-def _entries(bucket: Path, source_path: str) -> tuple[BackupEntry, ...]:
+def read_backup_entries(bucket: Path, source_path: str) -> tuple[BackupEntry, ...]:
+    """Read validated entries for a canonical source path from a bounded bucket index."""
     try:
         index = managed_path(bucket.parent.parent, bucket / "index.json")
-        if index.stat().st_size > _MAX_INDEX_BYTES:
+        if index.stat().st_size > MAX_INDEX_BYTES:
             return ()
         with index.open("rb") as stream:
-            data = stream.read(_MAX_INDEX_BYTES + 1)
-        if len(data) > _MAX_INDEX_BYTES:
+            data = stream.read(MAX_INDEX_BYTES + 1)
+        if len(data) > MAX_INDEX_BYTES:
             return ()
         rows = json.loads(data.decode("utf-8"))
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError, ValueError, RecursionError):
         return ()
     entries = {}
-    for row in rows[:_MAX_ENTRIES] if isinstance(rows, list) else ():
+    for row in rows[:MAX_ENTRIES] if isinstance(rows, list) else ():
         if not isinstance(row, dict):
             continue
         created, size, digest = (row.get(key) for key in ("created_ns", "size", "sha256"))
@@ -254,7 +275,7 @@ def _entries(bucket: Path, source_path: str) -> tuple[BackupEntry, ...]:
 
 
 def list_backups(source: Path, *, root: Path | None = None) -> tuple[BackupEntry, ...]:
-    return _entries(_bucket(source, root), canonical_path_str(source))
+    return read_backup_entries(_bucket(source, root), canonical_path_str(source))
 
 
 def latest_backup(source: Path, *, root: Path | None = None) -> BackupEntry | None:
@@ -271,7 +292,7 @@ def has_backup(
 ) -> bool:
     if source is None:
         return False
-    key = root, Path(_dos_path(str(source)))
+    key = root, Path(dos_path(str(source)))
     if not cached_only and (not use_cache or key not in _presence):
         try:
             _presence[key] = bool(list_backups(source, root=root))
@@ -286,7 +307,14 @@ def clear_backup_cache() -> None:
     _presence.clear()
 
 
-def _backup_bucket(source, root):
+def mark_backup_presence(source: Path, root: Path | None = None) -> None:
+    """Cache a published backup for both the supplied path and its canonical spelling."""
+    _presence[root, Path(dos_path(str(source)))] = True
+    _presence[root, Path(canonical_path_str(source))] = True
+
+
+def backup_bucket(source: Path, root: Path | None = None) -> Path:
+    """Create and return the source's managed backup directory outside Unity Assets."""
     bucket = _bucket(source, root, create=True)
     if "assets" in (part.casefold() for part in bucket.parts) or Path(canonical_path_str(source)).parent in (
         bucket,
@@ -366,7 +394,7 @@ class _Replacement:
         os.replace(temporary, self.destination)
 
     def rollback(self, entry):
-        with _temporary(self.destination.parent) as original:
+        with temporary_file(self.destination.parent) as original:
             _copy_bounded(entry.path, original)
             if file_sha256(original) != entry.sha256:
                 raise OSError("Backup checksum verification failed during rollback")
@@ -380,7 +408,7 @@ class _Replacement:
 
 @contextmanager
 def _publish_backup(bucket, trusted, index_path, staged, entry, entries, kept, rollback):
-    with _temporary(bucket) as index:
+    with temporary_file(bucket) as index:
         rows = [dict(created_ns=e.created_ns, size=e.size, sha256=e.sha256) for e in kept]
         index.write_text(json.dumps(rows), encoding="utf-8")
         added = entry not in entries
@@ -413,12 +441,12 @@ def _staged_backup(source, root, limit, *, rollback=None, retain=None):
     if limit <= 0 or not source.is_file():
         yield None
         return
-    bucket = _backup_bucket(source, root)
+    bucket = backup_bucket(source, root)
     source_path = canonical_path_str(source)
     trusted = bucket.parent.parent
     index_path = managed_path(trusted, bucket / "index.json")
-    entries = list(_entries(bucket, source_path))
-    with _temporary(bucket) as staged:
+    entries = list(read_backup_entries(bucket, source_path))
+    with temporary_file(bucket) as staged:
         _copy_bounded(source, staged)
         digest = file_sha256(staged)
         if entries and entries[0].sha256 == digest and file_sha256(entries[0].path) == digest:
@@ -429,7 +457,7 @@ def _staged_backup(source, root, limit, *, rollback=None, retain=None):
             path = managed_path(trusted, bucket / f"{identifier}.anim")
             entry = BackupEntry(identifier, path, source_path, created, staged.stat().st_size, digest)
         ordered = [entry, *(e for e in entries if e != entry)]
-        kept = ordered[: min(limit, _MAX_ENTRIES)]
+        kept = ordered[: min(limit, MAX_ENTRIES)]
         if retain is not None and retain not in kept:
             kept[-1] = retain
         if kept == entries:
@@ -437,8 +465,7 @@ def _staged_backup(source, root, limit, *, rollback=None, retain=None):
         else:
             with _publish_backup(bucket, trusted, index_path, staged, entry, entries, kept, rollback):
                 yield entry
-    _presence[root, Path(_dos_path(str(source)))] = True
-    _presence[root, Path(source_path)] = True
+    mark_backup_presence(source, root)
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,8 +480,8 @@ def commit_new_file(
     """Publish a complete new clip under the first available batch filename."""
     if not payload:
         raise ValueError("Expected a nonempty clip payload")
-    _export_path(target_dir, root, new_file=True)
-    with _temporary(target_dir, prefix=".dotanim_", suffix=".tmp") as temporary:
+    export_path(target_dir, root, new_file=True)
+    with temporary_file(target_dir, prefix=".dotanim_", suffix=".tmp") as temporary:
         temporary.write_bytes(payload)
         suffix = 1
         while True:
@@ -464,7 +491,7 @@ def commit_new_file(
             destination = target_dir / f"{name}.anim"
             if folded in used or os.path.lexists(destination):
                 continue
-            _export_path(destination, root, new_file=True)
+            export_path(destination, root, new_file=True)
             try:
                 try:
                     os.link(temporary, destination)
@@ -502,7 +529,7 @@ def commit_file_with_backup(
 ) -> CommitResult:
     """Publish a complete clip with a recoverable previous version."""
     requested = destination
-    destination = _export_path(requested, root)
+    destination = export_path(requested, root)
     # A per-destination lock covers rollback staging and atomic replacement from a temp file.
     with _destination_lock(destination, root):
         replacement = _Replacement(requested, destination)
@@ -511,7 +538,7 @@ def commit_file_with_backup(
         limit = max_backups if replacement.before is not None else 0
         with (
             _staged_backup(destination, root, limit, rollback=replacement.rollback) as backup,
-            _temporary(destination.parent) as temporary,
+            temporary_file(destination.parent) as temporary,
         ):
             temporary.write_bytes(payload_bytes)
             digest = sha256(payload_bytes).hexdigest()
@@ -530,7 +557,7 @@ def restore_backup_with_stamp(
 ) -> tuple[BackupEntry, SyncStamp]:
     """Restore a backup. Omit expected_stamp to skip review, or pass None to require absence."""
     requested = source
-    source = _export_path(requested, root)
+    source = export_path(requested, root)
     with _destination_lock(source, root):
         entries = list_backups(source, root=root)
         entry = next((e for e in entries if backup_id is None or e.backup_id == backup_id), None)
@@ -541,7 +568,7 @@ def restore_backup_with_stamp(
         replacement = _Replacement(requested, source)
         if expected_stamp is not ...:
             replacement.require_stamp(expected_stamp)
-        with _temporary(source.parent) as temporary:
+        with temporary_file(source.parent) as temporary:
             _copy_bounded(entry.path, temporary)
             if file_sha256(temporary) != entry.sha256:
                 raise ValueError("Backup checksum verification failed")
@@ -549,5 +576,5 @@ def restore_backup_with_stamp(
             limit = max(max_backups, 2) if changed else 0
             with _staged_backup(source, root, limit, retain=entry, rollback=replacement.rollback) as backup:
                 replacement.replace(temporary, entry.sha256, backup, limit)
-        _presence[root, source] = True
+        mark_backup_presence(source, root)
         return entry, SyncStamp(canonical_path_str(source), source.stat().st_mtime_ns, entry.size, entry.sha256)

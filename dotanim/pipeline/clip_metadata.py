@@ -9,8 +9,11 @@ versions the payload. Unversioned Actions use schema 0 and acquire defaults on r
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import warnings
+import zlib
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, fields, replace
@@ -21,6 +24,7 @@ from pathlib import Path
 import bpy
 from idprop.types import IDPropertyArray, IDPropertyGroup
 
+from ..core.codec import DEFAULT_MAX_ANIM_BYTES
 from ..core.codec.yaml_bindings import (
     binding_hash,
     binding_key,
@@ -397,10 +401,42 @@ def _mark_malformed(clip, key):
         logging.getLogger(__name__).warning("Skipped malformed clip metadata in %s", key)
 
 
+_PASSTHROUGH_PREFIX = "z85:"
+_MAX_PASSTHROUGH_BYTES = 4 * 1024 * 1024
+
+
+def _encode_passthrough(tracks) -> str | None:
+    raw = json.dumps([_metadata_row(track) for track in tracks], default=asdict, separators=(",", ":"))
+    if len(raw) < 4096:
+        return raw
+    # JSON is ASCII. Enforce the same expansion bound here and when reading untrusted files.
+    if len(raw) > DEFAULT_MAX_ANIM_BYTES:
+        return None
+    compressed = zlib.compress(raw.encode("ascii"))
+    if len(compressed) > _MAX_PASSTHROUGH_BYTES:
+        return None
+    return _PASSTHROUGH_PREFIX + base64.b85encode(compressed).decode("ascii")
+
+
+def _decode_passthrough(payload: str) -> bytes:
+    if len(payload) - len(_PASSTHROUGH_PREFIX) > (_MAX_PASSTHROUGH_BYTES * 5 + 3) // 4:
+        raise ValueError("Oversized passthrough metadata")
+    compressed = base64.b85decode(payload[len(_PASSTHROUGH_PREFIX):])
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(compressed, DEFAULT_MAX_ANIM_BYTES + 1)
+    if len(raw) > DEFAULT_MAX_ANIM_BYTES or not decoder.eof or decoder.unused_data:
+        raise ValueError("Invalid passthrough metadata")
+    return raw
+
+
 def _json_rows(action: bpy.types.Action, key: str, slot=None, *, clip=None) -> list[dict]:
     try:
-        rows = json.loads(get_clip_property(action, slot, key, "[]"))
-    except (ValueError, TypeError, RecursionError):
+        payload = get_clip_property(action, slot, key, "[]")
+        if key in (PASSTHROUGH_FLOATS, PASSTHROUGH_TRANSFORMS) and isinstance(payload, str):
+            if payload.startswith(_PASSTHROUGH_PREFIX):
+                payload = _decode_passthrough(payload)
+        rows = json.loads(payload)
+    except (ValueError, TypeError, RecursionError, zlib.error):
         rows = None
     if clip is not None and (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)):
         _mark_malformed(clip, key)
@@ -603,7 +639,6 @@ def store_clip_metadata(
         BINDING_METADATA,
         json.dumps([_metadata_row(binding) for binding in clip.bindings]) if clip.bindings else None,
     )
-    set_skipped_sections(action, clip.overwrite_blockers, slot)
     if exclude_float_ids is None:
         passthrough = [track for track in clip.float_tracks if _default_passthrough(track, clip.clip_type)]
     else:
@@ -615,9 +650,14 @@ def store_clip_metadata(
         not curve.is_empty for slot in iter_action_slots(action) for curve in iter_slot_fcurves(action, slot)
     ):
         raise ValueError("The clip has no usable curves, events or passthrough tracks")
+    skipped = list(clip.overwrite_blockers)
     for key, tracks in ((PASSTHROUGH_FLOATS, passthrough), (PASSTHROUGH_TRANSFORMS, vectors)):
-        payload = json.dumps([_metadata_row(track) for track in tracks], default=asdict) if tracks else None
+        payload = _encode_passthrough(tracks) if tracks else None
+        if tracks and payload is None:
+            skipped.append(key)
+            warnings.warn(f"Skipped {key}: passthrough metadata exceeds the storage limit", stacklevel=2)
         set_clip_property(action, slot, key, payload)
+    set_skipped_sections(action, dict.fromkeys(skipped), slot)
     action.update_tag()
     mark_action_dirty(action, slot)
 

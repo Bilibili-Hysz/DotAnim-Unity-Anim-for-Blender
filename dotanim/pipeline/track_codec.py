@@ -56,6 +56,7 @@ from ..core.math_utils import (
     unity_local_trs_to_blender,
     unity_scale_to_blender,
 )
+from ..platform import edition_hooks
 from ..platform.action_io import (
     LEGACY_SLOT_NAME,
     POSE_CHANNEL_DEFAULTS,
@@ -79,7 +80,6 @@ from ..platform.clip_properties import (
     CONFLICTING_BONE_PATHS,
     set_clip_property,
 )
-from ..platform.i18n_catalog import CONTEXT
 from ..platform.rig_inspector import (
     BoneInfo,
     RigInfo,
@@ -286,7 +286,7 @@ def _remember_rotation(source, bag, path, mode, basis, rate, start):
 
 
 def _restore_rotation(track, curves, mode, basis, rate, start):
-    if not _mixed_rotations or not all(curves):
+    if not _mixed_rotations or not all(curves) or edition_hooks.rotation_processing_active():
         return
     saved = _mixed_rotations.get(_rotation_identity(curves))
     if saved is None:
@@ -1040,7 +1040,7 @@ def import_extra_transforms(
         if mirrored:
             message = bpy.app.translations.pgettext_iface(
                 "Bones with mirrored scale ({count}) may deform if the FBX rest pose differs. Original scale retained.",
-                CONTEXT,
+                edition_hooks.I18N_CONTEXT,
             )
             warnings.warn(message.format(count=mirrored), UserWarning, stacklevel=2)
     if export_paths and action is not None:
@@ -1546,4 +1546,4 @@ def shape_key_binding(
     bound_action, clip_slot = find_key_action_slot(action, keys)
     if clip_slot is not None:
         return bound_action, clip_slot
-    return action, None
+    return edition_hooks.extra_shape_key_binding(action, keys, is_active=is_active) or (action, None)

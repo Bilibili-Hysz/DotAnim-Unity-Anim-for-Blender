@@ -657,6 +657,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         try:
             result = service.export_anim_file(
                 action, armature, target, options=_make_export_options(armature, self), scene=context.scene,
+                update_source_link=not getattr(self, "suggest_copy", False),
                 report_warnings=partial(_export_messages, self),
             )
         except (OSError, ValueError, RuntimeError) as error:

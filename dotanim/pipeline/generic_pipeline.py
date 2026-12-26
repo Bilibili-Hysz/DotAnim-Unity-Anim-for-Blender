@@ -26,6 +26,7 @@ from ..core.math_utils import (
     quat_dot,
     quat_normalize,
 )
+from ..platform import edition_hooks
 from ..platform.action_io import (
     action_has_multiple_layers,
     ensure_armature_pose,
@@ -223,6 +224,8 @@ def use_visual_export(
 ) -> bool:
     if mode not in {"AUTO", "FCURVE", "DEPSGRAPH"}:
         raise ValueError(f"Unknown export evaluation mode {mode!r}")
+    if mode == "AUTO" and edition_hooks.active_combine_strips(armature, action):
+        return True
     return mode == "DEPSGRAPH" or (
         mode == "AUTO"
         and has_visual_animation(
@@ -557,7 +560,11 @@ def sample_visual_export(
     """Sample all visual channels in a single traversal of the scene."""
     scene = scene or bpy.context.scene
     slot = object_slot_for_export(action, armature, meshes=rig.meshes.values())
-    curves = _visual_object_curves(action, armature, slot)
+    strips = edition_hooks.active_combine_strips(armature, action)
+    curves, strip_bounds = edition_hooks.visual_combine_curves(
+        armature, action, slot, _visual_object_curves(action, armature, slot), strips,
+        include_root=include_transforms and sample_human is None, fps=fps, scene=scene,
+    )
     is_active = is_active_action(armature, action, slot)
     bindings, shape_curves, shape_samples, shape_paths = _visual_shape_bindings(
         action,
@@ -577,6 +584,7 @@ def sample_visual_export(
         exclude=exclude or set(),
         hybrid=sample_human is not None,
         preserve_cycles=visual_frame_range is None
+        and not strips
         and not action_has_multiple_layers(action)
         and not has_visual_animation(
             armature,
@@ -587,7 +595,7 @@ def sample_visual_export(
             include_live_shapekeys=include_live_shapekeys,
         ),
     )
-    cycle_bounds = set()
+    cycle_bounds = set(strip_bounds)
     for track in (transforms.root, *transforms.bones.values()):
         for _, bounds in track.cycles.values():
             cycle_bounds.update(bounds)
@@ -776,7 +784,10 @@ def export_generic_clip(
                 frame_range=bounds,
                 sample_cycles=sample_cycles,
             )
-            if not sample_cycles and (sources := stored_sampled_rotations(action, metadata_slot)):
+            if (
+                not sample_cycles and not edition_hooks.rotation_processing_active()
+                and (sources := stored_sampled_rotations(action, metadata_slot))
+            ):
                 by_path = {track.path: track for track in bone_tracks}
                 for digest, source in sources.items():
                     bone = rig.bones.get(source.path)

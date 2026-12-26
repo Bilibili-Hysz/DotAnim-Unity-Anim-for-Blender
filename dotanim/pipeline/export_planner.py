@@ -16,6 +16,7 @@ from ..core.evaluator import stepped_interval
 from ..core.export_plan import ExportBlocker, ExportPlan, ExportPlanInputs, GroupPlanEntry, build_export_plan
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
 from ..platform.action_io import (
+    action_frame_range,
     active_action_slot,
     find_action_slot,
     index_slot_bindings,
@@ -62,7 +63,8 @@ from .humanoid_pipeline import (
 )
 from .options import ExportBuildContext, ExportOptions
 from .source_fidelity import inspect_source_fidelity, load_humanoid_source_fidelity
-from .visual_binding import slot_fcurves
+from .track_codec import shape_key_binding
+from .visual_binding import slot_fcurves, visual_channels
 
 
 class ExportBlockedError(ValueError):
@@ -282,6 +284,41 @@ def _inspect_destination(action, slot, target, inputs, preserved, editable_activ
     )
 
 
+def _dense_size_warning(action, target, rig, slot, bindings, options, frames, scene, clip_type):
+    """Estimate one YAML key per sampled field and frame without building the sample grid."""
+    if frames is None:
+        bounds = action_frame_range(action) if bindings else action_frame_range(action, object_slot=slot)
+        frames = bounds or direct_frame_range(action, slot, scene)
+    # Vector components share a single YAML row. Include tangents, weights and indentation.
+    vectors = scalars = 0
+    if options.include_extra_transforms or clip_type is ClipType.HUMANOID:
+        for owner, binding in (bindings or {target: (action, slot)}).items():
+            if isinstance(owner, bpy.types.Key):
+                continue
+            channels = visual_channels(owner.animation_data, slot_fcurves(*binding))
+            fields = {
+                path for path, _ in channels
+                if path.endswith(("location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle", "scale"))
+            }
+            vectors += max(len(fields), 3 if any(not c.mute for c in owner.constraints) else 0)
+        if target.type == "ARMATURE":
+            vectors += sum(any(not c.mute for c in bone.constraints) for bone in target.pose.bones)
+    if clip_type is ClipType.HUMANOID:
+        # Root translation/quaternion and up to three muscle axes per mapped bone.
+        scalars = 7 + min(95, 3 * len(rig.bones))
+    if options.include_blendshapes:
+        active = options.include_live_shapekeys and is_active_action(target, action, slot)
+        shape_keys = {mesh.data.shape_keys for mesh in rig.meshes.values()}
+        for keys in shape_keys - {None}:
+            binding = shape_key_binding(action, keys, is_active=active)
+            scalars += len(visual_channels(keys.animation_data if active else None, slot_fcurves(*binding)))
+    estimate = (frames[1] - frames[0] + 1) * (384 * vectors + 224 * scalars)
+    if estimate > DEFAULT_MAX_ANIM_BYTES:
+        limit = DEFAULT_MAX_ANIM_BYTES // (1024 * 1024)
+        return f"Dense sampled YAML may exceed the default import size limit ({limit} MiB)."
+    return None
+
+
 def inspect_export_plan(
     action, target_obj, target_path: Path | None = None, *, options: ExportOptions | None = None, scene=None,
 ) -> ExportPlan:
@@ -310,6 +347,10 @@ def inspect_export_plan(
         visual, bindings, paths = inspect_generic_channels(action, target_obj, rig, slot, options)
         inputs = replace(inputs, evaluation_mode="VISUAL" if visual else "FCURVE")
         metadata.transform_tracks = [TransformTrack(path) for path in paths]
+    if inputs.evaluation_mode == "VISUAL":
+        warning = _dense_size_warning(action, target_obj, rig, slot, bindings, options, frames, scene, clip_type)
+        if warning:
+            inputs = replace(inputs, extra_warnings=(*inputs.extra_warnings, warning))
     if not inputs.snapshot_valid:
         status = inspect_source_fidelity(action, slot)
         inputs = replace(inputs, has_source_snapshot=status.state != "NONE", snapshot_valid=status.state == "ACTIVE")

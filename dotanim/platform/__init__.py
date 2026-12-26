@@ -11,6 +11,7 @@ if "namespace" in locals():
     i18n_catalog = importlib.reload(i18n_catalog)
     diagnostics_env = importlib.reload(diagnostics_env)
     action_io = importlib.reload(action_io)
+    edition_hooks = importlib.reload(edition_hooks)
     clip_properties = importlib.reload(clip_properties)
     managed_storage = importlib.reload(managed_storage)
     backup_store = importlib.reload(backup_store)
@@ -25,6 +26,7 @@ else:
         i18n_catalog,
         diagnostics_env,
         action_io,
+        edition_hooks,
         clip_properties,
         managed_storage,
         backup_store,

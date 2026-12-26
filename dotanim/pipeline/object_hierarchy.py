@@ -10,6 +10,7 @@ from mathutils import Quaternion
 from ..core.codec.yaml_bindings import binding_key, float_clip_binding, is_activation_float_track
 from ..core.ir import AnimClipIR, FloatTrack, TransformTrack
 from ..core.math_utils import blender_local_trs_to_unity, quat_mul
+from ..platform import edition_hooks
 from ..platform.action_io import (
     action_has_multiple_layers,
     action_owns_binding,
@@ -20,6 +21,7 @@ from ..platform.action_io import (
 from ..platform.rig_inspector import SUPPORTED_OBJECT_TYPES, inspect_anim_target
 from .clip_metadata import (
     BLENDSHAPE_TO_UNITY,
+    get_skipped_sections,
     is_component_track,
     protected_components,
     restore_clip_metadata,
@@ -126,7 +128,7 @@ def import_hierarchy_clip(
         # Keep component data in passthrough metadata only. A separate transform copy must disclose omissions.
         protected = protected_components(clip, editable_activation_paths=bridged_paths)
         if protected:
-            set_skipped_sections(action, dict.fromkeys((*clip.overwrite_blockers, *protected)), slot)
+            set_skipped_sections(action, dict.fromkeys((*get_skipped_sections(action, slot), *protected)), slot)
     return action
 
 
@@ -139,7 +141,10 @@ def _visual_objects(rig, bindings, curves, mode):
         visual = mode == "DEPSGRAPH" or not paths.isdisjoint(OBJECT_DELTA_CHANNELS)
         if mode == "AUTO":
             visual = visual or constrained or drivers or (obj.parent and obj.parent_type != "OBJECT") or (
-                obj in bindings and action_has_multiple_layers(bindings[obj][0])
+                obj in bindings and (
+                    action_has_multiple_layers(bindings[obj][0])
+                    or edition_hooks.active_combine_strips(obj, bindings[obj][0])
+                )
             )
         if not visual:
             continue

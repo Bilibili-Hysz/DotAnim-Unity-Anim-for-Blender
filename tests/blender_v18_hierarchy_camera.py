@@ -428,7 +428,7 @@ class Hierarchy(unittest.TestCase):
                 count = sum(getattr(fn, "__module__", "").startswith("dotanim") for fn in group)
                 if count:
                     handlers.append((name, count))
-        self.assertEqual(handlers, [("load_post", 1)])
+        self.assertEqual(handlers, [("load_post", 1), ("redo_post", 1), ("undo_post", 1)])
 
 
 if __name__ == "__main__":

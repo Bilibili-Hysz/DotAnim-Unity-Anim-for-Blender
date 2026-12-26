@@ -31,7 +31,7 @@ from ..platform.action_io import (
 from ..platform.clip_properties import CLIP_TYPE_KEY, get_clip_property, key_slot_count
 from ..platform.namespace import RIG_PROPERTY, rig_options
 from ..platform.rig_inspector import inspect_anim_target, inspect_armature
-from ..platform.session_state import cache_revision, refresh_action_sync_status
+from ..platform.session_state import cache_revision, refresh_action_sync_status, watch_history
 from .clip_metadata import export_origin, get_source_path, read_clip_inspector_meta
 from .activation_tracks import ActivationTrackSummary, summarize_activation_tracks
 from .source_fidelity import inspect_source_fidelity
@@ -90,10 +90,10 @@ _CACHE_LIMIT = 128
 
 _cache: OrderedDict[tuple[int, int, int, float, str], ClipContentSummary] = OrderedDict()
 _inspected_slots: OrderedDict[tuple[int, int, int, float], str] = OrderedDict()
-_MeshKeys = tuple[tuple[bpy.types.Object, bpy.types.Key], ...]
+_MeshKeys = tuple[tuple[str, int, int], ...]
 _clip_visibility: OrderedDict[tuple[int, int, int, int], tuple[dict[int, bool], set[int], _MeshKeys]] = OrderedDict()
 _inspected_rig_keys: OrderedDict[tuple[int, int], _MeshKeys] = OrderedDict()
-_legacy_companion_parents: dict[int, bpy.types.Action | None] = {}
+_legacy_companions: dict[int, None] = {}
 _clip_queries: dict[tuple[int, int, int], str] = {}
 
 
@@ -143,6 +143,7 @@ def inspect_rig_clip(
     """Inspect a clip explicitly or reuse the summary in the current session revision."""
     if not force and (summary := cached_clip_summary(armature, action, scene_fps=scene_fps)) is not None:
         return summary
+    watch_history()
     animation = armature.animation_data
     slot = (
         active_action_slot(armature)
@@ -200,7 +201,7 @@ def inspect_rig_clip(
     return summary
 
 
-def _rig_mesh_keys(armature: bpy.types.Object, *, scene=None) -> _MeshKeys:
+def _rig_mesh_keys(armature: bpy.types.Object, *, scene=None) -> tuple[tuple[bpy.types.Object, bpy.types.Key], ...]:
     inspect = inspect_armature if armature.type == "ARMATURE" else inspect_anim_target
     return tuple(
         (mesh, keys)
@@ -239,7 +240,8 @@ def _scan_visibility(armature, actions, *, scene=None):
             slot = find_action_slot(action, armature, "OBJECT", bindings=bindings)
             if get_clip_property(action, slot, CLIP_TYPE_KEY) is not None:
                 imported.add(uid)
-    return visible, imported, mesh_keys
+    identities = tuple((mesh.name, mesh.session_uid, keys.session_uid) for mesh, keys in mesh_keys)
+    return visible, imported, identities
 
 
 def _filter_visibility(actions, visibility, mode, query):
@@ -269,7 +271,7 @@ def clear_clip_list_cache() -> None:
     _clip_visibility.clear()
     _clip_queries.clear()
     _inspected_rig_keys.clear()
-    _legacy_companion_parents.clear()
+    _legacy_companions.clear()
 
 
 def _query_key(rig, scene, area) -> tuple[int, int, int]:
@@ -292,6 +294,7 @@ def _visibility_entry(rig, actions, scene):
     key = _visibility_key(rig, actions, scene)
     entry = _clip_visibility.get(key)
     if entry is None or any(action.session_uid not in entry[0] for action in actions):
+        watch_history()
         entry = _clip_visibility[key] = _scan_visibility(rig, actions, scene=scene)
         if len(_clip_visibility) > _CACHE_LIMIT:
             _clip_visibility.popitem(last=False)
@@ -301,20 +304,33 @@ def _visibility_entry(rig, actions, scene):
 
 def cached_rig_keys(rig, scene):
     """Look up inspected mesh and ShapeKey pairs for live ownership checks."""
-    return _inspected_rig_keys.get((rig.session_uid, scene.session_uid if scene is not None else 0), ())
+    key = rig.session_uid, scene.session_uid if scene is not None else 0
+    pairs = []
+    for name, mesh_uid, keys_uid in _inspected_rig_keys.get(key, ()):
+        mesh = bpy.data.objects.get(name)
+        if mesh is None or mesh.session_uid != mesh_uid or mesh.type != "MESH":
+            continue
+        keys = mesh.data.shape_keys
+        if keys is not None and keys.session_uid == keys_uid:
+            pairs.append((mesh, keys))
+    return tuple(pairs)
 
 
 def legacy_companion_parents(*, cached_only):
-    """Resolve flat companion Actions to their clip, omitting ambiguous parent bindings."""
-    if not cached_only:
-        _legacy_companion_parents.clear()
-        for parent in bpy.data.actions:
-            for companion in companion_actions(parent):
-                if companion != parent:
-                    uid = companion.session_uid
-                    if _legacy_companion_parents.setdefault(uid, parent) != parent:
-                        _legacy_companion_parents[uid] = None
-    return _legacy_companion_parents
+    """Cache companion membership only. Resolve live parents during explicit scans."""
+    if cached_only:
+        return _legacy_companions
+    watch_history()
+    parents = {}
+    for parent in bpy.data.actions:
+        for companion in companion_actions(parent):
+            if companion != parent:
+                uid = companion.session_uid
+                if parents.setdefault(uid, parent) != parent:
+                    parents[uid] = None
+    _legacy_companions.clear()
+    _legacy_companions.update(dict.fromkeys(parents))
+    return parents
 
 
 def refresh_clip_list_cache(rig, *, scene=None) -> None:
@@ -338,6 +354,7 @@ def cached_rig_action_mask(rig, actions, *, query=None, scene=None, area=None) -
     """Filter the live Action names using cached rig compatibility."""
     scene = scene if scene is not None else getattr(bpy.context, "scene", None)
     if query is not None:
+        watch_history()
         _clip_queries[_query_key(rig, scene, area)] = query.casefold()
     if query is not None and rig.type != "ARMATURE":
         # Native UIList filtering also runs during redraw. Leave scene scans to explicit refresh operations.

@@ -16,6 +16,7 @@ import dotanim
 from dotanim.core.codec import write_anim_file, write_anim_text
 from dotanim.core.humanoid import HUMAN_BONE_PARENTS
 from dotanim.core.ir import AnimClipIR, AnimEvent, ClipType, FloatTrack, Keyframe
+from dotanim.pipeline import clip_metadata
 from dotanim.pipeline.export_planner import ExportBlockedError, inspect_export_plan
 from dotanim.pipeline.humanoid_import import HumanoidImportRequest, import_humanoid_clip
 from dotanim.pipeline.options import ExportOptions, ImportOptions
@@ -140,6 +141,18 @@ class Planner(unittest.TestCase):
         self.assertIn('dotanim.inspect_export_plan', layout.operators)
         self.assertIn('Save as Copy…', [options.get('text') for _, options in layout.operator_options])
 
+    def test_dense_export_size_warning(self):
+        e2e.ClipOperators.key_location(self, self.spine)
+        action = self.arm.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, action)
+        for mode, end, expected in (('DEPSGRAPH', 1_000_000, True), ('DEPSGRAPH', 100, False),
+                                    ('FCURVE', 1_000_000, False)):
+            with self.subTest(mode=mode, end=end):
+                options = ExportOptions(evaluation_mode=mode, frame_range=(1, end))
+                plan = inspect_export_plan(action, self.arm, options=options)
+                self.assertEqual(any('256 MiB' in text for text in plan.warnings), expected)
+                self.assertTrue(plan.can_overwrite)
+
     def test_skipped_and_preview(self):
         yaml = write_anim_text(AnimClipIR('Skipped', events=[AnimEvent()]))
         self.source.write_text(yaml.replace('m_PPtrCurves: []', 'm_PPtrCurves: [unsupported]'), encoding='utf-8')
@@ -169,6 +182,16 @@ class Planner(unittest.TestCase):
             layout = e2e.RecordingLayout()
             panels._draw_notice(layout, bpy.context)
             self.assertFalse(layout.operators)
+        slot = active_action_slot(self.arm)
+        stamp = clip_metadata.get_sync_stamp(action, slot)
+        self.assertIsNotNone(stamp)
+        original = self.source.read_bytes()
+        self.assertEqual(bpy.ops.dotanim.export_clip(filepath=picker.filepath, suggest_copy=True), {'FINISHED'})
+        self.assertTrue(Path(picker.filepath).is_file())
+        self.assertEqual(self.source.read_bytes(), original)
+        self.assertEqual(clip_metadata.get_source_path(action, slot), self.source)
+        self.assertEqual(clip_metadata.get_sync_stamp(action, slot), stamp)
+        self.assertEqual(clip_metadata.get_skipped_sections(action, slot), ('m_PPtrCurves',))
 
     def test_hierarchy_and_protected_target(self):
         root = self.object('Root')

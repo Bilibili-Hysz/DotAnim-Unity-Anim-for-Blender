@@ -3,6 +3,7 @@
 
 import base64
 import json
+from random import Random
 import unittest
 import zlib
 from dataclasses import FrozenInstanceError
@@ -12,7 +13,60 @@ from test_h25_safety import Action, metadata, service, snapshots
 from dotanim.core import NULL_OBJECT_REF, ObjectRef
 from dotanim.core.codec import parse_anim_text, write_anim_text
 from dotanim.core.codec.yaml_writer import is_valid_object_reference
-from dotanim.core.ir import AnimClipIR, AnimEvent, ClipBinding, ClipSettings, FloatTrack, TransformTrack
+from dotanim.core.ir import AnimClipIR, AnimEvent, ClipBinding, ClipSettings, FloatTrack, Keyframe, TransformTrack
+from dotanim.platform import edition_hooks, i18n_catalog
+
+
+class StorageAndHookTests(unittest.TestCase):
+    def test_hook_defaults(self):
+        self.assertEqual(edition_hooks.I18N_CONTEXT, i18n_catalog.CONTEXT)
+        self.assertFalse(edition_hooks.rotation_processing_active())
+        self.assertEqual(edition_hooks.active_combine_strips(None, None), ())
+        self.assertIsNone(edition_hooks.nla_strip_slot(None))
+        curves = {('location', 0): object()}
+        result, bounds = edition_hooks.visual_combine_curves(
+            None, None, None, curves, (), include_root=True, fps=24, scene=None)
+        self.assertIs(result, curves)
+        self.assertEqual(bounds, ())
+        self.assertIsNone(edition_hooks.tweak_base_action(None))
+        self.assertIsNone(edition_hooks.extra_shape_key_binding(None, None, is_active=True))
+
+    def test_plain_and_compressed_passthrough(self):
+        for count in (1, 100):
+            points = [Keyframe(i / 24, float(i)) for i in range(count)]
+            floats = [FloatTrack('Prop', 'weight', 114, points)]
+            transforms = [TransformTrack('Missing', position=(points, points, points))]
+            action = Action()
+            metadata.store_clip_metadata(action, AnimClipIR('Stored', float_tracks=floats),
+                                         passthrough_transforms=transforms)
+            for key in (metadata.PASSTHROUGH_FLOATS, metadata.PASSTHROUGH_TRANSFORMS):
+                self.assertEqual(action[key].startswith('z85:'), count == 100)
+            restored = AnimClipIR('Restored')
+            metadata.restore_clip_metadata(action, restored)
+            self.assertEqual(restored.float_tracks, floats)
+            self.assertEqual(restored.transform_tracks, transforms)
+            self.assertFalse(metadata.get_skipped_sections(action))
+            if count == 100:
+                action[metadata.PASSTHROUGH_TRANSFORMS] = action[metadata.PASSTHROUGH_TRANSFORMS][:-5]
+                broken = AnimClipIR('Truncated')
+                metadata.restore_clip_metadata(action, broken)
+                self.assertIn(metadata.PASSTHROUGH_TRANSFORMS, broken.unsupported_sections)
+                self.assertEqual(broken.float_tracks, floats)
+
+    def test_oversized_passthrough_preserves_blockers(self):
+        # Seeded, high-entropy strings exceed the actual 4 MiB compressed cap.
+        path = base64.b64encode(Random(42).randbytes(4 * 1024 * 1024 + 1024)).decode('ascii')
+        points = [Keyframe(0, 1)]
+        clip = AnimClipIR('Large', float_tracks=[FloatTrack(path, 'weight', 114, points)],
+                          unsupported_sections=('m_PPtrCurves',))
+        transforms = [TransformTrack(path, position=(points, points, points))]
+        action = Action()
+        with self.assertWarnsRegex(UserWarning, 'storage limit'):
+            metadata.store_clip_metadata(action, clip, passthrough_transforms=transforms)
+        self.assertEqual(metadata.get_skipped_sections(action), (
+            'm_PPtrCurves', metadata.PASSTHROUGH_FLOATS, metadata.PASSTHROUGH_TRANSFORMS))
+        self.assertNotIn(metadata.PASSTHROUGH_FLOATS, action)
+        self.assertNotIn(metadata.PASSTHROUGH_TRANSFORMS, action)
 
 
 class ReferenceTests(unittest.TestCase):

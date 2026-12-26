@@ -611,7 +611,9 @@ def load_avatar_mapping(
             set_stored_bone_map(armature, mapping)
             if AVATAR_DESCRIPTION_KEY in armature:
                 del armature[AVATAR_DESCRIPTION_KEY]
-            rig_options(armature).calibration_source = "EXTERNAL_AVATAR"
+            settings = rig_options(armature)
+            if settings.calibration_source == "EXTERNAL_AVATAR":
+                settings.calibration_source = "AUTO_VIRTUAL"
             operator.report({"WARNING"} if unresolved or missing or hierarchy else {"INFO"}, "; ".join(summary))
         return True
     _apply_avatar_description(

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Keep lightweight in-memory session caches and export-path approvals under explicit operator control.
-Refresh on demand without background dependency graph or undo handlers. Clear on load_post and unregister.
+Recheck sync baselines after history changes and discard them on file load or unregister.
 """
 
+from collections.abc import Callable
 from pathlib import Path
+
+import bpy
 
 from .action_io import (
     action_channel_signature,
@@ -16,12 +19,27 @@ from .clip_properties import (
     object_slot_handle,
 )
 
+_history_hook: Callable[[], None] | None = None
 _cache_revision = 0
 _sync_states: dict[int, dict[str, str]] = {}
 _synced_signatures: dict[int, dict[str, tuple]] = {}
 _slot_counts: dict[int, tuple[int, int, int]] = {}
 _io_directory: Path | None = None
 _approved_exports: dict[tuple[int, str, int], str] = {}
+
+
+def set_history_hook(hook: Callable[[], None] | None) -> None:
+    """Provide the add-on's lazy history subscription while registered."""
+    global _history_hook
+    _history_hook = hook
+
+
+def watch_history() -> None:
+    """Subscribe on first use of a cache that depends on undoable data."""
+    global _history_hook
+    if _history_hook is not None:
+        _history_hook()
+        _history_hook = None
 
 
 # Quick Re-Export requires the user to review each linked destination before reusing it in a Blender session.
@@ -75,6 +93,7 @@ def _export_signature(action, slot):
 
 
 def mark_action_synced(action, slot=None) -> None:
+    watch_history()
     states = _sync_states.setdefault(action.session_uid, {})
     if slot is None and hasattr(action, "slots"):
         objects = [s for s in action.slots if s.target_id_type == "OBJECT"]
@@ -88,6 +107,7 @@ def mark_action_synced(action, slot=None) -> None:
 
 
 def mark_action_dirty(action, slot=None, *, clear_baseline: bool = False) -> None:
+    watch_history()
     states = _sync_states.setdefault(action.session_uid, {})
     if slot is not None and (handle := object_slot_handle(action, slot)):
         handles = [handle]
@@ -143,6 +163,23 @@ def clear_dirty_actions() -> None:
     _slot_counts.clear()
 
 
+def clear_undo_volatile_caches() -> None:
+    """Compare restored bindings with the last on-disk baselines, including after redo."""
+    _slot_counts.clear()
+    _sync_states.clear()
+    bump_cache_revision()
+    if not _synced_signatures:
+        return
+    for action in bpy.data.actions:
+        baselines = _synced_signatures.get(action.session_uid)
+        if not baselines:
+            continue
+        slots = {str(slot.handle): slot for slot in getattr(action, "slots", ())}
+        slots[""] = None
+        for key in baselines.keys() & slots.keys():
+            refresh_action_sync_status(action, slots[key])
+
+
 def has_multiple_object_slots(action, *, cached_only=False) -> bool:
     slots = getattr(action, "slots", ())
     if len(slots) <= 1:
@@ -154,6 +191,7 @@ def has_multiple_object_slots(action, *, cached_only=False) -> bool:
         # Blender appends new slots with fresh handles, even after a removal.
         size, last_handle, count = cached
         return size != len(slots) or count > 1 or last_handle != slots[size - 1].handle
+    watch_history()
     count = object_slot_count(action)
     _slot_counts[action.session_uid] = len(slots), slots[len(slots) - 1].handle, count
     return count > 1

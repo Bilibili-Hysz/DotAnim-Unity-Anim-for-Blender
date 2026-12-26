@@ -46,6 +46,7 @@ def _clear_session_caches() -> None:
     state.session_notice.clear_notice()
     pipeline.source_fidelity.clear_snapshot_validation_cache()
     pipeline.service.clear_parsed_clip_cache()
+    pipeline.track_codec.clear_rotation_cache()
     pipeline.clip_inspector.clear_inspector_cache()
     pipeline.clip_inspector.clear_clip_list_cache()
     ui.ops_io.clear_last_import_summary()
@@ -60,18 +61,22 @@ def _on_load_post(_filepath: str) -> None:
 
 @bpy.app.handlers.persistent
 def _on_history_post(_scene) -> None:
-    """Undo and redo can replace or reuse the F-Curve pointers in cache keys."""
+    """Undo and redo can replace Blender IDs and reuse F-Curve pointers."""
     pipeline.track_codec.clear_rotation_cache()
+    pipeline.clip_inspector.clear_inspector_cache()
+    pipeline.clip_inspector.clear_clip_list_cache()
+    pipeline.source_fidelity.clear_snapshot_validation_cache()
+    ui.common.clear_mapping_cache()
+    platform.session_state.clear_undo_volatile_caches()
 
 
-def _rotation_history_handlers():
+def _history_handlers():
     for event in ("undo_post", "redo_post"):
         yield getattr(bpy.app.handlers, event)
 
 
-def _watch_rotation_history() -> None:
-    # Subscribe only for sessions that retain packed rotation data.
-    for handlers in _rotation_history_handlers():
+def _watch_history() -> None:
+    for handlers in _history_handlers():
         if _on_history_post not in handlers:
             handlers.append(_on_history_post)
 
@@ -86,7 +91,8 @@ def register() -> None:
     bpy.types.TOPBAR_MT_file_import.append(ui.ops_io.draw_import_menu)
     bpy.types.TOPBAR_MT_file_export.append(ui.ops_io.draw_export_menu)
     bpy.app.handlers.load_post.append(_on_load_post)
-    pipeline.track_codec.set_rotation_cache_hook(_watch_rotation_history)
+    platform.session_state.set_history_hook(_watch_history)
+    pipeline.track_codec.set_rotation_cache_hook(platform.session_state.watch_history)
 
 
 def unregister() -> None:
@@ -94,7 +100,8 @@ def unregister() -> None:
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
     pipeline.track_codec.set_rotation_cache_hook(None)
-    for handlers in _rotation_history_handlers():
+    platform.session_state.set_history_hook(None)
+    for handlers in _history_handlers():
         if _on_history_post in handlers:
             handlers.remove(_on_history_post)
     bpy.types.TOPBAR_MT_file_export.remove(ui.ops_io.draw_export_menu)

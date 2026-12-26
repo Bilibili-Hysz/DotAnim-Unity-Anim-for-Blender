@@ -19,7 +19,7 @@ from dotanim.core.codec import parse_anim_file, write_anim_file
 from dotanim.core.codec.yaml_bindings import float_clip_binding, make_activation_float_track
 from dotanim.core.evaluator import evaluate_curve
 from dotanim.core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
-from dotanim.pipeline import service, track_codec
+from dotanim.pipeline import clip_inspector, clip_metadata, service, track_codec
 from dotanim.pipeline.activation_tracks import ACTIVATION_DATA_PATH
 from dotanim.pipeline.clip_metadata import protected_components
 from dotanim.pipeline.curve_import import write_pose
@@ -140,12 +140,74 @@ class Hardening(unittest.TestCase):
         self.assertTrue(session_state.has_multiple_object_slots(action, cached_only=True))
         self.assertLessEqual(action.slots.__getitem__.call_count, 2)
 
+    def test_compressed_passthrough_idproperties(self):
+        points = [Keyframe(i / 24, float(i)) for i in range(80)]
+        track = FloatTrack('Missing', 'weight', 114, points)
+        vector = TransformTrack('Absent', position=(points, points, points))
+        clip = AnimClipIR('Stored', float_tracks=[track], transform_tracks=[vector])
+        action = import_generic_clip(clip, self.arm)
+        slot = active_action_slot(self.arm)
+        for key in (clip_metadata.PASSTHROUGH_FLOATS, clip_metadata.PASSTHROUGH_TRANSFORMS):
+            self.assertTrue(clip_metadata.get_clip_property(action, slot, key).startswith('z85:'))
+        restored = AnimClipIR('Restored')
+        clip_metadata.restore_clip_metadata(action, restored, slot=slot)
+        self.assertEqual(restored.float_tracks, [track])
+        self.assertEqual(restored.transform_tracks, [vector])
+
+    def test_human_template_calibration(self):
+        from dotanim.core.humanoid import write_human_template_file
+        from dotanim.pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY
+
+        path = self.directory / 'Rig.ht'
+        write_human_template_file({'Hips': 'Hips', 'Spine': 'Spine'}, path)
+        settings = self.arm.dotanim_settings
+        for before, after in (('AUTO_VIRTUAL', 'AUTO_VIRTUAL'), ('AUTO_REST', 'AUTO_REST'),
+                              ('EXTERNAL_AVATAR', 'AUTO_VIRTUAL')):
+            with self.subTest(before=before):
+                settings.calibration_source = before
+                self.arm[AVATAR_DESCRIPTION_KEY] = '{}'
+                self.assertEqual(bpy.ops.dotanim.load_meta_mapping(filepath=str(path)), {'FINISHED'})
+                self.assertEqual(settings.calibration_source, after)
+                self.assertNotIn(AVATAR_DESCRIPTION_KEY, self.arm)
+                self.assertEqual(settings.bone_mappings['Hips'].rig_bone, 'Hips')
+
+    def test_inspector_history_without_packed_rotation(self):
+        face, _ = e2e.ClipOperators.make_face(self)
+        e2e.ClipOperators.key_location(self, self.spine)
+        action = self.arm.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, action)
+        slot = active_action_slot(self.arm)
+        session_state.mark_action_synced(action, slot)
+        curve = next(iter(slot_fcurves(action, slot).values()))
+        point = curve.keyframe_points[0]
+        initial = point.co.y
+        for handlers, value, status in ((bpy.app.handlers.undo_post, initial + 1, 'DIRTY'),
+                                        (bpy.app.handlers.redo_post, initial, 'SYNCED')):
+            clip_inspector.refresh_clip_list_cache(self.arm, scene=self.scene)
+            clip_inspector.inspect_rig_clip(self.arm, action)
+            self.assertEqual(clip_inspector.cached_rig_keys(self.arm, self.scene), ((face, face.data.shape_keys),))
+            identities = (face.name, face.session_uid, face.data.shape_keys.session_uid)
+            self.assertIn((identities,), clip_inspector._inspected_rig_keys.values())
+            self.assertIn((identities,), [row[2] for row in clip_inspector._clip_visibility.values()])
+            point.co.y = value
+            revision = session_state.cache_revision()
+            session_state._slot_counts[action.session_uid] = (99, 99, 99)
+            callback, = [fn for fn in handlers if fn.__module__ == dotanim.__name__]
+            callback(self.scene)
+            self.assertFalse(clip_inspector._clip_visibility)
+            self.assertFalse(clip_inspector._inspected_rig_keys)
+            self.assertFalse(clip_inspector._cache)
+            self.assertNotIn(action.session_uid, session_state._slot_counts)
+            self.assertEqual(session_state.cache_revision(), revision + 1)
+            self.assertEqual(session_state.action_sync_status(action, slot, cached_only=True), status)
+
     def test_history_handlers_release_packed_keys(self):
         handlers = (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post)
         for callbacks in handlers:
             import_generic_clip(packed_clip(), self.arm)
             callback, = [fn for fn in callbacks if fn.__module__ == dotanim.__name__]
             self.assertTrue(hasattr(callback, '_bpy_persistent'))
+            service.clear_parsed_clip_cache()
             self.assertEqual(track_codec._mixed_knot_count, 2)
             callback(self.scene)
             self.assertEqual(track_codec._mixed_knot_count, 0)
@@ -272,9 +334,15 @@ class History(unittest.TestCase):
         bpy.ops.ed.undo_push(message='After packed rotation')
         self.assertTrue(track_codec._mixed_rotations)
         for operation in (bpy.ops.ed.undo, bpy.ops.ed.redo):
+            clip_inspector.refresh_clip_list_cache(bpy.data.objects[name], scene=bpy.context.scene)
+            self.assertTrue(clip_inspector._clip_visibility)
+            revision = session_state.cache_revision()
             with patch.object(track_codec, 'clear_rotation_cache', wraps=track_codec.clear_rotation_cache) as clear:
                 self.assertEqual(operation(), {'FINISHED'})
                 clear.assert_called_once_with()
+            self.assertFalse(clip_inspector._clip_visibility)
+            self.assertFalse(clip_inspector._inspected_rig_keys)
+            self.assertEqual(session_state.cache_revision(), revision + 1)
             self.assertFalse(track_codec._mixed_rotations)
             self.assertEqual(track_codec._mixed_knot_count, 0)
 

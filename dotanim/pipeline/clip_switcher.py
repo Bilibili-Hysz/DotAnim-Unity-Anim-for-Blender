@@ -10,6 +10,7 @@ from math import ceil, floor
 import bpy
 from mathutils import Matrix
 
+from ..platform import edition_hooks
 from ..platform.action_io import (
     POSE_CHANNEL_DEFAULTS,
     action_frame_range,
@@ -64,6 +65,13 @@ def _rig_keys(meshes: Iterable[bpy.types.Object]) -> dict[bpy.types.Key, None]:
     return dict.fromkeys(keys for mesh in meshes if (keys := mesh.data.shape_keys) is not None)
 
 
+def _owns_shape_keys(action, keys):
+    if action_owns_key_binding(action, keys):
+        return True
+    base = edition_hooks.tweak_base_action(action)
+    return base is not None and action_owns_key_binding(base, keys)
+
+
 def _deletion_keys(meshes, armature, scene, *, force_remove_shared=False) -> tuple[bpy.types.Key, ...]:
     keys = _rig_keys(meshes)
     shared = shared_shape_keys(keys, armature, scene) if not force_remove_shared else set()
@@ -98,7 +106,7 @@ def import_action_bindings(name: str, armature: bpy.types.Object, transaction: E
             if owner == armature and armature.type == "ARMATURE":
                 _reset_pose_channels(armature, action_slot_animated_bone_components(action, slot), rollback)
             reset_keys = (
-                isinstance(owner, bpy.types.Key) and previous is not None and action_owns_key_binding(previous, owner)
+                isinstance(owner, bpy.types.Key) and previous is not None and _owns_shape_keys(previous, owner)
             )
             if reset_keys and (previous_slot := active_action_slot(owner)) is not None:
                 record_key_slot_owner(owner, owner.animation_data.action, previous_slot, rollback=rollback)
@@ -196,7 +204,7 @@ def switch_rig_action(
             animation = keys.animation_data
             live = animation.action if animation is not None else None
             owns_keys = (
-                action_owns_key_binding(previous, keys)
+                _owns_shape_keys(previous, keys)
                 if previous is not None
                 else not supports_slotted_actions() and live is not None and is_companion_action(live)
             )
@@ -205,6 +213,8 @@ def switch_rig_action(
             if owns_keys and (previous_slot := active_action_slot(keys)) is not None:
                 record_key_slot_owner(keys, live, previous_slot, rollback=rollback)
             action, key_slot = find_key_action_slot(target_action, keys)
+            if key_slot is None and (base := edition_hooks.tweak_base_action(target_action)) is not None:
+                action, key_slot = find_key_action_slot(base, keys)
             if key_slot is None and not owns_keys:
                 continue
             stage_action_binding(keys, rollback, protect_previous=protect_previous)
@@ -287,7 +297,7 @@ def reset_rig_neutral(armature: bpy.types.Object, *, scene: bpy.types.Scene | No
         if keys in shared or (
             animation is not None
             and animation.action is not None
-            and (previous is None or not action_owns_key_binding(previous, keys))
+            and (previous is None or not _owns_shape_keys(previous, keys))
         ):
             continue
         reset_shapekey_values(keys, respect_locks=True)

@@ -133,7 +133,6 @@ from .options import (
     ImportResult,
 )
 from .source_fidelity import encode_source_snapshot, inspect_source_fidelity
-from .track_codec import clear_rotation_cache
 
 _UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED_FILENAME = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])", re.IGNORECASE)
@@ -150,7 +149,6 @@ _PARSED_CLIP_CACHE: OrderedDict[
 def clear_parsed_clip_cache() -> None:
     """Release parsed clips from the current session."""
     _PARSED_CLIP_CACHE.clear()
-    clear_rotation_cache()
     encode_source_snapshot.cache_clear()
 
 
