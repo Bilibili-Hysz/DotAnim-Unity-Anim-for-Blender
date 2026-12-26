@@ -37,7 +37,9 @@ from ..platform.action_io import (
     is_modifier_only,
     object_slot_for_export,
 )
-from ..platform.rig_inspector import RigInfo, inspect_anim_target, inspect_armature
+from ..platform.rig_inspector import (
+    RigInfo, bone_export_path, inspect_anim_target, inspect_armature, mesh_unity_name,
+)
 from .bind_scale_io import export_bind_compensation, read_rig_bind_compensation, resolve_bind_compensation
 from .clip_metadata import (
     BLENDSHAPE_TO_UNITY,
@@ -515,7 +517,7 @@ def _encode_visual_transforms(
     for name, samples in transforms.bones.items():
         if samples.channels:
             bone = rig.bones[name]
-            path = f"{rig.armature_name}/{bone.path}" if include_prefix else bone.path
+            path = bone_export_path(rig, bone, include_prefix)
             result.append(track(path, samples, bind_compensation.scales.get(name), bind_compensation.rot_offsets.get(name)))
     return result
 
@@ -531,7 +533,7 @@ def _encode_visual_shapes(
     for mesh, names in shape_samples.items():
         blocks = mesh.data.shape_keys.key_blocks
         for name, values in names.items():
-            path = source_paths[mesh].get(blocks[name].path_from_id("value"), mesh.name)
+            path = source_paths[mesh].get(blocks[name].path_from_id("value"), mesh_unity_name(mesh))
             keys = encode_scalar(grid, values, fps, start)
             result.append(FloatTrack(path, f"blendShape.{name}", 137, keys))
     return result
@@ -709,7 +711,7 @@ def planned_bone_paths(target, rig, curves, options, *, visual, human_transforms
         pose = target.pose.bones[bone.name]
         keyed = _transform_fields(pose, paths, ("location", rotation_channel(pose), "scale"))
         if keyed or (visual and human_transforms is None and _constraint_fields(pose)):
-            yield f"{rig.armature_name}/{bone.path}" if options.include_armature_prefix else bone.path
+            yield bone_export_path(rig, bone, options.include_armature_prefix)
 
 
 def inspect_generic_channels(action, target, rig, slot, options):
@@ -837,7 +839,7 @@ def export_generic_clip(
                     bone = rig.bones.get(source.path)
                     if bone is None or not source.rotation:
                         continue
-                    path = f"{rig.armature_name}/{bone.path}" if include_armature_prefix else bone.path
+                    path = bone_export_path(rig, bone, include_armature_prefix)
                     track = by_path.get(path)
                     if track and track.rotation and digest == sampled_rotation_digest(
                         armature_obj, rig, bone.name, fcurves, rate, frame_start,

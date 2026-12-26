@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
-"""Phase 1 path resolution and FBX skinning bind data."""
+"""Unity path resolution, FBX name matching and skinning bind data."""
 
+from hashlib import sha1
 import json
 from struct import pack
 import sys
@@ -9,12 +10,106 @@ from unittest.mock import MagicMock, patch
 import zlib
 
 import _core_import  # noqa: F401
-from dotanim.core.bind_scale import parse_bind_scale_json, parse_fbx_bind_scales
+from dotanim.core.bind_scale import (
+    BlenderBoneSnapshot as Bone, BlenderObjectSnapshot as Obj, match_fbx_unity_names,
+    parse_bind_scale_json, parse_fbx_bind_scales, parse_fbx_hierarchy,
+)
 from dotanim.core.math_utils import IDENTITY_MAT4
 from test_bind_scale import BIND, MIRROR, MUSCLE, NEGATIVE, REST_QUAT, binary_fbx
 
 with patch.dict(sys.modules, bpy=MagicMock(), mathutils=MagicMock()):
     from dotanim.platform.rig_inspector import BoneInfo, RigInfo, exact_bone_name, resolve_bone_name
+
+
+class FbxNames(unittest.TestCase):
+    def hierarchy(self, rows):
+        lines = []
+        for uid, (name, kind, parent, x) in enumerate(rows, 1):
+            lines.extend([f'Model: {uid}, "Model::{name}", "{kind}" {{',
+                          f'P: "Lcl Translation", "Lcl Translation", "", "A", {x},0,0',
+                          '}', f'C: "OO",{uid},{parent}'])
+        return parse_fbx_hierarchy('\n'.join(lines).encode())
+
+    def test_folded_roots_bone_names_and_bone_parented_mesh(self):
+        hierarchy = self.hierarchy([
+            ('Root', 'Null', 0, 0), ('Root', 'Null', 1, 0), ('Hips', 'LimbNode', 2, 0),
+            ('Hair_L', 'LimbNode', 3, -100), ('Tip', 'LimbNode', 4, 0),
+            ('Hair_R', 'LimbNode', 3, 100), ('Tip', 'LimbNode', 6, 0), ('Sword', 'Mesh', 3, 0),
+        ])
+        bones = (Bone('Hips'), Bone('Hair_L', 'Hips'), Bone('Hair_R', 'Hips'),
+                 Bone('Tip', 'Hair_L'), Bone('Tip.001', 'Hair_R'))
+        for empty, arm, renamed in [('Root', 'Root.001', 11), ('Root.001', 'Root', 10)]:
+            objects = (Obj(11, arm, 'ARMATURE', 10, bones=bones), Obj(10, empty, 'EMPTY'),
+                       Obj(12, 'Sword.001', 'MESH', 11, 'BONE', 'Hips'))
+            result = match_fbx_unity_names(objects, hierarchy)
+            self.assertEqual(result.object_names, {renamed: 'Root', 12: 'Sword'})
+            self.assertEqual(result.bone_names, {(11, 'Tip.001'): 'Tip'})
+            self.assertEqual(result.ambiguous_count, 0)
+
+    def test_synthetic_and_attribute(self):
+        data = (b'Model: 1, "Model::Hips", "Null" {} NodeAttribute: 2, "NodeAttribute::", "Limb" {} '
+                b'C: "OO",2,1')
+        hierarchy = parse_fbx_hierarchy(data)
+        arm = Obj(11, 'Armature.001', 'ARMATURE', bones=(Bone('Hips'),))
+        self.assertEqual(match_fbx_unity_names([arm], hierarchy).object_names, {11: ''})
+
+    def test_shifted_suffixes_and_ties(self):
+        for extent in (0, 1):
+            hierarchy = self.hierarchy([('Prop', 'Mesh', 0, 100 * extent), ('Prop.001', 'Mesh', 0, 200 * extent),
+                                        ('Prop', 'Camera', 0, 100 * extent)])
+            objects = [Obj(42, 'Prop.002', 'MESH', location=(2 * extent, 0, 0)),
+                       Obj(41, 'Prop.001', 'MESH', location=(extent, 0, 0))]
+            result = match_fbx_unity_names(objects, hierarchy)
+            self.assertEqual(result.object_names, {41: 'Prop', 42: 'Prop.001'} if extent else {})
+            self.assertEqual(result.ambiguous_count, 0 if extent else 2)
+        identical = self.hierarchy([('Prop', 'Mesh', 0, 0), ('Prop', 'Mesh', 0, 0)])
+        result = match_fbx_unity_names([Obj(7, 'Prop.001', 'MESH')], identical)
+        self.assertFalse(result.object_names)
+        self.assertEqual(result.ambiguous_count, 1)
+
+    def test_identical_rigs_resolved_by_ancestor_and_position(self):
+        hierarchy = self.hierarchy([('Scene', 'Null', 0, 0), ('Rig', 'Null', 1, 200), ('Hip', 'Limb', 2, 0),
+                                    ('Rig', 'Null', 1, 100), ('Hip', 'Limb', 4, 0), ('Ball', 'Mesh', 3, 0)])
+        objects = [Obj(10, 'Scene.001', 'EMPTY'), Obj(11, 'Rig.001', 'ARMATURE', 10, location=(1, 0, 0),
+                                                      bones=(Bone('Hip'),)),
+                   Obj(12, 'Rig.002', 'ARMATURE', 10, location=(2, 0, 0), bones=(Bone('Hip'),)),
+                   Obj(13, 'Ball.001', 'MESH', 12, 'BONE', 'Hip')]
+        result = match_fbx_unity_names(objects, hierarchy)
+        self.assertEqual(result.object_names, {10: 'Scene', 11: 'Rig', 12: 'Rig', 13: 'Ball'})
+
+    def test_hash_and_binary_translation(self):
+        original = 'LongName' * 10
+        short = original[:55] + '_' + sha1(original.encode()).hexdigest()[:7]
+        prop = (b'P', [b'Lcl Translation', b'Lcl Translation', b'', b'A', 12., 23., 34.])
+        model = (b'Model', [78, original.encode(), b'Mesh'], [(b'Properties70', (), [prop])])
+        hierarchy = parse_fbx_hierarchy(binary_fbx(extra_models=[model]))
+        self.assertEqual(hierarchy.nodes[78].lcl_translation, (12, 23, 34))
+        for name in (short, short[:59] + '.001'):
+            self.assertEqual(match_fbx_unity_names([Obj(10, name, 'MESH')], hierarchy).object_names, {10: original})
+
+    def test_duplicate_branches_resolved_by_grandchildren(self):
+        hierarchy = self.hierarchy([('Rig', 'Null', 0, 0), ('Hair', 'Limb', 1, 0), ('Mid', 'Limb', 2, 0),
+                                    ('Left', 'Limb', 3, 0), ('Hair', 'Limb', 1, 0), ('Mid', 'Limb', 5, 0),
+                                    ('Right', 'Limb', 6, 0)])
+        arm = Obj(10, 'Rig', 'ARMATURE', bones=(Bone('Hair'), Bone('Mid', 'Hair'), Bone('Right', 'Mid'),
+                                               Bone('Hair.001'), Bone('Mid.001', 'Hair.001'), Bone('Left', 'Mid.001')))
+        result = match_fbx_unity_names([arm], hierarchy)
+        self.assertEqual(result.bone_names, {(10, 'Hair.001'): 'Hair', (10, 'Mid.001'): 'Mid'})
+        self.assertEqual(result.ambiguous_count, 0)
+
+    def test_bone_positions_and_ambiguous_rigs(self):
+        hierarchy = self.hierarchy([('Rig', 'Null', 0, 0), ('Hair', 'Limb', 1, 100),
+                                    ('Hair.001', 'Limb', 1, 200), ('Blade', 'Mesh', 3, 0)])
+        arm = Obj(5, 'Rig', 'ARMATURE', bones=(Bone('Hair.002', head=(2, 0, 0)), Bone('Hair.001', head=(1, 0, 0))))
+        result = match_fbx_unity_names([arm, Obj(6, 'Blade.001', 'MESH', 5, 'BONE', 'Hair.002')], hierarchy)
+        self.assertEqual(result.bone_names, {(5, 'Hair.001'): 'Hair', (5, 'Hair.002'): 'Hair.001'})
+        self.assertEqual(result.object_names, {6: 'Blade'})
+        hierarchy = self.hierarchy([('Rig', 'Null', 0, 0), ('Hips', 'Limb', 1, 0),
+                                    ('Rig', 'Null', 0, 0), ('Hips', 'Limb', 3, 0)])
+        arm = Obj(5, 'Rig.001', 'ARMATURE', bones=(Bone('Hips'),))
+        result = match_fbx_unity_names([arm], hierarchy)
+        self.assertFalse(result.object_names)
+        self.assertEqual(result.ambiguous_count, 1)
 
 
 class Paths(unittest.TestCase):

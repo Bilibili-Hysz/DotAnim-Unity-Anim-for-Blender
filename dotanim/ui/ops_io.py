@@ -11,12 +11,17 @@ from pathlib import Path
 
 import bpy
 
+from ..core.bind_scale import load_fbx_hierarchy_from_file
 from ..core.ir import ClipType
 from ..pipeline import service
 from ..pipeline.bind_scale_io import (
+    apply_fbx_unity_names,
+    clear_rig_unity_names,
     fbx_importer_available,
     fbx_importer_supports_bone_axes,
     import_unity_fbx_file,
+    set_object_unity_name,
+    unity_name_objects,
 )
 from ..pipeline.clip_inspector import (
     cached_rig_action_mask,
@@ -48,7 +53,9 @@ from ..platform.backup_store import (
 )
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import rig_options, stored_rig_options
+from ..platform.rig_inspector import object_unity_name
 from ..platform.session_state import (
+    bump_cache_revision,
     is_export_path_approved,
     preferred_io_directory,
     remember_io_directory,
@@ -360,6 +367,108 @@ class _ImportSettings:
 _BONE_AXES = tuple((axis, axis, "") for axis in ["X", "Y", "Z", "-X", "-Y", "-Z"])
 
 
+def _report_unity_names(operator, objects, bones):
+    message = bpy.app.translations.pgettext_rpt("Recorded Unity names for {objects} objects, {bones} bones", CONTEXT)
+    operator.report({"INFO"}, message.format(objects=objects, bones=bones))
+
+
+class _UnityNameOperator:
+    @classmethod
+    def poll(cls, context):
+        target = active_anim_target(context)
+        return target is not None and target.is_editable
+
+
+class DOTANIM_OT_capture_fbx_names(_UnityNameOperator, FilePicker, bpy.types.Operator):
+    """Recover original Unity object and bone names from an FBX file."""
+
+    bl_idname = "dotanim.capture_fbx_names"
+    bl_label = "DotAnim: Capture Names from FBX"
+    bl_description = __doc__
+    bl_translation_context = CONTEXT
+    bl_options = {"REGISTER", "UNDO"}
+
+    filepath: bpy.props.StringProperty(
+        name="File Path", translation_context=CONTEXT, subtype="FILE_PATH", options={"SKIP_SAVE"}
+    )
+    filter_glob: bpy.props.StringProperty(default="*.fbx", options={"HIDDEN", "SKIP_SAVE"})
+
+    def execute(self, context):
+        target = active_anim_target(context)
+        if target is None or not revalidate_picker(self, context):
+            return {"CANCELLED"}
+        path = Path(bpy.path.abspath(self.filepath))
+        if path.suffix.lower() != ".fbx" or not path.is_file():
+            self.report({"ERROR"}, "Select an FBX file")
+            return {"CANCELLED"}
+        try:
+            hierarchy = load_fbx_hierarchy_from_file(path)
+            result = apply_fbx_unity_names(unity_name_objects(target, include_ancestors=True), hierarchy)
+        except (OSError, ValueError, RuntimeError, OverflowError, TypeError, KeyError) as error:
+            record_error("Import", error)
+            message = bpy.app.translations.pgettext_rpt("Could not capture Unity names: {error}", CONTEXT)
+            self.report({"ERROR"}, message.format(error=error_detail(error)))
+            return {"CANCELLED"}
+        bump_cache_revision()
+        _report_unity_names(self, result.object_count, result.bone_count)
+        if result.ambiguous_count:
+            message = bpy.app.translations.pgettext_rpt("Skipped {count} ambiguous matches", CONTEXT)
+            self.report({"WARNING"}, message.format(count=result.ambiguous_count))
+        return {"FINISHED"}
+
+
+class DOTANIM_OT_edit_unity_name(_UnityNameOperator, bpy.types.Operator):
+    """Set or reset the active object's Unity name. Leave blank to omit an armature wrapper."""
+
+    bl_idname = "dotanim.edit_unity_name"
+    bl_label = "DotAnim: Edit Unity Name"
+    bl_description = __doc__
+    bl_translation_context = CONTEXT
+    bl_options = {"REGISTER", "UNDO"}
+
+    unity_name: bpy.props.StringProperty(name="Unity Name", translation_context=CONTEXT, options={"SKIP_SAVE"})
+    clear_override: bpy.props.BoolProperty(name="Clear Override", translation_context=CONTEXT, options={"SKIP_SAVE"})
+
+    def invoke(self, context, event):
+        self.unity_name = object_unity_name(active_anim_target(context))
+        self._picker_binding = picker_binding(context, bind_action=False)
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        row = self.layout.row()
+        row.enabled = not self.clear_override
+        row.prop(self, "unity_name")
+        self.layout.prop(self, "clear_override")
+
+    def execute(self, context):
+        target = active_anim_target(context)
+        if target is None or not revalidate_picker(self, context, bind_action=False):
+            return {"CANCELLED"}
+        name = self.unity_name
+        if self.clear_override or (not name and target.type != "ARMATURE"):
+            name = None
+        set_object_unity_name(target, name)
+        bump_cache_revision()
+        return {"FINISHED"}
+
+
+class DOTANIM_OT_clear_unity_names(_UnityNameOperator, bpy.types.Operator):
+    """Clear stored Unity names on the target, its children, linked meshes and bones."""
+
+    bl_idname = "dotanim.clear_unity_names"
+    bl_label = "DotAnim: Clear Unity Names"
+    bl_description = __doc__
+    bl_translation_context = CONTEXT
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        objects, bones = clear_rig_unity_names(active_anim_target(context))
+        bump_cache_revision()
+        message = bpy.app.translations.pgettext_rpt("Cleared Unity names for {objects} objects, {bones} bones", CONTEXT)
+        self.report({"INFO"}, message.format(objects=objects, bones=bones))
+        return {"FINISHED"}
+
+
 class DOTANIM_OT_import_unity_fbx(FilePicker, bpy.types.Operator):
     """Import an FBX and record Unity bind scales on its armatures."""
 
@@ -419,7 +528,14 @@ class DOTANIM_OT_import_unity_fbx(FilePicker, bpy.types.Operator):
             return {"CANCELLED"}
         if result is None:
             return {"CANCELLED"}
+        if result.unity_name_object_count or result.unity_name_bone_count:
+            bump_cache_revision()
+            _report_unity_names(self, result.unity_name_object_count, result.unity_name_bone_count)
         if not result.armatures:
+            if result.capture_error is not None:
+                record_error("Import", result.capture_error)
+                message = bpy.app.translations.pgettext_rpt("Could not capture Unity names: {error}", CONTEXT)
+                self.report({"WARNING"}, message.format(error=error_detail(result.capture_error)))
             self.report({"INFO"}, "Imported FBX without armatures")
             return {"FINISHED"}
         report_negative_bind_parents(self, result.non_leaf_negative_bones)
@@ -1322,6 +1438,9 @@ def draw_export_menu(menu: bpy.types.Menu, context: bpy.types.Context) -> None:
 
 CLASSES = (
     DOTANIM_OT_import_unity_fbx,
+    DOTANIM_OT_capture_fbx_names,
+    DOTANIM_OT_edit_unity_name,
+    DOTANIM_OT_clear_unity_names,
     DOTANIM_OT_import_anim,
     DOTANIM_OT_export_anim,
     DOTANIM_OT_quick_reexport,

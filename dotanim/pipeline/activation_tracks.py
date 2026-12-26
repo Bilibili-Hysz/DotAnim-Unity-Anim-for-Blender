@@ -32,7 +32,7 @@ from ..platform.action_io import (
     set_fcurve_constant_keys,
 )
 from ..platform.clip_properties import get_clip_property, set_clip_property
-from ..platform.rig_inspector import RigInfo
+from ..platform.rig_inspector import RigInfo, mesh_unity_name, object_unity_name, sibling_unity_names
 from .visual_binding import active_driver_channels, slot_fcurves
 
 ACTIVATION_PROP = schema.ACTIVATION_PROP
@@ -54,9 +54,10 @@ def _relative_path(obj: bpy.types.Object, ancestor: bpy.types.Object | None) -> 
     names = []
     current = obj
     while current is not None and current != ancestor:
-        names.append(current.name)
+        if name := object_unity_name(current):
+            names.append(name)
         current = current.parent
-    return "/".join(reversed(names)) if current == ancestor else obj.name
+    return "/".join(reversed(names)) if current == ancestor else object_unity_name(obj) or obj.name
 
 
 def activation_target_objects(
@@ -65,14 +66,17 @@ def activation_target_objects(
     if rig.objects:
         return dict(rig.objects)
     candidates: dict[str, bpy.types.Object] = {"": root}
-    pending = [(child, child.name) for child in root.children]
+    pending = [(root, "")]
     while pending:
         obj, path = pending.pop()
-        normalized = normalize_unity_path(path)
-        candidates[normalized] = obj
-        pending.extend((child, f"{normalized}/{child.name}") for child in obj.children)
+        children = obj.children
+        segments = sibling_unity_names(children)
+        for child in children:
+            child_path = normalize_unity_path(f"{path}/{segments[child.name]}")
+            candidates[child_path] = child
+            pending.append((child, child_path))
     for mesh in rig.meshes.values():
-        path = _relative_path(mesh, root.parent) if root.parent is not None else mesh.name
+        path = _relative_path(mesh, root.parent) if root.parent is not None else mesh_unity_name(mesh)
         candidates.setdefault(normalize_unity_path(path), mesh)
     return candidates
 
@@ -91,7 +95,7 @@ def resolve_activation_object(
         return root
     if (obj := candidates.get(path)) is not None:
         return obj
-    for prefix in (f"{root.name}/", "Armature/"):
+    for prefix in (f"{root.name}/", f"{rig.unity_armature_name}/", "Armature/"):
         if path.startswith(prefix) and (obj := candidates.get(path.removeprefix(prefix))) is not None:
             return obj
     leaf = path.rsplit("/", 1)[-1]

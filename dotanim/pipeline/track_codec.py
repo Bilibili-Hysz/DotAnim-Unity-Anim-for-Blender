@@ -87,7 +87,9 @@ from ..platform.clip_properties import (
 from ..platform.rig_inspector import (
     BoneInfo,
     RigInfo,
+    bone_export_path,
     exact_bone_name,
+    mesh_unity_name,
     resolve_bone_name,
     resolve_mesh_object,
     shared_shape_keys,
@@ -1496,7 +1498,7 @@ def export_extra_transforms(
     for bone in rig.bones.values():
         if exclude is not None and bone.name in exclude:
             continue
-        path = f"{rig.armature_name}/{bone.path}" if include_armature_prefix else bone.path
+        path = bone_export_path(rig, bone, include_armature_prefix)
         track = _export_transform(
             armature_obj.pose.bones[bone.name],
             bone,
@@ -1559,7 +1561,7 @@ def export_blendshapes(
                     modifier_frame_range=modifier_frame_range,
                 )
                 if keyframes:
-                    unity_path = unity_paths.get(path, object_paths.get(mesh, mesh.name))
+                    unity_path = unity_paths.get(path, object_paths.get(mesh, mesh_unity_name(mesh)))
                     infinity = curve_infinity(curve, for_sampling=sample_cycles) or CLAMPED
                     tracks.append(FloatTrack(unity_path, f"blendShape.{block.name}", 137, keyframes, *infinity))
     return tracks

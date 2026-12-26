@@ -30,7 +30,9 @@ from ..platform.action_io import (
 from ..platform.backup_store import capture_sync_stamp, configured_max_anim_bytes
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import stored_rig_options
-from ..platform.rig_inspector import clip_object_paths, find_blender_rename_risks, inspect_anim_target
+from ..platform.rig_inspector import (
+    clip_object_paths, find_blender_rename_risks, inspect_anim_target, mesh_unity_name,
+)
 from .clip_metadata import (
     CLIP_METADATA_SCHEMA_VERSION,
     export_clip_type,
@@ -368,7 +370,7 @@ def _planned_shape_paths(action, target, rig, slot, options, visual):
         for block in keys.key_blocks:
             path = block.path_from_id("value")
             if (path, 0) in channels:
-                yield sources.get(path, object_paths.get(mesh, mesh.name))
+                yield sources.get(path, object_paths.get(mesh, mesh_unity_name(mesh)))
 
 
 def inspect_export_plan(

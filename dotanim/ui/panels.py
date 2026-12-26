@@ -9,12 +9,13 @@ import bpy
 
 from ..core.humanoid import HUMAN_BONES, REQUIRED_HUMAN_BONES
 from ..core.ir import ClipType
-from ..pipeline.bind_scale_io import cached_bind_scale_count
+from ..pipeline.bind_scale_io import cached_bind_scale_count, cached_unity_name_count
 from ..pipeline.clip_inspector import cached_clip_summary, cached_rig_action_mask
 from ..pipeline.clip_metadata import export_clip_type, get_source_path
 from ..pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY
 from ..pipeline.source_fidelity import inspect_source_fidelity
 from ..platform.backup_store import has_backup
+from ..platform.blend_schema import UNITY_NAME_KEY
 from ..platform.gpu_hud import is_overlay_active, overlay_tab
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import RIG_PROPERTY, rig_options
@@ -288,6 +289,23 @@ def _editable_settings(layout, rig):
     return None
 
 
+def _draw_unity_names(layout, rig, *, armature):
+    box = layout.box()
+    box.operator_context = "INVOKE_DEFAULT"
+    row = box.row(align=True)
+    row.label(text="Unity Names", text_ctxt=CONTEXT)
+    name = rig.get(UNITY_NAME_KEY) if hasattr(rig, "get") else None
+    count = cached_unity_name_count(rig) if armature else 0
+    if isinstance(name, str):
+        row.label(text=name or bpy.app.translations.pgettext_iface("(synthetic)", CONTEXT), translate=False)
+    if count:
+        row.label(text=bpy.app.translations.pgettext_iface("{count} bones", CONTEXT).format(count=count), translate=False)
+    row.operator("dotanim.edit_unity_name", text="", icon="GREASEPENCIL")
+    if isinstance(name, str) or count:
+        row.operator("dotanim.clear_unity_names", text="", icon="TRASH")
+    box.operator("dotanim.capture_fbx_names", text="Capture Names from FBX…", text_ctxt=CONTEXT, icon="EYEDROPPER")
+
+
 class DOTANIM_PT_main(bpy.types.Panel):
     """Import clips and configure the active Action's export."""
 
@@ -312,6 +330,7 @@ class DOTANIM_PT_main(bpy.types.Panel):
         # Use cached_only=True for constant-time clip, sync, and backup reads without disk I/O or F-Curve scans.
         is_rig = rig.type == "ARMATURE"
         if not is_rig:
+            _draw_unity_names(layout, rig, armature=False)
             layout.operator("dotanim.import_unity_fbx", text="Import Unity FBX…", text_ctxt=CONTEXT, icon="IMPORT")
         selection = "export_clip_type" if is_rig else "object_clip_type"
         override = getattr(settings, selection, "AUTO")
@@ -676,6 +695,7 @@ class DOTANIM_PT_rig_setup(bpy.types.Panel):
         box.operator_context = "INVOKE_DEFAULT"
         box.operator("dotanim.import_unity_fbx", text="Import Unity FBX…", text_ctxt=CONTEXT, icon="IMPORT")
         box.operator("dotanim.capture_bind_scale", text="Capture Bind Scale…", text_ctxt=CONTEXT, icon="EYEDROPPER")
+        _draw_unity_names(layout, rig, armature=True)
         if settings is None:
             return
         _draw_mapping(layout, context, rig, settings)

@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from math import isfinite
 import re
 from typing import cast
+import warnings
 
 import bpy
 from mathutils import Matrix, Vector
@@ -16,9 +18,44 @@ from ..core.codec.yaml_bindings import is_blendshape_float_track
 from ..core.hierarchy import HierarchyNode, build_hierarchy_index, normalize_unity_path, resolve_hierarchy_node
 from ..core.ir import AnimClipIR
 from ..core.math_utils import Mat4
+from .blend_schema import UNITY_NAME_KEY
 from .i18n_catalog import CONTEXT
 
 SUPPORTED_OBJECT_TYPES = frozenset({"ARMATURE", "EMPTY", "MESH", "CAMERA", "LIGHT"})
+
+
+def has_explicit_unity_name(obj_or_bone) -> bool:
+    return isinstance(obj_or_bone.get(UNITY_NAME_KEY), str)
+
+
+def object_unity_name(obj) -> str:
+    name = obj.get(UNITY_NAME_KEY)
+    return name if isinstance(name, str) else obj.name
+
+
+def bone_unity_name(bone) -> str:
+    return object_unity_name(bone) or bone.name
+
+
+def mesh_unity_name(mesh) -> str:
+    return object_unity_name(mesh) or mesh.name
+
+
+def sibling_unity_names(siblings) -> dict[str, str]:
+    """Fall back together for copied overrides, including collisions with the fallback names."""
+    names = {item.name: object_unity_name(item) or item.name for item in siblings}
+    by_segment = defaultdict(list)
+    for name, segment in names.items():
+        by_segment[segment].append(name)
+    pending = [seg for seg, group in by_segment.items() if len(group) > 1]
+    if pending:
+        warnings.warn(f"Duplicate Unity names {pending!r}, using Blender names for siblings", UserWarning, stacklevel=2)
+    while pending:
+        for name in by_segment.pop(pending.pop(), ()):
+            names[name] = name
+            if name in by_segment:
+                pending.append(name)
+    return names
 
 
 def save_pose_matrices(
@@ -58,6 +95,12 @@ class RigInfo:
     nodes: dict[str, HierarchyNode] = field(default_factory=dict)
     leaves: dict[str, HierarchyNode | None] = field(default_factory=dict)
     ancestor_names: tuple[str, ...] = ()
+    unity_armature_name: str | None = None
+    ancestor_aliases: tuple[tuple[str, ...], ...] = ()
+
+    def __post_init__(self):
+        if self.unity_armature_name is None:
+            self.unity_armature_name = self.armature_name
 
     def object_path(self, path: str, *, transform: bool = False) -> str | None:
         node = resolve_hierarchy_node(path, self.nodes, self.leaves)
@@ -78,6 +121,14 @@ class RigInfo:
     @property
     def humanoid_unit_scale(self) -> float:
         return self.humanoid_basis.col[0].length if self.humanoid_basis is not None else 1.0
+
+
+def bone_export_path(rig: RigInfo, bone: BoneInfo | str, include_armature_prefix: bool) -> str:
+    if isinstance(bone, str):
+        bone = rig.bones[bone]
+    if include_armature_prefix and rig.unity_armature_name:
+        return f"{rig.unity_armature_name}/{bone.path}"
+    return bone.path
 
 
 def _humanoid_basis(world: Matrix) -> Matrix | None:
@@ -117,7 +168,7 @@ def inspect_anim_target(root: bpy.types.Object, *, scene: bpy.types.Scene | None
     if root.type not in SUPPORTED_OBJECT_TYPES:
         raise ValueError("Select an animation target")
     scene = scene or bpy.context.scene
-    rig = RigInfo(root.name, {}, {}, {})
+    rig = RigInfo(root.name, {}, {}, {}, unity_armature_name=object_unity_name(root))
     nodes = []
     pending = [(root, "", None)]
     while pending:
@@ -129,10 +180,14 @@ def inspect_anim_target(root: bpy.types.Object, *, scene: bpy.types.Scene | None
         if is_mesh:
             rig.meshes[obj.name] = obj
         nodes.append(HierarchyNode(
-            obj.name, path, parent_path, obj.type == "CAMERA", is_mesh, is_mesh and obj.data.shape_keys is not None
+            path.rsplit("/", 1)[-1] or object_unity_name(obj) or obj.name, path, parent_path,
+            obj.type == "CAMERA", is_mesh, is_mesh and obj.data.shape_keys is not None,
         ))
-        for child in reversed(obj.children):
-            pending.append((child, f"{path}/{child.name}" if path else child.name, path))
+        children = [child for child in obj.children if scene.objects.get(child.name) == child]
+        segments = sibling_unity_names(children)
+        for child in reversed(children):
+            segment = segments[child.name]
+            pending.append((child, f"{path}/{segment}" if path else segment, path))
     rig.nodes, rig.leaves = build_hierarchy_index(nodes)
     if "" not in rig.objects:
         raise ValueError("Select an animation target")
@@ -163,13 +218,14 @@ def shared_shape_keys(keys, armature, scene) -> set[bpy.types.Key]:
 
 
 def bone_hierarchy_path(bone: bpy.types.Bone | bpy.types.EditBone) -> str:
-    return "/".join([*(parent.name for parent in reversed(bone.parent_recursive)), bone.name])
+    return "/".join(bone_unity_name(item) for item in (*reversed(bone.parent_recursive), bone))
 
 
 def ancestor_unity_prefix(obj: bpy.types.Object) -> str:
     names = []
     while obj is not None:
-        names.append(obj.name)
+        if name := object_unity_name(obj):
+            names.append(name)
         obj = obj.parent
     return normalize_unity_path("/".join(reversed(names)))
 
@@ -179,12 +235,24 @@ def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene |
     if armature_obj.type != "ARMATURE":
         raise ValueError("Expected an armature object")
 
+    chain = []
+    current = armature_obj
+    while current is not None:
+        chain.append(tuple(dict.fromkeys(filter(None, (current.name, object_unity_name(current))))))
+        current = current.parent
+    chain.reverse()
+    siblings = defaultdict(list)
+    for bone in armature_obj.data.bones:
+        siblings[bone.parent.name if bone.parent else None].append(bone)
+    segments = {}
+    for group in siblings.values():
+        segments.update(sibling_unity_names(group))
     bones = {}
     for bone in armature_obj.data.bones:
         if bone.length <= 0.0:
             continue
         parent = next((parent for parent in bone.parent_recursive if parent.length > 0.0), None)
-        path = bone_hierarchy_path(bone)
+        path = "/".join(segments[b.name] for b in (*reversed(bone.parent_recursive), bone))
         rest = cast(Mat4, tuple(tuple(row) for row in bone.matrix_local))
         bones[bone.name] = BoneInfo(bone.name, parent.name if parent else None, path, rest, use_deform=bone.use_deform)
 
@@ -199,7 +267,9 @@ def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene |
         {bone.path: bone.name for bone in bones.values()},
         meshes,
         humanoid_basis=_humanoid_basis(armature_obj.matrix_world),
-        ancestor_names=tuple(ancestor_unity_prefix(armature_obj).split("/")),
+        ancestor_names=tuple(dict.fromkeys(name for aliases in chain for name in aliases)),
+        unity_armature_name=object_unity_name(armature_obj),
+        ancestor_aliases=tuple(chain),
     )
 
 
@@ -352,12 +422,18 @@ def exact_bone_name(rig: RigInfo, path: str) -> str | None:
         return None
     if exact := rig.path_to_bone.get(path):
         return exact
-    for index in range(len(rig.ancestor_names)):
-        prefix = "/".join(rig.ancestor_names[index:]) + "/"
-        if path.startswith(prefix) and (name := rig.path_to_bone.get(path[len(prefix):])):
-            return name
+    aliases = rig.ancestor_aliases or tuple((name,) for name in rig.ancestor_names)
+    for index in range(len(aliases)):
+        relative = path
+        for group in aliases[index:]:
+            prefix, _, relative = relative.partition("/")
+            if prefix not in group:
+                break
+        else:
+            if name := rig.path_to_bone.get(relative):
+                return name
     prefix, _, relative = path.partition("/")
-    if prefix in {rig.armature_name, "Armature"}:
+    if prefix in {rig.armature_name, rig.unity_armature_name, "Armature"}:
         return rig.path_to_bone.get(relative)
     return None
 
@@ -380,12 +456,14 @@ def resolve_bone_name(rig_info: RigInfo, unity_path: str) -> str | None:
         return None
     bone = matches[0]
     parent = prefix.rsplit("/", 1)[-1]
-    if (
-        bone.parent_name and parent and parent != bone.parent_name
-        and parent not in {rig_info.armature_name, "Armature", *rig_info.ancestor_names}
-        and parent in rig_info.bones
-    ):
-        return None
+    if bone.parent_name and parent and parent not in {
+        bone.parent_name, rig_info.armature_name, rig_info.unity_armature_name, "Armature", *rig_info.ancestor_names,
+    }:
+        actual = rig_info.bones.get(bone.parent_name)
+        if actual and parent == actual.path.rsplit("/", 1)[-1]:
+            return bone.name
+        if parent in rig_info.bones or any(b.path.rsplit("/", 1)[-1] == parent for b in rig_info.bones.values()):
+            return None
     return bone.name
 
 
@@ -404,9 +482,11 @@ def find_blender_rename_risks(
     }
     if not segments:
         return ()
-    names = set(ancestor_unity_prefix(target_obj).split("/"))
-    names.update(rig_info.meshes)
-    names.update(obj.name for obj in rig_info.objects.values())
+    objects = [*rig_info.meshes.values(), *rig_info.objects.values()]
+    while target_obj is not None:
+        objects.append(target_obj)
+        target_obj = target_obj.parent
+    names = {obj.name for obj in objects if not has_explicit_unity_name(obj)}
     risks = sorted(name for name in segments & names if name[:-4] in bpy.data.objects)
     if not risks:
         return ()
@@ -423,9 +503,19 @@ def resolve_mesh_object(rig_info: RigInfo, unity_path: str, *, shape_key: str | 
         return obj if obj is not None and obj.type == "MESH" else None
     leaf = unity_path.rsplit("/", 1)[-1]
     if unity_path:
-        exact = rig_info.meshes.get(unity_path) or rig_info.meshes.get(leaf)
-        if exact is not None or shape_key is None:
-            return exact
+        meshes = rig_info.meshes.values()
+        exact = [obj for obj in meshes if mesh_unity_name(obj) in (unity_path, leaf)]
+        if len(exact) == 1:
+            return exact[0]
+        if not exact:
+            if direct := rig_info.meshes.get(unity_path) or rig_info.meshes.get(leaf):
+                return direct
+            folded = leaf.casefold()
+            exact = [obj for obj in meshes if folded in (obj.name.casefold(), mesh_unity_name(obj).casefold())]
+            if len(exact) == 1:
+                return exact[0]
+        if shape_key is None:
+            return None
     matches = [
         obj
         for obj in rig_info.meshes.values()
@@ -433,7 +523,7 @@ def resolve_mesh_object(rig_info: RigInfo, unity_path: str, *, shape_key: str | 
     ]
     if len(matches) > 1 and leaf:
         folded = leaf.casefold()
-        matches = [obj for obj in matches if obj.name.casefold() == folded] or [
-            obj for obj in matches if folded in obj.name.casefold()
+        matches = [obj for obj in matches if folded in (obj.name.casefold(), mesh_unity_name(obj).casefold())] or [
+            obj for obj in matches if folded in obj.name.casefold() or folded in mesh_unity_name(obj).casefold()
         ]
     return matches[0] if len(matches) == 1 else None

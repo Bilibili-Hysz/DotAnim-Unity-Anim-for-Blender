@@ -82,7 +82,7 @@ from ..platform.clip_properties import (
     object_slot_handle,
     set_clip_property,
 )
-from ..platform.rig_inspector import resolve_bone_name
+from ..platform.rig_inspector import bone_export_path, resolve_bone_name
 from ..platform.session_state import has_multiple_object_slots, mark_action_dirty
 from .options import ExportBuildContext
 
@@ -794,6 +794,10 @@ def _stored_tracks(action, key, slot, clip, *, transform=False):
             _mark_malformed(clip, key)
 
 
+def _bone_path_aliases(rig, bone):
+    return bone.path, bone_export_path(rig, bone, True), f"{rig.armature_name}/{bone.path}", f"Armature/{bone.path}"
+
+
 def _resolve_imported_paths(paths, rig):
     legacy = {}
     for path, source in paths.items():
@@ -802,16 +806,16 @@ def _resolve_imported_paths(paths, rig):
             legacy.setdefault(relative, source)
     resolved = {}
     for bone in rig.bones.values():
-        prefixed = f"{rig.armature_name}/{bone.path}"
-        for key in (bone.name, bone.path, prefixed):
+        aliases = _bone_path_aliases(rig, bone)
+        for key in (bone.name, *aliases):
             if key in paths:
                 source = paths[key]
                 break
         else:
             source = legacy.get(bone.path)
         if source is not None:
-            exact = source in (bone.path, prefixed, f"Armature/{bone.path}")
-            resolved[bone.path] = resolved[prefixed] = (source, exact)
+            for alias in aliases:
+                resolved[alias] = (source, source in aliases)
     return resolved
 
 
@@ -850,10 +854,12 @@ def store_exported_transform_bindings(
 def _exported_bone_paths(action, slot, clip, rig, include_armature_prefix):
     previous = _resolve_imported_paths(_read_imported_paths(action, None, slot), rig)
     names = {
-        f"{rig.armature_name}/{bone.path}" if include_armature_prefix else bone.path: bone.name
+        bone_export_path(rig, bone, include_armature_prefix): bone.name
         for bone in rig.bones.values()
     }
     for bone in rig.bones.values():
+        for alias in _bone_path_aliases(rig, bone):
+            names.setdefault(alias, bone.name)
         if binding := previous.get(bone.path):
             names.setdefault(binding[0], bone.name)
     paths = {}
@@ -923,8 +929,7 @@ def _restore_transforms(
         if existing is None and by_bone and (name := resolve_bone_name(rig, track.path)) and bone_counts[name] == 1:
             # Leaf resolution can map distinct imported Unity paths to the same Blender bone.
             # Collapse the canonical relative/prefixed aliases while retaining those conflicting paths.
-            relative = rig.bones[name].path
-            if track.path in {relative, f"{rig.armature_name}/{relative}", f"Armature/{relative}"}:
+            if track.path in _bone_path_aliases(rig, rig.bones[name]):
                 existing = by_bone.get(name)
         if existing is None:
             clip.transform_tracks.append(track)

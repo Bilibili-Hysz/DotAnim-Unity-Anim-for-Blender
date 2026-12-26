@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run the DotAnim Blender suite and Phase 1 regression tests."""
+"""Run the DotAnim Blender suite and Unity path regression tests."""
 
 import json
 from pathlib import Path
+from struct import pack
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import bpy
 
@@ -12,13 +15,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_dotanim_e2e_test as base  # noqa: E402
 import blender_v19_m2_planner as planner  # noqa: E402
 from dotanim.core import AnimClipIR, FloatTrack, Keyframe, TransformTrack  # noqa: E402
-from dotanim.core.bind_scale import parse_bind_scale_json  # noqa: E402
-from dotanim.core.codec import write_anim_file  # noqa: E402
+from dotanim.core.bind_scale import parse_bind_scale_json, parse_fbx_hierarchy  # noqa: E402
+from dotanim.core.codec import parse_anim_file, write_anim_file  # noqa: E402
 from dotanim.core.ir import ClipType  # noqa: E402
-from dotanim.pipeline import bind_scale_io, service, track_codec  # noqa: E402
+from dotanim.pipeline import activation_tracks, bind_scale_io, service, track_codec  # noqa: E402
 from dotanim.pipeline.export_planner import inspect_export_plan  # noqa: E402
 from dotanim.pipeline.options import ExportOptions, ImportOptions  # noqa: E402
-from dotanim.platform.rig_inspector import inspect_armature  # noqa: E402
+from dotanim.platform.blend_schema import UNITY_NAME_COUNT_KEY, UNITY_NAME_KEY  # noqa: E402
+from dotanim.platform.rig_inspector import (  # noqa: E402
+    inspect_anim_target, inspect_armature, object_unity_name, resolve_mesh_object,
+)
 from dotanim.state.session_notice import get_notice  # noqa: E402
 from dotanim.ui import panels  # noqa: E402
 
@@ -31,6 +37,219 @@ class PathGuards(unittest.TestCase):
     import_clip = base.ClipOperators.import_clip
     key_location = base.ClipOperators.key_location
     make_face = base.ClipOperators.make_face
+
+    def export_fixture(self, objects):
+        path = self.directory / 'original.fbx'
+        bpy.ops.object.select_all(action='DESELECT')
+        for obj in objects:
+            obj.select_set(True)
+        self.scene.frame_set(1)
+        bpy.context.view_layer.update()
+        self.assertEqual(bpy.ops.export_scene.fbx(
+            filepath=str(path), use_selection=True, add_leaf_bones=False, bake_anim=False, use_mesh_modifiers=False,
+        ), {'FINISHED'})
+        return path
+
+    def import_fixture(self, path):
+        before = {obj.session_uid for obj in bpy.data.objects}
+        with patch.object(bind_scale_io, 'load_fbx_metadata_from_file',
+                          wraps=bind_scale_io.load_fbx_metadata_from_file) as parse:
+            result = bind_scale_io.import_unity_fbx_file(bpy.context, path)
+            parse.assert_called_once_with(path)
+        for obj in bpy.data.objects:
+            if obj.session_uid in before:
+                continue
+            if obj.type == 'ARMATURE':
+                self.addCleanup(bpy.data.armatures.remove, obj.data)
+            if obj.type == 'MESH':
+                self.addCleanup(bpy.data.meshes.remove, obj.data)
+            self.addCleanup(bpy.data.objects.remove, obj, do_unlink=True)
+        self.assertIsNone(result.capture_error)
+        return result
+
+    def duplicate_fbx(self):
+        self.arm.name = 'RigA'
+        outer = self.object('Wrap')
+        self.arm.parent = outer
+        bpy.ops.object.mode_set(mode='EDIT')
+        bones = self.arm.data.edit_bones
+        bones.remove(bones['Spine'])
+        for side, tip, x in [('L', 'Tip', -1), ('R', 'End', 1)]:
+            hair = bones.new('Hair_' + side)
+            hair.parent = bones['Hips']
+            hair.head, hair.tail = (x, 0, 1), (x, 0, 2)
+            leaf = bones.new(tip)
+            leaf.parent = hair
+            leaf.head, leaf.tail = hair.tail, (x, 0, 3)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        self.arm.pose.bones['Tip'].scale = (2, 2, 2)
+        self.arm.pose.bones['End'].scale = (3, 3, 3)
+        data = bpy.data.meshes.new('BodyMesh')
+        self.addCleanup(bpy.data.meshes.remove, data)
+        data.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        body = self.object('Body', data)
+        body.parent = self.arm
+        body.shape_key_add(name='Basis')
+        body.shape_key_add(name='Smile').data[0].co.z = 0.5
+        path = self.export_fixture([outer, self.arm, body])
+        body.name = 'SourceBody'
+        # Equal-length replacements preserve binary node offsets while allowing duplicate Model names.
+        raw = path.read_bytes()
+        for old, new in [(b'Wrap', b'Root'), (b'RigA', b'Root'), (b'End', b'Tip')]:
+            marker = b'\x00\x01Model'
+            self.assertIn(old + marker, raw)
+            raw = raw.replace(old + marker, new + marker)
+        path.write_bytes(raw)
+        return path
+
+    def new_action_export(self, arm, bone, keys=None):
+        arm.animation_data_clear()
+        for pose_bone in arm.pose.bones:
+            pose_bone.matrix_basis.identity()
+        self.key_location(arm.pose.bones[bone])
+        action = arm.animation_data.action
+        if keys:
+            keys.animation_data_clear()
+            keys.key_blocks['Smile'].keyframe_insert('value', frame=1)
+        for mode in ('FCURVE', 'DEPSGRAPH'):
+            options = ExportOptions(evaluation_mode=mode, include_armature_prefix=True)
+            plan = inspect_export_plan(action, arm, options=options)
+            output = self.directory / f'{mode}.anim'
+            result = service.export_anim_file(action, arm, output, options=options, update_source_link=False)
+            for messages in (plan.warnings, result.warnings):
+                self.assertFalse(any('Blender may have renamed' in warning for warning in messages), messages)
+            yield parse_anim_file(output)
+
+    def test_fbx_duplicate_names_roundtrip(self):
+        path = self.duplicate_fbx()
+        for index in range(2):
+            result = self.import_fixture(path)
+            arm, = result.armatures
+            body, = inspect_armature(arm).meshes.values()
+            self.assertEqual(body.name, 'Body.001' if index else 'Body')
+            self.assertEqual(result.unity_name_object_count, 3 if index else 1)
+            for obj in (arm, arm.parent, body):
+                expected = 'Body' if obj == body else 'Root'
+                self.assertEqual(object_unity_name(obj), expected)
+                self.assertEqual(UNITY_NAME_KEY in obj, obj.name != expected)
+            self.assertEqual(result.unity_name_bone_count, 1)
+            self.assertEqual(arm.data.bones['Tip.001'][UNITY_NAME_KEY], 'Tip')
+            self.assertEqual(arm.data[UNITY_NAME_COUNT_KEY], 1)
+            for leaf in ('Tip', 'Tip.001'):
+                factor = 2 if arm.data.bones[leaf].parent.name == 'Hair_L' else 3
+                self.assertAlmostEqual(bind_scale_io.read_bone_bind_scale(arm, leaf)[0], factor, places=4)
+        rig = inspect_armature(arm)
+        self.assertEqual(rig.armature_name, arm.name)
+        self.assertEqual(rig.unity_armature_name, 'Root')
+        self.assertEqual(resolve_mesh_object(rig, 'body'), body)
+        candidates = activation_tracks.activation_target_objects(arm, rig)
+        self.assertEqual(candidates['Body'], body)
+        for prefix in ('Root', arm.name, 'Armature'):
+            self.assertEqual(activation_tracks.resolve_activation_object(arm, rig, prefix + '/Body'), body)
+        paths = ['Root/Hips/Hair_L/Tip', 'Root/Hips/Hair_R/Tip']
+        clip = AnimClipIR('Tips', sample_rate=24, transform_tracks=[
+            TransformTrack(name, scale=tuple([Keyframe(0, value)] for _ in range(3)))
+            for name, value in zip(paths, (4, 9), strict=True)
+        ], float_tracks=[FloatTrack('Body', 'blendShape.Smile', 137, [Keyframe(0, 75)])])
+        write_anim_file(clip, self.source)
+        first_smile = bpy.data.objects['Body'].data.shape_keys.key_blocks['Smile']
+        original_value = first_smile.value
+        imported = service.import_anim_file(self.source, arm, scene_fps=24, options=ImportOptions())
+        self.assertEqual((imported.bone_count, imported.blendshape_count), (2, 1), imported.warnings)
+        self.scene.frame_set(1)
+        keys = body.data.shape_keys
+        self.assertAlmostEqual(keys.key_blocks['Smile'].value, .75, places=4)
+        self.assertAlmostEqual(first_smile.value, original_value)
+        for side, factor in [('L', 2), ('R', 3)]:
+            leaf, = arm.pose.bones['Hair_' + side].children
+            self.assertAlmostEqual(leaf.scale.x, factor, places=4)
+        output = self.directory / 'roundtrip.anim'
+        service.export_anim_file(imported.action, arm, output, options=ExportOptions(), update_source_link=False)
+        restored = parse_anim_file(output)
+        self.assertCountEqual([t.path for t in restored.transform_tracks], paths)
+        self.assertEqual([t.path for t in restored.float_tracks], ['Body'])
+        right, = arm.pose.bones['Hair_R'].children
+        for exported in self.new_action_export(arm, right.name, keys):
+            self.assertEqual([t.path for t in exported.transform_tracks], [paths[1]])
+            self.assertEqual([(t.path, t.attribute) for t in exported.float_tracks], [('Body', 'blendShape.Smile')])
+
+    def test_capture_edit_clear_and_cached_draw(self):
+        path = self.duplicate_fbx()
+        self.object('Body')
+        arm, = self.import_fixture(path).armatures
+        self.assertEqual(bpy.ops.dotanim.clear_unity_names(), {'FINISHED'})
+        self.assertNotIn(UNITY_NAME_KEY, bpy.data.objects['Body.001'])
+        self.assertNotIn(UNITY_NAME_KEY, arm.data.bones['Tip.001'])
+        self.assertEqual(bind_scale_io.cached_unity_name_count(arm), 0)
+        self.assertEqual(bpy.ops.dotanim.edit_unity_name(unity_name='Custom'), {'FINISHED'})
+        self.assertEqual(object_unity_name(arm), 'Custom')
+        self.assertEqual(bpy.ops.dotanim.edit_unity_name(clear_override=True), {'FINISHED'})
+        self.assertNotIn(UNITY_NAME_KEY, arm)
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            self.assertEqual(bpy.ops.dotanim.capture_fbx_names(filepath=str(path)), {'FINISHED'})
+            self.assertEqual(arm.data.edit_bones['Tip.001'][UNITY_NAME_KEY], 'Tip')
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        self.assertEqual(bpy.data.objects['Body.001'][UNITY_NAME_KEY], 'Body')
+        self.assertEqual(object_unity_name(arm), 'Root')
+        self.assertEqual(arm.data.bones['Tip.001'][UNITY_NAME_KEY], 'Tip')
+        bind_scale_io.clear_unity_name_cache()
+        proxy = SimpleNamespace(get=arm.get, is_property_set=lambda key: False, is_editable=True,
+                                data=SimpleNamespace(session_uid=arm.data.session_uid, get=arm.data.get))
+        panel = SimpleNamespace(layout=base.RecordingLayout())
+        with patch.object(panels, 'active_armature', return_value=proxy):
+            panels.DOTANIM_PT_rig_setup.draw(panel, bpy.context)
+        self.assertIn('1 bones', panel.layout.labels)
+        for name in ('clear_unity_names', 'edit_unity_name', 'capture_fbx_names'):
+            self.assertIn('dotanim.' + name, panel.layout.operators)
+
+    def test_synthetic_wrapper_export(self):
+        path = self.export_fixture([self.arm])
+        nodes = parse_fbx_hierarchy(path.read_bytes()).nodes
+        hips, = [node for node in nodes.values() if node.name == 'Hips']
+        # Reparent the skeleton to the FBX scene root, leaving a standalone Null.
+        connection = b'OO' + pack('<cqc', b'L', hips.uid, b'L')
+        raw = path.read_bytes()
+        self.assertIn(connection + pack('<q', hips.parent_uid), raw)
+        path.write_bytes(raw.replace(connection + pack('<q', hips.parent_uid), connection + pack('<q', 0)))
+        self.object('Armature')
+        arm, = self.import_fixture(path).armatures
+        self.assertEqual(arm.name, 'Armature.001')
+        self.assertEqual(arm[UNITY_NAME_KEY], '')
+        for exported in self.new_action_export(arm, 'Spine'):
+            self.assertEqual([t.path for t in exported.transform_tracks], ['Hips/Spine'])
+
+    def test_object_only_capture_and_duplicate_safety(self):
+        root = self.object('Group')
+        child = self.object('Prop')
+        child.parent = root
+        path = self.export_fixture([root, child])
+        result = self.import_fixture(path)
+        self.assertEqual(result.armatures, ())
+        self.assertEqual(result.unity_name_object_count, 2)
+        target = bpy.data.objects['Group.001']
+        bpy.context.view_layer.objects.active = target
+        self.assertEqual(bpy.ops.dotanim.clear_unity_names(), {'FINISHED'})
+        self.assertEqual(bpy.ops.dotanim.capture_fbx_names(filepath=str(path)), {'FINISHED'})
+        self.assertIn('Prop', inspect_anim_target(target).objects)
+        duplicate = target.children[0].copy()
+        self.scene.collection.objects.link(duplicate)
+        self.addCleanup(bpy.data.objects.remove, duplicate, do_unlink=True)
+        with self.assertWarnsRegex(UserWarning, 'Duplicate Unity'):
+            rig = inspect_anim_target(target)
+        self.assertEqual(set(rig.objects.values()), {target, *target.children})
+        self.assertIn(duplicate.name, rig.objects)
+        bpy.context.view_layer.objects.active = self.arm
+        self.arm.data.bones['Hips'][UNITY_NAME_KEY] = 'Root'
+        bpy.ops.object.mode_set(mode='EDIT')
+        bones = self.arm.data.edit_bones
+        other = bones.new('Spine.001')
+        other.head, other.tail, other.parent = (0, 0, 1), (1, 0, 2), bones['Hips']
+        other[UNITY_NAME_KEY] = 'Spine'
+        bpy.ops.object.mode_set(mode='OBJECT')
+        with self.assertWarns(UserWarning):
+            self.assertEqual(len(inspect_armature(self.arm).path_to_bone), 3)
 
     def test_ancestor_binding_and_exact_reservation(self):
         self.arm.parent = self.object('Model')

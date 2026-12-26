@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -11,18 +11,32 @@ from pathlib import Path
 import bpy
 
 from ..core.bind_scale import (
-    BindCompensation, BindScaleTable, compute_bind_rot_offset, has_negative_bind_scale, is_non_unit_bind_scale,
-    is_valid_bind_rot_offset, is_valid_bind_scale, load_bind_scales_from_file,
+    BindCompensation, BindScaleTable, BlenderBoneSnapshot, BlenderObjectSnapshot, FbxHierarchy,
+    compute_bind_rot_offset, has_negative_bind_scale, is_non_unit_bind_scale, is_valid_bind_rot_offset,
+    is_valid_bind_scale, load_fbx_metadata_from_file, match_fbx_unity_names,
 )
 from ..core.math_utils import IDENTITY_MAT4, Quat, Vec3, decompose_trs, pose_basis_to_local_transform
-from ..platform.blend_schema import UNITY_BIND_ROT_OFFSET_KEY, UNITY_BIND_SCALE_COUNT_KEY, UNITY_BIND_SCALE_KEY
+from ..platform.blend_schema import (
+    UNITY_BIND_ROT_OFFSET_KEY, UNITY_BIND_SCALE_COUNT_KEY, UNITY_BIND_SCALE_KEY, UNITY_NAME_COUNT_KEY, UNITY_NAME_KEY,
+)
 from ..platform.clip_properties import (
     BIND_ROT_OFFSET_SNAPSHOT, BIND_SCALE_SNAPSHOT, CLIP_TYPE_KEY, get_clip_property, set_clip_property,
 )
-from ..platform.rig_inspector import ancestor_unity_prefix, bone_hierarchy_path, inspect_armature
+from ..platform.rig_inspector import (
+    ancestor_unity_prefix, bone_hierarchy_path, bone_unity_name, inspect_armature, mesh_armatures,
+)
 from ..platform.session_state import remember_io_directory, watch_history
 
 _counts: dict[int, int] = {}
+_name_counts: dict[int, int] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class UnityNameApplyResult:
+    object_count: int = 0
+    bone_count: int = 0
+    synthetic_count: int = 0
+    ambiguous_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +53,8 @@ class FbxImportResult:
     rot_offset_count: int = 0
     non_leaf_negative_bones: tuple[str, ...] = ()
     capture_error: Exception | None = None
+    unity_name_object_count: int = 0
+    unity_name_bone_count: int = 0
 
 
 def _fbx_importer():
@@ -86,21 +102,25 @@ def import_unity_fbx_file(
         "secondary_bone_axis": secondary_bone_axis,
     }
     properties = op.get_rna_type().properties
-    before = {obj.session_uid for obj in bpy.data.objects if obj.type == "ARMATURE"}
+    before = {obj.session_uid for obj in bpy.data.objects}
     result = op(**{key: value for key, value in options.items() if key in properties})
     if "FINISHED" not in result:
         return None
     remember_io_directory(path.parent)
-    armatures = tuple(obj for obj in bpy.data.objects if obj.type == "ARMATURE" and obj.session_uid not in before)
-    if not armatures:
-        return FbxImportResult(armatures)
-    armatures[0].select_set(True)
-    context.view_layer.objects.active = armatures[0]
+    imported_objects = tuple(obj for obj in bpy.data.objects if obj.session_uid not in before)
+    if not imported_objects:
+        return FbxImportResult(())
+    armatures = tuple(obj for obj in imported_objects if obj.type == "ARMATURE")
+    if armatures:
+        armatures[0].select_set(True)
+        context.view_layer.objects.active = armatures[0]
     scales = rotations = 0
     negative_parents = []
     capture_error = None
+    names = UnityNameApplyResult()
     try:
-        table = load_bind_scales_from_file(path)
+        table, hierarchy = load_fbx_metadata_from_file(path)
+        names = apply_fbx_unity_names(imported_objects, hierarchy)
         for armature in armatures:
             applied = apply_bind_scale_table_detailed(armature, table)
             scales += applied.bind_scale_count
@@ -108,37 +128,127 @@ def import_unity_fbx_file(
             negative_parents.extend(applied.non_leaf_negative_bones)
     except (OSError, ValueError, RuntimeError, OverflowError, TypeError, KeyError) as error:
         capture_error = error
-    return FbxImportResult(armatures, scales, rotations, tuple(negative_parents), capture_error)
+    return FbxImportResult(
+        armatures, scales, rotations, tuple(negative_parents), capture_error, names.object_count, names.bone_count,
+    )
 
 
 def clear_bind_scale_cache() -> None:
     _counts.clear()
+    clear_unity_name_cache()
+
+
+def clear_unity_name_cache() -> None:
+    _name_counts.clear()
 
 
 def cached_bind_scale_count(armature: bpy.types.Object) -> int:
-    data = armature.data
-    if data.session_uid in _counts:
-        return _counts[data.session_uid]
-    count = data.get(UNITY_BIND_SCALE_COUNT_KEY, 0)
+    return _cached_count(armature.data, _counts, UNITY_BIND_SCALE_COUNT_KEY)
+
+
+def cached_unity_name_count(armature: bpy.types.Object) -> int:
+    return _cached_count(armature.data, _name_counts, UNITY_NAME_COUNT_KEY)
+
+
+def _cached_count(data, cache, key):
+    if data.session_uid in cache:
+        return cache[data.session_uid]
+    count = data.get(key, 0) if hasattr(data, "get") else 0
     return count if type(count) is int and count >= 0 else 0
 
 
-def _cache_count(armature, count):
+def _cache_count(armature, count, key=UNITY_BIND_SCALE_COUNT_KEY):
+    cache = _name_counts if key == UNITY_NAME_COUNT_KEY else _counts
     watch_history()
     data = armature.data
-    _counts[data.session_uid] = count
+    cache[data.session_uid] = count
     if not data.is_editable:
         return
-    stored = data.get(UNITY_BIND_SCALE_COUNT_KEY)
+    stored = data.get(key)
     if count and (type(stored) is not int or stored != count):
-        data[UNITY_BIND_SCALE_COUNT_KEY] = count
-    elif not count and UNITY_BIND_SCALE_COUNT_KEY in data:
-        del data[UNITY_BIND_SCALE_COUNT_KEY]
+        data[key] = count
+    elif not count and key in data:
+        del data[key]
 
 
 def _bones(armature):
     # Leaving Edit Mode replaces the regular bones with the edited copies.
     return armature.data.edit_bones if armature.mode == "EDIT" else armature.data.bones
+
+
+def unity_name_objects(target: bpy.types.Object, *, include_ancestors: bool) -> tuple[bpy.types.Object, ...]:
+    group = [target, *target.children_recursive]
+    if include_ancestors:
+        parent = target.parent
+        while parent is not None:
+            group.append(parent)
+            parent = parent.parent
+    arms = {obj for obj in group if obj.type == "ARMATURE"}
+    if arms:
+        linked = set(group)
+        group.extend(obj for obj in bpy.context.scene.objects
+                     if obj.type == "MESH" and obj not in linked and arms.intersection(mesh_armatures(obj)))
+    return tuple(group)
+
+
+def _snapshot(obj):
+    bones = ()
+    if obj.type == "ARMATURE":
+        bones = tuple(BlenderBoneSnapshot(
+            bone.name, bone.parent.name if bone.parent else None,
+            tuple(bone.head if obj.mode == "EDIT" else bone.head_local),
+        ) for bone in _bones(obj))
+    return BlenderObjectSnapshot(
+        obj.session_uid, obj.name, obj.type, obj.parent.session_uid if obj.parent else None,
+        obj.parent_type, obj.parent_bone, tuple(obj.location), bones,
+    )
+
+
+def set_object_unity_name(obj: bpy.types.Object, name: str | None) -> None:
+    if name is not None:
+        obj[UNITY_NAME_KEY] = name
+    elif UNITY_NAME_KEY in obj:
+        del obj[UNITY_NAME_KEY]
+
+
+def apply_fbx_unity_names(objects: Iterable[bpy.types.Object], hierarchy: FbxHierarchy) -> UnityNameApplyResult:
+    objects = tuple(objects)
+    matches = match_fbx_unity_names(map(_snapshot, objects), hierarchy)
+    object_count = bone_count = synthetic_count = 0
+    for obj in objects:
+        uid = obj.session_uid
+        if uid in matches.object_names and obj.is_editable:
+            name = matches.object_names[uid]
+            set_object_unity_name(obj, name)
+            object_count += 1
+            synthetic_count += name == ""
+        if obj.type != "ARMATURE" or not obj.data.is_editable:
+            continue
+        count = 0
+        for bone in _bones(obj):
+            if name := matches.bone_names.get((uid, bone.name)):
+                bone[UNITY_NAME_KEY] = name
+                bone_count += 1
+            value = bone.get(UNITY_NAME_KEY)
+            if isinstance(value, str) and value:
+                count += 1
+        _cache_count(obj, count, UNITY_NAME_COUNT_KEY)
+    return UnityNameApplyResult(object_count, bone_count, synthetic_count, matches.ambiguous_count)
+
+
+def clear_rig_unity_names(target: bpy.types.Object) -> tuple[int, int]:
+    objects = bones = 0
+    for obj in unity_name_objects(target, include_ancestors=False):
+        if obj.is_editable and UNITY_NAME_KEY in obj:
+            set_object_unity_name(obj, None)
+            objects += 1
+        if obj.type == "ARMATURE" and obj.data.is_editable:
+            for bone in _bones(obj):
+                if UNITY_NAME_KEY in bone:
+                    del bone[UNITY_NAME_KEY]
+                    bones += 1
+            _cache_count(obj, 0, UNITY_NAME_COUNT_KEY)
+    return objects, bones
 
 
 def _bone_scale(bone):
@@ -206,7 +316,7 @@ def apply_bind_scale_table_detailed(
             continue
         bone_path = bone_hierarchy_path(bone) if rig is None else rig.bones[bone.name].path
         path = f"{prefix}/{bone_path}"
-        scale = table.resolve(path, bone.name)
+        scale = table.resolve(path, bone_unity_name(bone))
         if not scale or not is_non_unit_bind_scale(scale):
             continue
         matches[bone.name] = scale
@@ -215,7 +325,7 @@ def apply_bind_scale_table_detailed(
             if any(child.name != f"{bone.name}_end" or child.children or child.name in source_names
                    for child in bone.children):
                 negative_parents.append(bone.name)
-            if source := table.resolve_rotation(path, bone.name):
+            if source := table.resolve_rotation(path, bone_unity_name(bone)):
                 offsets[bone.name] = compute_bind_rot_offset(source, _rest_rotation(bone, rig))
 
     count = len(matches)

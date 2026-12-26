@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Read signed bind scales and compensate mirrored bone rest rotations."""
 
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from hashlib import sha1
 from io import BytesIO, SEEK_END
 import json
 from math import acos, copysign, hypot, isfinite
-from operator import mul, truediv
+from operator import attrgetter, mul, truediv
 from pathlib import Path
 import re
 from struct import Struct, unpack_from
@@ -273,7 +275,7 @@ def _fbx_euler_to_quat(rx_deg: float, ry_deg: float, rz_deg: float, order: int =
 
 
 _FBX_FLAGS = {b"RotationOrder", b"RotationActive"}
-_FBX_FIELDS = {b"Lcl Scaling", b"Lcl Rotation", b"PreRotation", b"PostRotation", *_FBX_FLAGS}
+_FBX_FIELDS = {b"Lcl Translation", b"Lcl Scaling", b"Lcl Rotation", b"PreRotation", b"PostRotation", *_FBX_FLAGS}
 _FBX_LIMBS = {b"LimbNode", b"Limb"}
 _FBX_BONE_TYPES = {b"", b"Null", b"Root", *_FBX_LIMBS}
 
@@ -378,7 +380,26 @@ def _apply_cluster_links(links, parents, properties, scales, rotations):
             rotations[uid] = rotation if parent in links else _fbx_rest_rotation(properties.get(uid, {}))
 
 
-def _fbx_table(names, subclasses, connections, properties, attributes, clusters):
+_ZERO = (0.0, 0.0, 0.0)
+
+
+@dataclass(frozen=True, slots=True)
+class FbxModelNode:
+    uid: int
+    name: str
+    subclass: str
+    is_limb: bool
+    parent_uid: int | None
+    lcl_translation: Vec3 = _ZERO
+
+
+@dataclass(frozen=True, slots=True)
+class FbxHierarchy:
+    nodes: dict[int, FbxModelNode]
+    children: dict[int | None, tuple[int, ...]]
+
+
+def _fbx_metadata(names, subclasses, connections, properties, attributes, clusters):
     # A skinned Model can also have OO links to non-Model nodes such as Clusters.
     parents = {child: parent for child, parent in connections if child in names and parent in names}
     limbs = {uid for uid, kind in subclasses.items() if kind in _FBX_LIMBS}
@@ -399,15 +420,24 @@ def _fbx_table(names, subclasses, connections, properties, attributes, clusters)
     rotations = {uid: _fbx_rest_rotation(properties[uid]) for uid, scale in scales.items()
                  if has_negative_bind_scale(scale)}
     _apply_cluster_links(links, parents, properties, scales, rotations)
-    return _hierarchy(names, parents, scales, rotations, "fbx", included=included)
+    table = _hierarchy(names, parents, scales, rotations, "fbx", included=included)
+    nodes = {}
+    children = defaultdict(list)
+    for uid, name in names.items():
+        parent = parents.get(uid)
+        children[parent].append(uid)
+        kind = subclasses[uid]
+        if not isinstance(kind, bytes):
+            raise ValueError("Invalid FBX model subclass")
+        nodes[uid] = FbxModelNode(
+            uid, name, kind.decode("utf-8", errors="replace"), uid in limbs, parent,
+            properties.get(uid, {}).get(b"Lcl Translation", _ZERO),
+        )
+    return table, FbxHierarchy(nodes, {parent: tuple(ids) for parent, ids in children.items()})
 
 
-def _binary_fbx_stream(stream: BinaryIO, size: int) -> BindScaleTable:
-    if size > _MAX_FBX_BYTES:
-        raise ValueError("FBX exceeds the size limit")
-    stream.seek(0)
-    data = _read_exact(stream, 27)
-    if size < 27 or not data.startswith(_BINARY + b"\x1a\x00"):
+def _binary_fbx_stream(stream: BinaryIO, size: int, data: bytes) -> tuple[BindScaleTable, FbxHierarchy]:
+    if len(data) != 27 or not data.startswith(_BINARY + b"\x1a\x00"):
         raise ValueError("Invalid FBX header")
     version, = unpack_from("<I", data, 23)
     header = Struct("<QQQB" if version >= 7500 else "<IIIB")
@@ -488,12 +518,12 @@ def _binary_fbx_stream(stream: BinaryIO, size: int) -> BindScaleTable:
                     properties.setdefault(uid, {})[field_name] = values
     if not found_objects:
         raise ValueError("Missing FBX Objects section")
-    return _fbx_table(names, subclasses, connections, properties, attributes, clusters)
+    return _fbx_metadata(names, subclasses, connections, properties, attributes, clusters)
 
 
 _ASCII_TOKEN = re.compile(
     rb';[^\r\n]*|Model:\s*(-?\d+)\s*,\s*"Model::([^"\r\n]+)"\s*,\s*"([^"\r\n]*)"\s*\{'
-    rb'|P:\s*"(Lcl Scaling|Lcl Rotation|PreRotation|PostRotation)"\s*,(?:\s*"[^"\r\n]*"\s*,){3}'
+    rb'|P:\s*"(Lcl Translation|Lcl Scaling|Lcl Rotation|PreRotation|PostRotation)"\s*,(?:\s*"[^"\r\n]*"\s*,){3}'
     rb'\s*([+\d.eE-]+)\s*,\s*([+\d.eE-]+)\s*,\s*([+\d.eE-]+)'
     rb'|P:\s*"(RotationOrder|RotationActive)"\s*,(?:\s*"[^"\r\n]*"\s*,){3}\s*(-?\d+)'
     rb'|C:\s*"OO"\s*,\s*(-?\d+)\s*,\s*(-?\d+)'
@@ -504,10 +534,18 @@ _ASCII_TOKEN = re.compile(
 
 
 def parse_fbx_bind_scales(data: bytes) -> BindScaleTable:
+    return _parse_fbx_metadata(data)[0]
+
+
+def parse_fbx_hierarchy(data: bytes) -> FbxHierarchy:
+    return _parse_fbx_metadata(data)[1]
+
+
+def _parse_fbx_metadata(data: bytes) -> tuple[BindScaleTable, FbxHierarchy]:
     if len(data) > _MAX_FBX_BYTES:
         raise ValueError("FBX exceeds the size limit")
     if data.startswith(_BINARY):
-        return _binary_fbx_stream(BytesIO(data), len(data))
+        return _binary_fbx_stream(BytesIO(data), len(data), data[:27])
     names, properties, subclasses, connections = {}, {}, {}, []
     attributes, clusters = set(), {}
     cluster = None
@@ -560,7 +598,292 @@ def parse_fbx_bind_scales(data: bytes) -> BindScaleTable:
                 raise ValueError("Unexpected FBX closing brace")
     if depth or not names:
         raise ValueError("Invalid ASCII FBX models")
-    return _fbx_table(names, subclasses, connections, properties, attributes, clusters)
+    return _fbx_metadata(names, subclasses, connections, properties, attributes, clusters)
+
+
+@dataclass(frozen=True, slots=True)
+class BlenderBoneSnapshot:
+    name: str
+    parent_name: str | None = None
+    head: Vec3 = _ZERO
+
+
+@dataclass(frozen=True, slots=True)
+class BlenderObjectSnapshot:
+    uid: int
+    name: str
+    type: str
+    parent_uid: int | None = None
+    parent_type: str = "OBJECT"
+    parent_bone: str = ""
+    location: Vec3 = _ZERO
+    bones: tuple[BlenderBoneSnapshot, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class FbxNameMatchResult:
+    object_names: dict[int, str]
+    bone_names: dict[tuple[int, str], str]
+    ambiguous_count: int
+
+
+_SUFFIX = re.compile(r"\.\d{3,}$")
+_OBJECT_TYPES = {"Mesh": "MESH", "Camera": "CAMERA", "Light": "LIGHT"}
+
+
+def _import_name(name: str) -> str:
+    # Reproduce Blender 4.2's byte limit, including split UTF-8 characters.
+    raw = name.encode()
+    if len(raw) <= 63:
+        return name
+    prefix = raw[:55].decode(errors="replace")
+    while len(prefix.encode()) > 55:
+        prefix = prefix[:-1]
+    return prefix + "_" + sha1(raw).hexdigest()[:7]
+
+
+def _name_family(name):
+    # A second copy of a 63-byte name loses its last four bytes to the .NNN suffix.
+    return _SUFFIX.sub("", name).encode()[:59]
+
+
+def _name_rank(name, source):
+    if name == source:
+        return 2
+    imported = _import_name(source)
+    base = _SUFFIX.sub("", name)
+    if base != name and len(name.encode()) == 63 and imported.startswith(base):
+        return 1
+    if name == imported or (base != name and base == _SUFFIX.sub("", imported)):
+        return 1
+    return 0
+
+
+def _distance(position, translation, scale):
+    return round(hypot(*(x - y * scale for x, y in zip(position, translation))), 6)
+
+
+def _unit_distance(position, translation):
+    return min(_distance(position, translation, scale) for scale in (1.0, 0.01, 100.0))
+
+
+def _unique_pairs(scores):
+    """Reserve only mutually unique best choices. Revisit ties after reservations."""
+    pairs = {}
+    while scores:
+        best = {}
+        for key, score in scores.items():
+            for side, item in enumerate(key):
+                previous = best.get((side, item))
+                if previous is None or score > previous[0]:
+                    best[side, item] = score, key
+                elif score == previous[0]:
+                    best[side, item] = score, None
+        chosen = {a: b for a, b in scores if best[0, a][1] == best[1, b][1] == (a, b)}
+        if not chosen:
+            break
+        pairs.update(chosen)
+        used = set(chosen.values())
+        scores = {(a, b): score for (a, b), score in scores.items() if a not in chosen and b not in used}
+    return pairs, len({a for a, _ in scores})
+
+
+def _branch_shapes(children, identifier):
+    """Index descendant names and topology from the leaves up, ignoring sibling order."""
+    shapes = {}
+
+    def shape(parent, depth):
+        if depth > _MAX_DEPTH:
+            raise ValueError("Cyclic or excessively deep hierarchy")
+        if parent not in shapes:
+            branches = [
+                (_name_family(_import_name(child.name)), shape(identifier(child), depth + 1))
+                for child in children.get(parent, ())
+            ]
+            shapes[parent] = tuple(sorted(branches))
+        return shapes[parent]
+
+    for parent in children:
+        shape(parent, 0)
+    return shapes
+
+
+def _match_siblings(items, nodes, positions, *, bone_shapes=None, limb_shapes=None):
+    """Compare like-named siblings in a common unit system, independent of input order."""
+    groups = defaultdict(list)
+    for node in nodes:
+        groups[_name_family(_import_name(node.name))].append(node)
+    families = defaultdict(list)
+    for item in items:
+        families[_name_family(_import_name(item.name))].append(item)
+    scores = {}
+    for base, family in families.items():
+        candidates = groups.get(base)
+        if not candidates:
+            continue
+        longest = max(hypot(*node.lcl_translation) for node in candidates)
+        extent = max(hypot(*positions[item.name]) for item in family)
+        scale = extent / longest if longest and extent else 1.0
+        # A pre-existing Prop can shift Prop and Prop.001 to Prop.001 and Prop.002.
+        # An overlapping literal name then provides no evidence of identity.
+        shifted = (len(family) > 1 and all(_SUFFIX.search(item.name) for item in family)
+                   and any(not _SUFFIX.search(node.name) for node in candidates))
+        for item in family:
+            for node in candidates:
+                rank = _name_rank(item.name, node.name)
+                if not rank:
+                    continue
+                if bone_shapes is not None and bone_shapes[item.name] != limb_shapes[node.uid]:
+                    continue
+                if len(family) == len(candidates):
+                    distance = _distance(positions[item.name], node.lcl_translation, scale)
+                else:
+                    distance = _unit_distance(positions[item.name], node.lcl_translation)
+                scores[item.name, node.uid] = (0 if shifted else rank), -distance
+    return _unique_pairs(scores)
+
+
+def _match_bone_tree(children, positions, owner, limbs, bone_shapes, limb_shapes):
+    matched = {}
+    ambiguous = 0
+    pending = [(None, owner)]
+    while pending:
+        parent, uid = pending.pop()
+        bones = children.get(parent, ())
+        nodes = limbs.get(uid, ())
+        if not bones:
+            continue
+        pairs, ties = _match_siblings(bones, nodes, positions, bone_shapes=bone_shapes, limb_shapes=limb_shapes)
+        if len(pairs) + ties != len(bones):
+            return None
+        ambiguous += ties
+        matched.update(pairs)
+        pending.extend(pairs.items())
+    return matched, ambiguous
+
+
+def _ancestor_score(arm, owner, objects, nodes):
+    depth = exact = 0
+    distance = 0.0
+    obj = arm
+    while obj is not None and owner is not None and depth < _MAX_DEPTH:
+        node = nodes[owner]
+        rank = _name_rank(obj.name, node.name)
+        if not rank:
+            break
+        depth += 1
+        exact += rank == 2
+        distance += _unit_distance(obj.location, node.lcl_translation)
+        obj = objects.get(obj.parent_uid)
+        owner = node.parent_uid
+    return depth, -distance, exact
+
+
+def match_fbx_unity_names(
+    objects: Iterable[BlenderObjectSnapshot], hierarchy: FbxHierarchy,
+) -> FbxNameMatchResult:
+    """Anchor skeletons first so Blender's object creation order cannot change paths."""
+    objects = {obj.uid: obj for obj in objects}
+    nodes = hierarchy.nodes
+    limbs = defaultdict(list)
+    for node in nodes.values():
+        if node.is_limb:
+            limbs[node.parent_uid].append(node)
+
+    # 1. Compare whole skeletons, then use the owner chain to break ties between rigs.
+    limb_shapes = _branch_shapes(limbs, attrgetter("uid"))
+    owners = defaultdict(list)
+    for owner in limbs:
+        owners[limb_shapes[owner]].append(owner)
+    scores = {}
+    trees = {}
+    for arm in objects.values():
+        if arm.type != "ARMATURE" or not arm.bones:
+            continue
+        children = defaultdict(list)
+        heads = {bone.name: bone.head for bone in arm.bones}
+        positions = {}
+        for bone in arm.bones:
+            children[bone.parent_name].append(bone)
+            origin = heads.get(bone.parent_name, _ZERO)
+            positions[bone.name] = tuple(x - y for x, y in zip(bone.head, origin))
+        bone_shapes = _branch_shapes(children, attrgetter("name"))
+        for owner in owners.get(bone_shapes.get(None), ()):
+            tree = _match_bone_tree(children, positions, owner, limbs, bone_shapes, limb_shapes)
+            if tree is None:
+                continue
+            matched, ties = tree
+            exact = sum(name == nodes[uid].name for name, uid in matched.items())
+            distance = sum(_unit_distance(positions[name], nodes[uid].lcl_translation)
+                           for name, uid in matched.items())
+            scores[arm.uid, owner] = len(matched), exact, _ancestor_score(arm, owner, objects, nodes), -distance
+            trees[arm.uid, owner] = tree
+
+    anchors, ambiguous = _unique_pairs(scores)
+    bone_ids = {}
+    object_names = {}
+    bone_names = {}
+    for arm_uid, owner in anchors.items():
+        matched, ties = trees[arm_uid, owner]
+        ambiguous += ties
+        for name, uid in matched.items():
+            bone_ids[arm_uid, name] = uid
+            if name != nodes[uid].name:
+                bone_names[arm_uid, name] = nodes[uid].name
+        if owner is None:
+            object_names[arm_uid] = ""
+
+    # 2. Walk up from folded Nulls, including consecutive identically named wrappers.
+    used = set(anchors.values()) | set(bone_ids.values())
+    for arm_uid, owner in tuple(anchors.items()):
+        parent = objects[arm_uid].parent_uid
+        while parent in objects and owner is not None:
+            owner = nodes[owner].parent_uid
+            if owner is None or owner in used or parent in anchors or nodes[owner].is_limb:
+                break
+            if not _name_rank(objects[parent].name, nodes[owner].name):
+                break
+            anchors[parent] = owner
+            used.add(owner)
+            parent = objects[parent].parent_uid
+
+    # 3. Descend from anchored objects, individual bones, and the scene root.
+    children = defaultdict(list)
+    for obj in objects.values():
+        if obj.uid in anchors or obj.type == "ARMATURE":
+            continue
+        if obj.parent_type == "BONE":
+            key = (obj.parent_uid, obj.parent_bone)
+            if key not in bone_ids:
+                continue
+        else:
+            key = obj.parent_uid
+        children[key].append(obj)
+    pending = [(None, None), *anchors.items(), *bone_ids.items()]
+    while pending:
+        parent, owner = pending.pop()
+        if parent not in children:
+            continue
+        kinds = defaultdict(list)
+        for obj in children[parent]:
+            kinds[obj.type].append(obj)
+        for kind, siblings in kinds.items():
+            candidates = [nodes[uid] for uid in hierarchy.children.get(owner, ())
+                          if uid not in used and not nodes[uid].is_limb
+                          and _OBJECT_TYPES.get(nodes[uid].subclass, "EMPTY") == kind]
+            positions = {obj.name: obj.location for obj in siblings}
+            pairs, ties = _match_siblings(siblings, candidates, positions)
+            ambiguous += ties
+            for obj in siblings:
+                if obj.name in pairs:
+                    uid = pairs[obj.name]
+                    anchors[obj.uid] = uid
+                    used.add(uid)
+                    pending.append((obj.uid, uid))
+    for uid, owner in anchors.items():
+        if owner is not None and nodes[owner].name and objects[uid].name != nodes[owner].name:
+            object_names[uid] = nodes[owner].name
+    return FbxNameMatchResult(object_names, bone_names, ambiguous)
 
 
 def parse_unity_prefab_bind_scales(text: str) -> BindScaleTable:
@@ -662,23 +985,31 @@ def parse_bind_scale_json(text: str) -> BindScaleTable:
     return _table(((path, tuple(map(float, scale)), None) for path, scale in bones.items()), "json")
 
 
+def load_fbx_metadata_from_file(path: Path) -> tuple[BindScaleTable, FbxHierarchy]:
+    size = regular_file_size(path)
+    if size > _MAX_FBX_BYTES:
+        raise ValueError("FBX exceeds the size limit")
+    with path.open("rb") as source:
+        header = source.read(27)
+        if header.startswith(_BINARY):
+            metadata = _binary_fbx_stream(source, size, header)
+            if source.seek(0, SEEK_END) != size:
+                raise ValueError("FBX size changed while reading")
+            return metadata
+        data = header + source.read(max(0, size + 1 - len(header)))
+    if len(data) != size:
+        raise ValueError("FBX size changed while reading")
+    return _parse_fbx_metadata(data)
+
+
+def load_fbx_hierarchy_from_file(path: Path) -> FbxHierarchy:
+    return load_fbx_metadata_from_file(path)[1]
+
+
 def load_bind_scales_from_file(path: Path) -> BindScaleTable:
     extension = path.suffix.lower()
     if extension == ".fbx":
-        size = regular_file_size(path)
-        if size > _MAX_FBX_BYTES:
-            raise ValueError("FBX exceeds the size limit")
-        with path.open("rb") as source:
-            if source.read(27).startswith(_BINARY):
-                table = _binary_fbx_stream(source, size)
-                if source.seek(0, SEEK_END) != size:
-                    raise ValueError("FBX size changed while reading")
-                return table
-            source.seek(0)
-            data = source.read(size + 1)
-        if len(data) != size:
-            raise ValueError("FBX size changed while reading")
-        return parse_fbx_bind_scales(data)
+        return load_fbx_metadata_from_file(path)[0]
     if extension == ".anim":
         return extract_anim_bind_scales(parse_anim_file(path))
     if extension in (".prefab", ".unity"):
