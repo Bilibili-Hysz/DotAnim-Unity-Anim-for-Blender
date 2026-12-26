@@ -15,6 +15,7 @@ from ..platform.action_io import (
     action_has_multiple_layers,
     action_owns_binding,
     hierarchy_bindings,
+    hierarchy_slot_paths,
     is_active_action,
     slot_channelbag,
 )
@@ -36,6 +37,7 @@ from .curve_infinity import CLAMPED, shared_curve_infinity
 from .track_codec import (
     OBJECT_DELTA_CHANNELS,
     basis_rotation,
+    blendshape_export_path,
     blendshape_paths,
     export_blendshapes,
     export_object_transform,
@@ -198,7 +200,10 @@ def _signed_scale(evaluated, matrix, is_root):
     return None
 
 
-def _sample_hierarchy(clip, root, rig, bindings, curves, objects, shapes, scene, start, fps, frame_range):
+def _sample_hierarchy(
+    clip, root, rig, bindings, curves, objects, shapes, scene, start, fps, frame_range,
+    preserve_imported_paths, original_paths,
+):
     grid = visual_grid(
         [curve for group in curves.values() for curve in group.values()],
         scene,
@@ -246,13 +251,13 @@ def _sample_hierarchy(clip, root, rig, bindings, curves, objects, shapes, scene,
                 track.section_meta[field] = (*infinity, track.rotation_order)
             setattr(track, field, encode_curve(field_grid, values, fps, start, quaternion=field == "rotation"))
         clip.transform_tracks.append(track)
-    for path, mesh in rig.objects.items():
-        if mesh not in shapes:
-            continue
+    for mesh, samples in shapes.items():
         keys = mesh.data.shape_keys
         paths = blendshape_paths(*bindings[keys])
-        for name, values in shapes[mesh].items():
-            source = paths.get(keys.key_blocks[name].path_from_id("value"), path)
+        for name, values in samples.items():
+            source = blendshape_export_path(
+                rig, mesh, paths.get(keys.key_blocks[name].path_from_id("value")), preserve_imported_paths, original_paths,
+            )
             clip.float_tracks.append(
                 FloatTrack(source, f"blendShape.{name}", 137, encode_scalar(grid, values, fps, start))
             )
@@ -310,9 +315,11 @@ def export_hierarchy_clip(
     active, bindings, curves, objects, shapes = hierarchy_export_channels(
         action, root, rig, slot, evaluation_mode, include_extra_transforms, include_blendshapes, include_live_shapekeys,
     )
+    original_paths = hierarchy_slot_paths(action, bindings)
     if objects or shapes:
         _sample_hierarchy(
-            clip, root, rig, bindings, curves, objects, shapes, scene, frame_start, fps, visual_frame_range
+            clip, root, rig, bindings, curves, objects, shapes, scene, frame_start, fps, visual_frame_range,
+            preserve_imported_paths, original_paths,
         )
     if include_extra_transforms:
         for path, obj in rig.objects.items():
@@ -340,6 +347,8 @@ def export_hierarchy_clip(
                 rate,
                 frame_start,
                 sampled_shapes=shapes,
+                preserve_imported_paths=preserve_imported_paths,
+                original_paths=original_paths,
                 is_active=active,
                 include_live_shapekeys=include_live_shapekeys,
                 sample_cycles=visual_frame_range is not None,

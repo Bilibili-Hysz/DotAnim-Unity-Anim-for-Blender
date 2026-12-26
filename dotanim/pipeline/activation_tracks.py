@@ -23,15 +23,18 @@ from ..core.math_utils import snap_near_integer_frames
 from ..platform import blend_schema as schema
 from ..platform.action_io import (
     action_owns_binding,
+    active_action_slot,
     ensure_hierarchy_slot,
     find_action_slot,
     hierarchy_bindings,
+    iter_object_bindings,
     keyframe_samples,
     slot_binding_key,
     slot_channelbag,
     set_fcurve_constant_keys,
 )
 from ..platform.clip_properties import get_clip_property, set_clip_property
+from ..platform.i18n_catalog import CONTEXT
 from ..platform.rig_inspector import RigInfo, object_unity_name, sibling_unity_names
 from .visual_binding import active_driver_channels, slot_fcurves
 
@@ -43,6 +46,7 @@ ACTIVATION_OMISSION_WARNING = "Bridged Unity Activation Tracks were omitted beca
 ACTIVATION_COLLISION_WARNING = "Multiple Unity activation tracks resolved to the same Blender object and were preserved as opaque curves"
 ACTIVATION_MISSING_OBJECT = "Missing activation object: {path}"
 ACTIVATION_MISSING_CURVE = "Missing activation curve: {path}"
+ACTIVATION_CONFLICT = "Conflicting activation ownership: {path}"
 ACTIVATION_DRIVER_ERROR = "Activation track '{path}' cannot use Blender drivers"
 ACTIVATION_MODIFIER_ERROR = "Activation track '{path}' cannot use F-Curve modifiers"
 ACTIVATION_BINARY_ERROR = "Activation track '{path}' must use binary 0/1 keyframes"
@@ -113,10 +117,11 @@ def read_activation_bindings(action, slot) -> list[dict[str, str]]:
     if not isinstance(rows, list):
         return []
     return [
-        {"path": row["path"], "object": row["object"], "slot_key": row["slot_key"]}
+        {"path": row["path"], "object": row["object"], "slot_key": row.get("slot_key", "")}
         for row in rows
         if isinstance(row, dict)
-        and all(isinstance(row.get(key), str) for key in ("path", "object", "slot_key"))
+        and all(isinstance(row.get(key), str) for key in ("path", "object"))
+        and isinstance(row.get("slot_key", ""), str)
     ]
 
 
@@ -124,16 +129,61 @@ def has_recorded_activation_tracks(action, slot) -> bool:
     return bool(read_activation_bindings(action, slot))
 
 
-def activation_bound_objects(action, slot, root, rig, *, scene=None) -> dict[str, bpy.types.Object]:
+def _activation_bindings(action, records, root, rig, scene):
+    if not records:
+        return
     candidates = activation_target_objects(root, rig, scene=scene)
-    result = {}
-    for record in read_activation_bindings(action, slot):
-        obj = resolve_activation_object(root, rig, record["path"], candidates=candidates, scene=scene)
+    objects = {obj.name: obj for obj in candidates.values()}
+    by_key, by_name, by_path = {}, {}, {}
+    for target, slot, path in iter_object_bindings(action):
+        binding = target, slot
+        # Native handles are scoped to their Action. Upgraded flat companions
+        # can have the same handle as the primary Action's root slot.
+        if target == action and (key := slot_binding_key(target, slot)):
+            by_key[key] = binding
+        by_name[slot.name_display] = binding
+        if path is not None:
+            by_path[path] = binding
+    live = {}
+    for obj in objects.values():
+        if (slot := active_action_slot(obj)) is not None:
+            live.setdefault((obj.animation_data.action, slot), []).append(obj)
+    used_slots, used_objects, used_paths = set(), set(), set()
+    for record in records:
+        key, name, path = record["slot_key"], record["object"], record["path"]
+        binding = by_key.get(key) if key else by_name.get(name) or by_path.get(path)
+        obj = objects.get(name)
+        owners = live.get(binding, ())
+        if obj is None and len(owners) == 1:
+            obj = owners[0]
+        if obj is None and binding:
+            obj = objects.get(binding[1].name_display)
         if obj is None:
-            obj = next((candidate for candidate in candidates.values() if candidate.name == record["object"]), None)
-        if obj is not None:
-            result[record["path"]] = obj
-    return result
+            obj = resolve_activation_object(root, rig, path, candidates=candidates)
+        if not key and binding is None and obj is not None:
+            binding = by_name.get(obj.name)
+        invalid_slot = key and (binding is None or slot_binding_key(*binding) != key)
+        conflicting_owner = len(owners) > 1 or (owners and obj not in owners)
+        if not owners and name in by_name and by_name[name] != binding:
+            conflicting_owner = True
+        duplicate = path in used_paths or binding in used_slots or obj in used_objects
+        if invalid_slot or conflicting_owner or duplicate:
+            yield record, None, None, ACTIVATION_CONFLICT
+        elif obj is None or binding is None:
+            yield record, None, None, ACTIVATION_MISSING_OBJECT
+        else:
+            used_slots.add(binding)
+            used_objects.add(obj)
+            used_paths.add(path)
+            yield record, obj, binding, None
+
+
+def activation_bound_objects(action, slot, root, rig, *, scene=None) -> dict[str, bpy.types.Object]:
+    records = read_activation_bindings(action, slot)
+    return {
+        record["path"]: obj
+        for record, obj, _, error in _activation_bindings(action, records, root, rig, scene) if not error
+    }
 
 
 def _restore_property(obj, had_value, previous) -> None:
@@ -265,22 +315,13 @@ def export_activation_tracks(
     records = read_activation_bindings(action, metadata_slot)
     if not records or not include_activation_tracks:
         return [], set(), []
-    candidates = activation_target_objects(root, rig, scene=scene)
-    obj_map = {"": root}
-    for record in records:
-        if (obj := resolve_activation_object(root, rig, record["path"], candidates=candidates, scene=scene)) is not None:
-            obj_map[record["path"]] = obj
-    active = bool(root.animation_data and root.animation_data.action == action)
-    bindings = hierarchy_bindings(action, obj_map, metadata_slot, include_live=active)
     tracks = []
     editable = set()
     blockers = []
-    for record in records:
+    for record, obj, binding, error in _activation_bindings(action, records, root, rig, scene):
         path = record["path"]
-        obj = obj_map.get(path)
-        binding = bindings.get(obj) if obj is not None else None
-        if obj is None or binding is None:
-            blockers.append(ACTIVATION_MISSING_OBJECT.format(path=path))
+        if error:
+            blockers.append(bpy.app.translations.pgettext_iface(error, CONTEXT).format(path=path))
             continue
         target_action, target_slot = binding
         drivers = active_driver_channels(obj.animation_data)
@@ -290,7 +331,7 @@ def export_activation_tracks(
         if curve is not None and any(not modifier.mute for modifier in curve.modifiers):
             raise ValueError(ACTIVATION_MODIFIER_ERROR.format(path=path))
         if curve is None or curve.is_empty or curve.mute:
-            blockers.append(ACTIVATION_MISSING_CURVE.format(path=path))
+            blockers.append(bpy.app.translations.pgettext_iface(ACTIVATION_MISSING_CURVE, CONTEXT).format(path=path))
             continue
         samples = sorted(keyframe_samples(curve), key=lambda item: item[0])
         if not samples or any(not isfinite(frame) or not is_binary_activation_value(value) for frame, value, _ in samples):
@@ -318,20 +359,10 @@ def summarize_activation_tracks(action, metadata_slot, root, rig, *, scene=None)
     records = read_activation_bindings(action, metadata_slot)
     if not records:
         return ()
-    candidates = activation_target_objects(root, rig, scene=scene)
-    obj_map = {"": root}
-    for record in records:
-        if (obj := resolve_activation_object(root, rig, record["path"], candidates=candidates, scene=scene)) is not None:
-            obj_map[record["path"]] = obj
-    active = bool(root.animation_data and root.animation_data.action == action)
-    bindings = hierarchy_bindings(action, obj_map, metadata_slot, include_live=active)
     summaries = []
-    for record in records:
-        obj = obj_map.get(record["path"])
-        binding = bindings.get(obj) if obj is not None else None
+    for record, obj, binding, _ in _activation_bindings(action, records, root, rig, scene):
         curves = slot_fcurves(*binding) if binding is not None else {}
         curve = curves.get((ACTIVATION_DATA_PATH, 0))
-        summaries.append(
-            ActivationTrackSummary(record["path"], record["object"], len(curve.keyframe_points) if curve else 0)
-        )
+        name = obj.name if obj else record["object"]
+        summaries.append(ActivationTrackSummary(record["path"], name, len(curve.keyframe_points) if curve else 0))
     return tuple(summaries)

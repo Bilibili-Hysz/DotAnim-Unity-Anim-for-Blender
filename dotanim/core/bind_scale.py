@@ -369,6 +369,22 @@ def _unit_ancestors(parent, parents, scales, links):
     return False
 
 
+def _clusters_match(first: Mat4, second: Mat4) -> bool:
+    def reflected(matrix):
+        a, b, c = (row[:3] for row in matrix[:3])
+        return dot(a, cross(b, c)) < 0
+
+    return reflected(first) == reflected(second) and all(
+        abs(x - y) <= max(1e-5, 1e-2 * max(abs(x), abs(y)))
+        for a, b in zip(first, second) for x, y in zip(a, b)
+    )
+
+
+def _strip_scale(matrix: Mat4, scale: Vec3) -> Mat4:
+    divisors = (*scale, 1.0)
+    return tuple(tuple(x / s for x, s in zip(row, divisors)) for row in matrix)
+
+
 def _apply_cluster_links(links, parents, properties, scales, rotations):
     model_scales = scales.copy()
     for uid, matrix in links.items():
@@ -379,17 +395,21 @@ def _apply_cluster_links(links, parents, properties, scales, rotations):
             parent_matrix = links[parent]
             if parent_matrix is None:
                 continue
-            if properties.get(uid, {}).get(b"InheritType", (0,))[0] == 2:
-                # Rrs inherits the parent's rotation but not its scale.
+            inherit = properties.get(uid, {}).get(b"InheritType", (0,))[0]
+            if inherit in (0, 2):
+                # RrSs and Rrs both apply the child's rotation before any scale.
                 components = _cluster_components(parent_matrix, model_scales.get(parent, _UNIT))
                 if components is None:
                     continue
-                divisors = (*components[0], 1.0)
-                parent_matrix = tuple(tuple(x / s for x, s in zip(row, divisors)) for row in parent_matrix)
+                parent_scale = components[0]
+                parent_matrix = _strip_scale(parent_matrix, parent_scale)
             try:
                 matrix = mat4_mul(mat4_inv_trs(parent_matrix), matrix)
             except ValueError:  # Singular parent bind matrix.
                 continue
+            if inherit == 0:
+                # RrSs leaves Rc Sp Sc. The two diagonal scales commute.
+                matrix = _strip_scale(matrix, parent_scale)
         elif not _unit_ancestors(parent, parents, model_scales, links):
             continue
         components = _cluster_components(matrix, model_scales.get(uid, _UNIT))
@@ -430,8 +450,9 @@ def _fbx_metadata(names, subclasses, connections, properties, attributes, cluste
             limbs.add(parent)
         if child in names and parent in clusters:
             matrix = clusters[parent]
-            previous = links.setdefault(child, matrix)
-            if previous is not None and any(abs(x - y) > 1e-2 for a, b in zip(previous, matrix) for x, y in zip(a, b)):
+            if child not in links:
+                links[child] = matrix
+            elif links[child] is not None and not _clusters_match(links[child], matrix):
                 links[child] = None
     limbs.update(links)
     limb_names = {names[uid] for uid in limbs}
@@ -754,8 +775,9 @@ def _match_siblings(items, nodes, positions, *, bone_shapes=None, limb_shapes=No
         scale = extent / longest if longest and extent else 1.0
         # A pre-existing Prop can shift Prop and Prop.001 to Prop.001 and Prop.002.
         # An overlapping literal name then provides no evidence of identity.
+        candidate_names = {node.name for node in candidates}
         shifted = (len(family) > 1 and all(_SUFFIX.search(item.name) for item in family)
-                   and any(not _SUFFIX.search(node.name) for node in candidates))
+                   and any(item.name not in candidate_names for item in family))
         for item in family:
             for node in candidates:
                 rank = _name_rank(item.name, node.name)
@@ -868,13 +890,17 @@ def match_fbx_unity_names(
                 if len(matched) == 1 and (owner is None or not _name_rank(arm.name, nodes[owner].name)):
                     continue
                 candidates[owner] = tree
+        distinct_owners = {nodes[owner].name for owner in candidates if owner is not None}
         for owner, tree in candidates.items():
             matched, _ = tree
             exact = sum(name == nodes[uid].name for name, uid in matched.items())
             distance = sum(_unit_distance(positions[name], nodes[uid].lcl_translation)
                            for name, uid in matched.items())
             ancestry = _ancestor_score(arm, owner, objects, nodes)
-            scores[arm.uid, owner] = exact_shape, len(matched), exact, ancestry, -distance
+            if not ancestry[0] and len(distinct_owners) > 1:
+                # With no matching owner, suffixes cannot identify a rig among equally complete skeletons.
+                exact = distance = 0
+            scores[arm.uid, owner] = exact_shape, len(matched), ancestry, exact, -distance
             trees[arm.uid, owner] = tree
 
     anchors, ambiguous = _unique_pairs(scores)

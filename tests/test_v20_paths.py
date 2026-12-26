@@ -15,7 +15,8 @@ from dotanim.core.bind_scale import (
     parse_bind_scale_json, parse_fbx_bind_scales, parse_fbx_hierarchy,
 )
 from dotanim.core.math_utils import IDENTITY_MAT4
-from test_bind_scale import BIND, MIRROR, MUSCLE, NEGATIVE, REST_QUAT, binary_fbx
+from dotanim.platform.i18n_catalog import CONTEXT, TRANSLATIONS_DICT
+from test_bind_scale import BIND, MIRROR, MUSCLE, NEGATIVE, REST_QUAT, binary_fbx, rotation_fields
 
 with patch.dict(sys.modules, bpy=MagicMock(), mathutils=MagicMock()):
     from dotanim.platform.rig_inspector import BoneInfo, RigInfo, exact_bone_name, resolve_bone_name
@@ -81,6 +82,25 @@ class FbxNames(unittest.TestCase):
         result = match_fbx_unity_names([Obj(7, 'Prop.001', 'MESH')], identical)
         self.assertFalse(result.object_names)
         self.assertEqual(result.ambiguous_count, 1)
+
+    def test_numbered_siblings_with_and_without_shift(self):
+        hierarchy = self.hierarchy([('Prop.001', 'Mesh', 0, 100), ('Prop.002', 'Mesh', 0, 200)])
+        for first in (1, 2):
+            objects = [Obj(i, f'Prop.{first+i-1:03}', 'MESH', location=(i, 0, 0)) for i in (1, 2)]
+            result = match_fbx_unity_names(objects, hierarchy)
+            self.assertEqual(result.matched_object_uids, {1, 2})
+            self.assertEqual(result.object_names, {} if first == 1 else {1: 'Prop.001', 2: 'Prop.002'})
+
+    def test_owner_precedes_literal_suffix(self):
+        bones = (Bone('Hips'), Bone('Tip.001', 'Hips'))
+        for second, owner, expected_tip in [('RigB', 'RigA', 'Tip'), ('RigB', 'RigB', 'Tip.001'),
+                                            ('RigB', 'Unknown', None), ('RigA', 'RigA', 'Tip.001')]:
+            hierarchy = self.hierarchy([('RigA', 'Null', 0, 0), ('Hips', 'Limb', 1, 0), ('Tip', 'Limb', 2, 0),
+                                        (second, 'Null', 0, 0), ('Hips', 'Limb', 4, 0), ('Tip.001', 'Limb', 5, 0)])
+            result = match_fbx_unity_names([Obj(10, owner, 'ARMATURE', bones=bones)], hierarchy)
+            self.assertEqual(result.bone_names, {(10, 'Tip.001'): 'Tip'} if expected_tip == 'Tip' else {})
+            self.assertEqual(result.ambiguous_count, int(expected_tip is None))
+            self.assertEqual(bool(result.matched_object_uids), expected_tip is not None)
 
     def test_identical_rigs_resolved_by_ancestor_and_position(self):
         hierarchy = self.hierarchy([('Scene', 'Null', 0, 0), ('Rig', 'Null', 1, 200), ('Hip', 'Limb', 2, 0),
@@ -154,6 +174,21 @@ class FbxNames(unittest.TestCase):
 
 
 class Paths(unittest.TestCase):
+    def test_blocker_locales(self):
+        messages = (
+            "Missing object: {path}",
+            "Conflicting passthrough transform: {path}",
+            "Conflicting authored Unity path: {path}",
+            "Conflicting passthrough BlendShape: {path}",
+            "Conflicting activation ownership: {path}",
+            "Unity name cannot contain '/', '\\', or control characters",
+        )
+        for message in messages:
+            for locale in ('en_US', 'zh_HANS', 'zh_HANT', 'ja_JP'):
+                text = TRANSLATIONS_DICT.get(locale, {}).get((CONTEXT, message), message)
+                self.assertEqual(text == message, locale == 'en_US', (message, locale))
+                self.assertEqual(text.format(path='X/Tip').count('X/Tip'), message.count('{path}'))
+
     def test_optional_wrapper(self):
         rig = RigInfo('Rig', {}, {'Hip': 'Hip'}, {}, unity_armature_name='',
                       ancestor_aliases=(('Model',), ('Rig', '')))
@@ -214,6 +249,44 @@ def cluster_binary(links, code='d', compressed=False):
 
 
 class SkinningBind(unittest.TestCase):
+    def cluster_fixtures(self, links):
+        lines = ['Model: 1, "Model::Root", "LimbNode" {}',
+                 f'Model: 2, "Model::{MUSCLE}", "LimbNode" {{ P: "Lcl Scaling", "", "", "", 11.4556,3.1106,3.1106 }}',
+                 f'Model: 3, "Model::{MIRROR}", "LimbNode" {{}}', 'C: "OO",2,1 C: "OO",3,2']
+        for uid, (bone, values) in enumerate(links, 100):
+            lines.append(f'Deformer: {uid}, "", "Cluster" {{ TransformLink: *16 {{ a: ')
+            lines.extend([','.join(map(str, values)), '}}', f'C: "OO",{bone},{uid}'])
+        yield '\n'.join(lines).encode()
+        for code in ('f', 'd'):
+            for compressed in (True, False):
+                yield cluster_binary(links, code, compressed)
+
+    def test_default_rrss_rotated_signed_parent(self):
+        # The parent rotates 90 degrees around Z. Child columns are Rp Rc Sp Sc.
+        for sign in (1, -1):
+            parent = (0, 2 * sign, *PARENT[2:])
+            for axes, scale in [(((0, 1, 0), (-1, 0, 0), (0, 0, 1)), (1, 1, 1)),
+                                (((1/3, 2/3, 2/3), (2/3, 1/3, -2/3), (-2/3, 2/3, -1/3)), (2, 4, 5))]:
+                child = []
+                for (x, y, z), p, c in zip(axes, (2 * sign, 3, 4), scale, strict=True):
+                    child.extend((-y * p * c, x * p * c, z * p * c, 0))
+                child.extend((0, 0, 0, 1))
+                for data in self.cluster_fixtures([(2, parent), (3, tuple(child))]):
+                    table = parse_fbx_bind_scales(data)
+                    actual = table.resolve(MIRROR, MIRROR) or (1, 1, 1)
+                    for value, expected in zip(actual, scale, strict=True):
+                        self.assertAlmostEqual(value, expected, places=5)
+
+    def test_small_cluster_disagreements_preserve_model_in_either_order(self):
+        def diagonal(x, y):
+            return (x, 0, 0, 0, 0, y, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+
+        first = diagonal(.001, .001)
+        for other in (diagonal(-.001, .001), diagonal(-.001, -.001), diagonal(.002, .001)):
+            for a, b in ((first, other), (other, first)):
+                for data in self.cluster_fixtures([(2, a), (2, b), (2, a)]):
+                    self.assertEqual(parse_fbx_bind_scales(data).resolve(MUSCLE, MUSCLE), BIND)
+
     def test_cluster_signs_inheritance_and_missing_link(self):
         data = b'''
         Model: 1, "Model::Root", "LimbNode" {}
@@ -257,9 +330,13 @@ class SkinningBind(unittest.TestCase):
             self.assertAlmostEqual(value, expected, places=5)
 
     def test_binary_local_rotation_and_nonuniform_parent(self):
+        def rsrs(name):
+            return {**rotation_fields(name), 'InheritType': (1,)}
+
         for code in ('f', 'd'):
             for compressed in (True, False):
-                data = cluster_binary([(2, PARENT), (3, CHILD), (3, CHILD)], code, compressed)
+                with patch('test_bind_scale.rotation_fields', rsrs):
+                    data = cluster_binary([(2, PARENT), (3, CHILD), (3, CHILD)], code, compressed)
                 table = parse_fbx_bind_scales(data)
                 self.assertEqual(table.resolve(MUSCLE, MUSCLE), (2, 3, 4))
                 self.check_mirror(table, MIRROR)
@@ -270,6 +347,7 @@ class SkinningBind(unittest.TestCase):
         for uid, name in enumerate(names, 1):
             lines.append(f'Model: {uid}, "Model::{name}", "Null" {{')
             if name == MIRROR:
+                lines.append('P: "InheritType", "enum", "", "", 1')
                 lines.append('P: "Lcl Scaling", "", "", "", -3,-3,-3')
                 lines.append('P: "Lcl Rotation", "", "", "", 20,30,40')
             lines.extend(['}', f'C: "OO",{uid},{uid - 1}'])

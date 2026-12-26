@@ -1149,6 +1149,24 @@ def import_hierarchy_transforms(
     return root_slot
 
 
+def _blendshape_targets(clip, rig):
+    # Reserve editable keys for exact owners before considering any leaf-only match.
+    exact = {rig.mesh_paths[mesh.name]: mesh for mesh in rig.meshes.values()}
+    pending = []
+    for track in clip.float_tracks:
+        if not track.keyframes or not is_blendshape_float_track(track):
+            continue
+        name = track.attribute.removeprefix("blendShape.")
+        path = normalize_unity_path(track.path)
+        mesh = exact.get(path) or rig.meshes.get(path)
+        if mesh is not None:
+            yield track, name, mesh
+        else:
+            pending.append((track, name, path))
+    for track, name, path in pending:
+        yield track, name, resolve_mesh_object(rig, path, shape_key=name)
+
+
 def import_blendshapes(
     clip: AnimClipIR,
     rig: RigInfo | None,
@@ -1170,11 +1188,7 @@ def import_blendshapes(
     shared = shared_shape_keys(rig_keys, armature, scene)
     saved_paths: dict[bpy.types.Action, dict[str, dict[str, str]]] = {}
     represented = {}
-    for track in clip.float_tracks:
-        if not track.keyframes or not is_blendshape_float_track(track):
-            continue
-        name = track.attribute.removeprefix("blendShape.")
-        mesh = resolve_mesh_object(rig, track.path, shape_key=name)
+    for track, name, mesh in _blendshape_targets(clip, rig):
         keys = mesh.data.shape_keys if mesh is not None else None
         block = keys.key_blocks.get(name) if keys is not None else None
         if block is not None:
@@ -1483,6 +1497,7 @@ def export_extra_transforms(
     frame_start: float,
     include_armature_prefix: bool,
     *,
+    track_owners: dict[int, str] | None = None,
     bind_compensation: BindCompensation | None = None,
     bind_scales: dict[str, Vec3] | None = None,
     bind_rot_offsets: dict[str, Quat] | None = None,
@@ -1514,8 +1529,21 @@ def export_extra_transforms(
         if track is not None:
             if track.scale and (bind := bind_compensation.scales.get(bone.name)):
                 track.scale = denormalize_scale_channels(track.scale, bind)
+            if track_owners is not None:
+                track_owners[id(track)] = bone.name
             tracks.append(track)
     return tracks
+
+
+def blendshape_export_path(rig, mesh, source, preserve_imported_paths=True, original_paths=None):
+    current = rig.mesh_paths[mesh.name]
+    if source is None:
+        return current
+    if rig.objects and not preserve_imported_paths:
+        original = original_paths.get(mesh) if original_paths is not None else None
+        if normalize_unity_path(source) in (original, mesh.name):
+            return current
+    return source
 
 
 def export_blendshapes(
@@ -1525,6 +1553,8 @@ def export_blendshapes(
     frame_start: float,
     *,
     sampled_shapes: dict[bpy.types.Object, dict[str, list[float]]] | None = None,
+    preserve_imported_paths: bool = True,
+    original_paths: dict[bpy.types.Object, str] | None = None,
     is_active: bool = True,
     include_live_shapekeys: bool = True,
     frame_range: tuple[float, float] | None = None,
@@ -1559,7 +1589,9 @@ def export_blendshapes(
                     modifier_frame_range=modifier_frame_range,
                 )
                 if keyframes:
-                    unity_path = unity_paths.get(path, rig.mesh_paths[mesh.name])
+                    unity_path = blendshape_export_path(
+                        rig, mesh, unity_paths.get(path), preserve_imported_paths, original_paths,
+                    )
                     infinity = curve_infinity(curve, for_sampling=sample_cycles) or CLAMPED
                     tracks.append(FloatTrack(unity_path, f"blendShape.{block.name}", 137, keyframes, *infinity))
     return tracks

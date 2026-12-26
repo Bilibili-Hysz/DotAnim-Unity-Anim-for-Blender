@@ -255,19 +255,26 @@ def _hierarchy_slot_key(action, target, slot):
     return target.get(LEGACY_SLOT_NAME)
 
 
+def iter_object_bindings(action):
+    """Yield each OBJECT slot with its owning Action and original hierarchy path."""
+    paths = action.get(_HIERARCHY_SLOTS, {})
+    for target, slot in _action_bindings(action):
+        if slot.target_id_type == "OBJECT":
+            bound = target if SUPPORTS_SLOTTED_ACTIONS else slot.target
+            key = _hierarchy_slot_key(action, bound, slot)
+            yield bound, slot, paths.get(key) if key else None
+
+
 def hierarchy_bindings(action, objects, root_slot, *, include_live=False):
     """Match actual owners first, then recorded relative paths or named slots, never a lone unrelated slot."""
     bindings = {objects[""]: (action, root_slot)}
-    paths = action.get(_HIERARCHY_SLOTS, {})
     named = {}
     recorded = {}
-    for target, slot in _action_bindings(action):
-        if slot.target_id_type != "OBJECT" or slot == root_slot:
+    for bound, slot, path in iter_object_bindings(action):
+        if slot == root_slot:
             continue
-        bound = target if SUPPORTS_SLOTTED_ACTIONS else slot.target
         named[slot.name_display] = bound, slot
-        key = _hierarchy_slot_key(action, bound, slot)
-        if key and (path := paths.get(key)):
+        if path:
             recorded[path] = bound, slot
     for path, obj in objects.items():
         if not path:

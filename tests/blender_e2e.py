@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_dotanim_e2e_test as base  # noqa: E402
 import blender_v19_m2_planner as planner  # noqa: E402
 from dotanim.core import AnimClipIR, FloatTrack, Keyframe, TransformTrack  # noqa: E402
-from dotanim.core.bind_scale import parse_bind_scale_json, parse_fbx_hierarchy  # noqa: E402
+from dotanim.core.bind_scale import parse_bind_scale_json, parse_fbx_bind_scales, parse_fbx_hierarchy  # noqa: E402
+from dotanim.core.codec.yaml_bindings import make_activation_float_track  # noqa: E402
 from dotanim.core.codec import parse_anim_file, write_anim_file  # noqa: E402
 from dotanim.core.ir import ClipType  # noqa: E402
 from dotanim.pipeline import activation_tracks, bind_scale_io, clip_metadata, service, track_codec  # noqa: E402
@@ -360,6 +361,230 @@ class PathGuards(unittest.TestCase):
         tracks = parse_anim_file(self.source).transform_tracks
         self.assertEqual(len(tracks), len(expected))
         self.assertEqual({track.path: round(track.scale[0][0].value, 4) for track in tracks}, expected)
+
+    def import_target(self, target, clip, **kwargs):
+        write_anim_file(clip, self.source)
+        return service.import_anim_file(self.source, target, scene_fps=24, options=ImportOptions(**kwargs)).action
+
+    def assert_blocked(self, action, target, options, message):
+        original = self.source.read_bytes()
+        plan = inspect_export_plan(action, target, self.source, options=options)
+        self.assertIn(message, plan.all_blocked_sections)
+        with self.assertRaises(service.ExportBlockedError) as error:
+            service.export_anim_file(action, target, self.source, options=options)
+        self.assertEqual(error.exception.plan.all_blocked_sections, plan.all_blocked_sections)
+        self.assertEqual(self.source.read_bytes(), original)
+
+    def test_shape_passthrough_collision_and_live_action(self):
+        clip = AnimClipIR('ShapeConflict', transform_tracks=[self.scale_track('Hips', 2)], float_tracks=[
+            FloatTrack('Face', 'blendShape.Smile', 137, [Keyframe(0, 75)]),
+        ])
+        action = self.import_target(self.arm, clip)
+        mesh, smile = self.make_face()
+        mesh.name = 'NewMesh'
+        mesh[UNITY_NAME_KEY] = 'Face'
+        smile.keyframe_insert('value', frame=1)
+        keys = mesh.data.shape_keys
+        self.assertNotEqual(keys.animation_data.action, action)
+        for mode in ('FCURVE', 'DEPSGRAPH'):
+            if mode == 'DEPSGRAPH':
+                curve, = iter_slot_fcurves(keys.animation_data.action, active_action_slot(keys))
+                curve.modifiers.new('GENERATOR')
+            for preserve in (True, False):
+                options = ExportOptions(evaluation_mode=mode, preserve_imported_paths=preserve)
+                self.assert_blocked(action, self.arm, options, 'Conflicting passthrough BlendShape: Face (blendShape.Smile)')
+            with self.assertRaisesRegex(service.ExportBlockedError, 'Conflicting passthrough BlendShape'):
+                service.quick_reexport_action(action, self.arm, options=options)
+        options = ExportOptions(include_live_shapekeys=False, preserve_imported_paths=True)
+        self.assertFalse(inspect_export_plan(action, self.arm, self.source, options=options).blockers)
+
+    def test_activation_ownership_after_unity_name_swap(self):
+        root = self.object('Container')
+        children = {name: self.object('Obj' + name) for name in ('X', 'Y')}
+        for name, obj in children.items():
+            obj.parent = root
+            obj[UNITY_NAME_KEY] = name
+        tracks = [make_activation_float_track(name, [(0, i), (1, 1-i)]) for i, name in enumerate(children)]
+        action = self.import_target(root, AnimClipIR('Swap', float_tracks=tracks), include_activation_tracks=True)
+        slot = active_action_slot(root)
+        children['X'][UNITY_NAME_KEY], children['Y'][UNITY_NAME_KEY] = 'Y', 'X'
+        owners = activation_tracks.activation_bound_objects(action, slot, root, inspect_anim_target(root))
+        self.assertEqual(owners, children)
+        options = ExportOptions(include_activation_tracks=True)
+        self.assertFalse(inspect_export_plan(action, root, self.source, options=options).blockers)
+        service.quick_reexport_action(action, root, options=options)
+        restored = parse_anim_file(self.source).float_tracks
+        self.assertEqual({t.path: [k.value for k in t.keyframes] for t in restored}, {'X': [0, 1], 'Y': [1, 0]})
+        records = activation_tracks.read_activation_bindings(action, slot)
+        if records[1]['slot_key']:
+            records[1]['slot_key'] = '99999999'
+            set_clip_property(action, slot, activation_tracks.ACTIVATION_PATHS, json.dumps(records))
+            plan = inspect_export_plan(action, root, self.source, options=options)
+            self.assertIn('Conflicting activation ownership: Y', plan.all_blocked_sections)
+        records[1].update(slot_key=records[0]['slot_key'], object=records[0]['object'])
+        set_clip_property(action, slot, activation_tracks.ACTIVATION_PATHS, json.dumps(records))
+        plan = inspect_export_plan(action, root, self.source, options=options)
+        self.assertIn('Conflicting activation ownership: Y', plan.all_blocked_sections)
+        with self.assertRaisesRegex(service.ExportBlockedError, 'Conflicting activation ownership'):
+            service.quick_reexport_action(action, root, options=options)
+
+    def test_armature_prefix_cannot_shadow_relative_bone(self):
+        self.arm.name = 'Rig'
+        self.arm.data.bones['Hips'].name = 'Rig'
+        self.arm.data.bones['Spine'].name = 'Tip.001'
+        self.arm.data.bones['Tip.001'][UNITY_NAME_KEY] = 'Tip'
+        bpy.ops.object.mode_set(mode='EDIT')
+        tip = self.arm.data.edit_bones.new('Tip')
+        tip.head, tip.tail = (1, 0, 0), (1, 0, 1)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        action = self.import_target(self.arm, AnimClipIR('Prefix', transform_tracks=[self.scale_track('Tip', 3)]))
+        for mode in ('FCURVE', 'DEPSGRAPH'):
+            options = ExportOptions(evaluation_mode=mode, include_armature_prefix=True)
+            self.assert_blocked(action, self.arm, options, 'Conflicting authored Unity path: Rig/Tip')
+            service.quick_reexport_action(action, self.arm, options=options)
+            self.assert_scales({'Tip': 3})
+
+    def test_repeated_publication_after_bone_swap(self):
+        bpy.ops.object.mode_set(mode='EDIT')
+        tip = self.arm.data.edit_bones.new('Tip')
+        tip.head, tip.tail = (1, 0, 0), (1, 0, 1)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        expected = {'Hips': 2, 'Tip': 7}
+        tracks = [self.scale_track(path, value) for path, value in expected.items()]
+        action = self.import_target(self.arm, AnimClipIR('SwapBones', transform_tracks=tracks))
+        self.arm.data.bones['Hips'][UNITY_NAME_KEY] = 'Tip'
+        self.arm.data.bones['Tip'][UNITY_NAME_KEY] = 'Hips'
+        for prefix in (True, False):
+            for mode in ('FCURVE', 'DEPSGRAPH'):
+                options = ExportOptions(include_armature_prefix=prefix, evaluation_mode=mode, preserve_imported_paths=True)
+                publications = []
+                for _ in range(2):
+                    self.assertFalse(inspect_export_plan(action, self.arm, self.source, options=options).blockers)
+                    service.quick_reexport_action(action, self.arm, options=options)
+                    self.assert_scales(expected)
+                    publications.append(self.source.read_bytes())
+                self.assertEqual(*publications)
+
+    def test_scalar_transform_conflicts_only_with_same_field(self):
+        root = self.object('Container')
+        scalar = FloatTrack('Other', 'm_LocalScale.x', 4, [Keyframe(0, 7)])
+        clip = AnimClipIR('Scalar', transform_tracks=[self.scale_track('', 2)], float_tracks=[scalar])
+        action = self.import_target(root, clip)
+        child = self.object('Other')
+        child.parent = root
+        self.key_location(child)
+        self.assertFalse(inspect_export_plan(action, root, self.source).blockers)
+        child.scale.x = 3
+        child.keyframe_insert('scale', frame=1)
+        for mode in ('FCURVE', 'DEPSGRAPH'):
+            options = ExportOptions(evaluation_mode=mode)
+            self.assert_blocked(action, root, options, 'Conflicting passthrough transform: Other')
+            output = self.directory / f'{mode}.anim'
+            result = service.export_anim_file(action, root, output, options=options, update_source_link=False)
+            self.assertTrue(any('Conflicting passthrough transform' in w for w in result.warnings))
+            self.assertFalse(parse_anim_file(output).float_tracks)
+
+    def test_retroactive_multirig_capture(self):
+        self.arm.name = 'RigA'
+        self.arm.data.bones['Spine'].name = 'Tip.001'
+        data = b'''
+        Model: 1, "Model::RigA", "Null" {}
+        Model: 2, "Model::Hips", "LimbNode" {}
+        Model: 3, "Model::Tip", "LimbNode" { P: "Lcl Scaling", "", "", "", 2,1,1 }
+        Model: 4, "Model::RigB", "Null" {}
+        Model: 5, "Model::Hips", "LimbNode" {}
+        Model: 6, "Model::Tip.001", "LimbNode" { P: "Lcl Scaling", "", "", "", 7,1,1 }
+        C: "OO",2,1 C: "OO",3,2 C: "OO",5,4 C: "OO",6,5
+        '''
+        bind_scale_io.apply_fbx_unity_names([self.arm], parse_fbx_hierarchy(data))
+        self.assertEqual(object_unity_name(self.arm), 'RigA')
+        self.assertEqual(self.arm.data.bones['Tip.001'][UNITY_NAME_KEY], 'Tip')
+        bind_scale_io.apply_bind_scale_table(self.arm, parse_fbx_bind_scales(data))
+        self.assertEqual(bind_scale_io.read_bone_bind_scale(self.arm, 'Tip.001'), (2, 1, 1))
+
+    def test_exact_mesh_reserves_shared_shape(self):
+        mesh, smile = self.make_face()
+        mesh.name = 'Face.001'
+        mesh[UNITY_NAME_KEY] = 'Face'
+        tracks = [FloatTrack(path, 'blendShape.Smile', 137, [Keyframe(0, value)])
+                  for path, value in [('Foreign/Face', 15), ('Face', 80)]]
+        action = self.import_target(self.arm, AnimClipIR('Exact', float_tracks=tracks))
+        self.scene.frame_set(1)
+        self.assertAlmostEqual(smile.value, .8, places=5)
+        service.quick_reexport_action(action, self.arm, options=ExportOptions())
+        restored = parse_anim_file(self.source).float_tracks
+        self.assertEqual({t.path: round(t.keyframes[0].value) for t in restored}, {'Face': 80, 'Foreign/Face': 15})
+
+    def test_mesh_rename_keeps_shape_and_transform_together(self):
+        root = self.object('Container')
+        mesh, _ = self.make_face()
+        mesh.parent = root
+        mesh[UNITY_NAME_KEY] = 'Prop2'
+        clip = AnimClipIR('RenameMesh', transform_tracks=[self.scale_track('Prop2', 2)], float_tracks=[
+            FloatTrack('Prop2', 'blendShape.Smile', 137, [Keyframe(0, 75)]),
+        ])
+        action = self.import_target(root, clip)
+        mesh[UNITY_NAME_KEY] = 'NewProp'
+        for mode in ('FCURVE', 'DEPSGRAPH'):
+            if mode == 'DEPSGRAPH':
+                keys = mesh.data.shape_keys
+                curve, = iter_slot_fcurves(keys.animation_data.action, active_action_slot(keys))
+                curve.modifiers.new('GENERATOR')
+            for preserve, expected in [(False, 'NewProp'), (True, 'Prop2')]:
+                options = ExportOptions(evaluation_mode=mode, preserve_imported_paths=preserve)
+                self.assertFalse(inspect_export_plan(action, root, self.source, options=options).blockers)
+                output = self.directory / f'{mode}{preserve}.anim'
+                service.export_anim_file(action, root, output, options=options, update_source_link=False)
+                restored = parse_anim_file(output)
+                self.assertEqual([t.path for t in restored.transform_tracks], [expected])
+                self.assertEqual([t.path for t in restored.float_tracks], [expected])
+        service.export_anim_file(action, root, self.source, options=ExportOptions())
+        published = parse_anim_file(self.source)
+        self.assertEqual([t.path for t in published.transform_tracks], ['NewProp'])
+        self.assertEqual([t.path for t in published.float_tracks], ['NewProp'])
+
+    def test_foreign_shape_alias_survives_mesh_rename(self):
+        root = self.object('Container')
+        mesh, _ = self.make_face()
+        mesh.parent = root
+        clip = AnimClipIR('Alias', transform_tracks=[self.scale_track('Face', 2)], float_tracks=[
+            FloatTrack('Foreign/Face', 'blendShape.Smile', 137, [Keyframe(0, 75)]),
+        ])
+        action = self.import_target(root, clip)
+        mesh[UNITY_NAME_KEY] = 'NewFace'
+        output = self.directory / 'alias.anim'
+        service.export_anim_file(action, root, output, options=ExportOptions(), update_source_link=False)
+        restored = parse_anim_file(output)
+        self.assertEqual([t.path for t in restored.transform_tracks], ['NewFace'])
+        self.assertEqual([t.path for t in restored.float_tracks], ['Foreign/Face'])
+
+    def test_unity_name_validation(self):
+        self.arm[UNITY_NAME_KEY] = 'Safe'
+        for bad in ('A/B', r'A\B', 'A\nB', 'A\x1fB', 'A\x7fB'):
+            with self.assertRaisesRegex(RuntimeError, 'Unity name cannot contain'):
+                bpy.ops.dotanim.edit_unity_name(unity_name=bad)
+            self.assertEqual(object_unity_name(self.arm), 'Safe')
+        self.assertEqual(bpy.ops.dotanim.edit_unity_name(unity_name=''), {'FINISHED'})
+        self.assertEqual(object_unity_name(self.arm), '')
+
+    def test_promoted_wrapper_siblings_and_shadow_guard(self):
+        root = self.object('Character')
+        self.arm.parent = root
+        self.arm[UNITY_NAME_KEY] = ''
+        mesh, _ = self.make_face()
+        mesh.name = 'Body'
+        spine = self.object('Spine')
+        spine.parent = self.arm
+        rig = inspect_anim_target(root)
+        self.assertEqual(rig.objects, {'': root, 'Body': mesh, 'Spine': spine})
+        self.assertEqual(rig.mesh_paths[mesh.name], 'Body')
+        self.assertIsNone(rig.object_path('Hips/Spine', transform=True))
+        direct = self.object('Direct')
+        direct.parent = root
+        direct[UNITY_NAME_KEY] = 'Body'
+        with self.assertWarnsRegex(UserWarning, 'Duplicate Unity'):
+            rig = inspect_anim_target(root)
+        self.assertEqual(rig.objects, {'': root, 'Body': mesh, 'Spine': spine, 'Direct': direct})
 
     def test_renamed_bound_slot_preserves_unmatched_transform(self):
         root = self.object('Container')

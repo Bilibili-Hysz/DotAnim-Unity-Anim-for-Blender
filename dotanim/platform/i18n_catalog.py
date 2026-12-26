@@ -7,6 +7,12 @@ CONTEXT = "DotAnim"
 
 TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
     "zh_HANS": {
+        ("DotAnim", "Missing object: {path}"): "缺少对象：{path}",
+        ("DotAnim", "Conflicting passthrough transform: {path}"): "与原样保留的变换曲线冲突：{path}",
+        ("DotAnim", "Conflicting authored Unity path: {path}"): "编辑后的 Unity 路径冲突：{path}",
+        ("DotAnim", "Conflicting passthrough BlendShape: {path}"): "与原样保留的 BlendShape 曲线冲突：{path}",
+        ("DotAnim", "Conflicting activation ownership: {path}"): "激活曲线的对象绑定冲突：{path}",
+        ("DotAnim", "Unity name cannot contain '/', '\\', or control characters"): "Unity 名称不能包含“/”、“\\”或控制字符",
         ("DotAnim", "Unity Names"): "Unity 名称",
         ("DotAnim", "Unity Name"): "Unity 名称",
         ("DotAnim", "Clear Override"): "清除覆盖",
@@ -942,6 +948,12 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "zh_HANT": {
+        ("DotAnim", "Missing object: {path}"): "缺少物件：{path}",
+        ("DotAnim", "Conflicting passthrough transform: {path}"): "與原樣保留的變換曲線衝突：{path}",
+        ("DotAnim", "Conflicting authored Unity path: {path}"): "編輯後的 Unity 路徑衝突：{path}",
+        ("DotAnim", "Conflicting passthrough BlendShape: {path}"): "與原樣保留的 BlendShape 曲線衝突：{path}",
+        ("DotAnim", "Conflicting activation ownership: {path}"): "啟用曲線的物件綁定衝突：{path}",
+        ("DotAnim", "Unity name cannot contain '/', '\\', or control characters"): "Unity 名稱不能包含「/」、「\\」或控制字元",
         ("DotAnim", "Unity Names"): "Unity 名稱",
         ("DotAnim", "Unity Name"): "Unity 名稱",
         ("DotAnim", "Clear Override"): "清除覆寫",
@@ -1876,6 +1888,12 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "ja_JP": {
+        ("DotAnim", "Missing object: {path}"): "オブジェクトが見つかりません：{path}",
+        ("DotAnim", "Conflicting passthrough transform: {path}"): "そのまま保持するトランスフォームカーブと競合しています：{path}",
+        ("DotAnim", "Conflicting authored Unity path: {path}"): "編集後の Unity パスが競合しています：{path}",
+        ("DotAnim", "Conflicting passthrough BlendShape: {path}"): "そのまま保持するブレンドシェイプカーブと競合しています：{path}",
+        ("DotAnim", "Conflicting activation ownership: {path}"): "アクティベーション カーブの割り当て先が競合しています：{path}",
+        ("DotAnim", "Unity name cannot contain '/', '\\', or control characters"): "Unity 名に「/」、「\\」、制御文字は使用できません",
         ("DotAnim", "Unity Names"): "Unity 名",
         ("DotAnim", "Unity Name"): "Unity 名",
         ("DotAnim", "Clear Override"): "上書きを解除",

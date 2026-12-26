@@ -231,6 +231,27 @@ def mesh_armatures(obj: bpy.types.Object) -> set[bpy.types.Object]:
     return rigs
 
 
+def _hierarchy_children(obj, rig, scene):
+    """Promote synthetic wrappers' children before disambiguating siblings."""
+    children = []
+    pending = list(obj.children)
+    for child in pending:
+        if scene.objects.get(child.name) != child:
+            continue
+        if child.type == "ARMATURE":
+            paths = bone_unity_paths(child.data.bones)
+            rig.descendant_bones.append(_BonePaths(
+                {paths[bone.name]: bone.name for bone in child.data.bones if bone.length > 0},
+                {bone.name: bone.parent.name if bone.parent else None for bone in child.data.bones},
+                _ancestor_aliases(child), (child.name, object_unity_name(child), "Armature"),
+            ))
+            if not object_unity_name(child):
+                pending.extend(child.children)
+                continue
+        children.append(child)
+    return children
+
+
 def inspect_anim_target(root: bpy.types.Object, *, scene: bpy.types.Scene | None = None) -> RigInfo:
     """Collect scene-linked objects in parent-first order relative to the selected root."""
     if root.type == "ARMATURE":
@@ -250,18 +271,11 @@ def inspect_anim_target(root: bpy.types.Object, *, scene: bpy.types.Scene | None
         if is_mesh:
             rig.meshes[obj.name] = obj
             rig.mesh_paths[obj.name] = path
-        elif obj.type == "ARMATURE":
-            paths = bone_unity_paths(obj.data.bones)
-            rig.descendant_bones.append(_BonePaths(
-                {paths[bone.name]: bone.name for bone in obj.data.bones if bone.length > 0},
-                {bone.name: bone.parent.name if bone.parent else None for bone in obj.data.bones},
-                _ancestor_aliases(obj), (obj.name, object_unity_name(obj), "Armature"),
-            ))
         nodes.append(HierarchyNode(
             path.rsplit("/", 1)[-1] or object_unity_name(obj) or obj.name, path, parent_path,
             obj.type == "CAMERA", is_mesh, is_mesh and obj.data.shape_keys is not None,
         ))
-        children = [child for child in obj.children if scene.objects.get(child.name) == child]
+        children = _hierarchy_children(obj, rig, scene)
         segments = sibling_unity_names(children)
         for child in reversed(children):
             segment = segments[child.name]

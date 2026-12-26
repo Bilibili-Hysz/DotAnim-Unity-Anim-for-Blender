@@ -84,6 +84,7 @@ from ..platform.clip_properties import (
     object_slot_handle,
     set_clip_property,
 )
+from ..platform.i18n_catalog import CONTEXT
 from ..platform.rig_inspector import bone_export_path, resolve_bone_name
 from ..platform.session_state import has_multiple_object_slots, mark_action_dirty
 from .options import ExportBuildContext
@@ -692,6 +693,7 @@ def restore_clip_metadata(
     rig=None,
     hierarchy_bindings=None,
     planned_fields=None,
+    track_owners=None,
     preserve_imported_paths: bool = False,
     include_transforms: bool = True,
     include_blendshapes: bool = True,
@@ -703,13 +705,17 @@ def restore_clip_metadata(
     context: ExportBuildContext | None = None,
 ) -> None:
     clip.events = list(_inspector_events(action, slot, clip=clip))
-    path_changes = _restore_transforms(
-        action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings, context, planned_fields
+    stored_floats = list(_stored_tracks(action, PASSTHROUGH_FLOATS, slot, clip))
+    if track_owners is None:
+        track_owners = context.track_owners if context is not None else {}
+    path_changes, authored_conflicts = _restore_transforms(
+        action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings,
+        stored_floats, track_owners, context, planned_fields,
     )
     _restore_floats(
-        action,
+        stored_floats,
+        authored_conflicts,
         clip,
-        slot,
         include_transforms,
         include_blendshapes,
         include_ik_goals,
@@ -801,7 +807,7 @@ def _bone_path_aliases(rig, bone):
     return bone.path, bone_export_path(rig, bone, True), f"{rig.armature_name}/{bone.path}", f"Armature/{bone.path}"
 
 
-def _resolve_imported_paths(paths, rig):
+def _resolve_imported_paths(paths, rig, *, by_owner=False):
     # Current imports key by Blender name. Only unclaimed keys can be legacy
     # Unity paths, and a full relative path takes priority over stripping a prefix.
     legacy = {path: source for path, source in paths.items() if path not in rig.bones}
@@ -812,7 +818,11 @@ def _resolve_imported_paths(paths, rig):
     for bone in rig.bones.values():
         aliases = _bone_path_aliases(rig, bone)
         source = paths.get(bone.name, legacy.get(bone.path))
-        if source is not None:
+        if source is None:
+            continue
+        if by_owner:
+            resolved[bone.name] = (source, source in aliases)
+        else:
             for alias in aliases:
                 if rig.path_to_bone.get(alias, bone.name) == bone.name:
                     resolved[alias] = (source, source in aliases)
@@ -838,7 +848,7 @@ def store_exported_transform_bindings(
     action, slot, clip, rig, *, include_armature_prefix, context: ExportBuildContext | None = None
 ):
     """Store the paths and binding metadata from the published clip."""
-    if rig.objects:
+    if rig.objects or (context is not None and context.hierarchy_paths):
         paths = context.hierarchy_paths if context is not None else {}
     else:
         paths = _exported_bone_paths(action, slot, clip, rig, include_armature_prefix)
@@ -877,15 +887,30 @@ def _transform_fields(track):
     return fields
 
 
+def _scalar_transform_field(track):
+    if track.class_id == 4 and track.attribute in TRANSFORM_FLOAT_ATTRS:
+        field = TRANSFORM_FLOAT_ATTRS[track.attribute][0]
+        return "rotation" if field == "euler" else field
+    return None
+
+
+def _blocker_text(template, path):
+    message = bpy.app.translations.pgettext_iface(template, CONTEXT)
+    return (message if isinstance(message, str) else template).format(path=path)
+
+
 def _restore_transforms(
     action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings,
-    context: ExportBuildContext | None = None, planned_fields=None,
+    stored_floats, track_owners, context: ExportBuildContext | None = None, planned_fields=None,
 ):
     stored = list(_stored_tracks(action, PASSTHROUGH_TRANSFORMS, slot, clip, transform=True))
     occupied = {}
     if include_transforms:
         for track in stored:
             occupied.setdefault(track.path, set()).update(_transform_fields(track))
+        for track in stored_floats:
+            if field := _scalar_transform_field(track):
+                occupied.setdefault(track.path, set()).add(field)
     paths = _read_imported_paths(action, clip, slot)
     original = {}
     if hierarchy_bindings is not None:
@@ -900,27 +925,26 @@ def _restore_transforms(
         if context is not None:
             context.missing_hierarchy_paths = tuple(missing)
         for path in missing:
-            _transform_blocker(clip, context, f"Missing object: {path}")
+            _transform_blocker(clip, context, _blocker_text("Missing object: {path}", path))
         paths = {key: (source, True) for key, source in paths.items()}
         for key in original.values():
             paths.setdefault(key, (key, True))
     elif rig is not None:
-        paths = _resolve_imported_paths(paths, rig)
+        paths = _resolve_imported_paths(paths, rig, by_owner=bool(track_owners))
     else:
         paths = {key: (source, False) for key, source in paths.items()}
     path_changes = {}
+    authored_conflicts = set()
     by_path = {}
     for track in clip.transform_tracks:
         local_path = track.path
-        key = original.get(local_path, local_path)
+        bone_name = track_owners.get(id(track))
+        # A generated prefix can be another bone's exact relative path.
+        key = bone_name or original.get(local_path, local_path)
         source, exact = paths.get(key, (local_path, True))
         # Publishing a position channel at this path does not transfer ownership
         # of a previously unmatched scale or rotation channel.
         requested = source if preserve_imported_paths else local_path
-        if requested in occupied:
-            fields = planned_fields[local_path] if planned_fields is not None else _transform_fields(track)
-            if fields & occupied[requested]:
-                _transform_blocker(clip, context, f"Conflicting passthrough transform: {requested}")
         if preserve_imported_paths or not exact or local_path in occupied:
             track.path = source
         elif source != track.path:
@@ -928,10 +952,20 @@ def _restore_transforms(
             for binding in transform_clip_bindings((track,)):
                 old_binding = replace(binding, path=binding_hash(source))
                 path_changes[binding_key(old_binding)] = new_path
-        if hierarchy_bindings is not None and context is not None:
+        if requested in occupied or track.path in occupied:
+            fields = planned_fields[local_path] if planned_fields is not None else _transform_fields(track)
+            for path in dict.fromkeys((requested, track.path)):
+                if conflicts := fields.intersection(occupied.get(path, ())):
+                    _transform_blocker(clip, context, _blocker_text("Conflicting passthrough transform: {path}", path))
+                    if path == track.path:
+                        authored_conflicts.update((path, field) for field in conflicts)
+        if context is not None and (hierarchy_bindings is not None or bone_name):
             context.hierarchy_paths[key] = track.path
+        shadowed = (bone_name and not preserve_imported_paths
+                    and rig.path_to_bone.get(track.path, bone_name) != bone_name)
+        if shadowed or track.path in by_path:
+            _transform_blocker(clip, context, _blocker_text("Conflicting authored Unity path: {path}", track.path))
         if track.path in by_path:
-            _transform_blocker(clip, context, f"Conflicting authored Unity path: {track.path}")
             continue
         by_path[track.path] = track
     clip.transform_tracks[:] = by_path.values()
@@ -944,7 +978,7 @@ def _restore_transforms(
     ):
         bone_counts.update(name for track in stored if (name := resolve_bone_name(rig, track.path)) is not None)
         for track in clip.transform_tracks:
-            if bone := resolve_bone_name(rig, track.path):
+            if bone := track_owners.get(id(track)) or resolve_bone_name(rig, track.path):
                 by_bone.setdefault(bone, track)
     for track in stored:
         if not include_transforms:
@@ -963,7 +997,7 @@ def _restore_transforms(
                     context.passthrough_sections.append((track, field))
         else:
             _restore_transform_channels(existing, track, context)
-    return path_changes
+    return path_changes, authored_conflicts
 
 
 def _transform_blocker(clip, context, message):
@@ -989,9 +1023,9 @@ def _restore_transform_channels(existing, track, context):
 
 
 def _restore_floats(
-    action,
+    stored_floats,
+    authored_conflicts,
     clip,
-    slot,
     include_transforms,
     include_blendshapes,
     include_ik_goals,
@@ -1001,15 +1035,21 @@ def _restore_floats(
     context: ExportBuildContext | None = None,
 ):
     existing = {_float_binding(t) for t in clip.float_tracks}
-    for track in _stored_tracks(action, PASSTHROUGH_FLOATS, slot, clip):
+    for track in stored_floats:
         key = _float_binding(track)
-        if key in existing and (is_blendshape_float_track(track) or is_humanoid_float_track(track)):
-            continue
-        if not include_transforms and track.class_id == 4 and track.attribute in TRANSFORM_FLOAT_ATTRS:
-            continue
-        if not include_blendshapes and is_blendshape_float_track(track):
-            continue
+        if field := _scalar_transform_field(track):
+            if not include_transforms or (track.path, field) in authored_conflicts:
+                continue
+        if is_blendshape_float_track(track):
+            if not include_blendshapes:
+                continue
+            if key in existing:
+                label = f"{track.path} ({track.attribute})" if track.path else track.attribute
+                _transform_blocker(clip, context, _blocker_text("Conflicting passthrough BlendShape: {path}", label))
+                continue
         if is_humanoid_float_track(track):
+            if key in existing:
+                continue
             if not include_tdof and track.attribute in TDOF_CHANNELS:
                 continue
             if track.attribute in IK_GOAL_ATTRS:

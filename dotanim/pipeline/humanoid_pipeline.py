@@ -385,6 +385,7 @@ def _export_keyed_extras(
     bounds,
     *,
     sample_cycles,
+    track_owners,
     bind_compensation: BindCompensation,
     include_extra_transforms,
     include_armature_prefix,
@@ -399,6 +400,7 @@ def _export_keyed_extras(
             rate,
             frame_start,
             include_armature_prefix,
+            track_owners=track_owners,
             bind_compensation=bind_compensation,
             exclude=pose.human_transforms,
             is_active=pose.is_active,
@@ -639,7 +641,9 @@ def export_humanoid_clip(
         human_description is None and auto_tpose is not False and not pose.scaled
         and rig_profile.peek_calibration_source(armature_obj) in (None, "AUTO_VIRTUAL")
     )
+    track_owners = context.track_owners if context is not None else {}
     extra_options = dict(
+        track_owners=track_owners,
         bind_compensation=(
             export_bind_compensation(action, armature_obj, metadata_slot) if include_extra_transforms else BindCompensation()
         ),
@@ -737,6 +741,7 @@ def export_humanoid_clip(
         include_blendshapes=include_blendshapes,
         include_ik_goals=include_ik_goals,
         solved_ik_goals=emitted_goals | suppressed_goals,
+        track_owners=track_owners,
         encoded_motion=encoded_motion,
         include_tdof=use_tdof,
         goal_source_rate=snapshot["rate"] if snapshot else read_clip_sample_rate(action, metadata_slot),
@@ -823,6 +828,7 @@ def _sample_visual_humanoid(
     fps: float,
     start: float,
     *,
+    track_owners: dict[int, str],
     bind_compensation: BindCompensation,
     include_armature_prefix: bool,
     include_extra_transforms: bool,
@@ -896,6 +902,7 @@ def _sample_visual_humanoid(
         include_armature_prefix,
         include_extra_transforms,
         include_blendshapes,
+        track_owners=track_owners,
         bind_compensation=bind_compensation,
         frame_start=start,
         fps=fps,

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from itertools import chain, pairwise
+from itertools import pairwise
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,6 +19,7 @@ from ..platform.action_io import (
     action_frame_range,
     active_action_slot,
     find_action_slot,
+    hierarchy_slot_paths,
     index_slot_bindings,
     is_active_action,
     iter_action_slots,
@@ -66,7 +67,7 @@ from .humanoid_pipeline import (
 )
 from .options import ExportBuildContext, ExportOptions
 from .source_fidelity import inspect_source_fidelity, load_humanoid_source_fidelity
-from .track_codec import blendshape_paths, shape_key_binding
+from .track_codec import blendshape_export_path, blendshape_paths, shape_key_binding
 from .visual_binding import slot_fcurves, visual_channels
 
 
@@ -351,10 +352,11 @@ def _dense_size_warning(action, target, rig, slot, bindings, options, frames, sc
     return None
 
 
-def _planned_shape_paths(action, target, rig, slot, options, visual):
+def _planned_shape_tracks(action, target, rig, slot, options, visual, bindings):
     if not options.include_blendshapes:
         return
     active = options.include_live_shapekeys and is_active_action(target, action, slot)
+    original_paths = hierarchy_slot_paths(action, bindings) if bindings is not None else None
     represented = set()
     for mesh in sorted(rig.meshes.values(), key=lambda obj: obj.name):
         keys = mesh.data.shape_keys
@@ -369,7 +371,10 @@ def _planned_shape_paths(action, target, rig, slot, options, visual):
         for block in keys.key_blocks:
             path = block.path_from_id("value")
             if (path, 0) in channels:
-                yield sources.get(path, rig.mesh_paths[mesh.name])
+                unity_path = blendshape_export_path(
+                    rig, mesh, sources.get(path), options.preserve_imported_paths, original_paths,
+                )
+                yield FloatTrack(unity_path, f"blendShape.{block.name}", 137)
 
 
 def inspect_export_plan(
@@ -400,7 +405,17 @@ def inspect_export_plan(
     else:
         visual, bindings, channels = inspect_generic_channels(action, target_obj, rig, slot, options)
         inputs = replace(inputs, evaluation_mode="VISUAL" if visual else "FCURVE")
-    metadata.transform_tracks = [TransformTrack(path) for path, _ in channels]
+    context = ExportBuildContext()
+    planned_fields = {}
+    for path, bone_name, fields in channels:
+        track = TransformTrack(path)
+        metadata.transform_tracks.append(track)
+        planned_fields[path] = fields
+        if bone_name:
+            context.track_owners[id(track)] = bone_name
+    metadata.float_tracks.extend(_planned_shape_tracks(
+        action, target_obj, rig, slot, options, inputs.evaluation_mode == "VISUAL", bindings,
+    ))
     if inputs.evaluation_mode in {"VISUAL", "FCURVE"}:
         warning = _dense_size_warning(
             action, target_obj, rig, slot, bindings, options, frames, scene, clip_type, mode=inputs.evaluation_mode,
@@ -410,15 +425,13 @@ def inspect_export_plan(
     if not inputs.snapshot_valid:
         status = inspect_source_fidelity(action, slot)
         inputs = replace(inputs, has_source_snapshot=status.state != "NONE", snapshot_valid=status.state == "ACTIVE")
-    context = ExportBuildContext()
     restore_clip_metadata(
         action, metadata, slot=slot, rig=rig, hierarchy_bindings=bindings, context=context,
-        planned_fields=dict(channels),
+        planned_fields=planned_fields,
         include_transforms=options.include_extra_transforms, include_blendshapes=options.include_blendshapes,
         include_ik_goals=options.include_ik_goals, preserve_imported_paths=options.preserve_imported_paths,
     )
-    shapes = _planned_shape_paths(action, target_obj, rig, slot, options, inputs.evaluation_mode == "VISUAL")
-    risks = find_blender_rename_risks(target_obj, rig, chain(clip_object_paths(metadata), shapes), scene=scene)
+    risks = find_blender_rename_risks(target_obj, rig, clip_object_paths(metadata), scene=scene)
     inputs = replace(inputs, extra_warnings=(*inputs.extra_warnings, *risks))
     activation, editable, blockers = export_activation_tracks(
         action, target_obj, rig, slot, rate=rate, frame_start=export_origin(action, 1.0, slot),

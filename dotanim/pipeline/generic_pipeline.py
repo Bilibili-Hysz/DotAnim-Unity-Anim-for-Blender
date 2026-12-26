@@ -68,6 +68,7 @@ from .source_fidelity import sampled_rotation_digest
 from .track_codec import (
     BONE_CHANNELS,
     ROTATION_CHANNELS,
+    blendshape_export_path,
     blendshape_paths,
     export_blendshapes,
     export_extra_transforms,
@@ -491,6 +492,7 @@ def _encode_visual_transforms(
     grid: ExportGrid,
     fps: float,
     start: float,
+    track_owners: dict[int, str] | None = None,
 ) -> list[TransformTrack]:
     def track(
         path: str, samples: _VisualTrack, bind: Vec3 | None = None, rot_offset: Quat | None = None,
@@ -518,7 +520,10 @@ def _encode_visual_transforms(
         if samples.channels:
             bone = rig.bones[name]
             path = bone_export_path(rig, bone, include_prefix)
-            result.append(track(path, samples, bind_compensation.scales.get(name), bind_compensation.rot_offsets.get(name)))
+            output = track(path, samples, bind_compensation.scales.get(name), bind_compensation.rot_offsets.get(name))
+            if track_owners is not None:
+                track_owners[id(output)] = name
+            result.append(output)
     return result
 
 
@@ -529,12 +534,15 @@ def _encode_visual_shapes(
     grid: ExportGrid,
     fps: float,
     start: float,
+    preserve_imported_paths: bool = True,
+    original_paths: dict[bpy.types.Object, str] | None = None,
 ) -> list[FloatTrack]:
     result = []
     for mesh, names in shape_samples.items():
         blocks = mesh.data.shape_keys.key_blocks
         for name, values in names.items():
-            path = source_paths[mesh].get(blocks[name].path_from_id("value"), rig.mesh_paths[mesh.name])
+            source = source_paths[mesh].get(blocks[name].path_from_id("value"))
+            path = blendshape_export_path(rig, mesh, source, preserve_imported_paths, original_paths)
             keys = encode_scalar(grid, values, fps, start)
             result.append(FloatTrack(path, f"blendShape.{name}", 137, keys))
     return result
@@ -565,6 +573,8 @@ def sample_visual_export(
     include_transforms: bool,
     include_shapes: bool,
     *,
+    track_owners: dict[int, str] | None = None,
+    preserve_imported_paths: bool = True,
     bind_compensation: BindCompensation | None = None,
     bind_scales: dict[str, Vec3] | None = None,
     bind_rot_offsets: dict[str, Quat] | None = None,
@@ -671,6 +681,7 @@ def sample_visual_export(
             grid,
             fps,
             frame_start,
+            track_owners,
         )
     )
     if include_shapes:
@@ -681,6 +692,7 @@ def sample_visual_export(
                 fps,
                 frame_start,
                 sampled_shapes=shape_samples,
+                preserve_imported_paths=preserve_imported_paths,
                 is_active=is_active,
                 include_live_shapekeys=include_live_shapekeys,
                 frame_range=visual_frame_range,
@@ -695,6 +707,7 @@ def sample_visual_export(
                 grid,
                 fps,
                 frame_start,
+                preserve_imported_paths,
             )
         )
     return grid
@@ -715,7 +728,7 @@ def planned_bone_channels(target, rig, curves, options, *, visual, human_transfo
         if visual and human_transforms is None:
             keyed.update(_constraint_fields(pose))
         if keyed:
-            yield bone_export_path(rig, bone, options.include_armature_prefix), keyed
+            yield bone_export_path(rig, bone, options.include_armature_prefix), bone.name, keyed
 
 
 def inspect_generic_channels(action, target, rig, slot, options):
@@ -741,7 +754,7 @@ def inspect_generic_channels(action, target, rig, slot, options):
                 channels = ("location", rotation_channel(obj), "scale")
                 fields = {_TRANSFORM_FIELD[name] for name, _ in curves.get(obj, ()) if name in channels}
             if fields:
-                paths.append((path, fields))
+                paths.append((path, None, fields))
     return bool(objects or shapes), bindings, paths
 
 
@@ -788,6 +801,7 @@ def export_generic_clip(
             include_activation_tracks=include_activation_tracks,
         )
     clip = AnimClipIR(action.name, clip_type, rate)
+    track_owners = context.track_owners if context is not None else {}
     bind_comp = export_bind_compensation(action, armature_obj, metadata_slot) if include_extra_transforms else BindCompensation()
     visual = use_visual_export(
         evaluation_mode,
@@ -808,6 +822,8 @@ def export_generic_clip(
             include_armature_prefix,
             include_extra_transforms,
             include_blendshapes,
+            track_owners=track_owners,
+            preserve_imported_paths=preserve_imported_paths,
             bind_compensation=bind_comp,
             frame_start=frame_start,
             fps=fps,
@@ -833,6 +849,7 @@ def export_generic_clip(
                 rate,
                 frame_start,
                 include_armature_prefix,
+                track_owners=track_owners,
                 bind_compensation=bind_comp,
                 is_active=is_active,
                 frame_range=bounds,
@@ -872,6 +889,7 @@ def export_generic_clip(
         clip,
         slot=metadata_slot,
         context=context,
+        track_owners=track_owners,
         rig=rig,
         preserve_imported_paths=preserve_imported_paths,
         include_transforms=include_extra_transforms,

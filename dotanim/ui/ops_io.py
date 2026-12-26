@@ -447,6 +447,12 @@ class DOTANIM_OT_edit_unity_name(_UnityNameOperator, bpy.types.Operator):
         name = self.unity_name
         if self.clear_override or (not name and target.type != "ARMATURE"):
             name = None
+        elif any(c in "/\\" or ord(c) < 32 or ord(c) == 127 for c in name):
+            message = bpy.app.translations.pgettext_rpt(
+                "Unity name cannot contain '/', '\\', or control characters", CONTEXT,
+            )
+            self.report({"ERROR"}, message)
+            return {"CANCELLED"}
         set_object_unity_name(target, name)
         bump_cache_revision()
         return {"FINISHED"}
