@@ -270,6 +270,7 @@ class AnimClipIR:
     bindings: tuple[ClipBinding, ...] = ()
     object_hide_flags: int = 0
     missing_sample_rate: bool = field(default=False, compare=False)
+    has_unicode_infinity: bool = field(default=False, compare=False)
 
     @property
     def overwrite_blockers(self) -> tuple[str, ...]:

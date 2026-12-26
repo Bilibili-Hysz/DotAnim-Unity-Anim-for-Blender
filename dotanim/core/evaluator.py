@@ -3,12 +3,12 @@
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from math import ceil, copysign, isfinite, isinf, sqrt, ulp
 from operator import attrgetter
 
-from .ir import Keyframe
+from .ir import AnimClipIR, Keyframe
 from .math_utils import (
     ensure_quat_continuity,
     key_weight,
@@ -327,18 +327,106 @@ def align_keys(keys: list[Keyframe], times: list[float], pre: int, post: int) ->
     return result
 
 
+def _packed_rotation_knots(channels) -> bool:
+    if not channels or len(channels) != 4 or not channels[0]:
+        return False
+    first = channels[0]
+    return all(
+        len(keys) == len(first) and all(a.time == b.time for a, b in zip(first, keys, strict=True))
+        for keys in channels[1:]
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DecompilerSlopeReport:
+    partial_rotation_holds: int = 0
+    constant_vector_sentinels: int = 0
+    initial_key_sentinels: int = 0
+    affected_tracks: int = 0
+    has_unicode_infinity: bool = False
+
+    @property
+    def has_false_holds(self) -> bool:
+        return self.partial_rotation_holds > 0 or self.constant_vector_sentinels > 0
+
+
+def _sentinel_intervals(channels, *, rotation: bool) -> Iterator[tuple[int, tuple[int, ...]]]:
+    """Yield the right knot and axes to clear, grouping packed holds into one event."""
+    if rotation and not _packed_rotation_knots(channels):
+        return
+    for axis, keys in enumerate(channels):
+        if keys and isinf(keys[0].in_slope) and isfinite(keys[0].out_slope):
+            yield 0, (axis,)
+        if not rotation:
+            for index, (left, right) in enumerate(pairwise(keys), 1):
+                if isinf(right.in_slope) and isfinite(left.out_slope) and abs(left.value - right.value) <= 1e-6:
+                    yield index, (axis,)
+    if not rotation:
+        return
+
+    for index, (left, right) in enumerate(pairwise(zip(*channels, strict=True)), 1):
+        axes = tuple(i for i, key in enumerate(right) if isinf(key.in_slope))
+        if not axes or len(axes) == 4 or not all(isfinite(key.out_slope) for key in left):
+            continue
+        if not all(abs(left[i].value - right[i].value) <= 1e-6 for i in axes):
+            continue
+        if any(abs(left[i].value - right[i].value) > 1e-5 for i in range(4) if i not in axes):
+            yield index, axes
+
+
+def _decompiler_slopes(clip: AnimClipIR, *, repair: bool) -> tuple[AnimClipIR, DecompilerSlopeReport]:
+    rotations = vectors = initial = affected = 0
+    tracks = clip.transform_tracks
+    for track_index, track in enumerate(clip.transform_tracks):
+        changes = {}
+        matched = False
+        for field in ("rotation", "position", "euler", "scale"):
+            channels = getattr(track, field)
+            if not channels:
+                continue
+            rotation = field == "rotation"
+            for index, axes in _sentinel_intervals(channels, rotation=rotation):
+                matched = True
+                if index == 0:
+                    initial += 1
+                elif rotation:
+                    rotations += 1
+                else:
+                    vectors += 1
+                if repair:
+                    if field not in changes:
+                        changes[field] = tuple(keys.copy() for keys in channels)
+                    for axis in axes:
+                        changes[field][axis][index] = replace(channels[axis][index], in_slope=0.0)
+        if matched:
+            affected += 1
+        if changes:
+            if tracks is clip.transform_tracks:
+                tracks = tracks.copy()
+            tracks[track_index] = replace(track, **changes)
+    if tracks is not clip.transform_tracks:
+        clip = replace(clip, transform_tracks=tracks)
+    return clip, DecompilerSlopeReport(rotations, vectors, initial, affected, clip.has_unicode_infinity)
+
+
+def inspect_decompiler_sentinel_slopes(clip: AnimClipIR) -> DecompilerSlopeReport:
+    """Count candidate decompiler sentinels without changing the authored curves."""
+    return _decompiler_slopes(clip, repair=False)[1]
+
+
+def sanitize_decompiler_sentinel_slopes(clip: AnimClipIR) -> tuple[AnimClipIR, DecompilerSlopeReport]:
+    """Clear only matched incoming tangents, copying affected transform data on write."""
+    return _decompiler_slopes(clip, repair=True)
+
+
 def packed_rotation_samples(channels):
     """Derive sampling-only curves for Unity's packed XYZW interval holds.
 
     Check authored times before sign alignment can subdivide staggered axes.
     Keep the original keys for serialization, including signed tangents and weights.
     """
-    if not channels or len(channels) != 4 or len(channels[0]) < 2:
+    if not _packed_rotation_knots(channels) or len(channels[0]) < 2:
         return channels
-    first = channels[0]
-    for keys in channels[1:]:
-        if len(keys) != len(first) or any(a.time != b.time for a, b in zip(first, keys, strict=True)):
-            return channels
     result = channels
     for index, (left, right) in enumerate(pairwise(zip(*channels, strict=True))):
         steps = [stepped_interval(a, b) for a, b in zip(left, right, strict=True)]

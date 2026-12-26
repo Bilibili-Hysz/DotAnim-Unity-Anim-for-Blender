@@ -973,19 +973,16 @@ def _write_extra_transforms(
             )
 
 
-def _constant_mirrored_scale(channels):
+def _constant_bone_scale(channels):
     if not channels or len(channels) != 3 or not all(channels):
-        return False
-    mirrored = False
+        return None
+    scale = []
     for keys in channels:
         low, high = curve_value_range(keys)
-        if not isfinite(low) or not isclose(low, high, rel_tol=1e-6):
-            return False
-        if low <= 0 <= high:
-            return False
-        if high < 0:
-            mirrored = not mirrored
-    return mirrored
+        if not isfinite(low) or not isclose(low, high, rel_tol=1e-6) or low <= 0 <= high:
+            return None
+        scale.append(low)
+    return scale
 
 
 def import_extra_transforms(
@@ -1034,15 +1031,30 @@ def import_extra_transforms(
                     remaining -= len(source.rotation[0])
         mixed_sources.clear()
     if rig is not None and not rig.objects:
-        mirrored = sum(
-            _constant_mirrored_scale(track.scale) for name, track in by_bone.items() if name and name in rig.bones
-        )
+        mirrored = non_unit = 0
+        for name, track in by_bone.items():
+            if not name or name not in rig.bones:
+                continue
+            scale = _constant_bone_scale(track.scale)
+            if scale is None:
+                continue
+            if sum(value < 0 for value in scale) % 2:
+                mirrored += 1
+            elif min(scale) > 0 and (max(scale) > 2.0 or min(scale) < 0.2):
+                non_unit += 1
         if mirrored:
             message = bpy.app.translations.pgettext_iface(
                 "Bones with mirrored scale ({count}) may deform if the FBX rest pose differs. Original scale retained.",
                 edition_hooks.I18N_CONTEXT,
             )
             warnings.warn(message.format(count=mirrored), UserWarning, stacklevel=2)
+        if non_unit:
+            message = bpy.app.translations.pgettext_iface(
+                "Bones with large non-unit bind scale ({count}) may stretch in Blender because EditBones "
+                "always have scale (1, 1, 1).",
+                edition_hooks.I18N_CONTEXT,
+            )
+            warnings.warn(message.format(count=non_unit), UserWarning, stacklevel=2)
     if export_paths and action is not None:
         set_clip_property(action, slot, CONFLICTING_BONE_PATHS, json.dumps(export_paths))
 

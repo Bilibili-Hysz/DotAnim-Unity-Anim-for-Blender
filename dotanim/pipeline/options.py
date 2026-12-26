@@ -37,6 +37,7 @@ class ImportOptions:
     max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES
     auto_map_unmapped: bool = True
     include_activation_tracks: bool = False
+    repair_decompiler_slopes: str = "AUTO"
 
 
 @dataclass(frozen=True, slots=True)

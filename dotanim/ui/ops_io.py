@@ -157,6 +157,7 @@ def _import_paths(
     keep_actions: bool = False,
     auto_map_unmapped: bool = True,
     include_activation_tracks: bool = False,
+    repair_decompiler_slopes: str = "AUTO",
 ) -> set[str]:
     global _last_import_summary
     clear_last_import_summary()
@@ -176,6 +177,7 @@ def _import_paths(
         keep_actions=keep_actions or multiple,
         auto_map_unmapped=auto_map_unmapped,
         include_activation_tracks=include_activation_tracks,
+        repair_decompiler_slopes=repair_decompiler_slopes,
     )
     actions = []
     keys = 0
@@ -241,6 +243,24 @@ def _import_paths(
 
 
 class _ImportSettings:
+    repair_decompiler_slopes: bpy.props.EnumProperty(
+        translation_context=CONTEXT,
+        name="Repair Decompiler Slopes",
+        description="Choose when to repair infinite slopes left by Unity asset decompilers",
+        items=(
+            (
+                "AUTO", "Auto (Unicode ∞)",
+                "Automatically repair decompiler sentinel ∞ slopes on constant channels; "
+                "keep standard Unity Infinity holds intact",
+            ),
+            (
+                "ALWAYS", "Always",
+                "Repair constant-axis Infinity sentinel slopes on packed rotations and vectors (for decompiled .anim files)",
+            ),
+            ("OFF", "Off", "Import all infinite slopes verbatim without decompiler repair"),
+        ),
+        default="AUTO",
+    )
     use_clip_fps: bpy.props.BoolProperty(
         translation_context=CONTEXT,
         name="Use Clip FPS",
@@ -290,6 +310,7 @@ class _ImportSettings:
         row.prop(self, "keep_action")
         if armature:
             self.layout.prop(self, "auto_map_unmapped")
+        self.layout.prop(self, "repair_decompiler_slopes")
         self.layout.prop(self, "include_activation_tracks")
         if multiple:
             self.layout.label(
@@ -379,6 +400,7 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
             use_clip_fps=self.use_clip_fps,
             set_frame_range=self.set_frame_range,
             include_activation_tracks=self.include_activation_tracks,
+            repair_decompiler_slopes=self.repair_decompiler_slopes,
         )
         if result == {"FINISHED"}:
             prepare_rig(armature, defaults=defaults)
@@ -1108,6 +1130,7 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, _TargetOperator, bpy.type
                 auto_map_unmapped=self.auto_map_unmapped,
                 keep_actions=self.keep_action or mapped,
                 include_activation_tracks=self.include_activation_tracks,
+                repair_decompiler_slopes=self.repair_decompiler_slopes,
             )
             if imported == {"FINISHED"}:
                 prepare_rig(rig, defaults=defaults)

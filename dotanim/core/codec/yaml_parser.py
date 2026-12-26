@@ -141,6 +141,7 @@ class _DecodeBudget:
     tracks: int = 0
     keyframes: int = 0
     events: int = 0
+    has_unicode_infinity: bool = False
 
     def take(self, field: str, count: int, limit: int) -> None:
         total = getattr(self, field) + count
@@ -185,22 +186,25 @@ def validate_key_numbers(value: float, in_slope: float, out_slope: float, in_wei
         raise ValueError("Animation keyframe values must be finite")
 
 
-def _require_step_token(text: str) -> None:
+def _require_step_token(text: str, budget: _DecodeBudget) -> None:
     # float() also returns infinity for overflowing decimal literals like 1e400.
-    if not INFINITY_TOKEN.fullmatch(plain_scalar(text)):
+    token = plain_scalar(text)
+    if not INFINITY_TOKEN.fullmatch(token):
         raise ValueError("Animation keyframe values must be finite")
+    if "∞" in token:
+        budget.has_unicode_infinity = True
 
 
-def _parse_slope(text: str) -> float:
+def _parse_slope(text: str, budget: _DecodeBudget) -> float:
     slope = parse_float(text)
     if isinf(slope):
-        _require_step_token(text)
+        _require_step_token(text, budget)
     return slope
 
 
-def _vector_slopes(text: str, axes: str) -> tuple[float, ...]:
+def _vector_slopes(text: str, axes: str, budget: _DecodeBudget) -> tuple[float, ...]:
     if not text.startswith("{"):
-        return (_parse_slope(text),) * len(axes)
+        return (_parse_slope(text, budget),) * len(axes)
     slopes = parse_vector(text, axes)
     if any(map(isinf, slopes)):
         # Match parse_vector's literal axis names and last-entry precedence.
@@ -210,7 +214,7 @@ def _vector_slopes(text: str, axes: str) -> tuple[float, ...]:
             tokens[axis.strip()] = token
         for axis, slope in zip(axes, slopes, strict=True):
             if isinf(slope):
-                _require_step_token(tokens[axis])
+                _require_step_token(tokens[axis], budget)
     return slopes
 
 
@@ -288,8 +292,8 @@ def _read_standard_keys(lines: Lines, axes: str, components: tuple[list[Keyframe
         for row in rows:
             budget.take("keyframes", 1, MAX_KEYFRAMES)
             value = float(row[2])
-            in_slope = _parse_slope(row[3])
-            out_slope = _parse_slope(row[4])
+            in_slope = _parse_slope(row[3], budget)
+            out_slope = _parse_slope(row[4], budget)
             if row[5] is None:
                 in_weight = out_weight = 1.0 / 3.0
                 tangent = weighted = 0
@@ -313,8 +317,8 @@ def _read_standard_keys(lines: Lines, axes: str, components: tuple[list[Keyframe
         weighted = 0 if default else int(row[mode + 1])
         for index, channel in enumerate(components):
             value = float(row[2 + index])
-            in_slope = _parse_slope(row[2 + width + index])
-            out_slope = _parse_slope(row[2 + 2 * width + index])
+            in_slope = _parse_slope(row[2 + width + index], budget)
+            out_slope = _parse_slope(row[2 + 2 * width + index], budget)
             in_weight = 1.0 / 3.0 if default else float(row[weights + index])
             out_weight = 1.0 / 3.0 if default else float(row[weights + width + index])
             validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
@@ -339,16 +343,18 @@ def _read_keys(
         budget.take("keyframes", len(components), MAX_KEYFRAMES)
         row = flow_mapping(first) if first.startswith("{") else mapping(lines, depth, first)
         if editor:
-            components[0].append(_editor_key(row))
+            components[0].append(_editor_key(row, budget))
         elif axes:
-            _vector_key(dict(row), axes, components)
+            _vector_key(dict(row), axes, components, budget)
         else:
-            components[0].append(_scalar_key(dict(row)))
+            components[0].append(_scalar_key(dict(row), budget))
         if standard_indent:
             _read_standard_keys(lines, axes, components, budget)
 
 
-def _vector_key(fields: dict[str, str], axes: str, components: tuple[list[Keyframe], ...]) -> None:
+def _vector_key(
+    fields: dict[str, str], axes: str, components: tuple[list[Keyframe], ...], budget: _DecodeBudget
+) -> None:
     if "time" not in fields or "value" not in fields:
         raise ValueError("Unity keyframes require time and value")
     time = validate_key_time(parse_float(fields["time"]))
@@ -359,7 +365,7 @@ def _vector_key(fields: dict[str, str], axes: str, components: tuple[list[Keyfra
         if key not in fields:
             values = ((0.0 if index < 3 else 1.0 / 3.0),) * len(axes)
         elif key in ("inSlope", "outSlope"):
-            values = _vector_slopes(fields[key], axes)
+            values = _vector_slopes(fields[key], axes, budget)
         elif fields[key].startswith("{"):
             values = parse_vector(fields[key], axes)
         else:
@@ -371,12 +377,12 @@ def _vector_key(fields: dict[str, str], axes: str, components: tuple[list[Keyfra
         channel.append(Keyframe(time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight))
 
 
-def _scalar_key(fields: dict[str, str]) -> Keyframe:
+def _scalar_key(fields: dict[str, str], budget: _DecodeBudget) -> Keyframe:
     if "time" not in fields or "value" not in fields:
         raise ValueError("Unity keyframes require time and value")
     value = parse_float(fields["value"])
-    in_slope = _parse_slope(fields.get("inSlope", "0"))
-    out_slope = _parse_slope(fields.get("outSlope", "0"))
+    in_slope = _parse_slope(fields.get("inSlope", "0"), budget)
+    out_slope = _parse_slope(fields.get("outSlope", "0"), budget)
     in_weight = parse_float(fields["inWeight"]) if "inWeight" in fields else 1.0 / 3.0
     out_weight = parse_float(fields["outWeight"]) if "outWeight" in fields else 1.0 / 3.0
     validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
@@ -575,13 +581,13 @@ def _flow_sequence(value: str, lines: Lines, indent: int) -> Iterator[str]:
     yield from flow_items("\n".join(parts), "[")
 
 
-def _editor_key(fields: Iterable[tuple[str, str]]) -> Keyframe:
+def _editor_key(fields: Iterable[tuple[str, str]], budget: _DecodeBudget) -> Keyframe:
     scalars = {}
     for field, scalar in fields:
         if field in scalars or not plain_scalar(scalar):
             raise ValueError("Expected a Unity YAML scalar keyframe field")
         scalars[field] = scalar
-    return _scalar_key(scalars)
+    return _scalar_key(scalars, budget)
 
 
 @dataclass(slots=True)
@@ -607,7 +613,7 @@ def _read_editor_curve(track: _EditorCurve, value: str, lines: Lines, indent: in
             if plain_scalar(scalar):
                 for item in _flow_sequence(scalar, lines, depth):
                     budget.take("keyframes", 1, MAX_KEYFRAMES)
-                    track.keyframes.append(_editor_key(flow_mapping(item)))
+                    track.keyframes.append(_editor_key(flow_mapping(item), budget))
             else:
                 _read_keys(lines, depth, "", (track.keyframes,), budget, editor=True)
             if not track.keyframes and not plain_scalar(scalar):
@@ -1098,6 +1104,7 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
             _read_events(key, value, lines, indent, clip, budget, unsupported)
     # Minimal clips can use the default rate. A serialized clip may have been cut after its curves.
     clip.missing_sample_rate = serialized and not has_sample_rate
+    clip.has_unicode_infinity = budget.has_unicode_infinity
     return _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy)
 
 

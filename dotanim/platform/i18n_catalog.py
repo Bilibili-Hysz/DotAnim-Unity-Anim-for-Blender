@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Static translation dictionary registered via bpy.app.translations in __init__.py.
 # Use "DotAnim" for UI strings and "*" for default-context operator reports, descriptions, and poll messages.
 
@@ -6,6 +6,38 @@ CONTEXT = "DotAnim"
 
 TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
     "zh_HANS": {
+        ("DotAnim", "Repair Decompiler Slopes"): "修复反编译器斜率",
+        (
+            "*",
+            "Choose when to repair infinite slopes left by Unity asset decompilers",
+        ): "选择何时修复 Unity 资源反编译器留下的无穷大斜率",
+        ("DotAnim", "Auto (Unicode ∞)"): "自动（Unicode ∞）",
+        (
+            "*",
+            "Automatically repair decompiler sentinel ∞ slopes on constant channels; keep standard Unity Infinity holds intact",
+        ): "自动修复恒定通道中反编译器用作标记的 ∞ 斜率，保留标准 Unity Infinity 阶梯插值",
+        ("DotAnim", "Always"): "始终",
+        (
+            "*",
+            "Repair constant-axis Infinity sentinel slopes on packed rotations and vectors (for decompiled .anim files)",
+        ): "修复打包旋转和向量中恒定轴上的 Infinity 标记斜率（适用于反编译的 .anim 文件）",
+        (
+            "*",
+            "Import all infinite slopes verbatim without decompiler repair",
+        ): "原样导入所有无穷大斜率，跳过反编译修复",
+        ("DotAnim", "Invalid Repair Decompiler Slopes mode"): "“修复反编译器斜率”模式无效",
+        (
+            "DotAnim",
+            "Repaired {intervals} decompiler sentinel ∞ rotation holds across {tracks} track(s) for smooth playback.",
+        ): "已修复 {tracks} 条轨道中由反编译器 ∞ 标记导致的 {intervals} 处旋转停顿，恢复平滑播放。",
+        (
+            "DotAnim",
+            "Detected {intervals} constant-axis Infinity slopes holding packed rotations; set Repair Decompiler Slopes to Always if limbs twitch.",
+        ): "检测到 {intervals} 个区间因恒定轴上的 Infinity 斜率而暂停旋转。若四肢抖动，请将“修复反编译器斜率”设为“始终”。",
+        (
+            "DotAnim",
+            "Bones with large non-unit bind scale ({count}) may stretch in Blender because EditBones always have scale (1, 1, 1).",
+        ): "有 {count} 根骨骼的绑定缩放与单位缩放相差较大。由于 Blender 编辑骨骼的缩放始终为 (1, 1, 1)，这些骨骼可能会拉伸。",
         ("DotAnim", "Unity Activation Tracks"): "Unity 激活轨道",
         ("*", "Unity Activation Tracks"): "Unity 激活轨道",
         ("DotAnim", "Activation"): "激活",
@@ -850,6 +882,38 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "zh_HANT": {
+        ("DotAnim", "Repair Decompiler Slopes"): "修復反編譯器斜率",
+        (
+            "*",
+            "Choose when to repair infinite slopes left by Unity asset decompilers",
+        ): "選擇何時修復 Unity 資源反編譯器留下的無窮大斜率",
+        ("DotAnim", "Auto (Unicode ∞)"): "自動（Unicode ∞）",
+        (
+            "*",
+            "Automatically repair decompiler sentinel ∞ slopes on constant channels; keep standard Unity Infinity holds intact",
+        ): "自動修復恆定通道中反編譯器用作標記的 ∞ 斜率，保留標準 Unity Infinity 階梯插值",
+        ("DotAnim", "Always"): "一律",
+        (
+            "*",
+            "Repair constant-axis Infinity sentinel slopes on packed rotations and vectors (for decompiled .anim files)",
+        ): "修復封裝旋轉與向量中恆定軸上的 Infinity 標記斜率（適用於反編譯的 .anim 檔案）",
+        (
+            "*",
+            "Import all infinite slopes verbatim without decompiler repair",
+        ): "原樣匯入所有無窮大斜率，略過反編譯修復",
+        ("DotAnim", "Invalid Repair Decompiler Slopes mode"): "「修復反編譯器斜率」模式無效",
+        (
+            "DotAnim",
+            "Repaired {intervals} decompiler sentinel ∞ rotation holds across {tracks} track(s) for smooth playback.",
+        ): "已修復 {tracks} 條軌道中由反編譯器 ∞ 標記造成的 {intervals} 處旋轉停頓，恢復平滑播放。",
+        (
+            "DotAnim",
+            "Detected {intervals} constant-axis Infinity slopes holding packed rotations; set Repair Decompiler Slopes to Always if limbs twitch.",
+        ): "偵測到 {intervals} 個區間因恆定軸上的 Infinity 斜率而暫停旋轉。若四肢抖動，請將「修復反編譯器斜率」設為「一律」。",
+        (
+            "DotAnim",
+            "Bones with large non-unit bind scale ({count}) may stretch in Blender because EditBones always have scale (1, 1, 1).",
+        ): "有 {count} 根骨骼的綁定縮放與單位縮放相差較大。由於 Blender 編輯骨骼的縮放始終為 (1, 1, 1)，這些骨骼可能會拉伸。",
         ("DotAnim", "Unity Activation Tracks"): "Unity 啟用軌道",
         ("*", "Unity Activation Tracks"): "Unity 啟用軌道",
         ("DotAnim", "Activation"): "啟用",
@@ -1693,6 +1757,38 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "ja_JP": {
+        ("DotAnim", "Repair Decompiler Slopes"): "逆コンパイラの傾きを修復",
+        (
+            "*",
+            "Choose when to repair infinite slopes left by Unity asset decompilers",
+        ): "Unity アセットの逆コンパイルで残った無限大の傾きを修復する条件を選択します",
+        ("DotAnim", "Auto (Unicode ∞)"): "自動（Unicode ∞）",
+        (
+            "*",
+            "Automatically repair decompiler sentinel ∞ slopes on constant channels; keep standard Unity Infinity holds intact",
+        ): "値が一定のチャンネルで逆コンパイラが目印に使う ∞ の傾きを自動修復し、Unity 標準の Infinity によるステップ補間を保持します",
+        ("DotAnim", "Always"): "常に修復",
+        (
+            "*",
+            "Repair constant-axis Infinity sentinel slopes on packed rotations and vectors (for decompiled .anim files)",
+        ): "パックされた回転とベクトルで、値が一定の軸の Infinity の傾きを修復します（逆コンパイルした .anim ファイル用）",
+        (
+            "*",
+            "Import all infinite slopes verbatim without decompiler repair",
+        ): "逆コンパイル時の修復を行わず、すべての無限大の傾きをそのまま読み込みます",
+        ("DotAnim", "Invalid Repair Decompiler Slopes mode"): "「逆コンパイラの傾きを修復」のモードが無効です",
+        (
+            "DotAnim",
+            "Repaired {intervals} decompiler sentinel ∞ rotation holds across {tracks} track(s) for smooth playback.",
+        ): "逆コンパイラの ∞ 記号で回転が止まる箇所を {tracks} トラックで計 {intervals} 区間修復し、滑らかに再生できるようにしました。",
+        (
+            "DotAnim",
+            "Detected {intervals} constant-axis Infinity slopes holding packed rotations; set Repair Decompiler Slopes to Always if limbs twitch.",
+        ): "値が一定の軸の Infinity の傾きで回転が止まる区間が {intervals} 件あります。手足が震える場合は「逆コンパイラの傾きを修復」を「常に修復」に設定してください。",
+        (
+            "DotAnim",
+            "Bones with large non-unit bind scale ({count}) may stretch in Blender because EditBones always have scale (1, 1, 1).",
+        ): "バインド時のスケールが 1 から大きく離れたボーンが {count} 本あります。Blender の編集ボーンのスケールは常に (1, 1, 1) のため、伸びが生じる場合があります。",
         ("DotAnim", "Unity Activation Tracks"): "Unity アクティベーション トラック",
         ("*", "Unity Activation Tracks"): "Unity アクティベーション トラック",
         ("DotAnim", "Activation"): "アクティベーション",

@@ -42,8 +42,10 @@ from ..core.evaluator import (
     CYCLE_INFINITY,
     align_quaternion_keys,
     curve_sample_time,
+    inspect_decompiler_sentinel_slopes,
     packed_rotation_samples,
     prepare_curve_evaluator,
+    sanitize_decompiler_sentinel_slopes,
     stepped_interval,
 )
 from ..core.export_plan import INT_CURVE_DOWNGRADE_WARNING, ExportPlanInputs, build_export_plan
@@ -51,6 +53,7 @@ from ..core.humanoid.human_trait import IK_GOALS
 from ..core.humanoid.sampling import humanoid_duration, is_unity_dense_humanoid_track, prepare_human_track
 from ..core.math_utils import ensure_quat_continuity, float32, quat_normalize
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, iter_keyframe_channels
+from ..platform import edition_hooks
 from ..platform.action_io import (
     action_frame_range,
     active_action_slot,
@@ -224,6 +227,28 @@ def _load_clip(path: Path, *, max_bytes: int | None):
     return copy.deepcopy(clip, channels), stamp
 
 
+def _apply_decompiler_slope_policy(clip: AnimClipIR, mode: str) -> AnimClipIR:
+    report = inspect_decompiler_sentinel_slopes(clip)
+    should_repair = mode == "ALWAYS" or (mode == "AUTO" and clip.has_unicode_infinity)
+    if should_repair and (report.has_false_holds or report.initial_key_sentinels):
+        clip, report = sanitize_decompiler_sentinel_slopes(clip)
+    if not report.partial_rotation_holds or mode == "OFF":
+        return clip
+    if should_repair:
+        message = bpy.app.translations.pgettext_iface(
+            "Repaired {intervals} decompiler sentinel ∞ rotation holds across {tracks} track(s) for smooth playback.",
+            edition_hooks.I18N_CONTEXT,
+        )
+    else:
+        message = bpy.app.translations.pgettext_iface(
+            "Detected {intervals} constant-axis Infinity slopes holding packed rotations; "
+            "set Repair Decompiler Slopes to Always if limbs twitch.",
+            edition_hooks.I18N_CONTEXT,
+        )
+    warnings.warn(message.format(intervals=report.partial_rotation_holds, tracks=report.affected_tracks), stacklevel=2)
+    return clip
+
+
 def import_anim_file(
     path: Path,
     armature: bpy.types.Object,
@@ -238,8 +263,14 @@ def import_anim_file(
     with ExitStack() as rollback, warnings.catch_warnings(record=True) as captured:
         warnings.simplefilter("always", UserWarning)
         try:
+            if options.repair_decompiler_slopes not in ("AUTO", "ALWAYS", "OFF"):
+                message = bpy.app.translations.pgettext_iface(
+                    "Invalid Repair Decompiler Slopes mode", edition_hooks.I18N_CONTEXT
+                )
+                raise ValueError(message)
             clip, stamp = _load_clip(path, max_bytes=options.max_bytes)
             validate_target(armature, clip.clip_type)
+            clip = _apply_decompiler_slope_policy(clip, options.repair_decompiler_slopes)
             source = path.resolve()
             if clip.missing_sample_rate:
                 warnings.warn("Missing m_SampleRate. The clip may be incomplete. Export to a new file.", stacklevel=2)
