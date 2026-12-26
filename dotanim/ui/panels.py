@@ -9,6 +9,7 @@ import bpy
 
 from ..core.humanoid import HUMAN_BONES, REQUIRED_HUMAN_BONES
 from ..core.ir import ClipType
+from ..pipeline.bind_scale_io import cached_bind_scale_count
 from ..pipeline.clip_inspector import cached_clip_summary, cached_rig_action_mask
 from ..pipeline.clip_metadata import export_clip_type, get_source_path
 from ..pipeline.humanoid_calibration import AVATAR_DESCRIPTION_KEY
@@ -295,6 +296,7 @@ class DOTANIM_PT_main(bpy.types.Panel):
         if rig is None:
             label = "Select an armature" if context.active_object is None else "Select an animation target"
             layout.label(text_ctxt=CONTEXT, text=label, icon="OBJECT_DATA")
+            layout.operator("dotanim.import_unity_fbx", text="Import Unity FBX…", text_ctxt=CONTEXT, icon="IMPORT")
             _draw_notice(layout, context)
             return
         settings = rig_options(rig) if rig.is_property_set(RIG_PROPERTY) else None
@@ -649,9 +651,20 @@ class DOTANIM_PT_rig_setup(bpy.types.Panel):
         layout = self.layout
         rig = active_armature(context)
         settings = _editable_settings(layout, rig)
+        if settings is not None:
+            _draw_hud_controls(layout, context, rig, settings)
+        box = layout.box()
+        row = box.row(align=True)
+        row.label(text="Bind Scale", text_ctxt=CONTEXT)
+        if count := cached_bind_scale_count(rig):
+            label = bpy.app.translations.pgettext_iface("{count} bones", CONTEXT).format(count=count)
+            row.label(text=label, translate=False)
+            row.operator("dotanim.clear_bind_scale", text="", icon="TRASH")
+        box.operator_context = "INVOKE_DEFAULT"
+        box.operator("dotanim.import_unity_fbx", text="Import Unity FBX…", text_ctxt=CONTEXT, icon="IMPORT")
+        box.operator("dotanim.capture_bind_scale", text="Capture Bind Scale…", text_ctxt=CONTEXT, icon="EYEDROPPER")
         if settings is None:
             return
-        _draw_hud_controls(layout, context, rig, settings)
         _draw_mapping(layout, context, rig, settings)
         files = layout.column(align=True)
         files.operator_context = "INVOKE_DEFAULT"

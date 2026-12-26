@@ -10,8 +10,10 @@ from pathlib import Path
 
 import bpy
 
+from ..core.bind_scale import load_bind_scales_from_file
 from ..core.ir import ClipType
 from ..pipeline import service
+from ..pipeline.bind_scale_io import apply_bind_scale_table
 from ..pipeline.clip_inspector import (
     cached_rig_action_mask,
     inspect_rig_clip,
@@ -77,6 +79,7 @@ from .common import (
     transform_export_label,
 )
 from .file_browser import (
+    FilePicker,
     ImportFilePicker,
     SaveFilePicker,
     picker_binding,
@@ -316,6 +319,74 @@ class _ImportSettings:
             self.layout.label(
                 text="Multiple files selected: Fake User is enabled automatically", icon="INFO", text_ctxt=CONTEXT
             )
+
+
+def _fbx_import_available(namespace, name):
+    # Blender may return an operator proxy even when the importer is disabled.
+    try:
+        return hasattr(namespace, name) and getattr(namespace, name).poll()
+    except (AttributeError, RuntimeError):
+        return False
+
+
+class DOTANIM_OT_import_unity_fbx(FilePicker, bpy.types.Operator):
+    """Import an FBX and record Unity bind scales on its armatures."""
+
+    bl_idname = "dotanim.import_unity_fbx"
+    bl_label = "DotAnim: Import Unity FBX"
+    bl_description = __doc__
+    bl_translation_context = CONTEXT
+    bl_options = {"REGISTER", "UNDO"}
+
+    filepath: bpy.props.StringProperty(
+        name="File Path", translation_context=CONTEXT, subtype="FILE_PATH", options={"SKIP_SAVE"}
+    )
+    filter_glob: bpy.props.StringProperty(default="*.fbx", options={"HIDDEN", "SKIP_SAVE"})
+    ignore_leaf_bones: bpy.props.BoolProperty(name="Ignore Leaf Bones", translation_context=CONTEXT, default=False)
+    automatic_bone_orientation: bpy.props.BoolProperty(
+        name="Automatic Bone Orientation", translation_context=CONTEXT, default=False
+    )
+    import_animations: bpy.props.BoolProperty(name="Import Animations", translation_context=CONTEXT, default=False)
+
+    def execute(self, context):
+        path = Path(bpy.path.abspath(self.filepath))
+        if path.suffix.lower() != ".fbx" or not path.is_file():
+            self.report({"ERROR"}, "Select an FBX file")
+            return {"CANCELLED"}
+        before = {obj.session_uid for obj in bpy.data.objects if obj.type == "ARMATURE"}
+        try:
+            if _fbx_import_available(bpy.ops.import_scene, "fbx"):
+                result = bpy.ops.import_scene.fbx(
+                    filepath=str(path), ignore_leaf_bones=self.ignore_leaf_bones,
+                    automatic_bone_orientation=self.automatic_bone_orientation, use_anim=self.import_animations,
+                )
+            elif _fbx_import_available(bpy.ops.wm, "fbx_import"):
+                result = bpy.ops.wm.fbx_import(filepath=str(path))
+            else:
+                self.report({"ERROR"}, "Blender's FBX importer is unavailable")
+                return {"CANCELLED"}
+        except (RuntimeError, OSError, ValueError) as error:
+            record_error("Import", error)
+            self.report({"ERROR"}, "FBX import failed")
+            return {"CANCELLED"}
+        if "FINISHED" not in result:
+            return {"CANCELLED"}
+        rigs = [obj for obj in bpy.data.objects if obj.type == "ARMATURE" and obj.session_uid not in before]
+        if not rigs:
+            self.report({"INFO"}, "Imported FBX without armatures")
+            return {"FINISHED"}
+        rigs[0].select_set(True)
+        context.view_layer.objects.active = rigs[0]
+        try:
+            table = load_bind_scales_from_file(path)
+            count = sum(apply_bind_scale_table(rig, table) for rig in rigs)
+        except (OSError, ValueError, RuntimeError, OverflowError, TypeError) as error:
+            record_error("Import", error)
+            self.report({"WARNING"}, "FBX imported, but bind scale capture failed")
+            return {"FINISHED"}
+        message = bpy.app.translations.pgettext_iface("Imported {rigs} armatures. Recorded {count} bind scales.", CONTEXT)
+        self.report({"INFO"}, message.format(rigs=len(rigs), count=count))
+        return {"FINISHED"}
 
 
 class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operator):
@@ -1175,6 +1246,7 @@ def draw_export_menu(menu: bpy.types.Menu, context: bpy.types.Context) -> None:
 
 
 CLASSES = (
+    DOTANIM_OT_import_unity_fbx,
     DOTANIM_OT_import_anim,
     DOTANIM_OT_export_anim,
     DOTANIM_OT_quick_reexport,

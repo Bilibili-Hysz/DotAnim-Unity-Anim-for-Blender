@@ -145,6 +145,10 @@ def shared_shape_keys(keys, armature, scene) -> set[bpy.types.Key]:
     }
 
 
+def bone_hierarchy_path(bone: bpy.types.Bone | bpy.types.EditBone) -> str:
+    return "/".join([*(parent.name for parent in reversed(bone.parent_recursive)), bone.name])
+
+
 def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene | None = None) -> RigInfo:
     """Collect bone rest matrices, hierarchy paths, and linked meshes."""
     if armature_obj.type != "ARMATURE":
@@ -155,7 +159,7 @@ def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene |
         if bone.length <= 0.0:
             continue
         parent = next((parent for parent in bone.parent_recursive if parent.length > 0.0), None)
-        path = "/".join([*(parent.name for parent in reversed(bone.parent_recursive)), bone.name])
+        path = bone_hierarchy_path(bone)
         rest = cast(Mat4, tuple(tuple(row) for row in bone.matrix_local))
         bones[bone.name] = BoneInfo(bone.name, parent.name if parent else None, path, rest, use_deform=bone.use_deform)
 

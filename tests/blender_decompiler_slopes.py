@@ -101,12 +101,14 @@ class DecompilerImport(ClipOperators):
         for keys in exported.rotation[:2]:
             self.assertTrue(all(key.in_slope == key.out_slope == 0 for key in keys))
 
-    def test_extreme_constant_positive_bind_scale(self):
+    def test_extreme_positive_bind_scale(self):
         for start, end, warns in (
             ((10.8, 3.7, 3.7), (10.8, 3.7, 3.7), True),
             ((.1, 1, 1), (.1, 1, 1), True),
             ((2, .5, .2), (2, .5, .2), False),
-            ((10, 1, 1), (11, 1, 1), False),
+            ((10, 1, 1), (11, 1, 1), True),
+            ((1, 1, 1), (3, 1, 1), False),
+            ((.05, 1, 1), (.18, 1, 1), True),
         ):
             with self.subTest(start=start):
                 scale = tuple([Keyframe(0, a), Keyframe(1, b)] for a, b in zip(start, end, strict=True))

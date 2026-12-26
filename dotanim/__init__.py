@@ -36,6 +36,7 @@ def _classes() -> tuple[type, ...]:
 
 
 def _clear_session_caches() -> None:
+    pipeline.bind_scale_io.clear_bind_scale_cache()
     platform.session_state.clear_dirty_actions()
     platform.session_state.clear_io_directory()
     platform.session_state.clear_export_path_approvals()
@@ -62,6 +63,7 @@ def _on_load_post(_filepath: str) -> None:
 @bpy.app.handlers.persistent
 def _on_history_post(_scene) -> None:
     """Undo and redo can replace Blender IDs and reuse F-Curve pointers."""
+    pipeline.bind_scale_io.clear_bind_scale_cache()
     pipeline.track_codec.clear_rotation_cache()
     pipeline.clip_inspector.clear_inspector_cache()
     pipeline.clip_inspector.clear_clip_list_cache()

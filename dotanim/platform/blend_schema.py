@@ -45,6 +45,8 @@ CLIP_FRAME_START_KEY = "unity_anim_clip_frame_start"
 SETTINGS = "unity_anim_clip_settings"
 METADATA = "unity_anim_clip_metadata"
 BLENDSHAPE_PATHS = "unity_anim_clip_blendshape_paths"
+UNITY_BIND_SCALE_KEY = "unity_bind_scale"
+BIND_SCALE_SNAPSHOT = "unity_anim_bind_scale_snapshot"
 EXTRA_MAPPED = "unity_anim_clip_extra_mapped"
 TRANSLATED_BONES = "unity_anim_clip_translated_human_bones"
 EVENTS = "unity_anim_clip_events"
@@ -71,6 +73,8 @@ MOTION_Q = "unity_anim_MotionQ"
 MOTION_PROPERTIES = {"MotionT": MOTION_T, "MotionQ": MOTION_Q}
 
 BLEND_PROPERTY_SPECS: tuple[BlendPropertySpec, ...] = (
+    BlendPropertySpec(UNITY_BIND_SCALE_KEY, "Bone", 1, "metadata_json", True, "Original Unity bind local scale"),
+    BlendPropertySpec(BIND_SCALE_SNAPSHOT, "Action/Slot", 1, "metadata_json", True, "Bind scales applied during scale import"),
     BlendPropertySpec(SOURCE_PATH_KEY, "Action/Slot", 0, "scalar_flag", True, "Linked Unity clip path"),
     BlendPropertySpec(SYNC_STAMP_KEY, "Action/Slot", 0, "metadata_json", True, "Last synchronized file stamp"),
     BlendPropertySpec(SKIPPED_SECTIONS_KEY, "Action/Slot", 0, "scalar_flag", True, "Sections omitted during import"),

@@ -14,6 +14,7 @@ if "ir" in locals():
     yaml_lexer = importlib.reload(yaml_lexer)
     humanoid = importlib.reload(humanoid)
     codec = importlib.reload(codec)
+    bind_scale = importlib.reload(bind_scale)
 else:
     from . import (
         ir,
@@ -24,6 +25,7 @@ else:
         yaml_lexer,
         humanoid,
         codec,
+        bind_scale,
     )
 
 from .export_plan import ExportBlocker, ExportPlan, ExportPlanInputs, GroupPlanEntry, build_export_plan

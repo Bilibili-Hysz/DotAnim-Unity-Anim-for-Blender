@@ -9,6 +9,7 @@ from pathlib import Path
 
 import bpy
 
+from ..core.bind_scale import load_bind_scales_from_file
 from ..core.humanoid import (
     HUMAN_BONES,
     REQUIRED_HUMAN_BONES,
@@ -25,6 +26,7 @@ from ..core.humanoid import (
     write_human_template_file,
 )
 from ..core.humanoid.bone_mapper import BoneHierarchyIssue, DuplicateBoneBinding
+from ..pipeline.bind_scale_io import apply_bind_scale_table, clear_rig_bind_scales
 from ..pipeline.clip_inspector import inspect_rig_clip, refresh_clip_list_cache
 from ..pipeline.clip_metadata import get_source_path
 from ..pipeline.clip_switcher import preview_tpose_snapshot
@@ -87,6 +89,61 @@ class EditableMappingOperator(MappingOperator):
             cls.poll_message_set("The armature is not editable")
             return False
         return True
+
+
+class _BindScaleOperator:
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(obj and obj.type == "ARMATURE" and obj.is_editable and obj.data.is_editable)
+
+
+class DOTANIM_OT_capture_bind_scale(_BindScaleOperator, FilePicker, bpy.types.Operator):
+    """Replace bind scales from an FBX, Unity prefab, scene, reference clip or JSON file."""
+
+    bl_idname = "dotanim.capture_bind_scale"
+    bl_label = "DotAnim: Capture Bind Scale"
+    bl_description = __doc__
+    bl_translation_context = CONTEXT
+    bl_options = {"REGISTER", "UNDO"}
+
+    filepath: bpy.props.StringProperty(
+        name="File Path", translation_context=CONTEXT, subtype="FILE_PATH", options={"SKIP_SAVE"}
+    )
+    filter_glob: bpy.props.StringProperty(default="*.fbx;*.prefab;*.unity;*.anim;*.json", options={"HIDDEN", "SKIP_SAVE"})
+
+    def execute(self, context):
+        if not revalidate_picker(self, context):
+            return {"CANCELLED"}
+        try:
+            table = load_bind_scales_from_file(Path(bpy.path.abspath(self.filepath)))
+            count = apply_bind_scale_table(context.active_object, table, clear_existing=True)
+        except (OSError, ValueError, RuntimeError, OverflowError, TypeError) as error:
+            record_error("Mapping", error)
+            self.report({"ERROR"}, "Could not capture bind scales from this file")
+            return {"CANCELLED"}
+        if count:
+            message = bpy.app.translations.pgettext_iface("Recorded bind scales for {count} bones", CONTEXT)
+            self.report({"INFO"}, message.format(count=count))
+        else:
+            self.report({"INFO"}, "No matching bones with non-unit bind scale")
+        return {"FINISHED"}
+
+
+class DOTANIM_OT_clear_bind_scale(_BindScaleOperator, bpy.types.Operator):
+    """Remove stored bind scales from the active armature."""
+
+    bl_idname = "dotanim.clear_bind_scale"
+    bl_label = "DotAnim: Clear Bind Scale"
+    bl_description = __doc__
+    bl_translation_context = CONTEXT
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        count = clear_rig_bind_scales(context.active_object)
+        message = bpy.app.translations.pgettext_iface("Cleared bind scales for {count} bones", CONTEXT)
+        self.report({"INFO"}, message.format(count=count))
+        return {"FINISHED"}
 
 
 class _MappingCommand(MappingOperator):
@@ -823,6 +880,8 @@ class DOTANIM_OT_clear_tpose_snapshot(_EditableMappingCommand, bpy.types.Operato
 
 
 CLASSES = (
+    DOTANIM_OT_capture_bind_scale,
+    DOTANIM_OT_clear_bind_scale,
     DOTANIM_OT_initialize_rig,
     DOTANIM_OT_copy_diagnostic_info,
     DOTANIM_OT_auto_map_bones,
