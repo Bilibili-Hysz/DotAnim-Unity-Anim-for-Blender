@@ -37,8 +37,6 @@ def _package_imports(path, tree, modules):
             base = resolve_name('.' * node.level + (node.module or ''), package)
             names = []
             for alias in node.names:
-                if node.module is None and alias.name == '__package__':
-                    continue  # The package metadata exists before its initializer runs.
                 candidate = f'{base}.{alias.name}'
                 names.append(candidate if candidate in modules or node.module is None else base)
         else:

@@ -3324,6 +3324,64 @@ class ClipOperators(unittest.TestCase):
                 self.assertEqual(peek_stored_bone_map(self.arm), mapping)
                 self.assertEqual(json.loads(self.arm[PROFILE_KEY])['bone_map'], mapping)
 
+    def test_preset_menu_skips_invalid_paths(self):
+        from dotanim.ui import ops_mapping
+
+        layout = RecordingLayout()
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            valid = directory / 'Valid.json'
+            valid.touch()
+            (directory / 'Invalid.json').touch()
+
+            def validate(path, *, root, managed_only):
+                self.assertEqual(root, directory.parent)
+                self.assertTrue(managed_only)
+                if path != valid:
+                    raise ValueError('Unmanaged preset')
+                return path
+
+            with patch.object(ops_mapping, 'preset_directory', return_value=directory), \
+                    patch.object(ops_mapping, 'preset_file', side_effect=validate):
+                ops_mapping.DOTANIM_MT_mapping_presets.draw(SimpleNamespace(layout=layout), context)
+        self.assertEqual(layout.operator_options, [('dotanim.load_mapping_preset', {'text': 'Valid', 'translate': False})])
+        self.assertEqual(layout.labels, [])
+
+    def test_preset_menu_reports_invalid_directory(self):
+        from dotanim.ui import ops_mapping
+
+        layout = RecordingLayout()
+        with patch.object(ops_mapping, 'preset_directory', side_effect=ValueError) as directory:
+            ops_mapping.DOTANIM_MT_mapping_presets.draw(SimpleNamespace(layout=layout), context)
+        directory.assert_called_once_with(create=False)
+        self.assertEqual(layout.labels, ['Could not access the user presets folder.'])
+        self.assertEqual(layout.label_options[0]['icon'], 'ERROR')
+
+    def test_preferences_without_armature(self):
+        props = preferences.DOTANIM_AP_preferences.bl_rna.properties
+        self.assertEqual(props['default_yaml_version'].default, 'V7')
+        self.assertIs(props['default_set_frame_range'].default, False)
+        empty = bpy.data.objects.new('Defaults Empty', None)
+        self.addCleanup(bpy.data.objects.remove, empty)
+        rig_props = preferences.DOTANIM_PG_rig_settings.bl_rna.properties
+        with patch.object(preferences.rig_profile, 'pending_calibration_profile') as pending:
+            for target in (None, empty):
+                defaults = preferences.export_defaults(target, ['has_translation_dof'])
+                self.assertEqual(defaults['has_translation_dof'], rig_props['has_translation_dof'].default)
+                self.assertEqual(preferences.import_frame_defaults(target), {
+                    'use_clip_fps': rig_props['use_clip_fps'].default,
+                    'set_frame_range': rig_props['set_frame_range_on_import'].default,
+                })
+            pending.assert_not_called()
+
+    def test_prepare_rig_skips_read_only_target(self):
+        target = SimpleNamespace(is_editable=False, type='ARMATURE')
+        with patch.object(preferences.rig_profile, 'hydrate_rig_profile') as hydrate, \
+                patch.object(preferences, 'rig_options') as options:
+            self.assertIs(preferences.prepare_rig(target, defaults={'use_clip_fps': True}), target)
+            hydrate.assert_not_called()
+            options.assert_not_called()
+
     def test_preset_menu_scans_past_unrelated_files(self):
         from dotanim.platform.presets import preset_directory
         from dotanim.ui import ops_mapping

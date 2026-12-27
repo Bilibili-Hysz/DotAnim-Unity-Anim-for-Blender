@@ -36,12 +36,13 @@ def import_frame_defaults(armature):
     """Read effective import preferences without seeding properties during file selection."""
     settings = stored_rig_options(armature)
     preferences = _new_rig_preferences(armature)
+    properties = DOTANIM_PG_rig_settings.bl_rna.properties
     defaults = {}
     for name, prop, preference in _FRAME_DEFAULTS:
         if preferences is not None and (settings is None or not settings.is_property_set(prop)):
             defaults[name] = getattr(preferences, preference)
         else:
-            defaults[name] = getattr(settings, prop, False)
+            defaults[name] = properties[prop].default if settings is None else getattr(settings, prop)
     return defaults
 
 
@@ -60,7 +61,7 @@ def export_defaults(armature, property_names):
             defaults[name] = getattr(preferences, _EXPORT_DEFAULTS[name])
         else:
             defaults[name] = properties[name].default if settings is None else getattr(settings, name)
-    if "has_translation_dof" in defaults:
+    if armature is not None and armature.type == "ARMATURE" and "has_translation_dof" in defaults:
         pending = rig_profile.pending_calibration_profile(armature, settings)
         if pending:
             defaults["has_translation_dof"] = bool(pending.get("has_translation_dof", False))
@@ -80,7 +81,7 @@ def new_rig_defaults(armature: bpy.types.Object | None, *, include_frames=True) 
 
 def prepare_rig(armature: bpy.types.Object | None, *, defaults=None) -> bpy.types.Object | None:
     """Load saved settings and seed defaults when an operator uses a rig."""
-    if armature is not None:
+    if armature is not None and armature.is_editable:
         rig_profile.hydrate_rig_profile(armature)
         defaults = new_rig_defaults(armature) if defaults is None else defaults
         if defaults:
@@ -108,7 +109,7 @@ class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
     default_yaml_version: bpy.props.EnumProperty(
         name="Unity YAML Version",
         translation_context=CONTEXT,
-        default=0,
+        default="V7",
         items=EXPORT_YAML_VERSIONS,
     )
     default_use_clip_fps: bpy.props.BoolProperty(

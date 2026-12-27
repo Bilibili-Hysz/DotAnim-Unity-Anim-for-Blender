@@ -699,6 +699,23 @@ namespace HyszStudio.DotAnim
             private string _outputPath;
             private string _extraArgs;
             private string _logOutput = string.Empty;
+            private const double ProcessTimeoutSeconds = 60.0;
+            private const double DrainSeconds = 0.2;
+            private readonly object _outputLock = new object();
+            private Process _activeProcess;
+            private RunOutput _output;
+            private bool _isRunning => _activeProcess != null;
+            private double _startedAt;
+            private double _nextRepaint;
+            private double? _drainDeadline;
+
+            private sealed class RunOutput
+            {
+                public readonly StringBuilder Stdout = new StringBuilder();
+                public readonly StringBuilder Stderr = new StringBuilder();
+                public int ClosedStreams;
+            }
+
             private Vector2 _scroll;
 
             public static void ShowWindow()
@@ -710,6 +727,7 @@ namespace HyszStudio.DotAnim
 
             private void OnEnable()
             {
+                AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
                 _pythonPath = EditorPrefs.GetString(PrefPrefix + "pythonPath", "python");
                 _useStandaloneExe = EditorPrefs.GetBool(PrefPrefix + "useStandaloneExe", false);
                 _cliEntry = EditorPrefs.GetString(PrefPrefix + "cliEntry", "-m dotanim_studio.cli");
@@ -796,16 +814,24 @@ namespace HyszStudio.DotAnim
                     if (GUILayout.Button("Copy Command"))
                     {
                         EditorGUIUtility.systemCopyBuffer = preview;
-                        _logOutput = "Copied command to clipboard.";
+                        if (!_isRunning) _logOutput = "Copied command to clipboard.";
                     }
-                    if (GUILayout.Button("Run Offline CLI"))
+                    using (new EditorGUI.DisabledScope(_isRunning))
                     {
-                        RunOfflineProcess(fileName, fullArgs);
+                        if (GUILayout.Button("Run Offline CLI"))
+                            StartOfflineProcess(fileName, fullArgs);
+                        if (_useStandaloneExe && GUILayout.Button("Check --version"))
+                            StartOfflineProcess(_pythonPath, "--version");
                     }
-                    if (_useStandaloneExe && GUILayout.Button("Check --version"))
+                    using (new EditorGUI.DisabledScope(!_isRunning))
                     {
-                        RunOfflineProcess(_pythonPath, "--version");
+                        if (GUILayout.Button("Cancel")) CancelActiveProcess();
                     }
+                }
+                if (_isRunning)
+                {
+                    double elapsed = EditorApplication.timeSinceStartup - _startedAt;
+                    EditorGUILayout.HelpBox($"Running CLI ({elapsed:F1}s)", MessageType.Info);
                 }
 
                 EditorGUILayout.Space(4f);
@@ -815,7 +841,7 @@ namespace HyszStudio.DotAnim
                 EditorGUILayout.EndScrollView();
             }
 
-            private void RunOfflineProcess(string executable, string arguments)
+            private void StartOfflineProcess(string executable, string arguments)
             {
                 try
                 {
@@ -829,37 +855,138 @@ namespace HyszStudio.DotAnim
                         CreateNoWindow = true,
                     };
 
-                    var stdout = new StringBuilder();
-                    var stderr = new StringBuilder();
-                    using (var process = Process.Start(psi))
+                    _activeProcess = Process.Start(psi);
+                    if (_activeProcess == null)
                     {
-                        if (process == null)
-                        {
-                            _logOutput = "Failed to start CLI process.";
-                            return;
-                        }
-                        process.OutputDataReceived += (_, e) => { if (e.Data != null) stdout.AppendLine(e.Data); };
-                        process.ErrorDataReceived += (_, e) => { if (e.Data != null) stderr.AppendLine(e.Data); };
-                        process.BeginOutputReadLine();
-                        process.BeginErrorReadLine();
+                        _logOutput = "Failed to start CLI process.";
+                        return;
+                    }
+                    _startedAt = EditorApplication.timeSinceStartup;
+                    _nextRepaint = _startedAt;
+                    _drainDeadline = null;
+                    _logOutput = string.Empty;
 
-                        if (!process.WaitForExit(60000))
+                    // Capture only this run's buffers, even if callbacks arrive after disposal.
+                    var output = new RunOutput();
+                    _output = output;
+                    _activeProcess.OutputDataReceived += (_, e) =>
+                    {
+                        lock (_outputLock)
                         {
-                            try { process.Kill(); } catch (InvalidOperationException) { }
-                            _logOutput = "CLI process timed out after 60 seconds.\n" + stdout + stderr;
+                            if (e.Data == null) output.ClosedStreams++;
+                            else output.Stdout.AppendLine(e.Data);
                         }
-                        else
+                    };
+                    _activeProcess.ErrorDataReceived += (_, e) =>
+                    {
+                        lock (_outputLock)
                         {
-                            process.WaitForExit();
-                            _logOutput = "Exit code: " + process.ExitCode + "\n" + stdout + stderr;
+                            if (e.Data == null) output.ClosedStreams++;
+                            else output.Stderr.AppendLine(e.Data);
                         }
+                    };
+                    _activeProcess.BeginOutputReadLine();
+                    _activeProcess.BeginErrorReadLine();
+                    EditorApplication.update += PollActiveProcess;
+                }
+                catch (Exception ex)
+                {
+                    FinishProcess("CLI execution failed: " + ex.Message + "\n");
+                }
+            }
+
+            private string SnapshotOutput()
+            {
+                lock (_outputLock)
+                {
+                    return _output == null ? string.Empty : _output.Stdout.ToString() + _output.Stderr.ToString();
+                }
+            }
+
+            private void PollActiveProcess()
+            {
+                if (!_isRunning) return;
+                double now = EditorApplication.timeSinceStartup;
+                try
+                {
+                    if (_activeProcess.HasExited)
+                    {
+                        // Wait across editor ticks for EOF. Descendants may keep the pipes open.
+                        if (!_drainDeadline.HasValue) _drainDeadline = now + DrainSeconds;
+                        lock (_outputLock)
+                        {
+                            if (_output.ClosedStreams < 2 && now < _drainDeadline.Value) return;
+                        }
+                        FinishProcess("Exit code: " + _activeProcess.ExitCode + "\n");
+                        return;
+                    }
+                    if (now - _startedAt >= ProcessTimeoutSeconds)
+                    {
+                        FinishProcess("CLI process timed out after 60 seconds.\n");
+                        return;
                     }
                 }
                 catch (Exception ex)
                 {
-                    _logOutput = "CLI execution failed: " + ex.Message;
+                    FinishProcess("CLI execution failed: " + ex.Message + "\n");
+                    return;
                 }
+                if (now >= _nextRepaint)
+                {
+                    _nextRepaint = now + 0.1;
+                    _logOutput = SnapshotOutput();
+                    Repaint();
+                }
+            }
+
+            private void CancelActiveProcess()
+            {
+                FinishProcess("CLI process cancelled.\n");
+            }
+
+            private void FinishProcess(string status)
+            {
+                CleanupProcess();
+                _logOutput = status + SnapshotOutput();
+                _output = null;
                 Repaint();
+            }
+
+            private void CleanupProcess()
+            {
+                EditorApplication.update -= PollActiveProcess;
+                var process = _activeProcess;
+                _activeProcess = null;
+                if (process == null) return;
+                try
+                {
+                    using (process)
+                    {
+                        if (!process.HasExited) process.Kill();
+                    }
+                }
+                catch (InvalidOperationException) { } // Includes ObjectDisposedException.
+                catch (System.ComponentModel.Win32Exception ex)
+                {
+                    Debug.LogWarning("CLI cleanup failed: " + ex.Message);
+                }
+            }
+
+            private void OnBeforeAssemblyReload()
+            {
+                CleanupProcess();
+                _output = null;
+            }
+
+            private void OnDisable()
+            {
+                AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
+                OnBeforeAssemblyReload();
+            }
+
+            private void OnDestroy()
+            {
+                OnDisable();
             }
         }
     }

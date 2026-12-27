@@ -605,11 +605,11 @@ class DOTANIM_MT_mapping_presets(bpy.types.Menu):
                     try:
                         if preset_file(path, root=directory.parent, managed_only=True).is_file():
                             paths.append(path)
-                    except OSError:
+                    except (OSError, ValueError):
                         continue
         except FileNotFoundError:
             pass
-        except OSError:
+        except (OSError, ValueError):
             self.layout.label(text="Could not access the user presets folder.", text_ctxt=CONTEXT, icon="ERROR")
             return
         self.layout.operator_context = "EXEC_DEFAULT"
