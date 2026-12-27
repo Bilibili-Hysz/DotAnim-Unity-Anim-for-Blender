@@ -8,7 +8,7 @@
       "id": "dotanim",
       "name": "DotAnim",
       "tagline": "Direct Unity .anim import and export without FBX round-trips",
-      "version": "1.8.0",
+      "version": "2.0.0",
       "type": "add-on",
       "maintainer": "Hysz Studio",
       "license": [
@@ -25,12 +25,13 @@
       },
       "tags": [
         "Animation",
+        "Game Engine",
         "Import-Export",
         "Rigging"
       ],
-      "archive_url": "./dotanim-1.8.0.zip",
-      "archive_size": 354043,
-      "archive_hash": "sha256:3e6051ab1ff6e06417b14af33294c04d7450b5a89b1cbccd3259cf5c20160293"
+      "archive_url": "./dotanim-2.0.0.zip",
+      "archive_size": 435588,
+      "archive_hash": "sha256:960cd639473df182ed9193e89bed36b507066de5dddaaff3c2533d57ab56a055"
     }
   ]
 }
