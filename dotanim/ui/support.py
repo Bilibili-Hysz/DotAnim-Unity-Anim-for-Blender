@@ -15,7 +15,14 @@ from ..platform.namespace import DISPLAY_NAME, EXTENSION_ID, VERSION
 from ..state.rig_profile import peek_stored_bone_map
 from .common import active_armature
 
-__all__ = ["diagnostic_markdown", "record_error"]
+__all__ = ["diagnostic_markdown", "error_detail", "record_error"]
+
+
+def error_detail(error: Exception) -> str:
+    """Keep reports to a short line and omit filenames from OS errors."""
+    reason = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+    detail = " ".join(reason.replace("\x00", " ").split())
+    return detail[:180] or type(error).__name__
 
 
 def _diagnostic_fields(context: bpy.types.Context) -> dict[str, str | int]:

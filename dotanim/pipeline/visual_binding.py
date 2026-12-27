@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager
 
 import bpy
 
+from ..platform import edition_hooks
 from ..platform.action_io import (
     POSE_CHANNEL_DEFAULTS,
     active_action_slot,
@@ -163,6 +164,7 @@ def _visual_binding(
     owner: bpy.types.ID,
     action: bpy.types.Action | None,
     slot: bpy.types.ActionSlot | None,
+    strips: tuple,
 ) -> Iterator[None]:
     if slot is None:
         if owner.animation_data is None:
@@ -175,7 +177,7 @@ def _visual_binding(
     ad = owner.animation_data_create()
     previous, previous_slot, use_nla = ad.action, active_action_slot(owner), ad.use_nla
     if is_active_action(owner, action, slot):
-        with _active_visual_action(ad, use_nla):
+        with _active_visual_action(ad, use_nla and not strips):
             yield
         return
     last_identifier = getattr(ad, "last_slot_identifier", None)
@@ -192,7 +194,7 @@ def _visual_binding(
             _restore_pose((bone, POSE_CHANNEL_DEFAULTS) for bone in owner.pose.bones)
         if isinstance(owner, bpy.types.Object):
             _reset_outgoing_object_channels(owner, previous, previous_slot)
-        ad.use_nla = False
+        ad.use_nla = bool(strips)
         ad.action_blend_type = "REPLACE"
         ad.action_influence = 1.0
         assign_action_slot(owner, action, slot, record_owner=False)
@@ -281,6 +283,7 @@ def visual_evaluation(
         _snapshot_rig_state(stack, view_layer, armature, bindings)
         stack.callback(scene.frame_set, current, subframe=subframe)
         for owner, (action, slot) in bindings.items():
+            strips = edition_hooks.active_combine_strips(owner, action) if slot is not None else ()
             # Keep unbound owners out of single-Action evaluation.
             ad = owner.animation_data
             if slot is None and ad and ad.use_nla and ad.nla_tracks:
@@ -288,9 +291,12 @@ def visual_evaluation(
                 ad.use_nla = False
             if supports_slotted_actions():
                 # Layered evaluation does not honor ActionGroup.mute.
-                for curve in iter_slot_fcurves(action, slot):
-                    if not curve.mute and is_curve_muted(curve):
-                        stack.callback(setattr, curve, "mute", False)
-                        curve.mute = True
-            stack.enter_context(_visual_binding(owner, action, slot))
+                layers = [(action, slot)]
+                layers.extend((strip.action, edition_hooks.nla_strip_slot(strip)) for strip in strips)
+                for layer, layer_slot in layers:
+                    for curve in iter_slot_fcurves(layer, layer_slot):
+                        if not curve.mute and is_curve_muted(curve):
+                            stack.callback(setattr, curve, "mute", False)
+                            curve.mute = True
+            stack.enter_context(_visual_binding(owner, action, slot, strips))
         yield context.evaluated_depsgraph_get()

@@ -90,25 +90,8 @@ _ESCAPES = {
     "L": "\u2028",
     "P": "\u2029",
 }
-_SPECIAL_FLOATS = {
-    ".inf": inf,
-    "+.inf": inf,
-    "-.inf": -inf,
-    ".nan": nan,
-    "∞": inf,
-    "+∞": inf,
-    "-∞": -inf,
-    "\u2212∞": -inf,
-    "1.#inf": inf,
-    "+1.#inf": inf,
-    "-1.#inf": -inf,
-    "1.#qnan": nan,
-    "-1.#qnan": nan,
-    "1.#ind": nan,
-    "-1.#ind": nan,
-    "1.#snan": nan,
-    "-1.#snan": nan,
-}
+INFINITY_TOKEN = re.compile(r"[+-]?(?:inf(?:inity)?|\.inf|1\.#inf[0-9]*|∞)|−∞", re.IGNORECASE | re.ASCII)
+_NAN_TOKENS = frozenset((".nan", "1.#qnan", "-1.#qnan", "1.#ind", "-1.#ind", "1.#snan", "-1.#snan"))
 _KEYWORDS = frozenset(
     (
         "y",
@@ -217,9 +200,10 @@ def parse_float(text: str) -> float:
     try:
         return float(text)
     except ValueError:
-        special = _SPECIAL_FLOATS.get(text.lower())
-        if special is not None:
-            return special
+        if INFINITY_TOKEN.fullmatch(text):
+            return -inf if text.startswith(("-", "−")) else inf
+        if text.lower() in _NAN_TOKENS:
+            return nan
         raise
 
 
@@ -265,6 +249,11 @@ class Lines:
         if start != self._start:
             self._next = start
             self.advance()
+
+
+def is_multiline_scalar(text: str, lines: Lines, indent: int) -> bool:
+    """Check a scalar field before mapping skips its indented continuation."""
+    return is_block_scalar(text) or (lines.current is not None and lines.current[0] > indent)
 
 
 def mapping(lines: Lines, indent: int, first: str = "") -> Iterator[tuple[str, str]]:

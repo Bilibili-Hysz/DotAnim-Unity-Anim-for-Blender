@@ -3,13 +3,30 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import bpy
 
-from ..core.codec import DEFAULT_MAX_ANIM_BYTES
-from ..core.ir import AnimClipIR
+from ..core.ir import AnimClipIR, FloatTrack, TransformTrack
+from ..platform.backup_store import configured_max_anim_bytes
+
+
+@dataclass(slots=True)
+class ExportBuildContext:
+    """Export-only bookkeeping detached from the Unity clip IR."""
+
+    passthrough_sections: list[tuple[FloatTrack | TransformTrack, str]] = field(default_factory=list)
+    hierarchy_paths: dict[str, str] = field(default_factory=dict)
+    track_owners: dict[int, str] = field(default_factory=dict)
+    export_blockers: list[str] = field(default_factory=list)
+    removed_humanoid_mappings: tuple[str, ...] = ()
+    missing_hierarchy_paths: tuple[str, ...] = ()
+    bridged_activation_paths: set[str] = field(default_factory=set)
+
+    def add_blocker(self, blocker: str) -> None:
+        if blocker not in self.export_blockers:
+            self.export_blockers.append(blocker)
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,8 +35,10 @@ class ImportOptions:
     frame_start: float = 1.0
     set_frame_range: bool = False
     keep_actions: bool = False
-    max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES
+    max_bytes: int | None = field(default_factory=configured_max_anim_bytes)
     auto_map_unmapped: bool = True
+    include_activation_tracks: bool = False
+    repair_decompiler_slopes: str = "AUTO"
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +57,11 @@ class ExportOptions:
     zero_origin: bool = True
     frame_range: tuple[float, float] | None = None
     preserve_imported_paths: bool = False
+    include_activation_tracks: bool = False
+
+
+class BindScaleWarning(UserWarning):
+    """A clip needs bind scale capture before reimport."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +75,9 @@ class ImportResult:
     blendshape_count: int = 0
     event_count: int = 0
     key_count: int = 0
+    bind_scale_warning: str = ""
+    suggested_armature_uid: int | None = None
+    suggested_armature_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)

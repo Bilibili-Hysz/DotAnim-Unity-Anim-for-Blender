@@ -26,7 +26,9 @@ from ..core.math_utils import (
     BezierPoint,
     Quat,
     cubic_bezier_controls,
+    float32_ulp,
     quat_dot,
+    snap_near_integer_frames,
     split_bezier,
     unity_keyframes_to_blender_bezier,
 )
@@ -100,6 +102,10 @@ def _float_frame(frame: float) -> float:
 PoseChannels = dict[str, tuple[float, ...]]
 
 
+def _guard_step(frame, span):
+    return min(max(0.0005, float32_ulp(max(1.0, abs(frame)))), span / 4.0)
+
+
 def _append_import_segment(
     points: list[BezierPoint],
     b: float,
@@ -120,7 +126,7 @@ def _append_import_segment(
     elif before != value and abs(before - value) > 1e-10:
         # One component contains smooth motion AND a jump. Keep the cubic up
         # to a guard key, then hold for the last fraction of a Blender frame.
-        guard = _float_frame(b - min(0.0005, (b - a) / 4.0))
+        guard = _float_frame(b - _guard_step(b, b - a))
         if a < guard < b:
             controls = ((a, left.value), (a + width, h1), (b - width, h2), (b, before))
             segment, _ = split_bezier(controls, (guard - a) / (b - a))
@@ -158,7 +164,7 @@ def _append_linear_pose(
     *,
     held: bool,
 ) -> None:
-    guard = _float_frame(b - min(0.0005, (b - a) / 4.0)) if before is not end else b
+    guard = _float_frame(b - _guard_step(b, b - a)) if before is not end else b
     for path, components in curves.items():
         for points, left_limit, value in zip(components, before[path], end[path], strict=True):
             points[-1].interpolation = "LINEAR"
@@ -193,31 +199,48 @@ def _import_source_intervals(channels, extra_times, extra_jumps, *, linear_sampl
     return source, holds, arches, jumps
 
 
+def _unoccupied_ticks(authored, ticks):
+    """Filter only generated ticks. Close source keys can encode a discontinuity."""
+    for frame, time in ticks:
+        tolerance = max(1e-5, 4.0 * float32_ulp(max(1.0, abs(frame))))
+        index = bisect_right(authored, frame)
+        if index and frame - authored[index - 1] <= tolerance:
+            continue
+        if index < len(authored) and authored[index] - frame <= tolerance:
+            continue
+        yield frame, time
+
+
+def _dense_ticks(first, last, dense_rate, rate, start, reserved):
+    ticks = _bounded_ticks(first * dense_rate, last * dense_rate, reserved=reserved)
+    for tick in ticks:
+        time = tick / dense_rate
+        yield start + time * rate, time
+
+
 def _import_frame_knots(source, jumps, rate, start, dense_rate, include_integer_ticks):
     _check_sample_count(len(source))
-    first, last = min(source), max(source)
-    if dense_rate is not None and dense_rate > 0:
-        ticks = _bounded_ticks(first * dense_rate, last * dense_rate, reserved=len(source))
-        source.update(tick / dense_rate for tick in ticks)
+    times = sorted(source)
+    first, last = times[0], times[-1]
     _validate_frame(start + first * rate)
     _validate_frame(start + last * rate)
-    grid = [(start + t * rate, t) for t in source]
+    # Equal binary32 coordinates share one snap decision, preserving both time limits.
+    authored = [_float_frame(start + t * rate) for t in times]
+    frames = snap_near_integer_frames(authored, fps=rate, frame_start=start)
+    grid = list(zip(frames, times, strict=True))
+    if dense_rate is not None and dense_rate > 0:
+        ticks = _dense_ticks(first, last, dense_rate, rate, start, len(times))
+        grid.extend(_unoccupied_ticks(frames, ticks))
     if include_integer_ticks:
-        grid.extend(
-            (frame, (frame - start) / rate)
-            for frame in _bounded_ticks(
-                _float_frame(start + first * rate), _float_frame(start + last * rate), reserved=len(grid)
-            )
-        )
-    # A serialized n/fps and a generated tick can coincide at Blender's
-    # precision. Keep both sides of merged source knots for exact jump limits.
+        ticks = _bounded_ticks(_float_frame(frames[0]), _float_frame(frames[-1]), reserved=len(grid))
+        grid.extend(_unoccupied_ticks(frames, ((frame, (frame - start) / rate) for frame in ticks)))
+    # Keep both time limits only when Blender cannot represent separate frames.
     knots = []
     for raw_frame, t in sorted(grid):
         frame = _float_frame(raw_frame)
-        merge_tolerance = max(1e-5, abs(frame) * 1e-7) if include_integer_ticks or dense_rate is not None else 0.0
-        if knots and frame - knots[-1][0] <= merge_tolerance:
-            prev, low, _, jump = knots.pop()
-            knots.append((frame if frame.is_integer() else prev, low, t, jump or t in jumps))
+        if knots and frame == knots[-1][0]:
+            _, low, _, jump = knots.pop()
+            knots.append((frame, low, t, jump or t in jumps))
         else:
             knots.append((frame, t, t, t in jumps))
     return knots
@@ -332,7 +355,7 @@ def _sample_import_knots(knots, holds, arches, sample, euler_order, euler_orders
                    for v, w in zip(previous[path], after[path], strict=True)):
                 # Preserve the exact endpoint of a reversed step or first Loop
                 # period. Hold it only until the next representable guard.
-                guard = _float_frame(a + min(.0005, (b - a) / 4))
+                guard = _float_frame(a + _guard_step(a, b - a))
                 if a < guard < b:
                     _append_linear_pose(curves, a, guard, after, previous, held=True)
                     ta += (low - ta) * (guard - a) / (b - a)
@@ -341,14 +364,16 @@ def _sample_import_knots(knots, holds, arches, sample, euler_order, euler_orders
             hold_end = max(hold_end, holds[hold_index][1])
             hold_index += 1
         end = sample(tb)
-        before = limit(low, ta) if jump else end
+        # A finite change can also collapse onto one float32 frame. Fit to
+        # the first value and guard the transition to the last value there.
+        before = limit(low, ta) if jump else sample(low) if low < tb else end
         held = ta < hold_end or jump
         while arch is not None and arch[0] <= ta:
             arch_end = max(arch_end, arch[1])
             arch = next(pending_arches, None)
         if linear_samples and ta >= arch_end:
             _align_pose(before, previous, euler_order, euler_orders)
-            if jump:
+            if before is not end:
                 _align_pose(end, before, euler_order, euler_orders)
             _append_linear_pose(curves, a, b, end, before, held=held)
         else:
@@ -572,13 +597,9 @@ def write_scalar(
 ) -> None:
     if dense_rate and dense_rate > 0:
         times = {k.time for k in keys}
-        ticks = _bounded_ticks(keys[0].time * dense_rate, keys[-1].time * dense_rate, reserved=len(keys))
-        # Prefer serialized source knots when they share a Blender float frame with a tick.
-        occupied = {_float_frame(start + t * rate) for t in times}
-        for tick in ticks:
-            time = tick / dense_rate
-            if _float_frame(start + time * rate) not in occupied:
-                times.add(time)
+        frames = snap_near_integer_frames([start + k.time * rate for k in keys], fps=rate, frame_start=start)
+        ticks = _dense_ticks(keys[0].time, keys[-1].time, dense_rate, rate, start, len(keys))
+        times.update(time for _, time in _unoccupied_ticks(frames, ticks))
         keys = align_keys(keys, sorted(times), *infinity)
     points = unity_keyframes_to_blender_bezier(keys, rate, start, scale)
     if offset:

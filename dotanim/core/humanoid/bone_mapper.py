@@ -118,7 +118,10 @@ _ACCESSORY_TOKENS = {
     "bow",
     "hat",
 }
-_JAPANESE_ACCESSORY_TERMS = ("髪", "スカート", "リボン", "尻尾", "しっぽ", "ケモミミ", "羽根", "マント")
+_CJK_ACCESSORY_TERMS = (
+    "髪", "スカート", "リボン", "尻尾", "しっぽ", "ケモミミ", "羽根", "マント",
+    "头发", "刘海", "頭髮", "劉海",
+)
 _SEGMENT_SEPARATOR = re.compile(r"[\W_\d]+")
 _MMD_HELPER = re.compile(
     r"捩|肩[pc]|足d|(?:ひざ|膝)d|足首d|足先ex"
@@ -437,6 +440,19 @@ def _disambiguate_aliases(
     return overrides
 
 
+def _shoulder_branch_parent(shoulder: str, parents: Mapping[str, str | None]) -> str | None:
+    """Ignore only explicitly labelled intermediates above a mapped clavicle."""
+    parent = parents.get(shoulder)
+    visited = {shoulder}
+    while parent and parent not in visited:
+        tokens = _NAME_BOUNDARIES.split(_bone_leaf(parent))
+        if not {token.casefold().rstrip("0123456789") for token in tokens} & {"helper", "twist", "deltoid"}:
+            return parent
+        visited.add(parent)
+        parent = parents.get(parent)
+    return None
+
+
 def _resolve_numbered_chest(
     mapping: dict[str, str],
     used: set[str],
@@ -451,7 +467,7 @@ def _resolve_numbered_chest(
     hips, spine, chest, neck, left, right = (mapping[slot] for slot in anchors)
     if chest != unique.get("chest") or parents.get(spine) != hips:
         return
-    if any(parents.get(bone) != chest for bone in (neck, left, right)):
+    if parents.get(neck) != chest or any(_shoulder_branch_parent(bone, parents) != chest for bone in (left, right)):
         return
     middle = parents.get(chest)
     if middle is None or middle in used or middle not in anatomical or parents.get(middle) != spine:
@@ -577,6 +593,17 @@ def _descends_from(bone, ancestor, parents):
     return False
 
 
+def _jaw_on_accessory(bone: str, head: str, parents: Mapping[str, str | None]) -> bool:
+    visited = {bone}
+    parent = parents.get(bone)
+    while parent and parent != head and parent not in visited:
+        if _accessory_name(_bone_leaf(parent)):
+            return True
+        visited.add(parent)
+        parent = parents.get(parent)
+    return False
+
+
 def auto_map_humanoid_bones(
     bone_names: Iterable[str],
     *,
@@ -632,6 +659,10 @@ def auto_map_humanoid_bones(
             for index, alias in enumerate(aliases)
             for fallback, non_deform, org, bone in candidates.get(alias, ())
             if bone not in used
+            and not (
+                human == "Jaw" and parent_map and "Head" in mapping
+                and _jaw_on_accessory(bone, mapping["Head"], parent_map)
+            )
         ]
         if options:
             bone = min(options)[-1]
@@ -640,9 +671,21 @@ def auto_map_humanoid_bones(
             if human == "Hips" and parent_map and len(options) > 1:
                 hip_candidates = [option[-1] for option in sorted(options)]
     if parent_map:
-        # MMD upper and lower bodies can be siblings under a common waist or center.
         branches = [mapping[key] for key in ("Spine", "LeftUpperLeg", "RightUpperLeg") if key in mapping]
-        if hip_candidates and any(not _descends_from(branch, mapping["Hips"], parent_map) for branch in branches):
+        # An outer Hips alias can contain the entire rig, including the actual pelvis.
+        pelvis = parent_map.get(branches[0]) if len(branches) == 3 else None
+        if (
+            pelvis is not None and pelvis in hip_candidates and pelvis not in used
+            and _alias_key(leaves[pelvis]) in {"hips", "pelvis", "hip"}
+            and (not deform_set or pelvis in deform_set)
+            and _descends_from(pelvis, mapping["Hips"], parent_map)
+            and all(parent_map.get(branch) == pelvis for branch in branches)
+        ):
+            used.remove(mapping["Hips"])
+            mapping["Hips"] = pelvis
+            used.add(pelvis)
+        elif hip_candidates and any(not _descends_from(branch, mapping["Hips"], parent_map) for branch in branches):
+            # MMD upper and lower bodies can be siblings under a common waist or center.
             for candidate in hip_candidates:
                 if candidate not in used and all(_descends_from(branch, candidate, parent_map) for branch in branches):
                     used.remove(mapping["Hips"])
@@ -698,13 +741,17 @@ def resolve_template_bones(
     return resolved, [(human, name) for human, name in template.items() if human not in resolved]
 
 
+def _accessory_name(name: str) -> bool:
+    tokens = (token.lower().rstrip("0123456789") for token in _NAME_BOUNDARIES.split(name))
+    return bool(_ACCESSORY_TOKENS.intersection(tokens)) or any(term in name for term in _CJK_ACCESSORY_TERMS)
+
+
 def find_suspicious_bindings(bone_map: Mapping[str, str]) -> list[tuple[str, str]]:
     """Return bindings to accessory-named bones in human-bone order."""
     suspicious = []
     for human, bone in sorted(bone_map.items()):
         name = normalize("NFKC", bone)
-        tokens = (token.lower() for token in _NAME_BOUNDARIES.split(name))
-        if _ACCESSORY_TOKENS.intersection(tokens) or any(term in name for term in _JAPANESE_ACCESSORY_TERMS):
+        if _accessory_name(name):
             suspicious.append((human, bone))
     return suspicious
 

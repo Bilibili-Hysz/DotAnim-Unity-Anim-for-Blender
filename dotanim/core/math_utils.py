@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Unity and Blender coordinate, rotation, and curve conversion math."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from math import atan2, cos, degrees, hypot, inf, isfinite, isinf, radians, sin, sqrt
 from struct import pack, unpack
@@ -13,6 +14,7 @@ Mat4 = tuple[Quat, Quat, Quat, Quat]
 _Mat3 = tuple[Vec3, Vec3, Vec3]
 _IDENTITY_QUAT: Quat = (1.0, 0.0, 0.0, 0.0)
 _AFFINE_ROW: Quat = (0.0, 0.0, 0.0, 1.0)
+IDENTITY_MAT4: Mat4 = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), _AFFINE_ROW)
 _BASIS: Mat4 = ((-1, 0, 0, 0), (0, 0, -1, 0), (0, 1, 0, 0), _AFFINE_ROW)
 _BASIS_INV: Mat4 = ((-1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), _AFFINE_ROW)
 CAMERA_LOCAL_OFFSET_MAT4: Mat4 = (
@@ -226,6 +228,37 @@ def quat_to_unity_euler(q: Quat, rotation_order: int = 4) -> Vec3:
     return by_axis[0], by_axis[1], by_axis[2]
 
 
+# FBX carries the up-axis rotation on the object above the skeleton.
+def unity_bone_pos_to_blender(p: Vec3) -> Vec3:
+    """Map a Unity FBX bone-local position to Blender by X-axis mirror."""
+    return -p[0], p[1], p[2]
+
+
+def blender_bone_pos_to_unity(p: Vec3) -> Vec3:
+    """Map a Blender bone-local position to Unity FBX by X-axis mirror."""
+    return -p[0], p[1], p[2]
+
+
+def unity_bone_scale_to_blender(s: Vec3) -> Vec3:
+    """Preserve bone-local scale axes across X-axis mirror."""
+    return s[0], s[1], s[2]
+
+
+def blender_bone_scale_to_unity(s: Vec3) -> Vec3:
+    """Preserve bone-local scale axes across X-axis mirror."""
+    return s[0], s[1], s[2]
+
+
+def unity_bone_quat_to_blender(q: Quat) -> Quat:
+    """Map a Unity FBX bone-local WXYZ rotation to Blender by X-axis mirror."""
+    return q[0], q[1], -q[2], -q[3]
+
+
+def blender_bone_quat_to_unity(q: Quat) -> Quat:
+    """Map a Blender bone-local WXYZ rotation to Unity FBX by X-axis mirror."""
+    return q[0], q[1], -q[2], -q[3]
+
+
 def unity_pos_to_blender(p: Vec3) -> Vec3:
     """Map a Unity position to Blender coordinates."""
     return -p[0], -p[2], p[1]
@@ -338,6 +371,84 @@ def float32(value: float) -> float:
     return unpack("<f", pack("<f", value))[0]
 
 
+def float32_ulp(value: float) -> float:
+    """Return the spacing at the magnitude of a binary32 value, including subnormals."""
+    if not isfinite(value):
+        return abs(value)
+    try:
+        bits = unpack("<I", pack("<f", abs(value)))[0]
+    except OverflowError:
+        return inf
+    exponent = bits >> 23
+    return 2.0 ** (max(1, exponent) - 127 - 23)
+
+
+def _integer_frame_candidate(frame: float, fps: float | None, frame_start: float) -> float:
+    if not isfinite(frame):
+        return frame
+    rounded = float(round(frame))
+    distance = abs(frame - rounded)
+    if not 0.0 < distance <= 0.01:
+        return frame
+    step = float32_ulp(max(1.0, abs(rounded)))
+    tolerance = min(0.01, 4.0 * step)
+    if distance <= tolerance:
+        return rounded
+
+    # A decimal Unity time can round one ULP farther out than the binary32
+    # time projected to a binary32 frame (16.950005 at 60 Hz).
+    if not fps or not isfinite(fps):
+        return frame
+    if distance <= 0.002:
+        decimal_time = float(f"{(rounded - frame_start) / fps:.7g}")
+        if abs(frame_start + decimal_time * fps - frame) <= tolerance:
+            return rounded
+    if distance > tolerance + step:
+        return frame
+    try:
+        time = float32((frame - frame_start) / fps)
+        projected = float32(frame_start + time * fps)
+    except OverflowError:
+        return frame
+    return rounded if abs(projected - rounded) <= tolerance else frame
+
+
+def snap_near_integer_frames(
+    frames: Sequence[float], *, fps: float | None = None, frame_start: float = 1.0
+) -> list[float]:
+    """Snap sorted frame coordinates within four ULPs, preserving distinct knots.
+
+    With a Unity time base, also check the binary32 projection of decimal
+    timestamps at the tolerance boundary. Keep the original sampling times.
+    """
+    result = list(frames)
+    winners = {}
+    for index, frame in enumerate(frames):
+        if index and frame == frames[index - 1]:
+            continue
+        rounded = _integer_frame_candidate(frame, fps, frame_start)
+        if rounded == frame:
+            continue
+        distance = abs(frame - rounded)
+        if rounded not in winners or distance <= winners[rounded][0]:
+            winners[rounded] = distance, index
+
+    for rounded, (_, index) in winners.items():
+        following = index + 1
+        while following < len(frames) and frames[following] == frames[index]:
+            following += 1
+        try:
+            if index and float32(result[index - 1]) >= rounded:
+                continue
+            if following < len(frames) and float32(frames[following]) <= rounded:
+                continue
+        except OverflowError:
+            continue
+        for i in range(index, following):
+            result[i] = rounded
+    return result
+
+
 def unity_handle(dx: float, dy: float, span: float) -> tuple[float, float]:
     """Return weight and slope, retaining the height of vertical Bezier handles."""
     if dx == 0 and dy:
@@ -349,7 +460,8 @@ def unity_handle(dx: float, dy: float, span: float) -> tuple[float, float]:
 
 def key_weight(key: Keyframe, side: int) -> float:
     if key.weighted_mode & side:
-        return key.in_weight if side == 1 else key.out_weight
+        weight = key.in_weight if side == 1 else key.out_weight
+        return min(1.0, max(0.0, weight))
     return _UNWEIGHTED
 
 
@@ -394,11 +506,12 @@ def unity_keyframes_to_blender_bezier(
 ) -> list[BezierPoint]:
     """Convert sorted Unity keys into Blender frame/value points and handles."""
     _validate_curve_units(fps, value_scale)
-    times = [key.time for key in keyframes]
+    raw_frames = [frame_start + key.time * fps for key in keyframes]
+    frames = snap_near_integer_frames(raw_frames, fps=fps, frame_start=frame_start)
     points = []
     for index, key in enumerate(keyframes):
-        before, after = _neighbor_spans(times, index, 1 / fps)
-        frame, value = frame_start + key.time * fps, key.value * value_scale
+        before, after = _neighbor_spans(frames, index, 1.0)
+        frame, value = frames[index], key.value * value_scale
         left_delta = -before * key_weight(key, 1)
         right_delta = after * key_weight(key, 2)
         left_slope = key.in_slope if not isinf(key.in_slope) else 0.0
@@ -407,8 +520,8 @@ def unity_keyframes_to_blender_bezier(
         point = BezierPoint(
             frame,
             value,
-            (frame + left_delta * fps, value + left_delta * left_slope * value_scale),
-            (frame + right_delta * fps, value + right_delta * right_slope * value_scale),
+            (frame + left_delta, value + left_delta / fps * left_slope * value_scale),
+            (frame + right_delta, value + right_delta / fps * right_slope * value_scale),
             "CONSTANT" if stepped else "BEZIER",
         )
         if (

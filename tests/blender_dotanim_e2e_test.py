@@ -21,7 +21,7 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dotanim
-from dotanim.core.codec import parse_anim_file, write_anim_file
+from dotanim.core.codec import parse_anim_file, write_anim_file, write_anim_stream
 from dotanim.core.evaluator import evaluate_curve
 from dotanim.core.ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, FloatTrack, Keyframe, TransformTrack
 from dotanim.pipeline.options import ExportOptions, ImportOptions
@@ -130,7 +130,9 @@ class Registration(unittest.TestCase):
         try:
             self.assertTrue(hasattr(bpy.types.Object, 'dotanim_settings'))
             self.assertEqual(tuple(handlers.load_post), (*before[0], dotanim._on_load_post))
-            self.assertEqual(tuple(tuple(items) for items in history), before[1:])
+            self.assertEqual(tuple(handlers.undo_post), (*before[1], dotanim._on_history_post))
+            self.assertEqual(tuple(handlers.redo_post), (*before[2], dotanim._on_history_post))
+            self.assertEqual(tuple(handlers.depsgraph_update_post), before[3])
             session_state.remember_io_directory(Path(__file__))
             revision = session_state.cache_revision()
             dotanim._on_load_post('')
@@ -822,7 +824,7 @@ class HeadlessPipeline(unittest.TestCase):
             imported = service.import_anim_file(self.source, self.armature, scene_fps=24, options=ImportOptions())
         self.addCleanup(bpy.data.actions.remove, imported.action)
         self.assertEqual(clip_metadata.get_sync_stamp(imported.action).sha256, sha256(original).hexdigest())
-        with patch.object(service, 'write_anim_text', side_effect=ValueError('invalid curve')), self.assertRaises(ValueError):
+        with patch.object(service, 'write_anim_stream', side_effect=ValueError('invalid curve')), self.assertRaises(ValueError):
             service.export_anim_file(imported.action, self.armature, self.source, options=ExportOptions())
         self.assertEqual(self.source.read_bytes(), replacement)
         self.assertEqual(list_backups(self.source), ())
@@ -1037,7 +1039,11 @@ class HeadlessPipeline(unittest.TestCase):
 
         with (patch.object(backup_store.os, 'link', side_effect=link),
               patch.object(backup_store.os, 'open', side_effect=open_exclusive)):
-            result = service.batch_export_actions(iter(actions), self.armature, target_dir, options=ExportOptions())
+            progress = []
+            result = service.batch_export_actions(
+                iter(actions), self.armature, target_dir, options=ExportOptions(), progress=progress.append,
+            )
+        self.assertEqual(progress, [1, 2, 3, 4, 5])
         self.assertEqual(tuple(path.name for path in result.exported), ('Walk_1.anim', 'walk_1_3.anim',
                                                                        'Walk_1_4.anim', '_CON.anim'))
         self.assertTrue(all(path.is_file() for path in result.exported))
@@ -1215,6 +1221,66 @@ class ClipOperators(unittest.TestCase):
         face.parent = self.arm
         face.shape_key_add(name='Basis')
         return face, face.shape_key_add(name='Smile')
+
+    def test_exact_source_long_clip_integer_frame(self):
+        from dotanim.core.codec.yaml_bindings import make_activation_float_track
+        from dotanim.pipeline.activation_tracks import ACTIVATION_DATA_PATH
+        from dotanim.pipeline.generic_pipeline import export_generic_clip, import_generic_clip
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+
+        bpy.ops.object.mode_set(mode='EDIT')
+        neck = self.arm.data.edit_bones.new('Bip001 Neck')
+        neck.head, neck.tail = (0, 0, 0), (0, 1, 0)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bone = self.arm.pose.bones['Bip001 Neck']
+        times = (16.950005, 17.300003, 17.916668)
+        angles = tuple(radians(angle) / 2 for angle in (9, 10, 11))
+
+        def keys(values):
+            return [Keyframe(t, v) for t, v in zip(times, values, strict=True)]
+
+        rotation = (keys(map(sin, angles)), keys((0,) * 3), keys((0,) * 3), keys(map(cos, angles)))
+        scale = (keys((1., 1.25, .9)), keys((1.,) * 3), keys((1.,) * 3))
+        track = TransformTrack(bone.name, rotation=rotation, scale=scale)
+        active = make_activation_float_track('', list(zip(times, (0, 1, 0), strict=True)))
+        clip = AnimClipIR('Long Clip', ClipType.GENERIC, 60, [track], [active])
+        action = import_generic_clip(clip, self.arm, exact_source=True, rotation_mode='QUATERNION',
+                                     include_activation_tracks=True)
+        self.addCleanup(bpy.data.actions.remove, action)
+        curves = {(c.data_path, c.array_index): c for c in iter_slot_fcurves(action, active_action_slot(self.arm))}
+        self.scene.frame_set(1039)
+        rotation_path = bone.path_from_id('rotation_quaternion')
+        evaluated = tuple(curves[rotation_path, i].evaluate(1039) for i in range(4))
+        for w, x, y, z in (evaluated, bone.rotation_quaternion):
+            self.assertGreater(abs(w), .9)
+            # Tangent and normal components relative to the expected X rotation.
+            c, s = cos(angles[1]), sin(angles[1])
+            error = 2 * atan2(hypot(x * c - w * s, y, z), abs(w * c + x * s))
+            self.assertLess(degrees(error), .01)
+        scalar = curves[bone.path_from_id('scale'), 0]
+        self.assertLess(abs(scalar.evaluate(1039) - 1.25), 1e-4)
+        self.assertEqual(curves[ACTIVATION_DATA_PATH, 0].evaluate(1039), 1.)
+        for curve in curves.values():
+            self.assertTrue({1018., 1039., 1076.} <= {p.co.x for p in curve.keyframe_points}, curve.data_path)
+
+        exported = export_generic_clip(action, self.arm, evaluation_mode='FCURVE', include_armature_prefix=False,
+                                       include_activation_tracks=True)
+        path = self.directory / 'long.anim'
+        write_anim_file(exported, path)
+        result, = parse_anim_file(path).transform_tracks
+        self.assertEqual(result.path, track.path)
+        for source, output in zip((*rotation, *scale), (*result.rotation, *result.scale), strict=True):
+            for key in source:
+                self.assertLess(abs(evaluate_curve(output, key.time) - key.value), 1e-4)
+
+    def test_exact_source_keeps_jump_limits_and_distinct_neighbor(self):
+        from dotanim.pipeline.curve_import import _import_frame_knots
+
+        low = 17.300003
+        high = low + 1e-9  # Same Blender coordinate, opposite sides of a jump.
+        neighbor = (1038 + 2 ** -12) / 60
+        knots = _import_frame_knots({low, high, neighbor}, {high}, 60, 1, None, False)
+        self.assertEqual(knots, [(1039., low, high, True), (1039 + 2 ** -12, neighbor, neighbor, False)])
 
     def test_face_slot_cannot_publish_through_another_rigs_object_slot(self):
         from dotanim.pipeline import clip_metadata as meta, service
@@ -1674,13 +1740,17 @@ class ClipOperators(unittest.TestCase):
         self.arm.dotanim_settings.auto_tpose = False
         scale = tuple([Keyframe(0, 1), Keyframe(1, 2)] for _ in 'xyz')
         root = FloatTrack('', 'RootT.x', 95, [Keyframe(0, 0), Keyframe(1, 0.25)])
-        self.import_clip(AnimClipIR('Hybrid', ClipType.HUMANOID, 24, [TransformTrack('Hips', scale=scale)], [root]))
+        muscle = FloatTrack('', 'Spine Front-Back', 95, [Keyframe(0, 0), Keyframe(1, 0)])
+        tracks = [TransformTrack('Hips', scale=scale)]
+        self.import_clip(AnimClipIR('Hybrid', ClipType.HUMANOID, 24, tracks, [root, muscle]))
         action = self.arm.animation_data.action
         self.addCleanup(bpy.data.actions.remove, action)
         path = self.directory / 'Generic.anim'
         options = ExportOptions(clip_type=ClipType.GENERIC, include_armature_prefix=True, evaluation_mode='FCURVE')
         export_anim_file(action, self.arm, path, options=options)
-        track, = parse_anim_file(path).transform_tracks
+        exported = parse_anim_file(path).transform_tracks
+        self.assertCountEqual([track.path for track in exported], ['Hero/Hips', 'Hero/Hips/Spine'])
+        track, = (track for track in exported if track.path == 'Hero/Hips')
         self.assertEqual(track.path, 'Hero/Hips')
         self.assertIsNotNone(track.position)
         self.assertEqual(track.scale, scale)
@@ -1694,14 +1764,16 @@ class ClipOperators(unittest.TestCase):
             for path, end in (('Hips', 2), ('Hero/Hips', 9))
         ]
         root = FloatTrack('', 'RootT.x', 95, [Keyframe(0, 0), Keyframe(1, 0.25)])
-        self.import_clip(AnimClipIR('Hybrid', ClipType.HUMANOID, 24, tracks, [root]))
+        muscle = FloatTrack('', 'Spine Front-Back', 95, [Keyframe(0, 0), Keyframe(1, 0)])
+        self.import_clip(AnimClipIR('Hybrid', ClipType.HUMANOID, 24, tracks, [root, muscle]))
         action = self.arm.animation_data.action
         self.addCleanup(bpy.data.actions.remove, action)
         path = self.directory / 'Generic.anim'
         options = ExportOptions(clip_type=ClipType.GENERIC, include_armature_prefix=True, evaluation_mode='FCURVE')
         export_anim_file(action, self.arm, path, options=options)
         exported = parse_anim_file(path).transform_tracks
-        self.assertEqual(len(exported), 2)
+        self.assertCountEqual([track.path for track in exported], ['Hips', 'Hero/Hips', 'Hero/Hips/Spine'])
+        exported = [track for track in exported if track.path != 'Hero/Hips/Spine']
         self.assertEqual({track.path: track.scale[0][-1].value for track in exported}, {'Hips': 2, 'Hero/Hips': 9})
 
     def test_quick_reexport_keeps_distinct_generic_paths_with_the_same_bone_alias(self):
@@ -2077,7 +2149,8 @@ class ClipOperators(unittest.TestCase):
         scale = tuple([Keyframe(0, 1), Keyframe(1, 2)] for _ in range(3))
         hips = TransformTrack('Hips', rotation=rotation, scale=scale, section_meta={'rotation': (2, 2, 3)})
         root = FloatTrack('', 'RootT.x', 95, [Keyframe(0, 0), Keyframe(1, .25)])
-        self.import_clip(AnimClipIR('Hybrid Hips', ClipType.HUMANOID, 24, [hips], [root]))
+        muscle = FloatTrack('', 'Spine Front-Back', 95, [Keyframe(0, 0), Keyframe(1, 0)])
+        self.import_clip(AnimClipIR('Hybrid Hips', ClipType.HUMANOID, 24, [hips], [root, muscle]))
         action = self.arm.animation_data.action
         self.addCleanup(bpy.data.actions.remove, action)
         clip = self.export('AUTO')
@@ -2191,13 +2264,14 @@ class ClipOperators(unittest.TestCase):
         cases = (
             (DOTANIM_OT_import_anim, bpy.ops.dotanim.import_clip, {'metadata_preview': 'Clip preview'},
              ('use_clip_fps', 'frame_start', 'set_frame_range', 'keep_action', 'auto_map_unmapped',
-              'save_as_rig_default'), 'Clip preview'),
+              'repair_decompiler_slopes', 'include_activation_tracks', 'save_as_rig_default'), 'Clip preview'),
             (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {'clip_type': 'HUMANOID'},
              ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'frame_range_mode', 'include_extra_transforms',
-              'include_blendshapes', 'include_armature_prefix', 'include_ik_goals', 'has_translation_dof'), None),
+              'include_blendshapes', 'include_armature_prefix', 'include_ik_goals', 'has_translation_dof',
+              'include_activation_tracks'), None),
             (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {'clip_type': 'GENERIC', 'frame_range_mode': 'SCENE'},
              ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'frame_range_mode', 'zero_origin', 'include_extra_transforms',
-              'include_blendshapes', 'include_armature_prefix'), None),
+              'include_blendshapes', 'include_armature_prefix', 'include_activation_tracks'), None),
             (DOTANIM_OT_delete_mapping_preset, bpy.ops.dotanim.delete_mapping_preset,
              {'filepath': str(self.directory / 'example.json')}, (), 'example.json'),
         )
@@ -2370,13 +2444,17 @@ class ClipOperators(unittest.TestCase):
         self.addCleanup(addons.remove, addon)
         addon.module = EXTENSION_MODULE
         self.assertIsInstance(addon.preferences, preferences.DOTANIM_AP_preferences)
+        self.assertEqual(ImportOptions().max_bytes, 1024 << 20)
+        addon.preferences.max_anim_file_mb = 4096
+        self.assertEqual(ImportOptions().max_bytes, 4096 << 20)
+        self.assertIsNone(ImportOptions(max_bytes=None).max_bytes)
         layout = RecordingLayout()
         with draw_with_layout(preferences.DOTANIM_AP_preferences, layout):
             addon.preferences.draw(context)
         self.assertIn('New Rig Defaults', layout.labels)
         self.assertEqual(set(dict(layout.properties)), {
             'default_yaml_version', 'default_use_clip_fps', 'default_set_frame_range',
-            'default_include_armature_prefix',
+            'default_include_armature_prefix', 'max_anim_file_mb',
         })
         self.assertEqual(layout.operators, ['dotanim.copy_diagnostic_info', 'wm.url_open', 'wm.url_open'])
 
@@ -2995,7 +3073,7 @@ class ClipOperators(unittest.TestCase):
         target = self.directory / 'existing.anim'
         target.write_bytes(b'original')
         read_only = SimpleNamespace(library=object(), is_editable=False)
-        with patch.object(service, 'commit_file_with_backup', side_effect=AssertionError('unexpected file commit')):
+        with patch.object(service, 'commit_file_from_path_with_backup', side_effect=AssertionError('unexpected file commit')):
             with self.assertRaisesRegex(ValueError, 'Action is read-only'):
                 export_anim_file(read_only, self.arm, target, options=ExportOptions())
         self.assertEqual(target.read_bytes(), b'original')
@@ -3015,8 +3093,151 @@ class ClipOperators(unittest.TestCase):
                 self.assertEqual(clip_inspector.cached_rig_action_mask(self.arm, [action], query=query),
                                  [query != 'missing'])
             index.assert_called_once()
-            self.assertEqual(clip_inspector.cached_rig_action_mask(self.arm, [replacement], query='replacement'), [True])
+            self.assertEqual(clip_inspector.cached_rig_action_mask(self.arm, [replacement], query='replacement'), [False])
+            index.assert_called_once()
+            self.assertEqual(clip_inspector.cached_rig_action_mask(self.arm, [replacement]), [True])
             self.assertEqual(index.call_count, 2)
+
+    def test_mesh_bind_scale_and_notice(self):
+        from dotanim.state.session_notice import clear_notice, get_notice, set_notice
+        from dotanim.ui.file_browser import picker_binding
+
+        face, _ = self.make_face()
+        context.view_layer.objects.active = face
+        self.addCleanup(clear_notice)
+        source = self.directory / 'bind.json'
+        source.write_text(json.dumps({'Hips': [2, 3, 4]}), encoding='utf8')
+        self.key_location(self.arm)
+        self.addCleanup(bpy.data.actions.remove, self.arm.animation_data.action)
+        for binding in (None, picker_binding(context), ('other',)):
+            set_notice('WARNING', 'Capture', actions=('CAPTURE_BIND_SCALE',), binding=binding)
+            self.assertTrue(bpy.ops.dotanim.capture_bind_scale.poll())
+            self.assertEqual(bpy.ops.dotanim.capture_bind_scale(filepath=str(source)), {'FINISHED'})
+            self.assertEqual(get_notice() is None, binding != ('other',))
+            self.assertIn('unity_bind_scale', self.arm.data.bones['Hips'])
+            self.assertEqual(bpy.ops.dotanim.clear_bind_scale(), {'FINISHED'})
+            self.assertNotIn('unity_bind_scale', self.arm.data.bones['Hips'])
+
+    def test_imported_filter_on_cold_rig(self):
+        from dotanim.pipeline import clip_inspector
+
+        self.import_clip(AnimClipIR('Cold', events=[AnimEvent(function_name='Start')]))
+        action = self.arm.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, action)
+        self.arm.dotanim_settings.clip_list_filter = 'IMPORTED'
+        clip_inspector.clear_clip_list_cache()
+        with (patch.object(clip_inspector, '_scan_visibility', side_effect=AssertionError),
+              patch.object(clip_inspector, 'iter_action_slots', side_effect=AssertionError)):
+            flags = clip_inspector.cached_rig_action_mask(self.arm, bpy.data.actions, query='cold')
+            self.assertEqual(sum(flags), 1)
+            self.assertTrue(flags[bpy.data.actions.find(action.name)])
+
+    def test_facial_snapshot_and_cold_clip_list(self):
+        from dotanim.pipeline import clip_inspector, source_fidelity
+        from dotanim.platform.action_io import active_action_slot
+        from dotanim.ui.panels import DOTANIM_UL_rig_clips
+
+        face, smile = self.make_face()
+        smile.keyframe_insert('value', frame=1)
+        keys = face.data.shape_keys
+        action = keys.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, action)
+        slot = active_action_slot(keys)
+        snapshot = source_fidelity.SOURCE_FIDELITY_KEY
+        action[snapshot] = {str(slot.handle): 'payload'} if hasattr(action, 'slots') else 'payload'
+        self.arm.dotanim_settings.clip_list_filter = 'ALL'
+        clip_inspector.refresh_clip_list_cache(self.arm, scene=self.scene)
+        session_state.bump_cache_revision()
+        ui = SimpleNamespace(filter_name=action.name, bitflag_filter_item=1)
+        with patch.object(clip_inspector, '_scan_visibility', side_effect=AssertionError):
+            flags, _ = DOTANIM_UL_rig_clips.filter_items(ui, context, bpy.data, 'actions')
+            self.assertEqual(flags[bpy.data.actions.find(action.name)], 1)
+        self.assertTrue(bpy.ops.dotanim.clear_source_snapshot.poll())
+        self.assertEqual(bpy.ops.dotanim.clear_source_snapshot(), {'FINISHED'})
+        self.assertNotIn(snapshot, action)
+
+    def test_fbx_menu_axes_and_advanced(self):
+        from dotanim.pipeline import bind_scale_io
+        from dotanim.ui import ops_io, panels
+
+        layout = RecordingLayout()
+        panel = SimpleNamespace(layout=layout)
+        ops_io.draw_import_menu(panel, context)
+        self.assertIn('dotanim.import_unity_fbx', layout.operators)
+        layout.operators.clear()
+        context.view_layer.objects.active = self.object('Standalone')
+        panels.DOTANIM_PT_main.draw(panel, context)
+        self.assertIn('dotanim.import_unity_fbx', layout.operators)
+        settings = self.arm.dotanim_settings
+        settings.show_export_advanced = True
+        panels._draw_advanced(layout, settings, ClipType.GENERIC)
+        self.assertIn('include_activation_tracks', [name for name, _ in layout.properties])
+        owner = Mock()
+        owner.properties.is_property_set.return_value = False
+        picker = Mock()
+        with patch.object(ops_io, 'preferred_io_directory', return_value=self.directory):
+            self.assertEqual(ops_io.DOTANIM_OT_import_unity_fbx.invoke(owner, picker, None), {'RUNNING_MODAL'})
+            self.assertEqual(Path(owner.filepath), self.directory)
+            picker.window_manager.fileselect_add.assert_called_once_with(owner)
+        for axes in ([], ['primary_bone_axis', 'secondary_bone_axis']):
+            owner.layout.reset_mock()
+            with patch.object(bind_scale_io, '_fbx_importer') as importer:
+                importer.return_value.get_rna_type.return_value.properties = axes
+                ops_io.DOTANIM_OT_import_unity_fbx.draw(owner, context)
+            self.assertEqual([call.args[1] for call in owner.layout.prop.call_args_list], [*axes, 'use_anim'])
+
+    def test_batch_progress_cleanup(self):
+        from dotanim.ui import ops_io
+
+        window = Mock()
+        with patch.object(ops_io, 'bpy') as api:
+            api.app.background = False
+            with self.assertRaises(RuntimeError), ops_io._batch_progress(window, 2) as update:
+                update(1)
+                raise RuntimeError('cancel')
+            window.window_manager.progress_begin.assert_called_once_with(0, 2)
+            window.window_manager.progress_update.assert_called_once_with(1)
+            window.window_manager.progress_end.assert_called_once_with()
+            with ops_io._batch_progress(window, 1) as update:
+                self.assertIsNone(update)
+
+    def test_multi_import_progress(self):
+        from dotanim.ui import ops_io
+
+        window = SimpleNamespace(scene=self.scene, window_manager=Mock())
+        paths = [self.directory / name for name in ('one.anim', 'two.anim')]
+        for path in paths:
+            write_anim_file(AnimClipIR(path.stem, events=[AnimEvent(function_name='Start')]), path)
+        with patch.object(ops_io, 'bpy', wraps=bpy, app=SimpleNamespace(background=False, translations=bpy.app.translations)):
+            result = ops_io._import_paths(Mock(), window, self.arm, paths, use_clip_fps=False)
+        self.assertEqual(result, {'FINISHED'})
+        for name, _ in ops_io._last_import_summary.actions:
+            self.addCleanup(bpy.data.actions.remove, bpy.data.actions[name])
+        window.window_manager.progress_begin.assert_called_once_with(0, 2)
+        updates = window.window_manager.progress_update.call_args_list
+        self.assertEqual([call.args[0] for call in updates], [1, 2])
+        window.window_manager.progress_end.assert_called_once_with()
+
+    def test_library_override_rig_settings(self):
+        path = self.directory / 'rig.blend'
+        self.arm.dotanim_settings.include_activation_tracks = False
+        bpy.data.libraries.write(str(path), {self.arm})
+        with bpy.data.libraries.load(str(path), link=True) as (source, target):
+            target.objects = source.objects
+        linked, = target.objects
+        self.addCleanup(bpy.data.libraries.remove, linked.library)
+        self.scene.collection.objects.link(linked)
+        context.view_layer.update()
+        override = linked.override_hierarchy_create(self.scene, context.view_layer, do_fully_editable=True)
+        self.assertIsNotNone(override)
+        self.addCleanup(bpy.data.objects.remove, override, do_unlink=True)
+        self.assertEqual(override.override_library.reference, linked)
+        self.assertTrue(override.is_property_overridable_library('dotanim_settings'))
+        settings = override.dotanim_settings
+        self.assertTrue(settings.is_property_overridable_library('include_activation_tracks'))
+        settings.include_activation_tracks = True
+        self.assertTrue(settings.include_activation_tracks)
+        self.assertFalse(linked.dotanim_settings.include_activation_tracks)
 
     def test_clip_filter_observes_active_action_rename(self):
         from dotanim.pipeline.clip_inspector import cached_rig_action_mask
@@ -3330,10 +3551,10 @@ class ClipOperators(unittest.TestCase):
 
         def edit_during_export(*args, **kwargs):
             target.write_bytes(edit_d)
-            return write_anim_text(*args, **kwargs)
+            return write_anim_stream(*args, **kwargs)
 
         self.assertEqual(quick.invoke(op, ctx, None), {'RUNNING_MODAL'})
-        with patch.object(service, 'write_anim_text', side_effect=edit_during_export):
+        with patch.object(service, 'write_anim_stream', side_effect=edit_during_export):
             self.assertEqual(quick.execute(op, ctx), {'CANCELLED'})
         self.assertEqual(target.read_bytes(), edit_d)
         self.assertEqual(get_sync_stamp(action, slot), saved)
@@ -3538,6 +3759,7 @@ class ClipOperators(unittest.TestCase):
             properties=Mock(is_property_set=Mock(return_value=False)), report=Mock(),
             files=[], filepath='', directory='',
             use_clip_fps=False, set_frame_range=False, frame_start=1., keep_action=False, auto_map_unmapped=False,
+            include_activation_tracks=False, repair_decompiler_slopes='AUTO',
         )
         op._read_frame_preferences = lambda rig: kind._read_frame_preferences(op, rig)
         self.assertEqual(kind.invoke(op, current, None), {'RUNNING_MODAL'})
@@ -3670,7 +3892,8 @@ class ClipOperators(unittest.TestCase):
             self.assertIn(f"Imported '{action.name}' · {authored_key_count(action)} keys", layout.labels)
             self.assertNotIn('AnimationClip preview unavailable', layout.labels)
             self.assertEqual([name for name, _ in layout.properties],
-                             ['use_clip_fps', 'frame_start', 'set_frame_range', 'keep_action', 'auto_map_unmapped'])
+                             ['use_clip_fps', 'frame_start', 'set_frame_range', 'keep_action', 'auto_map_unmapped',
+                              'repair_decompiler_slopes', 'include_activation_tracks'])
         bpy.ops.dotanim.import_clip(filepath=str(path), save_as_rig_default=True, use_clip_fps=True, set_frame_range=True)
         self.assertEqual((settings.use_clip_fps, settings.set_frame_range_on_import), (True, True))
         other = path.with_name('second.anim')
@@ -3950,6 +4173,7 @@ class ClipOperators(unittest.TestCase):
         self.addCleanup(bpy.data.actions.remove, second)
         unrelated = create_slotted_action('Batch Unimported')
         self.addCleanup(bpy.data.actions.remove, unrelated)
+        self.assertEqual(bpy.ops.dotanim.refresh_clip_summary(), {'FINISHED'})
         self.arm.dotanim_settings.clip_list_filter = 'IMPORTED'
         with patch.object(ops_io, 'bpy', wraps=bpy, data=SimpleNamespace(actions=[action, second, unrelated])):
             ui = SimpleNamespace(filter_name='bAtCh OpErAtOr', bitflag_filter_item=1)
@@ -4881,6 +5105,7 @@ class ClipOperators(unittest.TestCase):
         for action in actions:
             self.addCleanup(bpy.data.actions.remove, action)
         self.arm.dotanim_settings.clip_list_filter = 'ALL'
+        clip_inspector.cached_rig_action_mask(self.arm, actions)
         data = SimpleNamespace(actions=actions)
         list_ui = SimpleNamespace(filter_name='', bitflag_filter_item=1)
         filter_items = DOTANIM_UL_rig_clips.filter_items
@@ -5195,7 +5420,7 @@ class ClipOperators(unittest.TestCase):
         from dotanim.platform.clip_properties import CLIP_FRAME_START_KEY
         from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
 
-        hips = self.arm.pose.bones['Hips']  # Local Y points along Blender Z (Unity Y).
+        hips = self.arm.pose.bones['Hips']  # Rest rotation sends pose Y to bone-local Unity Z.
         for frame, value in ((65535, 0.), (65536, 1.)):
             hips.location = (value, value, 0.)
             hips.keyframe_insert(data_path='location', frame=frame)
@@ -5208,7 +5433,7 @@ class ClipOperators(unittest.TestCase):
             with self.subTest(mode=mode):
                 clip = self.export(mode)
                 track = next(t for t in clip.transform_tracks if t.path == 'Hips')
-                stepped, smooth, _ = track.position
+                stepped, _, smooth = track.position
                 guard, jump = smooth[-2:]
                 guard_frame = unpack('<f', pack('<f', guard.time))[0] * clip.sample_rate
                 self.assertEqual(guard_frame, 65535.99609375)
@@ -5229,7 +5454,7 @@ class ClipOperators(unittest.TestCase):
             with self.subTest(bezier=mode):
                 clip = self.export(mode)
                 track = next(t for t in clip.transform_tracks if t.path == 'Hips')
-                smooth = track.position[1]
+                smooth = track.position[2]
                 guard, jump = smooth[-2:]
                 frame = guard.time * clip.sample_rate
                 self.assertEqual(frame, 65535.99609375)
@@ -5797,6 +6022,95 @@ class ClipOperators(unittest.TestCase):
                 seam = 1.125 if post else .125
                 self.assertGreater(evaluate_curve(axis, seam - 1e-5), .999)
                 self.assertEqual(next(key.in_slope for key in axis if key.time == seam), inf)
+
+    def test_scalar_fallback_keeps_authored_subframe_over_colliding_tick(self):
+        from dotanim.core.math_utils import float32
+        from dotanim.pipeline.curve_export import encode_scalar_fcurve
+
+        curve = self.make_location_curve()
+        curve.keyframe_points[0].co.x = 26.
+        curve.keyframe_points[1].co.x = 28.
+        curve.update()
+        subframe = 27.000001907348633
+        curve.keyframe_points.insert(subframe, 1.)
+        for point in curve.keyframe_points:
+            point.interpolation = 'LINEAR'
+        curve.modifiers.new('GENERATOR').use_additive = True
+        # Only the shifted origin makes the tick and the next Blender float coincide in Unity.
+        for start, frames in ((1., [26., subframe, 28.]), (0., [26., 27., subframe, 28.])):
+            for motion in (False, True):
+                with self.subTest(start=start, motion=motion):
+                    keys = encode_scalar_fcurve(curve, 24., start, bake_modifiers=motion, humanoid_motion=motion)
+                    times = [key.time for key in keys]
+                    self.assertEqual(times, [(frame - start) / 24 for frame in frames])
+                    self.assertEqual(len(times), len(set(map(float32, times))))
+
+    def test_scalar_fallback_preserves_step_with_animated_modifier(self):
+        from math import inf, isfinite
+        from dotanim.pipeline.curve_export import encode_scalar_fcurve
+
+        curve = self.make_location_curve()
+        curve.keyframe_points.insert(2.5, 1.).interpolation = 'LINEAR'
+        curve.keyframe_points[0].interpolation = 'CONSTANT'
+        generator = curve.modifiers.new('GENERATOR')
+        generator.use_additive = True
+        generator.coefficients = (1., .25)
+        keys = encode_scalar_fcurve(curve, 24., 1., scale=.5)
+        jump = next(i for i, key in enumerate(keys) if key.time == 1.5 / 24)
+        self.assertEqual(keys[jump - 1].out_slope, inf)
+        self.assertEqual(keys[jump].in_slope, inf)
+        self.assertTrue(isfinite(keys[jump].out_slope))
+        for frame in (1.5, 2.25, 2.49, 2.5, 2.75, 4.5):
+            with self.subTest(frame=frame):
+                self.assertAlmostEqual(evaluate_curve(keys, (frame - 1) / 24), curve.evaluate(frame) / .5, places=5)
+
+    def test_scalar_fallback_bakes_cycle_seams_and_reflected_steps(self):
+        from math import inf, isfinite
+        from dotanim.core.math_utils import float32
+        from dotanim.pipeline.curve_export import encode_scalar_fcurve
+
+        curve = self.make_location_curve()
+        curve.keyframe_points.insert(2.5, 1.).interpolation = 'LINEAR'
+        curve.keyframe_points[0].interpolation = 'CONSTANT'
+        cycles = curve.modifiers.new('CYCLES')
+        cycles.mode_before, cycles.mode_after = 'MIRROR', 'REPEAT'
+        source = encode_scalar_fcurve(curve, 60., 0., bake_modifiers=True)
+        self.assertEqual(source[-1].value, 2.)
+        self.assertTrue(isfinite(source[-1].in_slope))
+        keys = encode_scalar_fcurve(curve, 60., 0., frame_range=(-3., 9.), bake_modifiers=True, humanoid_motion=True)
+        times = [float32(key.time) for key in keys]
+        self.assertEqual(times, sorted(set(times)))
+        for frame, after in ((-.5, 0.), (2.5, 1.), (5., 0.), (6.5, 1.), (9., 0.)):
+            with self.subTest(frame=frame):
+                self.assertEqual(next(key.in_slope for key in keys if key.time == frame / 60), inf)
+                self.assertAlmostEqual(evaluate_curve(keys, (frame - .01) / 60), curve.evaluate(frame - .01), places=5)
+                self.assertAlmostEqual(evaluate_curve(keys, frame / 60), after, places=5)
+        self.assertTrue(isfinite(next(key.in_slope for key in keys if key.time == 1 / 60)))
+        single, = encode_scalar_fcurve(curve, 60., 0., frame_range=(9., 9.), bake_modifiers=True)
+        self.assertEqual((single.time, single.value), (9 / 60, 0.))
+
+    def test_scalar_fallback_detects_limited_cycles_in_modifier_stack(self):
+        from math import inf, isfinite
+        from dotanim.pipeline.curve_export import encode_scalar_fcurve
+
+        curve = self.make_location_curve()
+        curve.keyframe_points[0].interpolation = 'LINEAR'
+        cycles = curve.modifiers.new('CYCLES')
+        cycles.cycles_after = 1
+        generator = curve.modifiers.new('GENERATOR')
+        generator.use_additive = True
+        generator.coefficients = (3., 0.)
+        keys = encode_scalar_fcurve(curve, 24., 1., frame_range=(-4., 14.))
+        for frame in (-3., 1., 5.):
+            with self.subTest(frame=frame):
+                time = (frame - 1) / 24
+                self.assertEqual(next(key.in_slope for key in keys if key.time == time), inf)
+                self.assertAlmostEqual(evaluate_curve(keys, time - .01 / 24), 4.995, places=5)
+                self.assertAlmostEqual(evaluate_curve(keys, time), 3., places=5)
+        for frame in (9., 13.):
+            endpoint = next(key for key in keys if key.time == (frame - 1) / 24)
+            self.assertTrue(isfinite(endpoint.in_slope))
+            self.assertEqual(endpoint.value, 5.)
 
     def test_sampled_grid_projects_reflected_holds_and_loop_endpoints(self):
         from math import inf

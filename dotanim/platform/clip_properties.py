@@ -7,31 +7,35 @@ from hashlib import sha256
 
 from idprop.types import IDPropertyArray, IDPropertyGroup
 
+from . import blend_schema as schema
 from .action_io import object_slot_count, slot_binding_key
 
-CLIP_TYPE_KEY = "unity_anim_clip_type"
-CLIP_SAMPLE_RATE_KEY = "unity_anim_clip_fps"
-CLIP_FRAME_START_KEY = "unity_anim_clip_frame_start"
-CONFLICTING_BONE_PATHS = "dotanim_conflicting_bone_paths"
-SKIPPED_SECTIONS_KEY = "dotanim_skipped_sections"
-LEGACY_SOURCE_PATH_KEY = "unity_anim_source_path"
-LEGACY_SKIPPED_SECTIONS_KEY = "unity_anim_skipped_sections"
-SETTINGS = "unity_anim_clip_settings"
-METADATA = "unity_anim_clip_metadata"
-BLENDSHAPE_PATHS = "unity_anim_clip_blendshape_paths"
-EXTRA_MAPPED = "unity_anim_clip_extra_mapped"
-TRANSLATED_BONES = "unity_anim_clip_translated_human_bones"
-EVENTS = "unity_anim_clip_events"
-PASSTHROUGH_FLOATS = "unity_anim_clip_passthrough_floats"
-PASSTHROUGH_TRANSFORMS = "unity_anim_clip_passthrough_transforms"
+CLIP_TYPE_KEY = schema.CLIP_TYPE_KEY
+CLIP_SAMPLE_RATE_KEY = schema.CLIP_SAMPLE_RATE_KEY
+CLIP_FRAME_START_KEY = schema.CLIP_FRAME_START_KEY
+CONFLICTING_BONE_PATHS = schema.CONFLICTING_BONE_PATHS
+SKIPPED_SECTIONS_KEY = schema.SKIPPED_SECTIONS_KEY
+LEGACY_SOURCE_PATH_KEY = schema.LEGACY_SOURCE_PATH_KEY
+LEGACY_SKIPPED_SECTIONS_KEY = schema.LEGACY_SKIPPED_SECTIONS_KEY
+SETTINGS = schema.SETTINGS
+METADATA = schema.METADATA
+BLENDSHAPE_PATHS = schema.BLENDSHAPE_PATHS
+BIND_SCALE_SNAPSHOT = schema.BIND_SCALE_SNAPSHOT
+BIND_ROT_OFFSET_SNAPSHOT = schema.BIND_ROT_OFFSET_SNAPSHOT
+EXTRA_MAPPED = schema.EXTRA_MAPPED
+TRANSLATED_BONES = schema.TRANSLATED_BONES
+EVENTS = schema.EVENTS
+PASSTHROUGH_FLOATS = schema.PASSTHROUGH_FLOATS
+PASSTHROUGH_TRANSFORMS = schema.PASSTHROUGH_TRANSFORMS
+ACTIVATION_PATHS = schema.ACTIVATION_PATHS
 
-SLOT_BINDINGS = "dotanim_slot_bindings"
-SLOT_METADATA = "dotanim_slot_clip_metadata"
+SLOT_BINDINGS = schema.SLOT_BINDINGS
+SLOT_METADATA = schema.SLOT_METADATA
 ACTION_WIDE_BINDING = "action"
 
 
-_LEGACY_OWNER = "dotanim_legacy_metadata_slot"
-BINDING_METADATA = "unity_anim_clip_bindings"
+_LEGACY_OWNER = schema.LEGACY_OWNER
+BINDING_METADATA = schema.BINDING_METADATA
 _CLIP_PROPERTIES = (
     CLIP_TYPE_KEY,
     CLIP_SAMPLE_RATE_KEY,
@@ -45,6 +49,9 @@ _CLIP_PROPERTIES = (
     EXTRA_MAPPED,
     TRANSLATED_BONES,
     BLENDSHAPE_PATHS,
+    BIND_SCALE_SNAPSHOT,
+    BIND_ROT_OFFSET_SNAPSHOT,
+    ACTIVATION_PATHS,
 )
 
 

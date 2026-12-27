@@ -344,7 +344,10 @@ class ConnectedTravel(unittest.TestCase):
         self.make_rig()
         self.translate(self.hips, 7)
         self.translate(self.root)
+        # Include a muscle curve so RootT plus Carrier identifies a Hybrid Humanoid clip.
+        self.spine.keyframe_insert('rotation_quaternion', frame=1)
         self.export(evaluation_mode='FCURVE', include_armature_prefix=prefixed)
+        self.assertIn('Spine Front-Back', self.tracks)
         self.source_tracks = self.tracks
         self.source_parent = self.extras['Carrier']
         self.assertEqual(self.source_parent.path, f'{self.arm.name}/Carrier' if prefixed else 'Carrier')

@@ -7,9 +7,11 @@ transform curve encountered for that path.
 
 import re
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
+from hashlib import sha256
 from io import BufferedReader, BytesIO, RawIOBase, TextIOWrapper
 from itertools import pairwise
 from math import inf, isfinite, isinf, remainder
@@ -19,7 +21,7 @@ from stat import S_ISREG
 from typing import BinaryIO, TextIO
 from warnings import warn
 
-from ..evaluator import curve_value_range, evaluate_curve, evaluate_quaternion_channels
+from ..evaluator import curve_value_range, evaluate_curve, evaluate_quaternion_channels, packed_rotation_samples
 from ..ir import (
     AnimClipIR,
     AnimEvent,
@@ -27,6 +29,7 @@ from ..ir import (
     ClipSettings,
     ClipType,
     FloatTrack,
+    ObjectRef,
     Keyframe,
     TransformTrack,
 )
@@ -41,13 +44,14 @@ from ..yaml_lexer import (
     CLIP_FIELDS,
     CURVE_FIELDS,
     EVENT_FIELDS,
+    INFINITY_TOKEN,
     RAW_REFERENCE_FIELDS,
     SETTINGS_FIELDS,
     TRANSFORM_SECTIONS,
     Lines,
     flow_items,
     flow_mapping,
-    is_block_scalar,
+    is_multiline_scalar,
     mapping,
     parse_bool,
     parse_float,
@@ -62,6 +66,7 @@ from .yaml_bindings import (
     binding_key,
     float_clip_binding,
     is_blendshape_float_track,
+    is_humanoid_exclusive_float_track,
     is_humanoid_float_track,
     script_binding_key,
     transform_clip_bindings,
@@ -72,7 +77,6 @@ _TRACK_FIELDS = {"attribute": "attribute", "classID": "class_id", "flags": "flag
 _KEY_NUMBERS = ("value", "inSlope", "outSlope", "inWeight", "outWeight")
 # Halfway from the largest binary32 value to 2**128, ties round to infinity.
 _FLOAT32_OVERFLOW = 2.0**128 - 2.0**103
-_STEP_SLOPE = re.compile(r"[+-]?(?:inf(?:inity)?|\.inf|1\.#inf|∞)|−∞", re.IGNORECASE)
 _HEADER_SCAN_LIMIT = 512 * 1024
 _PREVIEW_WINDOW = 128 * 1024
 _MIDDLE_SCAN_LIMIT = 16 * 1024 * 1024
@@ -81,8 +85,10 @@ _MIDDLE_SCAN_OVERLAP = 64
 _MIDDLE_SCALAR_WINDOW = 256
 _MIDDLE_SETTINGS_WINDOW = 4096
 _CLIP_START = re.compile(rb"(?m)^(?:\A\xef\xbb\xbf)?AnimationClip:")
-_MIDDLE_FIELD = re.compile(rb"m_(?:SampleRate|AnimationClipSettings|FloatCurves|EditorCurves|IntCurves):")
 _UNSUPPORTED_SECTIONS = ("m_PPtrCurves", "m_CompressedRotationCurves", "m_IntCurves")
+_MIDDLE_FIELD = re.compile(
+    rb"m_(?:SampleRate|AnimationClipSettings|(?:Float|Int|PPtr|CompressedRotation|Rotation|Euler|Position|Scale)Curves):"
+)
 _EDITOR_SECTIONS = ("m_EditorCurves", "m_EulerEditorCurves")
 _BLOCK_SECTIONS = (
     "m_FloatCurves",
@@ -119,6 +125,12 @@ MAX_KEYFRAMES = 5_000_000
 MAX_EVENTS = 50_000
 _TIMING_FIELDS = {"start_time", "stop_time", "time"}
 _REGULAR_FILE_ERROR = "AnimationClip path must be a regular file"
+_BINARY_ANIM_ERROR = (
+    "This .anim file appears to be binary rather than Unity YAML. In Unity, set Project Settings > Editor > Asset Serialization Mode to 'Force Text', or duplicate embedded FBX clips with Ctrl+D."
+)
+_NO_CLIP_ERROR = (
+    "No AnimationClip mapping found in Unity YAML. Ensure Unity Asset Serialization Mode is 'Force Text' (or duplicate embedded FBX clips with Ctrl+D)."
+)
 
 
 class _DecodedLimitError(ValueError):
@@ -130,6 +142,7 @@ class _DecodeBudget:
     tracks: int = 0
     keyframes: int = 0
     events: int = 0
+    has_unicode_infinity: bool = False
 
     def take(self, field: str, count: int, limit: int) -> None:
         total = getattr(self, field) + count
@@ -174,22 +187,25 @@ def validate_key_numbers(value: float, in_slope: float, out_slope: float, in_wei
         raise ValueError("Animation keyframe values must be finite")
 
 
-def _require_step_token(text: str) -> None:
+def _require_step_token(text: str, budget: _DecodeBudget) -> None:
     # float() also returns infinity for overflowing decimal literals like 1e400.
-    if not _STEP_SLOPE.fullmatch(plain_scalar(text)):
+    token = plain_scalar(text)
+    if not INFINITY_TOKEN.fullmatch(token):
         raise ValueError("Animation keyframe values must be finite")
+    if "∞" in token:
+        budget.has_unicode_infinity = True
 
 
-def _parse_slope(text: str) -> float:
+def _parse_slope(text: str, budget: _DecodeBudget) -> float:
     slope = parse_float(text)
     if isinf(slope):
-        _require_step_token(text)
+        _require_step_token(text, budget)
     return slope
 
 
-def _vector_slopes(text: str, axes: str) -> tuple[float, ...]:
+def _vector_slopes(text: str, axes: str, budget: _DecodeBudget) -> tuple[float, ...]:
     if not text.startswith("{"):
-        return (_parse_slope(text),) * len(axes)
+        return (_parse_slope(text, budget),) * len(axes)
     slopes = parse_vector(text, axes)
     if any(map(isinf, slopes)):
         # Match parse_vector's literal axis names and last-entry precedence.
@@ -199,19 +215,19 @@ def _vector_slopes(text: str, axes: str) -> tuple[float, ...]:
             tokens[axis.strip()] = token
         for axis, slope in zip(axes, slopes, strict=True):
             if isinf(slope):
-                _require_step_token(tokens[axis])
+                _require_step_token(tokens[axis], budget)
     return slopes
 
 
-def _read_reference(text: str, lines: Lines, indent: int) -> str:
+def _read_reference(text: str, lines: Lines, indent: int) -> ObjectRef:
     if text.startswith("{"):
-        return text  # mapping() already stripped flow comments without changing quoted values.
+        return ObjectRef.parse(text)  # mapping() already stripped flow comments without changing quoted values.
     scalar = plain_scalar(text)
     if not scalar and lines.current is not None and lines.current[0] > indent:
         entries = [f"{key}: {plain_scalar(value)}" for key, value in mapping(lines, lines.current[0])]
         if entries:
-            return "{" + ", ".join(entries) + "}"
-    return scalar
+            return ObjectRef.parse("{" + ", ".join(entries) + "}")
+    return ObjectRef.parse(scalar)
 
 
 def _assign(
@@ -230,8 +246,12 @@ def _assign(
         value = parse_bool(text)
     elif isinstance(current, int):
         value = _int(text)
+    elif attribute in _TIMING_FIELDS:
+        value = _timing_float(text, attribute)
     elif isinstance(current, float):
-        value = _timing_float(text, attribute) if attribute in _TIMING_FIELDS else parse_float(text)
+        value = parse_float(text)
+        if isinstance(target, ClipSettings) and not isfinite(value):
+            raise ValueError(f"Animation setting must be finite ({attribute})")
     else:
         value = parse_string(text)
     setattr(target, attribute, value)
@@ -273,8 +293,8 @@ def _read_standard_keys(lines: Lines, axes: str, components: tuple[list[Keyframe
         for row in rows:
             budget.take("keyframes", 1, MAX_KEYFRAMES)
             value = float(row[2])
-            in_slope = _parse_slope(row[3])
-            out_slope = _parse_slope(row[4])
+            in_slope = _parse_slope(row[3], budget)
+            out_slope = _parse_slope(row[4], budget)
             if row[5] is None:
                 in_weight = out_weight = 1.0 / 3.0
                 tangent = weighted = 0
@@ -298,8 +318,8 @@ def _read_standard_keys(lines: Lines, axes: str, components: tuple[list[Keyframe
         weighted = 0 if default else int(row[mode + 1])
         for index, channel in enumerate(components):
             value = float(row[2 + index])
-            in_slope = _parse_slope(row[2 + width + index])
-            out_slope = _parse_slope(row[2 + 2 * width + index])
+            in_slope = _parse_slope(row[2 + width + index], budget)
+            out_slope = _parse_slope(row[2 + 2 * width + index], budget)
             in_weight = 1.0 / 3.0 if default else float(row[weights + index])
             out_weight = 1.0 / 3.0 if default else float(row[weights + width + index])
             validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
@@ -324,16 +344,18 @@ def _read_keys(
         budget.take("keyframes", len(components), MAX_KEYFRAMES)
         row = flow_mapping(first) if first.startswith("{") else mapping(lines, depth, first)
         if editor:
-            components[0].append(_editor_key(row))
+            components[0].append(_editor_key(row, budget))
         elif axes:
-            _vector_key(dict(row), axes, components)
+            _vector_key(dict(row), axes, components, budget)
         else:
-            components[0].append(_scalar_key(dict(row)))
+            components[0].append(_scalar_key(dict(row), budget))
         if standard_indent:
             _read_standard_keys(lines, axes, components, budget)
 
 
-def _vector_key(fields: dict[str, str], axes: str, components: tuple[list[Keyframe], ...]) -> None:
+def _vector_key(
+    fields: dict[str, str], axes: str, components: tuple[list[Keyframe], ...], budget: _DecodeBudget
+) -> None:
     if "time" not in fields or "value" not in fields:
         raise ValueError("Unity keyframes require time and value")
     time = validate_key_time(parse_float(fields["time"]))
@@ -344,7 +366,7 @@ def _vector_key(fields: dict[str, str], axes: str, components: tuple[list[Keyfra
         if key not in fields:
             values = ((0.0 if index < 3 else 1.0 / 3.0),) * len(axes)
         elif key in ("inSlope", "outSlope"):
-            values = _vector_slopes(fields[key], axes)
+            values = _vector_slopes(fields[key], axes, budget)
         elif fields[key].startswith("{"):
             values = parse_vector(fields[key], axes)
         else:
@@ -356,12 +378,12 @@ def _vector_key(fields: dict[str, str], axes: str, components: tuple[list[Keyfra
         channel.append(Keyframe(time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight))
 
 
-def _scalar_key(fields: dict[str, str]) -> Keyframe:
+def _scalar_key(fields: dict[str, str], budget: _DecodeBudget) -> Keyframe:
     if "time" not in fields or "value" not in fields:
         raise ValueError("Unity keyframes require time and value")
     value = parse_float(fields["value"])
-    in_slope = _parse_slope(fields.get("inSlope", "0"))
-    out_slope = _parse_slope(fields.get("outSlope", "0"))
+    in_slope = _parse_slope(fields.get("inSlope", "0"), budget)
+    out_slope = _parse_slope(fields.get("outSlope", "0"), budget)
     in_weight = parse_float(fields["inWeight"]) if "inWeight" in fields else 1.0 / 3.0
     out_weight = parse_float(fields["outWeight"]) if "outWeight" in fields else 1.0 / 3.0
     validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
@@ -463,18 +485,24 @@ def _read_tracks(
             unsupported[section] = None
             continue
         track = TransformTrack("") if axes else FloatTrack("", "")
+        valid_binding = True
         components: tuple[list[Keyframe], ...] = tuple([] for _ in range(len(axes) or 1))
         for key, value in mapping(lines, item_indent, first):
             if key == "curve":
                 _read_track_curve(value, lines, item_indent, track, axes, components, budget, unsupported, section)
             elif key == "script":
-                track.script = _read_reference(value, lines, item_indent) or "{fileID: 0}"
+                track.script = _read_reference(value, lines, item_indent)
             elif key == "path" or (not axes and key in _TRACK_FIELDS):
+                if is_multiline_scalar(value, lines, item_indent):
+                    unsupported[section] = None
+                    valid_binding = False
+                    continue
                 _assign(track, _TRACK_FIELDS.get(key, key), value, lines, item_indent)
+        # An undecoded path must not redirect a child curve to the root.
+        if not valid_binding:
+            continue
         if isinstance(track, FloatTrack):
             track.keyframes = components[0]
-            if not track.script.strip():
-                track.script = "{fileID: 0}"
             clip.float_tracks.append(track)
         else:
             _merge_transform(track, transforms, attribute, components, section, unsupported)
@@ -482,9 +510,31 @@ def _read_tracks(
 
 _FloatIdentity = tuple[str, str, int, tuple[str, ...]]
 _BINDING_FIELDS = frozenset({
-    "serializedVersion", "path", "attribute", "script", "typeID", "customType",
+    "serializedVersion", "path", "attribute", "script", "typeID", "classID", "customType",
     "isPPtrCurve", "isIntCurve", "isSerializeReferenceCurve", "metaData",
 })
+
+
+def _binding_id(text: str) -> int:
+    number = _int(text)
+    if not -(1 << 31) <= number < (1 << 32):
+        raise ValueError("Binding ID outside the 32-bit range")
+    return number & 0xFFFFFFFF
+
+
+def _binding_row(fields) -> ClipBinding:
+    if ("typeID" in fields) == ("classID" in fields) or parse_bool(fields.get("isPPtrCurve", "0")):
+        raise ValueError("Unsupported binding row")
+    return ClipBinding(
+        _binding_id(fields["path"]),
+        _binding_id(fields["attribute"]),
+        _int(fields["typeID"] if "typeID" in fields else fields["classID"]),
+        _int(fields.get("customType", "0")),
+        fields.get("script") or "{fileID: 0}",
+        parse_bool(fields.get("isIntCurve", "0")),
+        parse_bool(fields.get("isSerializeReferenceCurve", "0")),
+        _int(fields.get("metaData", "0")),
+    )
 
 
 def _read_bindings(lines: Lines, indent: int, unsupported: dict[str, None]) -> Iterator[ClipBinding]:
@@ -516,22 +566,12 @@ def _read_bindings(lines: Lines, indent: int, unsupported: dict[str, None]) -> I
                 fields[field] = _read_reference(scalar, lines, depth) if field == "script" else scalar
             if plain_scalar(fields.get("serializedVersion", "2")) != "2":
                 unsupported["m_ClipBindingConstant"] = None
-            if parse_bool(fields.get("isPPtrCurve", "0")):
+            try:
+                binding = _binding_row(fields)
+            except (KeyError, ValueError):
                 unsupported["m_ClipBindingConstant"] = None
                 continue
-            if not {"path", "attribute", "typeID"}.issubset(fields):
-                unsupported["m_ClipBindingConstant"] = None
-                continue
-            yield ClipBinding(
-                _int(fields["path"]) & 0xFFFFFFFF,
-                _int(fields["attribute"]) & 0xFFFFFFFF,
-                _int(fields["typeID"]),
-                _int(fields.get("customType", "0")),
-                fields.get("script") or "{fileID: 0}",
-                parse_bool(fields.get("isIntCurve", "0")),
-                parse_bool(fields.get("isSerializeReferenceCurve", "0")),
-                _int(fields.get("metaData", "0")),
-            )
+            yield binding
 
 
 def _flow_sequence(value: str, lines: Lines, indent: int) -> Iterator[str]:
@@ -542,13 +582,13 @@ def _flow_sequence(value: str, lines: Lines, indent: int) -> Iterator[str]:
     yield from flow_items("\n".join(parts), "[")
 
 
-def _editor_key(fields: Iterable[tuple[str, str]]) -> Keyframe:
+def _editor_key(fields: Iterable[tuple[str, str]], budget: _DecodeBudget) -> Keyframe:
     scalars = {}
     for field, scalar in fields:
         if field in scalars or not plain_scalar(scalar):
             raise ValueError("Expected a Unity YAML scalar keyframe field")
         scalars[field] = scalar
-    return _scalar_key(scalars)
+    return _scalar_key(scalars, budget)
 
 
 @dataclass(slots=True)
@@ -574,7 +614,7 @@ def _read_editor_curve(track: _EditorCurve, value: str, lines: Lines, indent: in
             if plain_scalar(scalar):
                 for item in _flow_sequence(scalar, lines, depth):
                     budget.take("keyframes", 1, MAX_KEYFRAMES)
-                    track.keyframes.append(_editor_key(flow_mapping(item)))
+                    track.keyframes.append(_editor_key(flow_mapping(item), budget))
             else:
                 _read_keys(lines, depth, "", (track.keyframes,), budget, editor=True)
             if not track.keyframes and not plain_scalar(scalar):
@@ -597,6 +637,8 @@ def _editor_entry(fields: Iterable[tuple[str, str]], lines: Lines, indent: int, 
             raise ValueError("Duplicate Unity editor curve field")
         seen.add(key)
         if key == "path" or key in _TRACK_FIELDS:
+            if is_multiline_scalar(value, lines, indent):
+                raise ValueError("Unsupported multiline Unity editor binding")
             _assign(track, _TRACK_FIELDS.get(key, key), value, lines, indent)
         elif key == "script":
             track.script = _read_reference(value, lines, indent)
@@ -784,7 +826,8 @@ def _euler_matches_rotation(prefix: str, axes: dict[str, _EditorCurve], track: T
     for a, b in pairwise(times):
         sample_times.update((0.75 * a + 0.25 * b, 0.25 * a + 0.75 * b))
     samples = sorted(sample_times)
-    rotations = evaluate_quaternion_channels([(keys, pre, post) for keys in track.rotation], samples)
+    rotation = packed_rotation_samples(track.rotation)
+    rotations = evaluate_quaternion_channels([(keys, pre, post) for keys in rotation], samples)
     return _euler_samples_match(samples, rotations, channels, order, unwrap, euler_times, curves, baked)
 
 
@@ -884,12 +927,14 @@ def _read_bounds_or_settings(key, value, lines, indent, clip, unsupported):
     field_indent = lines.current[0]
     for field, scalar in mapping(lines, field_indent):
         if key == "m_Bounds" and field in ("m_Center", "m_Extent"):
-            horizontal, vertical, depth = parse_vector(scalar, "xyz")
-            setattr(clip.bounds, field[2:].lower(), (horizontal, vertical, depth))
+            vector = parse_vector(scalar, "xyz")
+            if not all(map(isfinite, vector)):
+                raise ValueError(f"Animation bounds must be finite ({field})")
+            setattr(clip.bounds, field[2:].lower(), vector)
         elif key == "m_AnimationClipSettings" and field in SETTINGS_FIELDS:
             _assign(clip.settings, SETTINGS_FIELDS[field], scalar, lines, field_indent)
             if field == "m_StopTime":
-                clip.settings._preserve_zero_stop = clip.settings.stop_time == 0.0
+                clip.settings.explicit_zero_stop = clip.settings.stop_time == 0.0
 
 
 def _read_events(key, value, lines, indent, clip, budget, unsupported):
@@ -906,18 +951,10 @@ def _read_events(key, value, lines, indent, clip, budget, unsupported):
         for field, scalar in mapping(lines, event_indent, first):
             if field not in EVENT_FIELDS:
                 continue
-            if is_block_scalar(scalar):
+            if EVENT_FIELDS[field] not in RAW_REFERENCE_FIELDS and is_multiline_scalar(scalar, lines, event_indent):
                 unsupported[key] = None
                 continue
             _assign(event, EVENT_FIELDS[field], scalar, lines, event_indent)
-            if (
-                lines.current and lines.current[0] > event_indent
-                and plain_scalar(scalar) and not scalar.startswith(('"', "'", "{", "["))
-            ):
-                # A plain scalar can fold subsequent indented lines into its value.
-                unsupported[key] = None
-                while lines.current and lines.current[0] > event_indent:
-                    lines.advance()
         clip.events.append(event)
 
 
@@ -952,16 +989,27 @@ def _restore_binding_metadata(clip: AnimClipIR, bindings: list[ClipBinding], uns
     if not bindings:
         return
     by_key = {}
+    counts = Counter()
     for binding in bindings:
-        if by_key.setdefault(binding_key(binding), binding) != binding:
+        key = binding_key(binding)
+        counts[key] += 1
+        if by_key.setdefault(key, binding) != binding:
             unsupported["m_ClipBindingConstant"] = None
     defaults = {binding_key(binding): binding.custom_type for binding in transform_clip_bindings(clip.transform_tracks)}
+    counts.subtract(defaults.keys())
     for track in clip.float_tracks:
         derived = float_clip_binding(track)
         key = binding_key(derived)
+        counts[key] -= 1
         defaults[key] = derived.custom_type
         if original := by_key.get(key):
             track.is_int_curve = original.is_int_curve
+    # Each runtime track can account for one row. Preserve standalone tables,
+    # but never append unverifiable rows to regenerated runtime bindings.
+    if max(counts.values()) > (0 if defaults else 1):
+        unsupported["m_ClipBindingConstant"] = None
+        if defaults:
+            by_key = {key: row for key, row in by_key.items() if key in defaults}
     clip.bindings = tuple(
         binding
         for key, binding in by_key.items()
@@ -972,10 +1020,14 @@ def _restore_binding_metadata(clip: AnimClipIR, bindings: list[ClipBinding], uns
     )
 
 
+def _is_bone_transform_axis(track: FloatTrack) -> bool:
+    return bool(track.path) and track.class_id == 4 and track.attribute in _TRANSFORM_AXES
+
+
 def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy):
     clip.transform_tracks.extend(transforms.values())
-    if any(any(track.rotation or ()) and any(track.euler or ()) for track in transforms.values()):
-        unsupported["dual rotation/euler curves"] = None
+    rotation_paths = {path for path, track in transforms.items() if any(track.rotation or ())}
+    euler_paths = {path for path, track in transforms.items() if any(track.euler or ())}
     populated = {}
     scalar_axes = set()
     for track in clip.float_tracks:
@@ -985,17 +1037,29 @@ def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legac
             unsupported["m_FloatCurves"] = None
         if track.class_id == 4 and track.attribute in _TRANSFORM_AXES:
             field, index = _TRANSFORM_AXES[track.attribute]
+            if field == "rotation":
+                rotation_paths.add(track.path)
+            elif field == "euler":
+                euler_paths.add(track.path)
             axis = (track.path, field, index)
             channels = getattr(transforms.get(track.path), field, None)
             if axis in scalar_axes or (channels and channels[index]):
                 unsupported["m_FloatCurves"] = None
             scalar_axes.add(axis)
+    if not rotation_paths.isdisjoint(euler_paths):
+        unsupported["dual rotation/euler curves"] = None
     _restore_binding_metadata(clip, bindings, unsupported)
     _finalize_editor_backing(clip, editor_bindings, transforms, unsupported)
     clip.unsupported_sections = tuple(unsupported)
+    # Generic clips can carry Animator root motion alongside their skeleton curves.
+    has_bone_transforms = any(track.path for track in clip.transform_tracks) or any(
+        _is_bone_transform_axis(track) for track in clip.float_tracks
+    )
     if legacy:
         clip.clip_type = ClipType.LEGACY
-    elif any(is_humanoid_float_track(track) for track in clip.float_tracks):
+    elif any(is_humanoid_exclusive_float_track(track) for track in clip.float_tracks):
+        clip.clip_type = ClipType.HUMANOID
+    elif not has_bone_transforms and any(is_humanoid_float_track(track) for track in clip.float_tracks):
         clip.clip_type = ClipType.HUMANOID
     return clip
 
@@ -1015,6 +1079,9 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
                 unsupported[key] = None
             continue
         if key in CLIP_FIELDS:
+            if is_multiline_scalar(value, lines, indent):
+                unsupported[key] = None
+                continue
             _assign(clip, CLIP_FIELDS[key], value, lines, indent)
             if key == "m_SampleRate":
                 has_sample_rate = True
@@ -1038,6 +1105,7 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
             _read_events(key, value, lines, indent, clip, budget, unsupported)
     # Minimal clips can use the default rate. A serialized clip may have been cut after its curves.
     clip.missing_sample_rate = serialized and not has_sample_rate
+    clip.has_unicode_infinity = budget.has_unicode_infinity
     return _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy)
 
 
@@ -1063,7 +1131,7 @@ def _parse_lines(source: str | TextIO) -> AnimClipIR:
         elif documents == 0 and not content.startswith(("%", "...")):
             documents = 1  # The first YAML document may omit its separator.
     else:
-        raise ValueError("No AnimationClip mapping found in Unity YAML")
+        raise ValueError(_NO_CLIP_ERROR)
 
     if lines.current and lines.current[0]:
         clip = _read_clip(lines, lines.current[0], serialized=serialized)
@@ -1091,13 +1159,14 @@ def parse_anim_text(text: str) -> AnimClipIR:
     return _parse_lines(text)
 
 
-def _check_size(size: int, limit: int) -> None:
-    if size > limit:
+def _check_size(size: int, limit: int | None) -> None:
+    if limit is not None and size > limit:
         raise ValueError(f"AnimationClip file exceeds the size limit ({size} > {limit} bytes)")
 
 
 class _SizeLimitedReader(RawIOBase):
-    def __init__(self, source: RawIOBase, limit: int) -> None:
+    def __init__(self, source: RawIOBase, limit: int | None, *, digest=None) -> None:
+        self.digest = digest
         self.source = source
         self.limit = limit
         self.size = 0
@@ -1106,9 +1175,17 @@ class _SizeLimitedReader(RawIOBase):
         return True
 
     def readinto(self, buffer: bytearray | memoryview) -> int:
-        count = self.source.readinto(memoryview(buffer)[: self.limit - self.size + 1])
+        view = memoryview(buffer)
+        if self.limit is not None:
+            view = view[: self.limit - self.size + 1]
+        count = self.source.readinto(view)
+        _check_size(self.size + count, self.limit)
+        chunk = view[:count]
+        if b"\x00" in chunk.tobytes():
+            raise ValueError(_BINARY_ANIM_ERROR)
+        if self.digest is not None:
+            self.digest.update(chunk)
         self.size += count
-        _check_size(self.size, self.limit)
         return count
 
 
@@ -1120,16 +1197,19 @@ def read_anim_bytes(path: Path, *, max_bytes: int | None):
         info = fstat(stream.fileno())
         if not S_ISREG(info.st_mode):
             raise ValueError(_REGULAR_FILE_ERROR)
-        if max_bytes is None:
-            return stream.read(), info
         _check_size(info.st_size, max_bytes)
         with BufferedReader(_SizeLimitedReader(stream, max_bytes)) as bounded:
             return bounded.read(), info
 
 
 def parse_anim_bytes(raw: bytes) -> AnimClipIR:
-    with TextIOWrapper(BytesIO(raw), encoding="utf-8-sig") as text:
-        return _parse_lines(text)
+    if b"\x00" in raw:
+        raise ValueError(_BINARY_ANIM_ERROR)
+    try:
+        with TextIOWrapper(BytesIO(raw), encoding="utf-8-sig") as text:
+            return _parse_lines(text)
+    except UnicodeDecodeError as error:
+        raise ValueError(_BINARY_ANIM_ERROR) from error
 
 
 def parse_anim_file(path: str | PathLike[str], *, max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES) -> AnimClipIR:
@@ -1137,18 +1217,34 @@ def parse_anim_file(path: str | PathLike[str], *, max_bytes: int | None = DEFAUL
     validate_byte_limit(max_bytes)
     path = Path(path)
     size = regular_file_size(path, error=_REGULAR_FILE_ERROR)
-    if max_bytes is None:
-        with path.open(encoding="utf-8-sig") as source:
-            return _parse_lines(source)
     _check_size(size, max_bytes)
+    return _parse_file_stream(path, max_bytes)[0]
+
+
+def parse_anim_snapshot(path: Path, *, max_bytes: int | None):
+    """Parse and fingerprint the same bytes, including any trailing YAML documents."""
+    validate_byte_limit(max_bytes)
+    _check_size(regular_file_size(path, error=_REGULAR_FILE_ERROR), max_bytes)
+    digest = sha256()
+    clip, info, size = _parse_file_stream(path, max_bytes, digest=digest)
+    return clip, info, size, digest.hexdigest()
+
+
+def _parse_file_stream(path, max_bytes, *, digest=None):
     with path.open("rb", buffering=0) as source:
-        content = BufferedReader(_SizeLimitedReader(source, max_bytes))
-        with TextIOWrapper(content, encoding="utf-8-sig") as text:
-            clip = _parse_lines(text)
-            # The first clip may end before EOF. Count the remaining bytes too.
-            while content.read(64 * 1024):
-                pass
-        return clip
+        info = fstat(source.fileno())
+        if not S_ISREG(info.st_mode):
+            raise ValueError(_REGULAR_FILE_ERROR)
+        reader = _SizeLimitedReader(source, max_bytes, digest=digest)
+        content = BufferedReader(reader)
+        try:
+            with TextIOWrapper(content, encoding="utf-8-sig") as text:
+                clip = _parse_lines(text)
+                while content.read(64 * 1024):
+                    pass
+                return clip, info, reader.size
+        except UnicodeDecodeError as error:
+            raise ValueError(_BINARY_ANIM_ERROR) from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -1168,8 +1264,13 @@ class AnimHeaderPreview:
     complete: bool
 
 
-def _preview_float_tracks(lines: Lines, indent: int, *, at_eof: bool) -> Iterable[FloatTrack]:
+def _preview_float_tracks(
+    lines: Lines, indent: int, unsupported: dict[str, None], *, at_eof: bool
+) -> Iterable[FloatTrack]:
     for depth, first in sequence(lines, indent):
+        if _unsupported_flow_row(first):
+            unsupported["m_FloatCurves"] = None
+            continue
         track = FloatTrack("", "")
         for key, value in mapping(lines, depth, first):
             if key in ("attribute", "path"):
@@ -1225,7 +1326,7 @@ def _preview_document_end(data: bytes, start: int, *, at_eof: bool) -> int:
     return len(data)
 
 
-def _preview_chunk_tracks(chunk: bytes, indent: int) -> Iterable[FloatTrack]:
+def _preview_chunk_tracks(chunk: bytes, indent: int, unsupported: dict[str, None]) -> Iterable[FloatTrack]:
     clip = _CLIP_START.search(chunk)
     if clip is None:
         return
@@ -1235,7 +1336,7 @@ def _preview_chunk_tracks(chunk: bytes, indent: int) -> Iterable[FloatTrack]:
         lines = Lines(_preview_lines(chunk[offset + 1 : end], at_eof=False))
         first = next(mapping(lines, indent), None)
         if first and not plain_scalar(first[1]):
-            yield from _preview_float_tracks(lines, indent, at_eof=False)
+            yield from _preview_float_tracks(lines, indent, unsupported, at_eof=False)
 
 
 def _preview_middle_fields(
@@ -1243,14 +1344,12 @@ def _preview_middle_fields(
     chunk: bytes,
     size: int,
     indent: int,
-    *,
-    need_rate: bool,
-    need_settings: bool,
-    check_float_curves: bool,
-    check_int_curves: bool,
+    markers: dict[bytes, int],
 ) -> Iterator[tuple[str, str, Lines]]:
+    if not markers:
+        return
     # Include enough of the tail to classify a block starting at the window boundary.
-    end = min(_PREVIEW_WINDOW + _MIDDLE_SCAN_LIMIT, size - _PREVIEW_WINDOW + _MIDDLE_SETTINGS_WINDOW)
+    end = min(_PREVIEW_WINDOW + _MIDDLE_SCAN_LIMIT, max(len(chunk), size - _PREVIEW_WINDOW + _MIDDLE_SETTINGS_WINDOW))
     offset = min(len(chunk), end)
     seek_needed = True
 
@@ -1267,19 +1366,6 @@ def _preview_middle_fields(
         return block
 
     prefix = b"\n" + b" " * indent
-    float_marker = b"m_FloatCurves:"
-    editor_marker = b"m_EditorCurves:"
-    markers: dict[bytes, int] = {}
-    if need_rate:
-        markers[b"m_SampleRate:"] = _MIDDLE_SCALAR_WINDOW
-    if need_settings:
-        markers[b"m_AnimationClipSettings:"] = _MIDDLE_SETTINGS_WINDOW
-    if check_float_curves:
-        markers[float_marker] = _MIDDLE_SCALAR_WINDOW
-        markers[editor_marker] = 0
-    if check_int_curves:
-        markers[b"m_IntCurves:"] = _MIDDLE_SETTINGS_WINDOW
-
     # Include the line that may have been cut off at the end of the head.
     start = max(0, chunk.rfind(b"\n", 0, _PREVIEW_WINDOW))
     data = chunk[start:offset]
@@ -1307,12 +1393,12 @@ def _preview_middle_fields(
         marker = match[0]
         cursor = match.end()
         width = markers.pop(marker)
-        if marker == editor_marker:
-            markers.pop(float_marker, None)
-            continue
-
         window_end = position + width
-        if width == _MIDDLE_SCALAR_WINDOW and (newline := data.find(b"\n", cursor, window_end)) != -1:
+        if marker == b"m_FloatCurves:":
+            # Binding fields may follow long key lists. Use all available bytes,
+            # including the rest of the initial read when it overlaps the tail.
+            window_end = max(window_end, len(data))
+        elif width == _MIDDLE_SCALAR_WINDOW and (newline := data.find(b"\n", cursor, window_end)) != -1:
             window_end = newline + 1
         if document_end == len(data) and window_end > len(data):
             continuation = max(cursor, len(data) - 4)
@@ -1343,7 +1429,7 @@ def _preview_settings(lines: Lines, indent: int, timing: _PreviewTiming) -> _Pre
 
 
 def inspect_anim_preview(path: str | PathLike[str]) -> AnimHeaderPreview:
-    """Read clip facts and check editor mirrors when the clip fits in the preview window."""
+    """Read clip facts and check bindings and editor mirrors within the preview window."""
     path = Path(path)
     regular_file_size(path, error=_REGULAR_FILE_ERROR)
     with path.open("rb") as source:
@@ -1355,21 +1441,47 @@ def inspect_anim_preview(path: str | PathLike[str]) -> AnimHeaderPreview:
 @dataclass(slots=True)
 class _PreviewState:
     name: str
+    complete: bool
     rate: float | None = None
     timing: _PreviewTiming = (None, None, None)
     legacy: bool = False
     legacy_seen: bool = False
-    humanoid: bool = False
+    humanoid_exclusive: bool = False
+    humanoid_motion: bool = False
     transforms: bool = False
+    bone_transforms: bool = False
     blendshapes: bool = False
     float_curves_empty: bool = False
     event_count: int = 0
-    check_editor_curves: bool = False
+
+    def observe_float(self, track: FloatTrack) -> None:
+        if is_humanoid_exclusive_float_track(track):
+            self.humanoid_exclusive = True
+        elif is_humanoid_float_track(track):
+            self.humanoid_motion = True
+        elif _is_bone_transform_axis(track):
+            self.transforms = self.bone_transforms = True
+        elif is_blendshape_float_track(track):
+            self.blendshapes = True
 
 
 def _preview_windows(source: BinaryIO):
     chunk = source.read(_HEADER_SCAN_LIMIT + 1)
+    if b"\x00" in chunk:
+        raise ValueError(_BINARY_ANIM_ERROR)
     complete = len(chunk) <= _HEADER_SCAN_LIMIT
+    if complete:
+        try:
+            chunk.decode("utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ValueError(_BINARY_ANIM_ERROR) from error
+    else:
+        boundary = chunk.rfind(b"\n")
+        preview = chunk[:boundary] if boundary != -1 else chunk[: -min(3, len(chunk))]
+        try:
+            preview.decode("utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ValueError(_BINARY_ANIM_ERROR) from error
     prefix = chunk if complete else chunk[:_PREVIEW_WINDOW]
     head = Lines(_preview_lines(prefix, at_eof=complete, encoding="utf-8-sig"))
     size = len(chunk)
@@ -1380,15 +1492,22 @@ def _preview_windows(source: BinaryIO):
         if size > _PREVIEW_WINDOW:
             source.seek(size - window_size)
             raw = source.read(window_size)
-            tail_lines = raw[1:].decode("utf-8", errors="replace").splitlines()
-            tail = tail_lines if raw[:1] in (b"\n", b"\r") else tail_lines[1:]
+            if b"\x00" in raw:
+                raise ValueError(_BINARY_ANIM_ERROR)
+            complete_tail = raw if raw[:1] in (b"\n", b"\r") else raw[raw.find(b"\n") + 1:]
+            try:
+                complete_tail.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise ValueError(_BINARY_ANIM_ERROR) from error
+            tail_text = complete_tail.decode("utf-8")
+            tail = tail_text.splitlines()
 
     while head.current is not None:
         if head.current[0] == 0 and head.current[1].startswith("AnimationClip:"):
             break
         head.advance()
     else:
-        raise ValueError("No AnimationClip mapping found in Unity YAML")
+        raise ValueError(_NO_CLIP_ERROR)
     head.advance()
     return chunk, complete, head, size, tail
 
@@ -1400,7 +1519,6 @@ def _read_preview_field(
     lines: Lines,
     indent: int,
     at_eof: bool,
-    size: int,
     unsupported: dict[str, None],
 ) -> None:
     if key in _BLOCK_SECTIONS and not plain_scalar(value) and (flow := _next_flow_value(lines, indent)):
@@ -1415,11 +1533,22 @@ def _read_preview_field(
         state.legacy = parse_bool(value)
         state.legacy_seen = True
     elif key in TRANSFORM_SECTIONS:
-        state.transforms |= _populated_section(value, lines, indent)
-    elif key == "m_FloatCurves" and not plain_scalar(value):
-        for track in _preview_float_tracks(lines, indent, at_eof=at_eof):
-            state.humanoid |= is_humanoid_float_track(track)
-            state.blendshapes |= is_blendshape_float_track(track)
+        populated = _populated_section(value, lines, indent)
+        state.transforms |= populated
+        # Only a complete window can distinguish root-only curves from a cut-off skeleton.
+        if populated and state.complete and not state.bone_transforms:
+            state.bone_transforms = any(
+                field == "path" and parse_string(scalar)
+                for depth, first in sequence(lines, indent)
+                for field, scalar in mapping(lines, depth, first)
+            )
+    elif key == "m_FloatCurves":
+        if plain_scalar(value):
+            if "".join(plain_scalar(value).split()) != "[]":
+                unsupported[key] = None
+        else:
+            for track in _preview_float_tracks(lines, indent, unsupported, at_eof=at_eof):
+                state.observe_float(track)
     elif key == "m_Events" and not plain_scalar(value):
         for depth, first in sequence(lines, indent):
             state.event_count += 1
@@ -1427,10 +1556,6 @@ def _read_preview_field(
                 pass
     elif key in _UNSUPPORTED_SECTIONS and _populated_section(value, lines, indent):
         unsupported[key] = None
-    elif key in _EDITOR_SECTIONS and size <= _PREVIEW_WINDOW:
-        state.check_editor_curves |= _populated_section(value, lines, indent) or bool(
-            lines.current and lines.current[0] > indent
-        )
     elif key == "m_AnimationClipSettings":
         state.timing = _preview_settings(lines, indent, state.timing)
 
@@ -1442,92 +1567,86 @@ def _scan_preview_middle(
     size: int,
     indent: int,
     seen_in_head: set[str],
-    complete: bool,
     head: Lines,
     unsupported: dict[str, None],
 ) -> None:
     float_in_head = "m_FloatCurves" in seen_in_head
     curves_in_head = float_in_head or not seen_in_head.isdisjoint(TRANSFORM_SECTIONS)
-    if complete or head.current is not None:
+    if state.complete or head.current is not None:
         return
-    if float_in_head and not (state.humanoid or state.blendshapes or state.legacy):
-        for track in _preview_chunk_tracks(chunk, indent):
-            state.humanoid = is_humanoid_float_track(track)
-            state.blendshapes |= is_blendshape_float_track(track)
-            if state.humanoid:
+    if float_in_head:
+        for track in _preview_chunk_tracks(chunk, indent, unsupported):
+            state.observe_float(track)
+            if state.blendshapes and (state.humanoid_exclusive or state.legacy):
                 break
-    need_rate = curves_in_head and state.rate is None
-    need_settings = curves_in_head and state.timing[:2] == (None, None)
-    check_int_curves = "m_IntCurves" not in unsupported
-    if not (need_rate or need_settings or check_int_curves):
-        return
-    check_float_curves = (
-        (need_rate or need_settings)
-        and state.legacy_seen
-        and state.transforms
-        and not (state.legacy or state.humanoid or state.blendshapes or float_in_head)
-    )
-    for key, value, lines in _preview_middle_fields(
-        source,
-        chunk,
-        size,
-        indent,
-        need_rate=need_rate,
-        need_settings=need_settings,
-        check_float_curves=check_float_curves,
-        check_int_curves=check_int_curves,
-    ):
-        if key == "m_FloatCurves":
+    markers = {
+        (section + ":").encode(): _MIDDLE_SETTINGS_WINDOW
+        for section in _UNSUPPORTED_SECTIONS if section not in unsupported
+    }
+    if curves_in_head and state.rate is None:
+        markers[b"m_SampleRate:"] = _MIDDLE_SCALAR_WINDOW
+    if curves_in_head and state.timing[:2] == (None, None):
+        markers[b"m_AnimationClipSettings:"] = _MIDDLE_SETTINGS_WINDOW
+    if not float_in_head:
+        markers[b"m_FloatCurves:"] = _MIDDLE_SCAN_WINDOW
+    # RootT/RootQ alone only imply Humanoid when no skeleton accompanies them.
+    if not state.transforms and (not float_in_head or state.humanoid_motion):
+        for section in TRANSFORM_SECTIONS:
+            if section not in seen_in_head:
+                markers[(section + ":").encode()] = _MIDDLE_SETTINGS_WINDOW
+    for key, value, lines in _preview_middle_fields(source, chunk, size, indent, markers):
+        if key == "m_FloatCurves" and state.legacy_seen and state.transforms:
             state.float_curves_empty = "".join(plain_scalar(value).split()) == "[]"
-        else:
-            _read_preview_field(state, key, value, lines, indent, False, size, unsupported)
+        _read_preview_field(state, key, value, lines, indent, False, unsupported)
 
 
 def _finish_preview(
     state: _PreviewState,
     chunk: bytes,
-    complete: bool,
     unsupported: dict[str, None],
 ) -> AnimHeaderPreview:
+    complete = state.complete
+    has_skeleton = state.bone_transforms if complete else state.transforms
     if state.legacy:
         kind = "Legacy"
-    elif state.humanoid and (complete or state.legacy_seen):
+    elif (state.humanoid_exclusive or (state.humanoid_motion and not has_skeleton)) and (complete or state.legacy_seen):
         kind = "Humanoid"
     else:
         kind = "Generic" if complete or state.float_curves_empty else "Type pending import"
-    if state.check_editor_curves:
-        # The bytes are already in memory. Leave malformed runtime data to full import.
+    sections = tuple(unsupported)
+    if complete:
+        # Complete previews are bounded by _HEADER_SCAN_LIMIT. Retain the
+        # header scan's findings if malformed runtime data prevents decoding.
         with suppress(ValueError):
             sections = parse_anim_bytes(chunk).unsupported_sections
-            unsupported.update(dict.fromkeys(section for section in sections if section in _EDITOR_SECTIONS))
     return AnimHeaderPreview(
         state.name,
         kind,
         state.rate,
         *state.timing,
-        state.transforms or state.humanoid,
+        state.transforms or state.humanoid_exclusive or state.humanoid_motion,
         state.blendshapes,
         state.event_count,
-        tuple(unsupported),
+        sections,
         complete,
     )
 
 
 def _read_anim_preview(source: BinaryIO, name: str) -> AnimHeaderPreview:
     chunk, complete, head, size, tail = _preview_windows(source)
-    state = _PreviewState(name)
+    state = _PreviewState(name, complete)
     unsupported: dict[str, None] = {}
     if head.current is not None and head.current[0] > 0:
         indent = head.current[0]
         seen_in_head: set[str] = set()
         for key, value in mapping(head, indent):
             seen_in_head.add(key)
-            _read_preview_field(state, key, value, head, indent, complete, size, unsupported)
+            _read_preview_field(state, key, value, head, indent, complete, unsupported)
         if tail is not None and head.current is None and (lines := _preview_tail(tail, indent, seen_in_head)):
             for key, value in mapping(lines, indent):
-                _read_preview_field(state, key, value, lines, indent, True, size, unsupported)
-        _scan_preview_middle(state, source, chunk, size, indent, seen_in_head, complete, head, unsupported)
-    return _finish_preview(state, chunk, complete, unsupported)
+                _read_preview_field(state, key, value, lines, indent, True, unsupported)
+        _scan_preview_middle(state, source, chunk, size, indent, seen_in_head, head, unsupported)
+    return _finish_preview(state, chunk, unsupported)
 
 
 def inspect_anim_header(path: str | PathLike[str]) -> tuple[str, str, float | None]:

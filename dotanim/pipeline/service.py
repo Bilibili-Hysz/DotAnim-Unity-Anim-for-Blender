@@ -24,31 +24,42 @@ from types import EllipsisType
 import bpy
 
 from ..core.codec import (
-    DEFAULT_MAX_ANIM_BYTES,
     parse_anim_bytes,
     parse_anim_file,
+    parse_anim_snapshot,
     read_anim_bytes,
-    write_anim_text,
+    write_anim_stream,
 )
-from ..core.codec.yaml_bindings import is_humanoid_float_track
+from ..core.codec.yaml_bindings import (
+    binding_key,
+    crop_activation_track,
+    float_clip_binding,
+    is_activation_float_track,
+    is_humanoid_float_track,
+    transform_clip_bindings,
+)
 from ..core.evaluator import (
     CYCLE_INFINITY,
     align_quaternion_keys,
     curve_sample_time,
+    inspect_decompiler_sentinel_slopes,
+    packed_rotation_samples,
     prepare_curve_evaluator,
+    sanitize_decompiler_sentinel_slopes,
     stepped_interval,
 )
+from ..core.export_plan import INT_CURVE_DOWNGRADE_WARNING, ExportPlanInputs, build_export_plan
 from ..core.humanoid.human_trait import IK_GOALS
 from ..core.humanoid.sampling import humanoid_duration, is_unity_dense_humanoid_track, prepare_human_track
 from ..core.math_utils import ensure_quat_continuity, float32, quat_normalize
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, iter_keyframe_channels
+from ..platform import edition_hooks
 from ..platform.action_io import (
     action_frame_range,
     active_action_slot,
     authored_key_count,
     collect_action_channel_summary,
     companion_actions,
-    find_action_slot,
     find_key_action_slot,
     index_slot_bindings,
     iter_action_slots,
@@ -60,15 +71,19 @@ from ..platform.action_io import (
 from ..platform.backup_store import (
     ExternalConflictError,
     SyncStamp,
+    canonical_path_str,
     capture_sync_stamp,
     capture_sync_stamp_from_bytes,
-    commit_file_with_backup,
+    commit_file_from_path_with_backup,
     commit_new_file,
+    configured_max_anim_bytes,
     has_backup,
     restore_backup_with_stamp,
+    temporary_file,
 )
-from ..platform.namespace import stored_rig_options
-from ..platform.rig_inspector import inspect_anim_target
+from ..platform.rig_inspector import (
+    clip_object_paths, find_blender_rename_risks, inspect_anim_target, inspect_armature, resolve_bone_name,
+)
 from ..platform.session_state import (
     approve_export_path,
     bump_cache_revision,
@@ -78,6 +93,7 @@ from ..platform.session_state import (
 )
 from ..state import rig_profile
 from .clip_inspector import refresh_clip_list_cache
+from .activation_tracks import has_recorded_activation_tracks
 from .clip_metadata import (
     CLIP_METADATA_SCHEMA_VERSION,
     IK_GOAL_ATTRS,
@@ -106,10 +122,20 @@ from .clip_metadata import (
 )
 from .curve_export import cycle_boundaries, jump_guard_time, repeated_jump_times
 from .curve_infinity import CLAMPED
+from .export_planner import (
+    ExportBlockedError,
+    integer_curve_downgrade,
+    preserve_passthrough,
+    resolve_export_frame_range,
+    resolve_export_slot,
+    resolve_export_type,
+)
 from .generic_pipeline import export_generic_clip, import_generic_clip
 from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
 from .options import (
     BatchExportResult,
+    BindScaleWarning,
+    ExportBuildContext,
     ExportOptions,
     ExportResult,
     ImportOptions,
@@ -168,9 +194,16 @@ def _import_warnings(captured: list[warnings.WarningMessage]) -> tuple[str, ...]
     )
 
 
+def _stream_clip(path: Path, max_bytes: int | None):
+    clip, stat, size, digest = parse_anim_snapshot(path, max_bytes=max_bytes)
+    return clip, SyncStamp(canonical_path_str(path), stat.st_mtime_ns, size, digest)
+
+
 def _load_clip(path: Path, *, max_bytes: int | None):
     if path.suffix.lower() != ".anim":
         raise ValueError(f"Unsupported AnimationClip extension: {path.suffix!r}")
+    if max_bytes is None or path.stat().st_size > _MAX_PARSED_CACHE_BYTES:
+        return _stream_clip(path, max_bytes)
     raw, stat = read_anim_bytes(path, max_bytes=max_bytes)
     stamp = capture_sync_stamp_from_bytes(path, raw, stat)
     if not 0 < len(raw) <= _MAX_PARSED_CACHE_BYTES:
@@ -207,6 +240,61 @@ def _load_clip(path: Path, *, max_bytes: int | None):
     return copy.deepcopy(clip, channels), stamp
 
 
+def _apply_decompiler_slope_policy(clip: AnimClipIR, mode: str) -> AnimClipIR:
+    report = inspect_decompiler_sentinel_slopes(clip)
+    should_repair = mode == "ALWAYS" or (mode == "AUTO" and clip.has_unicode_infinity)
+    if should_repair and (report.has_false_holds or report.initial_key_sentinels):
+        clip, report = sanitize_decompiler_sentinel_slopes(clip)
+    if not report.partial_rotation_holds or mode == "OFF":
+        return clip
+    if should_repair:
+        message = bpy.app.translations.pgettext_iface(
+            "Repaired {intervals} decompiler sentinel ∞ rotation holds across {tracks} track(s) for smooth playback.",
+            edition_hooks.I18N_CONTEXT,
+        )
+    else:
+        message = bpy.app.translations.pgettext_iface(
+            "Detected {intervals} constant-axis Infinity slopes holding packed rotations; "
+            "set Repair Decompiler Slopes to Always if limbs twitch.",
+            edition_hooks.I18N_CONTEXT,
+        )
+    warnings.warn(
+        message.format(intervals=report.partial_rotation_holds, tracks=report.affected_rotation_tracks), stacklevel=2
+    )
+    return clip
+
+
+class DescendantArmatureHintError(ValueError):
+    def __init__(self, candidates):
+        self.suggested_armature_uid = candidates[0].session_uid if len(candidates) == 1 else None
+        message = bpy.app.translations.pgettext_iface(
+            "Humanoid clips require an Armature. Select a child Armature and import again: {names}",
+            edition_hooks.I18N_CONTEXT,
+        )
+        super().__init__(message.format(names=", ".join(obj.name for obj in candidates)))
+
+
+def _find_descendant_armatures(obj):
+    return [child for child in obj.children_recursive if child.type == "ARMATURE"]
+
+
+def _matching_armatures(candidates, paths, scene):
+    matches = []
+    for candidate in candidates:
+        rig = inspect_armature(candidate, scene=scene)
+        if any(resolve_bone_name(rig, path) for path in paths):
+            matches.append(candidate)
+    return matches
+
+
+def armature_import_hint(names: str) -> str:
+    message = bpy.app.translations.pgettext_iface(
+        "Unmatched transforms match bones on a child Armature. Select it and import again: {names}",
+        edition_hooks.I18N_CONTEXT,
+    )
+    return message.format(names=names)
+
+
 def import_anim_file(
     path: Path,
     armature: bpy.types.Object,
@@ -218,11 +306,21 @@ def import_anim_file(
     """Import one clip. Failures retain any prior messages in ``warnings`` and ``info``."""
     info: tuple[str, ...] = ()
     frame_range = None
+    suggested = None
     with ExitStack() as rollback, warnings.catch_warnings(record=True) as captured:
         warnings.simplefilter("always", UserWarning)
         try:
+            if options.repair_decompiler_slopes not in ("AUTO", "ALWAYS", "OFF"):
+                message = bpy.app.translations.pgettext_iface(
+                    "Invalid Repair Decompiler Slopes mode", edition_hooks.I18N_CONTEXT
+                )
+                raise ValueError(message)
             clip, stamp = _load_clip(path, max_bytes=options.max_bytes)
+            candidates = _find_descendant_armatures(armature) if armature.type != "ARMATURE" else []
+            if candidates and clip.clip_type is ClipType.HUMANOID:
+                raise DescendantArmatureHintError(candidates)
             validate_target(armature, clip.clip_type)
+            clip = _apply_decompiler_slope_policy(clip, options.repair_decompiler_slopes)
             source = path.resolve()
             if clip.missing_sample_rate:
                 warnings.warn("Missing m_SampleRate. The clip may be incomplete. Export to a new file.", stacklevel=2)
@@ -241,6 +339,7 @@ def import_anim_file(
                 rotation_mode="KEEP",
                 transaction=rollback,
                 scene=scene,
+                include_activation_tracks=options.include_activation_tracks,
             )
             auto_mapping = {}
             if clip.clip_type is ClipType.HUMANOID:
@@ -255,7 +354,12 @@ def import_anim_file(
                 if (message := _passthrough_goals_info(clip, action)) is not None:
                     info = (message,)
             else:
-                action = import_generic_clip(clip, armature, **import_options)
+                unmatched = set() if candidates else None
+                action = import_generic_clip(clip, armature, unmatched_paths=unmatched, **import_options)
+                if unmatched and (matches := _matching_armatures(candidates, unmatched, scene)):
+                    warnings.warn(armature_import_hint(", ".join(obj.name for obj in matches)), UserWarning, stacklevel=2)
+                    if len(matches) == 1:
+                        suggested = matches[0]
             if options.keep_actions:
                 action.use_fake_user = True
             if options.set_frame_range and (bounds := action_frame_range(action)) is not None:
@@ -294,6 +398,9 @@ def import_anim_file(
         len(channels.shapekeys),
         len(clip.events),
         key_count,
+        bind_scale_warning=next((str(w.message) for w in captured if isinstance(w.message, BindScaleWarning)), ""),
+        suggested_armature_uid=suggested.session_uid if suggested else None,
+        suggested_armature_name=suggested.name if suggested else "",
     )
 
 
@@ -307,22 +414,6 @@ def _empty_export_warning(clip: AnimClipIR, target: Path, *, new_file=False) -> 
     if has_content:
         raise ValueError("The clip has no animation tracks or events. The existing .anim was kept.")
     return "Exported clip contains no animation tracks or events."
-
-
-def _resolve_export_frame_range(
-    mode: str,
-    scene: bpy.types.Scene,
-    warn: Callable[[str], None],
-) -> tuple[float, float] | None:
-    if mode == "ACTION":
-        return None
-    if mode == "PREVIEW":
-        if scene.use_preview_range:
-            return float(scene.frame_preview_start), float(scene.frame_preview_end)
-        warn("Preview Range is disabled. Exporting the Scene Range.")
-    elif mode != "SCENE":
-        raise ValueError(f"Unknown frame range mode {mode!r}")
-    return float(scene.frame_start), float(scene.frame_end)
 
 
 def _sample_times(t_start: float, t_end: float, rate: float) -> list[float]:
@@ -492,43 +583,6 @@ def _crop_grid_time(grid, extra, jumps, offset):
     return times, out_times, set(events.values())
 
 
-def _preserve_passthrough(clip, start, end, offset):
-    preserved = set()
-    unsafe = []
-    for track, field in clip.passthrough_sections:
-        if isinstance(track, FloatTrack):
-            channels = (track.keyframes,)
-            infinity = track.pre_infinity, track.post_infinity
-            label = track.attribute
-        else:
-            channels = getattr(track, field)
-            infinity = track.curve_meta(field)[:2]
-            label = field
-        # Vector components share one Unity knot grid. Only collapse a constant
-        # section as a whole, and never infer constancy from endpoint values alone.
-        contained = infinity == CLAMPED and all(start <= k.time <= end for keys in channels for k in keys)
-        if not contained:
-            constant = all(
-                a.value == b.value and (stepped_interval(a, b) or a.out_slope == b.in_slope == 0)
-                for keys in channels for a, b in pairwise(keys)
-            )
-            if not constant:
-                unsafe.append(f"{track.path}/{label}")
-                continue
-        for keys in channels:
-            if keys and not contained:
-                key = keys[0]
-                keys[:] = [Keyframe(
-                    start - offset, key.value, key.in_slope, key.out_slope, key.tangent_mode,
-                    key.weighted_mode, key.in_weight, key.out_weight,
-                )]
-            elif offset:
-                for key in keys:
-                    key.time -= offset
-        preserved.add((id(track), field))
-    return preserved, unsafe
-
-
 def _crop_transform_tracks(clip, sample, preserved):
     for track in clip.transform_tracks:
         for field in ("position", "euler", "scale", "rotation"):
@@ -536,14 +590,26 @@ def _crop_transform_tracks(clip, sample, preserved):
             if channels is None or not any(channels) or (id(track), field) in preserved:
                 continue
             pre, post, order = track.curve_meta(field)
+            if field == "rotation":
+                channels = packed_rotation_samples(channels)
             setattr(track, field, sample([(keys, pre, post) for keys in channels], quaternion=field == "rotation"))
             track.section_meta[field] = (2, 2, order)
 
 
-def _crop_float_tracks(clip, sample, preserved):
+def _crop_float_tracks(clip, sample, preserved, context, t_start, t_end, offset):
     groups = {}
     for track in clip.float_tracks:
         if (id(track), "keyframes") in preserved:
+            continue
+        if (
+            context is not None
+            and is_activation_float_track(track)
+            and track.path in context.bridged_activation_paths
+        ):
+            cropped = crop_activation_track(track, t_start, t_end, offset=offset)
+            track.keyframes = cropped.keyframes
+            track.pre_infinity = cropped.pre_infinity
+            track.post_infinity = cropped.post_infinity
             continue
         prefix, _, axis = track.attribute.rpartition(".")
         if is_humanoid_float_track(track) and prefix in _HUMANOID_QUATERNIONS and axis in ("x", "y", "z", "w"):
@@ -566,7 +632,7 @@ def _crop_float_tracks(clip, sample, preserved):
 
 
 def _sample_crop_clip_range(
-    clip: AnimClipIR, t_start: float, t_end: float, *, zero_origin: bool, warn=None
+    clip: AnimClipIR, t_start: float, t_end: float, *, zero_origin: bool, warn=None, context=None
 ) -> None:
     offset = t_start if zero_origin else 0.0
     dense = {}
@@ -577,11 +643,14 @@ def _sample_crop_clip_range(
             id(track.keyframes): track for track in tracks
             if is_unity_dense_humanoid_track(track, duration, clip.sample_rate)
         }
-    preserved, unsafe = _preserve_passthrough(clip, t_start, t_end, offset)
+    preserved, unsafe = preserve_passthrough(
+        context.passthrough_sections if context is not None else (), t_start, t_end, offset
+    )
     if unsafe:
         message = f"Cannot losslessly crop Unity-owned tracks ({', '.join(unsafe)})."
         if warn is None:
-            raise ValueError(message)
+            inputs = ExportPlanInputs(clip.clip_type, overwriting_source=True, unsupported_sections=tuple(unsafe))
+            raise ExportBlockedError(message, build_export_plan(inputs))
         warn(message + " The copy resamples these curves.")
     grid = _sample_times(t_start, t_end, clip.sample_rate)
     remaining = _MAX_CROP_KEYS
@@ -615,7 +684,7 @@ def _sample_crop_clip_range(
         return result
 
     _crop_transform_tracks(clip, sample, preserved)
-    _crop_float_tracks(clip, sample, preserved)
+    _crop_float_tracks(clip, sample, preserved, context, t_start, t_end, offset)
 
     clip.events = [
         replace(event, time=min(t_end, max(t_start, event.time)) - offset)
@@ -626,14 +695,14 @@ def _sample_crop_clip_range(
     clip.settings.stop_time = max(0.0, t_end - t_start) if zero_origin else t_end
 
 
-def _check_source_paths(action, linked_source, target, batch_names):
+def _check_source_paths(action, linked_source, target, batch_names, clip_type):
     # Reserve missing sources too. The batch publisher exclusively creates the first unused name.
     for source, sections in lossy_sources(action):
         path = source.resolve()
         if batch_names is not None and path.parent == target.parent:
             batch_names.add(path.stem.casefold())
         elif path == target:
-            _require_lossless_destination(sections)
+            _require_lossless_destination(sections, clip_type)
     if batch_names is None and linked_source is not None and linked_source.resolve() == target:
         return True
     sources = {get_source_path(action, binding) for binding in iter_action_slots(action)}
@@ -647,27 +716,33 @@ def _check_source_paths(action, linked_source, target, batch_names):
     return False
 
 
-def _inspect_export_target(target, expected):
+def _inspect_export_target(target, expected, clip_type, *, max_bytes):
     """Bind destination validation to the exact bytes checked again by the atomic publisher."""
     conflict = "The linked file has changed or has no verified baseline"
     try:
-        raw, stat = read_anim_bytes(target, max_bytes=DEFAULT_MAX_ANIM_BYTES)
+        if target.stat().st_size > _MAX_PARSED_CACHE_BYTES:
+            destination, live = _stream_clip(target, max_bytes)
+        else:
+            raw, stat = read_anim_bytes(target, max_bytes=max_bytes)
+            live = capture_sync_stamp_from_bytes(target, raw, stat)
+            destination = None
     except FileNotFoundError:
         if expected is not ... and expected is not None:
             raise ExternalConflictError(conflict) from None
         return None, None
-    live = capture_sync_stamp_from_bytes(target, raw, stat)
     if expected is not ... and (
         expected is None or Path(expected.source_path) != Path(live.source_path) or expected.sha256 != live.sha256
     ):
         raise ExternalConflictError(conflict)
-    destination = parse_anim_bytes(raw)
+    if destination is None:
+        destination = parse_anim_bytes(raw)
     if skipped := destination.overwrite_blockers:
-        _require_lossless_destination(skipped)
+        _require_lossless_destination(skipped, clip_type)
     return live, destination
 
 
 SKIPPED_COPY_WARNING = "The copy omits skipped sections ({sections})."
+BINDING_COPY_WARNING = "The copy omits unverified m_ClipBindingConstant rows. Unity may bind curves differently."
 
 
 def check_copy_loss(action, slot, warnings, *, overwriting, skipped_template=SKIPPED_COPY_WARNING):
@@ -679,7 +754,10 @@ def check_copy_loss(action, slot, warnings, *, overwriting, skipped_template=SKI
         warnings.append("Invalid source snapshot. The copy uses resampled curves and loses exact source data.")
     if skipped := get_skipped_sections(action, slot):
         if overwriting:
-            _require_lossless_destination(skipped)
+            _require_lossless_destination(skipped, export_clip_type(action, None, slot=slot))
+        if "m_ClipBindingConstant" in skipped:
+            warnings.append(BINDING_COPY_WARNING)
+            skipped = tuple(section for section in skipped if section != "m_ClipBindingConstant")
         if "missing m_SampleRate" in skipped:
             warnings.append("Missing m_SampleRate. The copy uses a fallback rate and may lack source data.")
             skipped = tuple(section for section in skipped if section != "missing m_SampleRate")
@@ -727,7 +805,9 @@ def _detached_shape_channels(action, armature, scene, binding_slot=None):
     return missing
 
 
-def _build_export_clip(action, armature, slot, clip_type, options, clip_options, warnings, *, overwrites_source):
+def _build_export_clip(action, armature, slot, clip_type, options, clip_options, warnings, *, overwrites_source, context):
+    if has_recorded_activation_tracks(action, slot) and not options.include_activation_tracks:
+        warnings.append("Bridged Unity Activation Tracks were omitted because 'Unity Activation Tracks' is disabled.")
     if options.include_blendshapes and (
         missing := _detached_shape_channels(action, armature, clip_options["scene"], binding_slot=slot)
     ):
@@ -737,7 +817,7 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
         warnings.append(message + " The copy omits these curves.")
     frame_range = options.frame_range
     if frame_range is None:
-        frame_range = _resolve_export_frame_range(options.frame_range_mode, clip_options["scene"], warnings.append)
+        frame_range = resolve_export_frame_range(options.frame_range_mode, clip_options["scene"], warnings.append)
     if frame_range is not None:
         first, last = frame_range
         if not (isfinite(first) and isfinite(last) and first <= last):
@@ -751,14 +831,37 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
             auto_tpose=None,
             include_ik_goals=options.include_ik_goals,
             translation_dof_override=options.has_translation_dof,
+            context=context,
+            include_activation_tracks=options.include_activation_tracks,
             **clip_options,
         )
     else:
-        clip = export_generic_clip(action, armature, clip_type=clip_type, **clip_options)
-    if clip.unsupported_sections:
+        clip = export_generic_clip(
+            action, armature, clip_type=clip_type, context=context,
+            include_activation_tracks=options.include_activation_tracks, **clip_options
+        )
+    # Older Actions may still carry unmatched rows without a skipped-section
+    # record. Validate after path remapping and all exported tracks are known.
+    if clip.bindings:
+        keys = {binding_key(row) for row in transform_clip_bindings(clip.transform_tracks)}
+        keys.update(binding_key(float_clip_binding(track)) for track in clip.float_tracks)
+        verified = tuple(row for row in clip.bindings if binding_key(row) in keys)
+        if len(verified) != len(clip.bindings):
+            if overwrites_source:
+                _require_lossless_destination(("m_ClipBindingConstant",), clip_type)
+            if BINDING_COPY_WARNING not in warnings:
+                warnings.append(BINDING_COPY_WARNING)
+            clip.bindings = verified
+    blockers = tuple(dict.fromkeys((*clip.unsupported_sections, *context.export_blockers)))
+    if blockers:
         if overwrites_source:
-            _require_lossless_destination(clip.unsupported_sections)
-        warnings.append(f"The copy has unsupported sections ({', '.join(clip.unsupported_sections)}).")
+            _require_lossless_destination(blockers, clip_type, inputs=ExportPlanInputs(
+                clip_type, overwriting_source=True,
+                removed_humanoid_mappings=context.removed_humanoid_mappings,
+                missing_hierarchy_paths=context.missing_hierarchy_paths,
+                unsupported_sections=blockers,
+            ))
+        warnings.append(f"The copy has unsupported sections ({', '.join(blockers)}).")
     if options.loop_mode in {"ON", "OFF"}:
         clip.settings.loop_time = options.loop_mode == "ON"
     if frame_range is not None:
@@ -769,65 +872,17 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
             (last - origin) / clip.sample_rate,
             zero_origin=options.zero_origin,
             warn=None if overwrites_source else warnings.append,
+            context=context,
         )
     return clip
 
 
-def _resolve_export_slot(action, armature):
-    animation = armature.animation_data
-    count = object_slot_count(action)
-    if animation is not None and animation.action == action:
-        slot = active_action_slot(armature)
-        if slot is None and count == 1:
-            slot = find_action_slot(action, armature, "OBJECT")
-    else:
-        slot = find_action_slot(action, armature, "OBJECT")
-    if slot is None:
-        if count > 1:
-            raise ValueError("Select an Action slot")
-        # Flat Actions have a synthetic slot count and store their clip metadata on the Action.
-        if count == 1 and supports_slotted_actions():
-            raise ValueError("The Action has no compatible OBJECT slot for the armature")
-    return slot
-
-
-def resolve_export_slot(action, armature, *, scene=None):
-    """Resolve the binding that owns this rig's export metadata and linked path."""
-    if action is None or armature is None:
-        raise ValueError("Choose an existing Action")
-    slot = _resolve_export_slot(action, armature)
-    if not supports_slotted_actions():
-        if getattr(action, "id_root", "") == "KEY" or not any(
-            binding.target_id_type == "OBJECT" for binding in iter_action_slots(action)
-        ):
-            meshes = inspect_anim_target(armature, scene=scene).meshes.values()
-            if not rig_key_action_slots(action, meshes):
-                raise ValueError("The Action has no compatible slot for this armature")
-        return slot
-    if slot is not None or object_slot_count(action):
-        return slot
-    all_keys = {slot for slot in action.slots if slot.target_id_type == "KEY"}
-    if not all_keys:
-        return None
-    meshes = inspect_anim_target(armature, scene=scene).meshes.values()
-    rig_keys = {keys for mesh in meshes if (keys := mesh.data.shape_keys) is not None}
-    bindings = index_slot_bindings(bpy.data.shape_keys)
-    rig_slots = all_keys & rig_key_action_slots(action, meshes, bindings=bindings)
-    if not rig_slots:
-        raise ValueError("The Action has no compatible slot for this armature")
-    if any(bindings.owners.get((action, slot.handle), set()) - rig_keys for slot in rig_slots):
-        raise ValueError("The Action's ShapeKey slot is shared with another armature")
-    if rig_slots != all_keys:
-        if len(rig_slots) == 1:
-            return next(iter(rig_slots))
-        raise ValueError("The Action has no unambiguous slot for this armature")
-    return None
-
-
-def _update_export_link(action, slot, target, stamp, clip, rig, *, include_armature_prefix):
+def _update_export_link(action, slot, target, stamp, clip, rig, *, include_armature_prefix, context):
     ensure_clip_metadata_version(action, slot)
     set_clip_yaml_version(action, clip.yaml_version, slot)
-    store_exported_transform_bindings(action, slot, clip, rig, include_armature_prefix=include_armature_prefix)
+    store_exported_transform_bindings(
+        action, slot, clip, rig, include_armature_prefix=include_armature_prefix, context=context
+    )
     set_source_path(action, target.resolve(), slot)
     set_skipped_sections(action, (), slot)
     set_sync_stamp(action, stamp, slot)
@@ -836,15 +891,8 @@ def _update_export_link(action, slot, target, stamp, clip, rig, *, include_armat
     bump_cache_revision()
 
 
-INT_CURVE_DOWNGRADE_WARNING = "Unity YAML v6 drops integer curve flags (isIntCurve)."
-
-
 def _check_integer_curve_downgrade(clip, yaml_version, warnings, *, overwrites_source):
-    if yaml_version is None:
-        yaml_version = clip.yaml_version
-    if yaml_version != 6:
-        return
-    if any(track.is_int_curve for track in clip.float_tracks) or any(binding.is_int_curve for binding in clip.bindings):
+    if integer_curve_downgrade(clip, yaml_version):
         warnings.append(INT_CURVE_DOWNGRADE_WARNING)
         if overwrites_source:
             raise ValueError("Cannot overwrite the linked source with Unity YAML v6 because it drops isIntCurve.")
@@ -870,8 +918,8 @@ def export_anim_file(
     if options.clip_type == "HUMANOID":
         validate_target(armature, ClipType.HUMANOID)
     slot = resolve_export_slot(action, armature, scene=scene)
-    settings = stored_rig_options(armature)
     warnings: list[str] = []
+    context = ExportBuildContext()
     scene = scene or bpy.context.scene
     clip_options = dict(
         include_extra_transforms=options.include_extra_transforms,
@@ -883,18 +931,13 @@ def export_anim_file(
         warn=warnings.append,
         scene=scene,
     )
-    hierarchy = getattr(armature, "type", "ARMATURE") != "ARMATURE"
-    override = options.clip_type
-    if override is None and hierarchy:
-        override = getattr(settings, "object_clip_type", "AUTO")
-    clip_type = export_clip_type(action, settings, slot=slot, override=override)
-    validate_target(armature, clip_type)
+    clip_type = resolve_export_type(action, armature, slot, options)
     destination = target.resolve()
     if target.suffix.casefold() != ".anim" or destination.suffix.casefold() != ".anim":
         raise ValueError("The export destination must be an .anim file")
     linked_source = get_source_path(action, slot)
     baseline = get_sync_stamp(action, slot)
-    overwrites_source = _check_source_paths(action, linked_source, destination, _batch_names)
+    overwrites_source = _check_source_paths(action, linked_source, destination, _batch_names, clip_type)
     strict = overwrites_source or require_stamp_match
     if read_clip_metadata_schema_version(action, slot) > CLIP_METADATA_SCHEMA_VERSION:
         warning = "This Action uses a newer clip metadata version"
@@ -902,6 +945,7 @@ def export_anim_file(
             raise ExternalConflictError(warning)
         warnings.append(warning)
     try:
+        max_bytes = configured_max_anim_bytes()
         destination_stamp = None
         existing_clip = None
         if _batch_names is None:
@@ -909,7 +953,9 @@ def export_anim_file(
                 expected_stamp = baseline
                 if overwrites_source and baseline is None:
                     raise ExternalConflictError("The linked file has changed or has no verified baseline")
-            destination_stamp, existing_clip = _inspect_export_target(destination, expected_stamp)
+            destination_stamp, existing_clip = _inspect_export_target(
+                destination, expected_stamp, clip_type, max_bytes=max_bytes,
+            )
         overwriting = overwrites_source or destination_stamp is not None
         if check_copy_loss(action, slot, warnings, overwriting=overwriting):
             # Keep the original linked until the user repairs or explicitly clears the snapshot.
@@ -923,33 +969,51 @@ def export_anim_file(
             clip_options,
             warnings,
             overwrites_source=overwriting,
+            context=context,
         )
-        if existing_clip is not None and (protected := protected_components(existing_clip, preserved_by=clip)):
-            _require_lossless_destination(protected)
+        if existing_clip is not None and (protected := protected_components(
+            existing_clip, preserved_by=clip, editable_activation_paths=context.bridged_activation_paths
+        )):
+            _require_lossless_destination(protected, clip_type, inputs=ExportPlanInputs(
+                clip_type, overwriting_source=overwrites_source, protected_components=protected,
+            ))
         if (warning := _empty_export_warning(clip, target, new_file=_batch_names is not None)) is not None:
             warnings.append(warning)
         _check_integer_curve_downgrade(clip, options.yaml_version, warnings, overwrites_source=overwriting)
-        payload = write_anim_text(clip, yaml_version=options.yaml_version).encode("utf-8")
-        if warnings and report_warnings is not None:
-            report_warnings(tuple(warnings))
-            report_warnings = None
-        if options.yaml_version is not None:
-            clip.yaml_version = options.yaml_version
-        if _batch_names is None:
-            if (
-                target.resolve() != destination
-                or get_source_path(action, slot) != linked_source
-                or get_sync_stamp(action, slot) != baseline
-            ):
-                raise ExternalConflictError("The linked export destination changed; review the path again")
-            result = commit_file_with_backup(
-                target,
-                payload,
-                expected_stamp=destination_stamp,
-                require_stamp_match=True,
-            )
-        else:
-            target, result = commit_new_file(target.parent, target.stem, _batch_names, payload)
+        rig = inspect_anim_target(armature, scene=scene)
+        warnings.extend(find_blender_rename_risks(armature, rig, clip_object_paths(clip), scene=scene))
+        del existing_clip
+        with temporary_file(target.parent, prefix=".dotanim_", suffix=".tmp") as payload:
+            with payload.open("w", encoding="utf-8", newline="\n") as stream:
+                write_anim_stream(clip, stream, yaml_version=options.yaml_version)
+            size = payload.stat().st_size
+            if max_bytes is not None and size > max_bytes:
+                message = bpy.app.translations.pgettext_iface(
+                    "Export exceeds the safety limit ({limit} MiB). Raise Max .anim File Size (MiB) in Preferences "
+                    "before re-importing, overwriting or restoring this file.", edition_hooks.I18N_CONTEXT,
+                )
+                warnings.append(message.format(limit=max_bytes // (1024 * 1024)))
+            if warnings and report_warnings is not None:
+                report_warnings(tuple(warnings))
+                report_warnings = None
+            if options.yaml_version is not None:
+                clip.yaml_version = options.yaml_version
+            if _batch_names is None:
+                if (
+                    target.resolve() != destination
+                    or get_source_path(action, slot) != linked_source
+                    or get_sync_stamp(action, slot) != baseline
+                ):
+                    raise ExternalConflictError("The linked export destination changed; review the path again")
+                result = commit_file_from_path_with_backup(
+                    target,
+                    payload,
+                    max_bytes=max_bytes,
+                    expected_stamp=destination_stamp,
+                    require_stamp_match=True,
+                )
+            else:
+                target, result = commit_new_file(target.parent, target.stem, _batch_names, payload)
         if update_source_link:
             _update_export_link(
                 action,
@@ -957,8 +1021,9 @@ def export_anim_file(
                 target,
                 result.stamp,
                 clip,
-                inspect_anim_target(armature, scene=scene),
+                rig,
                 include_armature_prefix=options.include_armature_prefix,
+                context=context,
             )
         else:
             refresh_action_sync_status(action, slot)
@@ -976,9 +1041,12 @@ def export_anim_file(
     return ExportResult(clip, target, tuple(warnings), key_count=key_count, backup_saved=result.backup is not None)
 
 
-def _require_lossless_destination(sections):
-    raise ValueError(
-        f"Cannot overwrite the linked source with skipped sections ({', '.join(sections)}). Export to a different path."
+def _require_lossless_destination(sections, clip_type=ClipType.GENERIC, *, inputs=None):
+    if inputs is None:
+        inputs = ExportPlanInputs(clip_type, overwriting_source=True, skipped_sections=tuple(sections))
+    raise ExportBlockedError(
+        f"Cannot overwrite the linked source with skipped sections ({', '.join(sections)}). Export to a different path.",
+        build_export_plan(inputs),
     )
 
 
@@ -1015,9 +1083,10 @@ def restore_previous_export(
     if expected is None or (reviewed_stamp is not ... and reviewed_path is None):
         raise ExternalConflictError("The linked file has changed or has no verified baseline")
     linked_name = get_linked_action_name(action, slot)
-    restored, stamp = restore_backup_with_stamp(target, backup_id, expected_stamp=expected)
+    max_bytes = configured_max_anim_bytes()
+    restored, stamp = restore_backup_with_stamp(target, backup_id, expected_stamp=expected, max_bytes=max_bytes)
     try:
-        restored_skipped = parse_anim_file(target).overwrite_blockers
+        restored_skipped = parse_anim_file(target, max_bytes=max_bytes).overwrite_blockers
     except (ValueError, OSError):
         restored_skipped = (*get_skipped_sections(action, slot), "unverified_backup")
     set_skipped_sections(action, dict.fromkeys(restored_skipped), slot)
@@ -1028,6 +1097,12 @@ def restore_previous_export(
     bump_cache_revision()
     has_backup(target, use_cache=True)
     return target
+
+
+def skipped_export_plan(action, slot, skipped):
+    """Reject known lossy links before reading a possibly changed destination."""
+    clip_type = export_clip_type(action, None, slot=slot)
+    return build_export_plan(ExportPlanInputs(clip_type, overwriting_source=True, skipped_sections=skipped))
 
 
 def quick_reexport_action(
@@ -1045,9 +1120,10 @@ def quick_reexport_action(
         raise ValueError("Choose the original Action to re-export")
     slot = resolve_export_slot(action, armature, scene=scene)
     if skipped := get_skipped_sections(action, slot):
-        raise ValueError(
+        raise ExportBlockedError(
             f"Cannot Quick Re-Export: original clip had skipped sections ({', '.join(skipped)}); "
-            "use Export to save a new file"
+            "use Export to save a new file",
+            skipped_export_plan(action, slot, skipped),
         )
     target = resolve_linked_export_path(action, slot)
     if reviewed_path is not None and reviewed_path != target:
@@ -1056,7 +1132,7 @@ def quick_reexport_action(
         raise ValueError("This Action appears to be a copy or was renamed; confirm before overwriting")
     # A scripted overwrite captures the current bytes before serialization. A dialog supplies its earlier review.
     if allow_overwrite_conflict and confirmed_stamp is ...:
-        confirmed_stamp = capture_sync_stamp(target)
+        confirmed_stamp = capture_sync_stamp(target, max_bytes=configured_max_anim_bytes())
         if confirmed_stamp is None:
             raise ExternalConflictError("The linked file has changed or has no verified baseline")
     if confirmed_stamp is None and reviewed_path is None:
@@ -1091,6 +1167,7 @@ def batch_export_actions(
     options: ExportOptions,
     scene: bpy.types.Scene | None = None,
     report_warnings: Callable[[tuple[str, ...]], None] | None = None,
+    progress: Callable[[int], None] | None = None,
 ) -> BatchExportResult:
     """Export each Action to a unique filename in the chosen directory."""
     actions = list(actions)
@@ -1108,7 +1185,7 @@ def batch_export_actions(
         return BatchExportResult((), tuple((action.name, str(error)) for action in actions), ())
     options = replace(options, include_live_shapekeys=False)
     exported, failed, messages = [], [], []
-    for action in actions:
+    for index, action in enumerate(actions, 1):
         name = action.name
         try:
             target = target_dir / f"{action_filename_stem(name)}.anim"
@@ -1122,6 +1199,8 @@ def batch_export_actions(
         else:
             exported.append(result.path)
             messages.extend(result.warnings)
+        if progress is not None:
+            progress(index)
     bump_cache_revision()
     refresh_clip_list_cache(armature, scene=scene)
     return BatchExportResult(tuple(exported), tuple(failed), tuple(messages))

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run with Blender --background --factory-startup --python-exit-code 1 --python."""
 
+from math import pi
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 sys.path.insert(0, str(next(p for p in Path(__file__).resolve().parents if (p / "dotanim").is_dir())))
 sys.path.insert(0, str(Path(sys.path[0]) / "tests"))
@@ -21,7 +22,7 @@ from dotanim.core.ir import AnimClipIR, AnimEvent, ClipType, FloatTrack, Keyfram
 from dotanim.core.math_utils import CAMERA_LOCAL_OFFSET_MAT4, compose_trs, unity_euler_to_quat
 from dotanim.pipeline.clip_switcher import delete_rig_action, switch_rig_action
 from dotanim.pipeline.generic_pipeline import export_generic_clip, import_generic_clip
-from dotanim.pipeline.options import ExportOptions, ImportOptions
+from dotanim.pipeline.options import ExportBuildContext, ExportOptions, ImportOptions
 from dotanim.pipeline.service import export_anim_file, import_anim_file, quick_reexport_action
 from dotanim.platform.action_io import active_action_slot, companion_actions, supports_slotted_actions
 from dotanim.ui import common, panels
@@ -212,10 +213,11 @@ class Hierarchy(unittest.TestCase):
         for obj in (root, camera):
             self.assertIsNone(obj.animation_data)
         for mode in ("FCURVE", "DEPSGRAPH"):
-            exported = export_generic_clip(action, root, evaluation_mode=mode)
+            ctx = ExportBuildContext()
+            exported = export_generic_clip(action, root, evaluation_mode=mode, context=ctx)
             self.verify(exported, clip)
             self.assertEqual(exported.float_tracks, clip.float_tracks)
-            self.assertEqual(len(exported.passthrough_sections), 4)
+            self.assertEqual(len(ctx.passthrough_sections), 4)
             for obj in (root, camera):
                 self.assertIsNone(obj.animation_data)
 
@@ -243,6 +245,93 @@ class Hierarchy(unittest.TestCase):
                 abs(sum(a * b for a, b in zip((quat[3], *quat[:3]), expected, strict=True))), 1, places=5
             )
             self.assertAlmostEqual(result.scale[1][-1].value, 6, delta=1e-4)
+
+    def test_scale_only_with_delta_rotations_and_parent_inverses(self):
+        root = self.obj("ScaleRoot", parent=self.obj("Outside"))
+        root.matrix_parent_inverse = Matrix.Rotation(.7, 4, "Y") @ Matrix.Diagonal((2, 3, 1, 1))
+        root.rotation_euler = (.3, -.2, .1)
+        root.delta_rotation_euler = (-.1, .25, .4)
+        child = self.obj("ScaleCamera", bpy.data.cameras.new("ScaleLens"), root)
+        child.matrix_parent_inverse = Matrix.Translation((1, 2, 3))
+        child.rotation_mode = "QUATERNION"
+        child.rotation_quaternion = Quaternion((1, 0, 0), .3)
+        child.delta_rotation_quaternion = Quaternion((0, 1, 0), -.5)
+        child.delta_scale = (1, -2, .5)
+        for obj in (root, child):
+            for frame, scale in ((1, (1, -2, 3)), (3, (1, 2, -3))):
+                obj.scale = scale
+                obj.keyframe_insert("scale", frame=frame)
+        action = root.animation_data.action
+        for mode in ("FCURVE", "DEPSGRAPH"):
+            clip = export_generic_clip(action, root, evaluation_mode=mode)
+            tracks = {t.path: t for t in clip.transform_tracks}
+            self.assertEqual(set(tracks), {"", child.name})
+            for path, expected in (("", (1, 3, -2)), (child.name, (1, 4, 1.5))):
+                track = tracks[path]
+                self.assertIsNone(track.rotation, (mode, path))
+                for tick, factor in enumerate((1, 0, -1)):
+                    values = [evaluate_curve(axis, tick / clip.sample_rate) for axis in track.scale]
+                    target = (1, expected[1] * factor, expected[2] * factor)
+                    self.assertLess((Vector(values) - Vector(target)).length, 1e-5, (mode, path, tick))
+
+    def test_keyed_rotation_keeps_mirrored_camera_scale(self):
+        root = self.obj("MirroredCamera", bpy.data.cameras.new("MirrorLens"))
+        track = transform("")
+        track.scale = channels((1, -2, 3), (1, -2, -3))
+        clip = AnimClipIR("Mirror", sample_rate=24, transform_tracks=[track])
+        action = import_generic_clip(clip, root, rotation_mode="QUATERNION")
+        for mode in ("FCURVE", "DEPSGRAPH"):
+            output = export_generic_clip(action, root, evaluation_mode=mode)
+            self.verify(output, clip)
+            (result,) = output.transform_tracks
+            for time in (0, .5, 1):
+                for source, exported in zip(track.scale, result.scale, strict=True):
+                    self.assertAlmostEqual(evaluate_curve(source, time), evaluate_curve(exported, time), places=5)
+
+    def test_rotated_child_inverse_keeps_unkeyed_rotation_and_scale_signs(self):
+        root = self.obj("Parent")
+        root.keyframe_insert("location", frame=1)
+        child = self.obj("MirroredChild", parent=root)
+        child.rotation_mode = "QUATERNION"
+        child.rotation_quaternion = Quaternion((1, 0, 0), .3)
+        child.delta_rotation_quaternion = Quaternion((0, 0, 1), -.5)
+        child.delta_scale = (1, -1, 2)
+        child.scale = (1, 2, -1.5)
+        child.keyframe_insert("scale", frame=1)
+        base = (child.delta_rotation_quaternion @ child.rotation_quaternion).to_matrix().to_4x4()
+        # A half turn around a local axis also looks diagonal in the unkeyed frame.
+        half_turn = base @ Matrix.Rotation(pi, 4, "X") @ base.transposed()
+        for inverse in (Matrix.Rotation(.6, 4, "Y"), half_turn):
+            child.matrix_parent_inverse = inverse
+            expected = BASIS.transposed() @ inverse @ base @ BASIS
+            for mode in ("FCURVE", "DEPSGRAPH"):
+                clip = export_generic_clip(root.animation_data.action, root, evaluation_mode=mode)
+                track = next(t for t in clip.transform_tracks if t.path == child.name)
+                self.assertIsNotNone(track.rotation)
+                x, y, z, w = (axis[0].value for axis in track.rotation)
+                self.assertMatrix(Quaternion((w, x, y, z)).to_matrix().to_4x4(), expected)
+                scale = Vector([axis[0].value for axis in track.scale])
+                self.assertLess((scale - Vector((1, -3, -2))).length, 1e-5, mode)
+
+    def test_child_shear_uses_polar_rotation_and_signed_diagonal(self):
+        root = self.obj("ShearRoot")
+        child = self.obj("Sheared", parent=root)
+        root.keyframe_insert("location", frame=1)
+        rotation = Matrix.Rotation(.4, 4, "Y")
+        # Symmetric positive-definite stretch has identity polar rotation.
+        stretch = Matrix(((2, .5, 0, 0), (.5, 3, 0, 0), (0, 0, 4, 0), (0, 0, 0, 1)))
+        child.matrix_parent_inverse = rotation @ stretch
+        child.scale = (1, -1, 1)
+        child.keyframe_insert("scale", frame=1)
+        action = root.animation_data.action
+        for mode in ("FCURVE", "DEPSGRAPH"):
+            clip = export_generic_clip(action, root, evaluation_mode=mode)
+            track = next(t for t in clip.transform_tracks if t.path == child.name)
+            self.assertIsNotNone(track.rotation)
+            scale = Vector([axis[0].value for axis in track.scale])
+            self.assertLess((scale - Vector((2, 4, -3))).length, 1e-5, mode)
+            x, y, z, w = (axis[0].value for axis in track.rotation)
+            self.assertMatrix(Quaternion((w, x, y, z)).to_matrix().to_4x4(), BASIS.transposed() @ rotation @ BASIS)
 
     def test_constrained_child_and_deleted_binding(self):
         root = self.obj("ConstraintRoot")
@@ -339,7 +428,7 @@ class Hierarchy(unittest.TestCase):
                 count = sum(getattr(fn, "__module__", "").startswith("dotanim") for fn in group)
                 if count:
                     handlers.append((name, count))
-        self.assertEqual(handlers, [("load_post", 1)])
+        self.assertEqual(handlers, [("load_post", 1), ("redo_post", 1), ("undo_post", 1)])
 
 
 if __name__ == "__main__":

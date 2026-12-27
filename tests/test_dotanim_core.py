@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Standalone core tests. Run with python -m unittest discover -s tests."""
 
-from io import BytesIO
+from io import BytesIO, StringIO
 from math import acos, inf, isfinite, isnan
 import os
 from pathlib import Path
@@ -15,7 +15,7 @@ import _core_import  # noqa: F401 - expose standalone modules before importing d
 
 from dotanim.core.codec import (
     AnimHeaderPreview, inspect_anim_header, inspect_anim_preview, parse_anim_file, parse_anim_text, parse_clip,
-    write_anim_file, write_anim_text,
+    write_anim_file, write_anim_stream, write_anim_text,
 )
 from dotanim.core.yaml_lexer import parse_bool, parse_float, parse_vector, read_bounded_text
 from dotanim.core.evaluator import align_keys, bezier_parameter, evaluate_curve
@@ -31,7 +31,252 @@ from dotanim.core.ir import AnimClipIR, AnimEvent, ClipSettings, ClipType, Float
 from dotanim.core.math_utils import compose_trs, quat_dot, unity_keyframes_to_blender_bezier
 
 
+class FbxBoneBasis(unittest.TestCase):
+    def test_bone_mirror_is_an_involution_and_preserves_composition(self):
+        from dotanim.core.math_utils import (
+            blender_bone_pos_to_unity, blender_bone_quat_to_unity, blender_bone_scale_to_unity,
+            mat4_mul, quat_mul, quat_normalize,
+            unity_bone_pos_to_blender, unity_bone_quat_to_blender, unity_bone_scale_to_blender,
+        )
+
+        position = (1.5, -2., 3.)
+        a = quat_normalize((1., 2., -3., 4.))
+        b = quat_normalize((5., -4., 3., 2.))
+        mirror = compose_trs((0., 0., 0.), (1., 0., 0., 0.), (-1., 1., 1.))
+        for to_pos, to_quat, to_scale in (
+            (unity_bone_pos_to_blender, unity_bone_quat_to_blender, unity_bone_scale_to_blender),
+            (blender_bone_pos_to_unity, blender_bone_quat_to_unity, blender_bone_scale_to_unity),
+        ):
+            self.assertEqual(to_pos(position), (-1.5, -2., 3.))
+            self.assertEqual(to_pos(to_pos(position)), position)
+            self.assertEqual(to_quat(a), (a[0], a[1], -a[2], -a[3]))
+            self.assertEqual(to_quat(to_quat(a)), a)
+            self.assertEqual(to_quat(quat_mul(a, b)), quat_mul(to_quat(a), to_quat(b)))
+            for scale in ((.25, 2., 3.), (-1., 2., .75), (1., -2., -3.)):
+                self.assertEqual(to_scale(scale), scale)
+                expected = mat4_mul(mat4_mul(mirror, compose_trs(position, a, scale)), mirror)
+                self.assertEqual(compose_trs(to_pos(position), to_quat(a), to_scale(scale)), expected)
+
+
+class GenericRootMotion(unittest.TestCase):
+    def test_mixed_scalar_and_packed_rotation_conflicts_are_path_scoped(self):
+        for field, width, attribute in (('rotation', 4, 'localEulerAnglesRaw.z'),
+                                        ('rotation', 4, 'localEulerAnglesBaked.x'),
+                                        ('euler', 3, 'm_LocalRotation.w')):
+            packed = TransformTrack('Bone', **{field: tuple([Keyframe(0, 1)] for _ in range(width))})
+            for path in ('Bone', 'Other'):
+                with self.subTest(field=field, attribute=attribute, path=path):
+                    scalar = FloatTrack(path, attribute, 4, [Keyframe(0, 1)])
+                    clip = AnimClipIR('Mixed', transform_tracks=[packed], float_tracks=[scalar])
+                    parsed = parse_anim_text(write_anim_text(clip))
+                    self.assertEqual('dual rotation/euler curves' in parsed.unsupported_sections, path == 'Bone')
+        scalars = [FloatTrack('', name, 4, [Keyframe(0, 1)])
+                   for name in ('m_LocalRotation.w', 'localEulerAnglesRaw.x')]
+        parsed = parse_anim_text(write_anim_text(AnimClipIR('Scalar', float_tracks=scalars)))
+        self.assertIn('dual rotation/euler curves', parsed.overwrite_blockers)
+
+    def test_multiline_string_fields_block_overwrite_and_keep_following_fields(self):
+        for start in ('', 'Parent', '|-', '|', '>', '>-'):
+            with self.subTest(start=start):
+                parsed = parse_anim_text(f'''AnimationClip:
+  m_PositionCurves:
+  - path: {start}
+      Child
+  m_FloatCurves:
+  - path: {start}
+      Parent/Child
+    attribute: Skipped
+    classID: 114
+  - path: Sibling
+    attribute: Enabled
+    classID: 114
+  m_Events:
+  - time: 0
+    data: {start}
+      Hello world
+    intParameter: 42
+''')
+                for section in ('m_PositionCurves', 'm_FloatCurves', 'm_Events'):
+                    self.assertIn(section, parsed.overwrite_blockers)
+                self.assertEqual(parsed.events[0].int_parameter, 42)
+                self.assertEqual(parsed.transform_tracks, [])
+                self.assertEqual([track.path for track in parsed.float_tracks], ['Sibling'])
+                self.assertEqual(parsed.float_tracks[0].attribute, 'Enabled')
+        single = parse_anim_text('AnimationClip:\n  m_Events:\n  - data: "|-"\n    time: 0\n')
+        self.assertEqual(single.overwrite_blockers, ())
+        self.assertEqual(single.events[0].data, '|-')
+
+    def test_v6_binding_requires_one_class_identifier(self):
+        header = 'AnimationClip:\n  serializedVersion: 6\n  m_ClipBindingConstant:\n    genericBindings:\n'
+        for version in ('', 'serializedVersion: 2\n      '):
+            row = header + f'    - {version}path: 123\n      attribute: 1\n'
+            for ids in ('classID: 4', 'typeID: 4', 'classID: 4\n      typeID: 4', ''):
+                with self.subTest(version=version, ids=ids):
+                    clip = parse_anim_text(row + '      ' + ids + '\n')
+                    if ids in ('classID: 4', 'typeID: 4'):
+                        self.assertEqual(clip.unsupported_sections, ())
+                        binding, = clip.bindings
+                        self.assertEqual((binding.path, binding.attribute, binding.class_id), (123, 1, 4))
+                    else:
+                        self.assertEqual(clip.unsupported_sections, ('m_ClipBindingConstant',))
+                        self.assertFalse(clip.bindings)
+
+    def test_v6_runtime_bindings_require_verified_track_keys(self):
+        from dotanim.core.codec.yaml_bindings import binding_hash
+
+        path = 'path_123'
+        source = (
+            'AnimationClip:\n  serializedVersion: 6\n  m_SampleRate: 24\n  m_PositionCurves:\n'
+            '  - curve:\n      m_Curve:\n      - time: 0\n        value: {x: 1, y: 2, z: 3}\n'
+            f'    path: {path}\n'
+        )
+        table = source + '  m_ClipBindingConstant:\n    genericBindings:\n'
+        self.assertFalse(parse_anim_text(source).overwrite_blockers)
+        for field in ('typeID', 'classID'):
+            row = f'    - path: {binding_hash(path)}\n      attribute: 1\n      {field}: 4\n      customType: 22\n'
+            valid = parse_anim_text(table + row)
+            self.assertFalse(valid.overwrite_blockers)
+            self.assertEqual(valid.bindings[0].custom_type, 22)
+            self.assertEqual(parse_anim_text(write_anim_text(valid)).bindings, valid.bindings)
+            for invalid in (row.replace(str(binding_hash(path)), '123'), row.replace('attribute: 1', 'attribute: 3'),
+                            row.replace(str(binding_hash(path)), 'abc'), row + '      isIntCurve: 7\n',
+                            row.replace(str(binding_hash(path)), str(binding_hash(path) + 2**32)),
+                            row + row, row + row.replace('22\n', '0\n'), row + '      attribute: 1\n',
+                            row.replace(f'{field}: 4', 'isPPtrCurve: 1')):
+                with self.subTest(row=invalid):
+                    parsed = parse_anim_text(table + invalid)
+                    self.assertEqual(parsed.overwrite_blockers, ('m_ClipBindingConstant',))
+                    self.assertEqual(parsed.transform_tracks, valid.transform_tracks)
+                    self.assertEqual(write_anim_text(parsed).count('      attribute: '), 1)
+
+    def test_packed_rotation_holds_only_the_stepped_interval(self):
+        from math import nextafter
+        from dotanim.core.evaluator import evaluate_quaternion_channels, packed_rotation_samples
+
+        left, right = .2500019, .5166683
+        channels = tuple([
+            Keyframe(left, a, out_slope=outgoing, weighted_mode=2, out_weight=.25),
+            Keyframe(right, b, in_slope=incoming, out_slope=.2), Keyframe(1, c),
+        ] for a, b, c, outgoing, incoming in zip(
+            (0, 0, -.3135, .9496), (0, 0, -.0071, 1), (0, 0, .6, .8),
+            (0, 0, 1.798, .5955), (-inf, inf, .30540004, .0024000765), strict=True,
+        ))
+        clip = AnimClipIR('Packed', transform_tracks=[TransformTrack('Bone', rotation=channels)])
+        original = write_anim_text(clip)
+        times = [left, .5083333, nextafter(right, left), right, .75]
+
+        def sample(curves):
+            return evaluate_quaternion_channels([(keys, 2, 2) for keys in curves], times)
+
+        scalar = sample(channels)
+        held = sample(packed_rotation_samples(channels))
+        self.assertEqual(held[:3], [scalar[0]] * 3)
+        self.assertAlmostEqual(held[1][2], -.3134965, places=6)
+        self.assertNotEqual(scalar[1], held[1])
+        self.assertEqual(held[3:], scalar[3:])
+        self.assertNotEqual(held[3], held[4])
+        self.assertEqual(write_anim_text(clip), original)
+        self.assertEqual(channels[0][1].in_slope, -inf)
+        partial = (*channels[:3], [])
+        staggered = (*channels[:3], [Keyframe(0, 1), *channels[3][1:]])
+        for curves in (partial, staggered):
+            self.assertIs(packed_rotation_samples(curves), curves)
+        for keys in channels[:2]:
+            keys[1].in_slope = 0
+        self.assertIs(packed_rotation_samples(channels), channels)
+        channels[0][0].out_slope = -inf
+        self.assertEqual(sample(packed_rotation_samples(channels)), held)
+
+    def test_parser_and_preview_classification(self):
+        keys = [Keyframe(0, .25)]
+        root = TransformTrack('', position=(keys, keys, keys))
+        bone = TransformTrack('Hips', position=(keys, keys, keys))
+        scalar = FloatTrack('Hips', 'm_LocalPosition.x', 4, keys)
+        motion = [FloatTrack('', name, 95, keys) for name in ('RootT.x', 'RootQ.w')]
+        generic, human = ClipType.GENERIC, ClipType.HUMANOID
+        cases = [
+            ([bone], motion, generic), ([root, bone], motion, generic), ([root], motion, human),
+            ([], motion, human), ([], [*motion, scalar], generic),
+            ([bone], [FloatTrack('', 'MotionQ.z', 95, keys)], generic),
+            ([bone], [*motion, FloatTrack('', 'Spine Front-Back', 95, keys)], ClipType.LEGACY),
+        ]
+        for name in ('Spine Front-Back', 'LeftFootQ.w', 'ChestTDOF.x'):
+            cases.append(([bone], [*motion, FloatTrack('', name, 95, keys)], human))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'motion.anim')
+            for tracks, floats, expected in cases:
+                text = write_anim_text(AnimClipIR('Motion', expected, 24, tracks, floats))
+                for padded in (False, True):
+                    with self.subTest(paths=[t.path for t in tracks], last=floats[-1].attribute, padded=padded):
+                        data = text + ('# padding\n' * 53000 if padded else '')
+                        path.write_bytes(data.encode())
+                        self.assertEqual(parse_anim_text(data).clip_type, expected)
+                        self.assertEqual(parse_anim_file(path).clip_type, expected)
+                        preview = inspect_anim_preview(path)
+                        self.assertEqual(preview.complete, not padded)
+                        kind = expected.value.title()
+                        if padded and expected != ClipType.LEGACY and (expected == generic or tracks == [root]):
+                            kind = 'Type pending import'
+                        self.assertEqual(preview.clip_type, kind)
+
+    def test_preview_finds_muscle_beyond_first_window_after_root_motion(self):
+        head = ('AnimationClip:\n  m_Legacy: 0\n  m_PositionCurves:\n  - path: Hips\n'
+                '  m_FloatCurves:\n  - attribute: RootT.x\n    classID: 95\n  - curve:\n')
+        middle = '    # padding\n' * 12000 + '    attribute: Spine Front-Back\n    classID: 95\n  m_SampleRate: 24\n'
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'hybrid.anim')
+            path.write_bytes((head + middle + '# padding\n' * 53000).encode())
+            self.assertEqual(inspect_anim_preview(path).clip_type, 'Humanoid')
+
+
 class QuaternionSamplingTests(unittest.TestCase):
+    def test_staggered_root_quaternion_keeps_wrapped_component_period(self):
+        from dotanim.core.evaluator import align_quaternion_keys
+        from dotanim.core.math_utils import quat_normalize
+        from math import degrees
+
+        x = [Keyframe(1, 0), Keyframe(2, .6)]
+        w = [Keyframe(t, value) for t, value in enumerate((-1, 1, .8, 1))]
+        channels = (x, [], [], w)
+        for mode in (1, 3, 0, 4):
+            modes = [(2, mode), (2, 2), (2, 2), (2, 2)]
+            aligned = align_quaternion_keys(channels, modes)
+            for time in (0, .5, 1, 1.5, 2, 2.00001, 2.25, 2.50, 2.75, 3, 3.25, 4.75):
+                with self.subTest(mode=mode, time=time):
+                    expected = quat_normalize((evaluate_curve(x, time, 2, mode), 0, 0,
+                                               evaluate_curve(w, time) if time >= 1 else 1))
+                    actual = quat_normalize(tuple(evaluate_curve(keys, time, *wrap)
+                                                  for keys, wrap in zip(aligned, modes, strict=True)))
+                    self.assertLess(degrees(2 * acos(min(1., abs(quat_dot(actual, expected))))), 1e-4)
+
+    def test_exterior_sign_change_keeps_repeated_segments_and_seams(self):
+        from dotanim.core.evaluator import align_quaternion_keys
+
+        x = [Keyframe(1, .1, out_slope=.1, weighted_mode=2, out_weight=.48),
+             Keyframe(1.4, .4, out_slope=.2), Keyframe(2, .6)]
+        w = [Keyframe(t, value) for t, value in enumerate((-1, 1, .8, 1, 1))]
+        for mode in (0, 1):
+            modes = [(2, mode), (2, 2), (2, 2), (2, 2)]
+            aligned = align_quaternion_keys((x, [], [], w), modes)[0]
+            self.assertAlmostEqual(evaluate_curve(aligned, 0), .1)
+            for time in (1, 1.25, 2, 2.001, 2.25, 2.6, 2.99, 3, 3.25, 3.75, 4):
+                with self.subTest(mode=mode, time=time):
+                    self.assertAlmostEqual(evaluate_curve(aligned, time), -evaluate_curve(x, time, 2, mode), places=10)
+
+    def test_fractional_wrapped_knots_keep_split_tangents_and_reversed_steps(self):
+        from dotanim.core.evaluator import align_quaternion_keys
+
+        w = [Keyframe(-.5, 1), Keyframe(-.3, -1), Keyframe(.9, -1)]
+        for mode in (0, 1):
+            for slope in (1.5, inf):
+                x = [Keyframe(.1, .1), Keyframe(.18, .4, out_slope=slope), Keyframe(.3, .6)]
+                modes = [(mode, mode), (2, 2), (2, 2), (2, 2)]
+                aligned = align_quaternion_keys((x, [], [], w), modes)[0]
+                for time in (-.29, -.23, -.15, -.05, .15, .31, .47, .55, .62, .78, .89):
+                    with self.subTest(mode=mode, slope=slope, time=time):
+                        self.assertAlmostEqual(evaluate_curve(aligned, time),
+                                               -evaluate_curve(x, time, mode, mode), places=10)
+
     def test_staggered_knots_flip_all_components(self):
         from dotanim.core.evaluator import align_quaternion_keys, evaluate_quaternion_channels
 
@@ -225,6 +470,26 @@ class CoreRoundTrips(unittest.TestCase):
     def test_invalid_yaml_version_raises_value_error(self):
         with self.assertRaisesRegex(ValueError, r'serializedVersion must be an integer.*oops'):
             parse_anim_text('AnimationClip:\n  serializedVersion: oops\n')
+
+    def test_unlimited_streaming_and_overwrite_limit(self):
+        clip = AnimClipIR('Streaming')
+        stream = StringIO()
+        write_anim_stream(clip, stream)
+        self.assertEqual(stream.getvalue(), write_anim_text(clip))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'stream.anim')
+            write_anim_file(clip, path)
+            original = path.read_bytes()
+            with self.assertRaisesRegex(ValueError, 'size limit'):
+                write_anim_file(AnimClipIR('Too small'), path, max_bytes=len(original) - 1)
+            self.assertEqual(path.read_bytes(), original)
+            with patch('dotanim.core.codec.yaml_parser.read_anim_bytes', side_effect=AssertionError):
+                write_anim_file(clip, path, max_bytes=None)
+                self.assertEqual(parse_anim_file(path, max_bytes=None).name, clip.name)
+                path.write_bytes(original + b'--- !u!1 &1\n' + b'# comment\n' * 16000 + b'\0')
+                for limit in (None, path.stat().st_size):
+                    with self.assertRaises(ValueError):
+                        parse_anim_file(path, max_bytes=limit)
 
     def test_parse_anim_file_size_limit(self):
         text = b'AnimationClip:\n  m_Name: Sized Clip\n'
@@ -963,13 +1228,13 @@ class CoreRoundTrips(unittest.TestCase):
 ''')
         event, = clip.events
         track, = clip.float_tracks
-        self.assertEqual(event.object_reference_parameter,
+        self.assertEqual(event.object_reference_parameter.to_yaml(),
                          '{fileID: 2100000, guid: fed32122222222222222222222222222, type: 2}')
-        self.assertEqual(clip.settings.additive_reference_pose_clip,
+        self.assertEqual(clip.settings.additive_reference_pose_clip.to_yaml(),
                          '{fileID: 7400000, guid: def45611111111111111111111111111, type: 2}')
         self.assertTrue(clip.settings.has_additive_reference_pose)
         self.assertEqual(event.function_name, 'ApplyReference')
-        self.assertEqual(track.script,
+        self.assertEqual(track.script.to_yaml(),
                          '{fileID: 11500000, guid: abc12300000000000000000000000000, type: 3}')
         self.assertEqual(parse_anim_text(write_anim_text(clip)), clip)
 
@@ -990,9 +1255,9 @@ class CoreRoundTrips(unittest.TestCase):
       type: 2}
     functionName: ApplyReference
 ''')
-        self.assertEqual(clip.float_tracks[0].script, '{fileID: 11500000, guid: deadbeef, type: 3}')
-        self.assertEqual(clip.settings.additive_reference_pose_clip, '{fileID: 7400000, guid: "abc #def}", type: 2}')
-        self.assertEqual(clip.events[0].object_reference_parameter, "{fileID: 2100000, guid: 'fed'' #321}', type: 2}")
+        self.assertEqual(clip.float_tracks[0].script.to_yaml(), '{fileID: 11500000, guid: deadbeef, type: 3}')
+        self.assertEqual(clip.settings.additive_reference_pose_clip.to_yaml(), '{fileID: 7400000, guid: "abc #def}", type: 2}')
+        self.assertEqual(clip.events[0].object_reference_parameter.to_yaml(), "{fileID: 2100000, guid: 'fed'' #321}', type: 2}")
         with self.assertRaisesRegex(ValueError, 'Invalid Unity object reference'):
             write_anim_text(clip)
 
@@ -1012,6 +1277,61 @@ class CoreRoundTrips(unittest.TestCase):
             self.assertAlmostEqual(key.out_slope, slope, places=8)
             self.assertEqual(key.weighted_mode, 3)
         self.assertEqual((keys[0].out_weight, keys[1].in_weight), (.65, .18))
+
+    def test_align_periodic_derivatives_and_unweighted_subdivision(self):
+        for weighted in (False, True):
+            keys = [Keyframe(0, 0, out_slope=3), Keyframe(1, 0, in_slope=-1)]
+            if weighted:
+                keys[0].weighted_mode, keys[0].out_weight = 2, .45
+                keys[1].weighted_mode, keys[1].in_weight = 1, .15
+            for mode in (0, 1, 3, 4):
+                with self.subTest(weighted=weighted, mode=mode):
+                    times = [-1, -.8, -.3, 0, .6, 1, 1.2, 1.7, 2]
+                    aligned = align_keys(keys, times, mode, mode)
+                    if not weighted:
+                        self.assertTrue(all(key.weighted_mode == 0 for key in aligned))
+                    for index in (1, 2, 4, 6, 7):
+                        key = aligned[index]
+                        h = 1e-6
+                        slope = (evaluate_curve(keys, key.time + h, mode, mode)
+                                 - evaluate_curve(keys, key.time - h, mode, mode)) / (2 * h)
+                        self.assertAlmostEqual(key.in_slope, slope, places=8)
+                        self.assertAlmostEqual(key.out_slope, slope, places=8)
+                    for i in range(-99, 200):
+                        time = i / 100
+                        self.assertAlmostEqual(evaluate_curve(aligned, time),
+                                               evaluate_curve(keys, time, mode, mode), places=11)
+
+    def test_align_fractional_ping_pong_turns(self):
+        keys = [Keyframe(.1, 0, out_slope=2), Keyframe(.1 + .2, 1, in_slope=3)]
+        times = [.1 + i * .2 for i in range(-4, 5)]
+        aligned = align_keys(keys, times, 0, 0)
+        for i, key in enumerate(aligned[1:-1], 1):
+            self.assertEqual((key.in_slope, key.out_slope), (3, -3) if i % 2 else (-2, 2))
+
+    def test_align_sparse_periodic_knots_across_seams(self):
+        keys = [Keyframe(0, 0), Keyframe(1, 1)]
+        for mode, sign in ((0, -1), (1, 1)):
+            aligned = align_keys(keys, [-2, -.25, 0, 1, 1.25, 3], mode, mode)
+            for key in (aligned[1], aligned[-2]):
+                self.assertAlmostEqual(key.in_slope, sign * 1.125)
+                self.assertAlmostEqual(key.out_slope, sign * 1.125)
+        clamped = align_keys(keys, [-1, 0, .25, 1, 2], 2, 2)
+        self.assertEqual((clamped[0].out_slope, clamped[-1].in_slope), (0, 0))
+
+    def test_weights_clamp_only_during_evaluation_and_handle_conversion(self):
+        for outgoing, incoming in ((-.5, 2.5), (2.5, -.5), (.2, .6)):
+            keys = [Keyframe(0, 0, weighted_mode=2, out_weight=outgoing),
+                    Keyframe(1, 1, weighted_mode=1, in_weight=incoming)]
+            values = [evaluate_curve(keys, i / 100) for i in range(101)]
+            self.assertEqual(values, sorted(values))
+            points = unity_keyframes_to_blender_bezier(keys, 30, 0)
+            self.assertEqual(len(points), 2)
+            self.assertAlmostEqual(points[0].handle_right[0], 30 * min(1, max(0, outgoing)))
+            self.assertAlmostEqual(points[1].handle_left[0], 30 * (1 - min(1, max(0, incoming))))
+            for point in points:
+                self.assertTrue(all(map(isfinite, (*point.handle_left, *point.handle_right))))
+            self.assertEqual((keys[0].out_weight, keys[1].in_weight), (outgoing, incoming))
 
     def test_curve_infinity(self):
         keys = [Keyframe(0, 0, out_slope=4), Keyframe(1, 4, in_slope=4)]
@@ -1539,7 +1859,7 @@ class Wave3CodecTests(unittest.TestCase):
                 text = write_anim_text(AnimClipIR('Valid reference', events=[
                     AnimEvent(function_name='Notify', object_reference_parameter=reference),
                 ]))
-                self.assertEqual(parse_anim_text(text).events[0].object_reference_parameter, reference)
+                self.assertEqual(parse_anim_text(text).events[0].object_reference_parameter.to_yaml(), reference)
 
     def test_flow_curve_and_block_scalar_are_marked_without_literal_event_data(self):
         text = """AnimationClip:

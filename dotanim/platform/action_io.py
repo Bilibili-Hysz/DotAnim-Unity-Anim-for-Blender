@@ -16,18 +16,19 @@ from typing import TYPE_CHECKING, Protocol
 import bpy
 
 from ..core.math_utils import BezierPoint
+from . import blend_schema as schema
 
 SUPPORTS_SLOTTED_ACTIONS = hasattr(bpy.types.Action, "slots")
 if not SUPPORTS_SLOTTED_ACTIONS:
     # Blender can expose RNA properties on instances and in bl_rna only.
     SUPPORTS_SLOTTED_ACTIONS = "slots" in getattr(getattr(bpy.types.Action, "bl_rna", None), "properties", ())
-_LEGACY_OBJECT_ACTIONS = "dotanim_child_actions"
-_HIERARCHY_SLOTS = "dotanim_hierarchy_slots"
-_LEGACY_KEY_ACTIONS = "unity_anim_legacy_key_actions"
-_LEGACY_COMPANION_FLAG = "_dotanim_companion_only"
-_KEY_OWNER = "_dotanim_key_owner"
-_KEY_OWNERS = "_dotanim_key_owners"
-LEGACY_SLOT_NAME = "unity_anim_legacy_slot_name"
+_LEGACY_OBJECT_ACTIONS = schema.LEGACY_OBJECT_ACTIONS
+_HIERARCHY_SLOTS = schema.HIERARCHY_SLOTS
+_LEGACY_KEY_ACTIONS = schema.LEGACY_KEY_ACTIONS
+_LEGACY_COMPANION_FLAG = schema.LEGACY_COMPANION_FLAG
+_KEY_OWNER = schema.KEY_OWNER
+_KEY_OWNERS = schema.KEY_OWNERS
+LEGACY_SLOT_NAME = schema.LEGACY_SLOT_NAME
 _ALL_SLOTS = object()
 POSE_CHANNEL_DEFAULTS = {
     "location": (0.0, 0.0, 0.0),
@@ -111,6 +112,11 @@ def iter_slot_channelbags(action: bpy.types.Action, slot: ActionSlot | None) -> 
         for strip in layer.strips:
             if strip.type == "KEYFRAME" and (bag := strip.channelbag(slot)) is not None:
                 yield bag
+
+
+def slot_channelbag(action: bpy.types.Action | None, slot: ActionSlot | None) -> Channelbag | None:
+    """Return the first existing channelbag for a binding."""
+    return next(iter_slot_channelbags(action, slot), None)
 
 
 def channelbag_fcurves(bag: Channelbag):
@@ -222,6 +228,10 @@ def is_hierarchy_action(action: bpy.types.Action) -> bool:
     return _HIERARCHY_SLOTS in action
 
 
+def _is_object_hierarchy_action(action: bpy.types.Action) -> bool:
+    return _HIERARCHY_SLOTS in action and "" in action.get(_HIERARCHY_SLOTS, {}).values()
+
+
 def ensure_hierarchy_slot(action, obj, path):
     """Create one OBJECT binding, keeping flat child Actions owned by the primary clip."""
     target = action
@@ -239,19 +249,32 @@ def ensure_hierarchy_slot(action, obj, path):
     return slot, bag
 
 
+def _hierarchy_slot_key(action, target, slot):
+    if SUPPORTS_SLOTTED_ACTIONS and target == action:
+        return str(slot.handle)
+    return target.get(LEGACY_SLOT_NAME)
+
+
+def iter_object_bindings(action):
+    """Yield each OBJECT slot with its owning Action and original hierarchy path."""
+    paths = action.get(_HIERARCHY_SLOTS, {})
+    for target, slot in _action_bindings(action):
+        if slot.target_id_type == "OBJECT":
+            bound = target if SUPPORTS_SLOTTED_ACTIONS else slot.target
+            key = _hierarchy_slot_key(action, bound, slot)
+            yield bound, slot, paths.get(key) if key else None
+
+
 def hierarchy_bindings(action, objects, root_slot, *, include_live=False):
     """Match actual owners first, then recorded relative paths or named slots, never a lone unrelated slot."""
     bindings = {objects[""]: (action, root_slot)}
-    paths = action.get(_HIERARCHY_SLOTS, {})
     named = {}
     recorded = {}
-    for target, slot in _action_bindings(action):
-        if slot.target_id_type != "OBJECT" or slot == root_slot:
+    for bound, slot, path in iter_object_bindings(action):
+        if slot == root_slot:
             continue
-        bound = target if SUPPORTS_SLOTTED_ACTIONS else slot.target
         named[slot.name_display] = bound, slot
-        key = str(slot.handle) if SUPPORTS_SLOTTED_ACTIONS and target == action else bound.get(LEGACY_SLOT_NAME)
-        if key and (path := paths.get(key)):
+        if path:
             recorded[path] = bound, slot
     for path, obj in objects.items():
         if not path:
@@ -266,14 +289,26 @@ def hierarchy_bindings(action, objects, root_slot, *, include_live=False):
     return bindings
 
 
+def hierarchy_slot_paths(action, bindings):
+    """Recover the stable import path for each bound object, including flat companions."""
+    paths = action.get(_HIERARCHY_SLOTS, {})
+    result = {}
+    for obj, (target, slot) in bindings.items():
+        if slot is None or slot.target_id_type != "OBJECT":
+            continue
+        key = _hierarchy_slot_key(action, target, slot)
+        if key and key in paths:
+            result[obj] = paths[key]
+    return result
+
+
 def missing_hierarchy_paths(action, bindings, *, published=(), authored=()):
     """Check slot ownership and the last published paths, including independent child Actions."""
     paths = action.get(_HIERARCHY_SLOTS, {})
     resolved = set()
     for target, slot in bindings.values():
-        if slot is not None:
-            key = str(slot.handle) if SUPPORTS_SLOTTED_ACTIONS and target == action else target.get(LEGACY_SLOT_NAME)
-            resolved.add(key)
+        if slot is not None and slot.target_id_type == "OBJECT":
+            resolved.add(_hierarchy_slot_key(action, target, slot))
     missing = {path for key, path in paths.items() if path and key not in resolved}
     missing.update(set(published).difference(authored, {""}))
     return sorted(missing)
@@ -373,6 +408,28 @@ def keyframe_samples(curve: bpy.types.FCurve) -> Iterator[tuple[float, float, st
     names = _KEY_ENUM_NAMES["interpolation"]
     for i, mode in enumerate(modes):
         yield coordinates[2 * i], coordinates[2 * i + 1], names[mode]
+
+
+def set_fcurve_constant_keys(
+    channelbag: Channelbag, data_path: str, index: int, points: Sequence[tuple[float, float]]
+) -> bpy.types.FCurve:
+    """Replace a scalar F-Curve with exact constant-interpolation keyframes."""
+    fcurve = _reset_fcurve(channelbag, data_path, index, len(points))
+    keys = fcurve.keyframe_points
+
+    def write_points():
+        keys.foreach_set("co", array("f", [value for point in points for value in point]))
+        keys.foreach_set("interpolation", array("i", [_KEY_ENUMS["interpolation"]["CONSTANT"]] * len(points)))
+
+    if points:
+        write_points()
+    fcurve.update()
+    if len(keys) < len(points) and all(a[0] < b[0] for a, b in zip(points, points[1:])):
+        keys.add(len(points) - len(keys))
+        write_points()
+        if recalc := getattr(keys, "handles_recalc", None):
+            recalc()
+    return fcurve
 
 
 def _set_bezier_points(keys, points: list[BezierPoint]) -> None:
@@ -971,8 +1028,17 @@ def find_action_slot(
             return next(iter(bound))
         if bound:
             return None
-    if id_type == "OBJECT" and owner.type == "ARMATURE" and is_hierarchy_action(action):
+    if id_type == "OBJECT" and owner.type == "ARMATURE" and _is_object_hierarchy_action(action):
         return None
+    if id_type == "OBJECT" and owner.type == "ARMATURE" and is_hierarchy_action(action):
+        paths = action.get(_HIERARCHY_SLOTS, {})
+        slots = [
+            slot
+            for slot in slots
+            if not paths.get(
+                str(slot.handle) if SUPPORTS_SLOTTED_ACTIONS else slot.target.get(LEGACY_SLOT_NAME)
+            )
+        ]
     if id_type in {"OBJECT", "KEY"}:
         slots = [slot for slot in slots if _slot_available_to(action, slot, owner, bindings=bindings)]
     if id_type == "KEY":
@@ -1212,7 +1278,7 @@ def action_channel_signature(
                 start, end = curve.range()
                 bounds = (start, end) if bounds is None else (min(bounds[0], start), max(bounds[1], end))
             if include_key_values and (count or sampled or curve.modifiers):
-                details.append(_curve_key_signature(curve))
+                details.append(curve_key_signature(curve))
     return slots, curves, points, muted, hash((bounds, tuple(details)))
 
 
@@ -1234,7 +1300,7 @@ def curve_modifier_state(modifier: bpy.types.bpy_struct) -> tuple:
     return tuple(values)
 
 
-def _curve_key_signature(curve: bpy.types.FCurve) -> int:
+def curve_key_signature(curve: bpy.types.FCurve) -> int:
     values = []
     keys = curve.keyframe_points
     for points, properties, kind, width in (

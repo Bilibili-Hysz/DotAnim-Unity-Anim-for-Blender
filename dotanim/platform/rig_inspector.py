@@ -3,18 +3,61 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from math import isfinite
+import re
 from typing import cast
+import warnings
 
 import bpy
 from mathutils import Matrix, Vector
 
-from ..core.hierarchy import HierarchyNode, build_hierarchy_index, resolve_hierarchy_node
+from ..core.codec.yaml_bindings import is_blendshape_float_track
+from ..core.hierarchy import HierarchyNode, build_hierarchy_index, normalize_unity_path, resolve_hierarchy_node
+from ..core.ir import AnimClipIR
 from ..core.math_utils import Mat4
+from .blend_schema import UNITY_NAME_KEY
+from .i18n_catalog import CONTEXT
 
 SUPPORTED_OBJECT_TYPES = frozenset({"ARMATURE", "EMPTY", "MESH", "CAMERA", "LIGHT"})
+
+
+def has_explicit_unity_name(obj_or_bone) -> bool:
+    return isinstance(obj_or_bone.get(UNITY_NAME_KEY), str)
+
+
+def object_unity_name(obj) -> str:
+    name = obj.get(UNITY_NAME_KEY)
+    return name if isinstance(name, str) else obj.name
+
+
+def bone_unity_name(bone) -> str:
+    return object_unity_name(bone) or bone.name
+
+
+def mesh_unity_name(mesh) -> str:
+    return object_unity_name(mesh) or mesh.name
+
+
+def sibling_unity_names(siblings, *, resolved=None) -> dict[str, str]:
+    """Fall back together for copied overrides, including collisions with the fallback names."""
+    names = {item.name: object_unity_name(item) or item.name for item in siblings}
+    if resolved:
+        names.update((name, resolved[name]) for name in names if name in resolved)
+    by_segment = defaultdict(list)
+    for name, segment in names.items():
+        by_segment[segment].append(name)
+    pending = [seg for seg, group in by_segment.items() if len(group) > 1]
+    if pending:
+        warnings.warn(f"Duplicate Unity names {pending!r}, using Blender names for siblings", UserWarning, stacklevel=2)
+    while pending:
+        for name in by_segment.pop(pending.pop(), ()):
+            names[name] = name
+            if name in by_segment:
+                pending.append(name)
+    return names
 
 
 def save_pose_matrices(
@@ -42,6 +85,70 @@ class BoneInfo:
 
 
 @dataclass(slots=True)
+class _BonePaths:
+    by_path: dict[str, str]
+    parents: dict[str, str | None]
+    aliases: tuple[tuple[str, ...], ...]
+    armature_names: tuple[str, ...]
+    leaves: dict[str, str | None] = field(init=False, default_factory=dict)
+    parent_leaves: dict[str, str] = field(init=False, default_factory=dict)
+    prefixes: set[str] = field(init=False)
+
+    def __post_init__(self):
+        self.prefixes = set(self.armature_names)
+        for group in self.aliases:
+            self.prefixes.update(group)
+        for path, name in self.by_path.items():
+            prefix, _, leaf = path.rpartition("/")
+            self.leaves[leaf] = None if leaf in self.leaves else name
+            self.parent_leaves[name] = prefix.rsplit("/", 1)[-1]
+
+    def exact(self, path: str) -> str | None:
+        if not path:
+            return None
+        if exact := self.by_path.get(path):
+            return exact
+        # Each suffix of the ancestor chain can start a path. A synthetic wrapper
+        # consumes either its Blender name or zero segments.
+        remaining = {path}
+        for group in self.aliases:
+            following = {path}
+            if "" in group:
+                following.update(remaining)
+            for candidate in remaining:
+                prefix, _, relative = candidate.partition("/")
+                if prefix in group:
+                    following.add(relative)
+            remaining = following
+        for relative in sorted(remaining, key=len):
+            if name := self.by_path.get(relative):
+                return name
+        prefix, _, relative = path.partition("/")
+        if prefix in self.armature_names:
+            return self.by_path.get(relative)
+        return None
+
+    def resolve(self, path: str) -> str | None:
+        if exact := self.exact(path):
+            return exact
+        candidate = path.partition("/")[2]
+        while "/" in candidate:
+            if name := self.by_path.get(candidate):
+                return name
+            candidate = candidate.partition("/")[2]
+        prefix, _, leaf = path.rpartition("/")
+        name = self.leaves.get(leaf)
+        if name is None:
+            return None
+        parent = prefix.rsplit("/", 1)[-1]
+        actual = self.parents[name]
+        if actual and parent and parent != actual and parent not in self.prefixes:
+            if parent != self.parent_leaves[name] and (parent in self.parents or parent in self.leaves):
+                return None
+        return name
+
+
+@dataclass(slots=True)
 class RigInfo:
     """Binding lookup tables for an armature and its associated meshes."""
 
@@ -53,14 +160,45 @@ class RigInfo:
     objects: dict[str, bpy.types.Object] = field(default_factory=dict)
     nodes: dict[str, HierarchyNode] = field(default_factory=dict)
     leaves: dict[str, HierarchyNode | None] = field(default_factory=dict)
+    ancestor_names: tuple[str, ...] = ()
+    unity_armature_name: str | None = None
+    ancestor_aliases: tuple[tuple[str, ...], ...] = ()
+    mesh_paths: dict[str, str] = field(init=False)
+    descendant_bones: list[_BonePaths] = field(default_factory=list)
+    bone_index: _BonePaths = field(init=False)
 
-    def object_path(self, path: str) -> str | None:
+    def __post_init__(self):
+        if self.unity_armature_name is None:
+            self.unity_armature_name = self.armature_name
+        self.mesh_paths = sibling_unity_names(self.meshes.values())
+        self.bone_index = _BonePaths(
+            self.path_to_bone, {name: bone.parent_name for name, bone in self.bones.items()},
+            self.ancestor_aliases or tuple((name,) for name in self.ancestor_names),
+            (self.armature_name, self.unity_armature_name, "Armature"),
+        )
+
+    def object_path(self, path: str, *, transform: bool = False) -> str | None:
         node = resolve_hierarchy_node(path, self.nodes, self.leaves)
-        return node.path if node is not None else None
+        if node is None:
+            return None
+        if transform and self.descendant_bones:
+            normalized = normalize_unity_path(path)
+            if ("/" in normalized and normalized not in self.nodes
+                    and any(index.resolve(normalized) for index in self.descendant_bones)):
+                return None
+        return node.path
 
     @property
     def humanoid_unit_scale(self) -> float:
         return self.humanoid_basis.col[0].length if self.humanoid_basis is not None else 1.0
+
+
+def bone_export_path(rig: RigInfo, bone: BoneInfo | str, include_armature_prefix: bool) -> str:
+    if isinstance(bone, str):
+        bone = rig.bones[bone]
+    if include_armature_prefix and rig.unity_armature_name:
+        return f"{rig.unity_armature_name}/{bone.path}"
+    return bone.path
 
 
 def _humanoid_basis(world: Matrix) -> Matrix | None:
@@ -93,6 +231,27 @@ def mesh_armatures(obj: bpy.types.Object) -> set[bpy.types.Object]:
     return rigs
 
 
+def _hierarchy_children(obj, rig, scene):
+    """Promote synthetic wrappers' children before disambiguating siblings."""
+    children = []
+    pending = list(obj.children)
+    for child in pending:
+        if scene.objects.get(child.name) != child:
+            continue
+        if child.type == "ARMATURE":
+            paths = bone_unity_paths(child.data.bones)
+            rig.descendant_bones.append(_BonePaths(
+                {paths[bone.name]: bone.name for bone in child.data.bones if bone.length > 0},
+                {bone.name: bone.parent.name if bone.parent else None for bone in child.data.bones},
+                _ancestor_aliases(child), (child.name, object_unity_name(child), "Armature"),
+            ))
+            if not object_unity_name(child):
+                pending.extend(child.children)
+                continue
+        children.append(child)
+    return children
+
+
 def inspect_anim_target(root: bpy.types.Object, *, scene: bpy.types.Scene | None = None) -> RigInfo:
     """Collect scene-linked objects in parent-first order relative to the selected root."""
     if root.type == "ARMATURE":
@@ -100,7 +259,7 @@ def inspect_anim_target(root: bpy.types.Object, *, scene: bpy.types.Scene | None
     if root.type not in SUPPORTED_OBJECT_TYPES:
         raise ValueError("Select an animation target")
     scene = scene or bpy.context.scene
-    rig = RigInfo(root.name, {}, {}, {})
+    rig = RigInfo(root.name, {}, {}, {}, unity_armature_name=object_unity_name(root))
     nodes = []
     pending = [(root, "", None)]
     while pending:
@@ -111,11 +270,16 @@ def inspect_anim_target(root: bpy.types.Object, *, scene: bpy.types.Scene | None
         is_mesh = obj.type == "MESH"
         if is_mesh:
             rig.meshes[obj.name] = obj
+            rig.mesh_paths[obj.name] = path
         nodes.append(HierarchyNode(
-            obj.name, path, parent_path, obj.type == "CAMERA", is_mesh, is_mesh and obj.data.shape_keys is not None
+            path.rsplit("/", 1)[-1] or object_unity_name(obj) or obj.name, path, parent_path,
+            obj.type == "CAMERA", is_mesh, is_mesh and obj.data.shape_keys is not None,
         ))
-        for child in reversed(obj.children):
-            pending.append((child, f"{path}/{child.name}" if path else child.name, path))
+        children = _hierarchy_children(obj, rig, scene)
+        segments = sibling_unity_names(children)
+        for child in reversed(children):
+            segment = segments[child.name]
+            pending.append((child, f"{path}/{segment}" if path else segment, path))
     rig.nodes, rig.leaves = build_hierarchy_index(nodes)
     if "" not in rig.objects:
         raise ValueError("Select an animation target")
@@ -145,17 +309,52 @@ def shared_shape_keys(keys, armature, scene) -> set[bpy.types.Key]:
     }
 
 
+def bone_hierarchy_path(bone: bpy.types.Bone | bpy.types.EditBone) -> str:
+    return "/".join(bone_unity_name(item) for item in (*reversed(bone.parent_recursive), bone))
+
+
+def ancestor_unity_prefix(obj: bpy.types.Object) -> str:
+    names = []
+    while obj is not None:
+        if name := object_unity_name(obj):
+            names.append(name)
+        obj = obj.parent
+    return normalize_unity_path("/".join(reversed(names)))
+
+
+def _ancestor_aliases(current):
+    chain = []
+    while current is not None:
+        chain.append(tuple(dict.fromkeys((current.name, object_unity_name(current)))))
+        current = current.parent
+    return tuple(reversed(chain))
+
+
+def bone_unity_paths(bones) -> dict[str, str]:
+    """Resolve sibling collisions identically for Bone and EditBone collections."""
+    siblings = defaultdict(list)
+    for bone in bones:
+        siblings[bone.parent.name if bone.parent else None].append(bone)
+    segments = {}
+    for group in siblings.values():
+        segments.update(sibling_unity_names(group))
+    return {bone.name: "/".join(segments[b.name] for b in (*reversed(bone.parent_recursive), bone))
+            for bone in bones}
+
+
 def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene | None = None) -> RigInfo:
     """Collect bone rest matrices, hierarchy paths, and linked meshes."""
     if armature_obj.type != "ARMATURE":
         raise ValueError("Expected an armature object")
 
+    chain = _ancestor_aliases(armature_obj)
+    paths = bone_unity_paths(armature_obj.data.bones)
     bones = {}
     for bone in armature_obj.data.bones:
         if bone.length <= 0.0:
             continue
         parent = next((parent for parent in bone.parent_recursive if parent.length > 0.0), None)
-        path = "/".join([*(parent.name for parent in reversed(bone.parent_recursive)), bone.name])
+        path = paths[bone.name]
         rest = cast(Mat4, tuple(tuple(row) for row in bone.matrix_local))
         bones[bone.name] = BoneInfo(bone.name, parent.name if parent else None, path, rest, use_deform=bone.use_deform)
 
@@ -170,6 +369,9 @@ def inspect_armature(armature_obj: bpy.types.Object, *, scene: bpy.types.Scene |
         {bone.path: bone.name for bone in bones.values()},
         meshes,
         humanoid_basis=_humanoid_basis(armature_obj.matrix_world),
+        ancestor_names=tuple(dict.fromkeys(name for aliases in chain for name in aliases if name)),
+        unity_armature_name=object_unity_name(armature_obj),
+        ancestor_aliases=chain,
     )
 
 
@@ -316,16 +518,44 @@ def estimate_mesh_origin_y_unity(
     return 0.0 if len(skins) >= 2 and max(heights) - min(heights) <= tolerance else None
 
 
+def exact_bone_name(rig: RigInfo, path: str) -> str | None:
+    """Resolve a normalized path using only the rig and its known object prefixes."""
+    return rig.bone_index.exact(path)
+
+
 def resolve_bone_name(rig_info: RigInfo, unity_path: str) -> str | None:
-    """Resolve an exact, armature-prefixed, or unambiguous leaf bone path."""
-    if exact := rig_info.path_to_bone.get(unity_path):
-        return exact
-    prefix, separator, relative = unity_path.partition("/")
-    if separator and prefix in {rig_info.armature_name, "Armature"} and (exact := rig_info.path_to_bone.get(relative)):
-        return exact
-    leaf = unity_path.rsplit("/", 1)[-1]
-    matches = [bone.name for bone in rig_info.bones.values() if bone.path.rsplit("/", 1)[-1] == leaf]
-    return matches[0] if len(matches) == 1 else None
+    """Prefer known object prefixes and complete bone chains over leaf aliases."""
+    return rig_info.bone_index.resolve(normalize_unity_path(unity_path))
+
+
+def clip_object_paths(clip: AnimClipIR) -> Iterable[str]:
+    yield from (track.path for track in clip.transform_tracks)
+    yield from (track.path for track in clip.float_tracks if is_blendshape_float_track(track))
+
+
+def find_blender_rename_risks(
+    target_obj, rig_info: RigInfo, planned_paths: Iterable[str], *, scene=None,
+) -> tuple[str, ...]:
+    """Warn only for exported object names with an existing unsuffixed counterpart."""
+    segments = {
+        part for path in planned_paths for part in normalize_unity_path(path).split("/")
+        if re.fullmatch(r".+\.\d{3}", part)
+    }
+    if not segments:
+        return ()
+    names = {name for name, path in rig_info.mesh_paths.items() if name == path.rsplit("/", 1)[-1]}
+    names.update(obj.name for path, obj in rig_info.objects.items() if path.rsplit("/", 1)[-1] == obj.name)
+    while target_obj is not None:
+        if object_unity_name(target_obj) == target_obj.name:
+            names.add(target_obj.name)
+        target_obj = target_obj.parent
+    risks = sorted(name for name in segments & names if name[:-4] in bpy.data.objects)
+    if not risks:
+        return ()
+    message = bpy.app.translations.pgettext_iface(
+        "Blender may have renamed objects in exported Unity paths. Check these names: {names}", CONTEXT,
+    )
+    return (message.format(names=", ".join(risks)),)
 
 
 def resolve_mesh_object(rig_info: RigInfo, unity_path: str, *, shape_key: str | None = None) -> bpy.types.Object | None:
@@ -335,9 +565,19 @@ def resolve_mesh_object(rig_info: RigInfo, unity_path: str, *, shape_key: str | 
         return obj if obj is not None and obj.type == "MESH" else None
     leaf = unity_path.rsplit("/", 1)[-1]
     if unity_path:
-        exact = rig_info.meshes.get(unity_path) or rig_info.meshes.get(leaf)
-        if exact is not None or shape_key is None:
-            return exact
+        meshes = rig_info.meshes.values()
+        exact = [obj for obj in meshes if rig_info.mesh_paths[obj.name] in (unity_path, leaf)]
+        if len(exact) == 1:
+            return exact[0]
+        if not exact:
+            if direct := rig_info.meshes.get(unity_path) or rig_info.meshes.get(leaf):
+                return direct
+            folded = leaf.casefold()
+            exact = [obj for obj in meshes if folded in (obj.name.casefold(), rig_info.mesh_paths[obj.name].casefold())]
+            if len(exact) == 1:
+                return exact[0]
+        if shape_key is None:
+            return None
     matches = [
         obj
         for obj in rig_info.meshes.values()
@@ -345,7 +585,7 @@ def resolve_mesh_object(rig_info: RigInfo, unity_path: str, *, shape_key: str | 
     ]
     if len(matches) > 1 and leaf:
         folded = leaf.casefold()
-        matches = [obj for obj in matches if obj.name.casefold() == folded] or [
-            obj for obj in matches if folded in obj.name.casefold()
+        matches = [obj for obj in matches if folded in (obj.name.casefold(), rig_info.mesh_paths[obj.name].casefold())] or [
+            obj for obj in matches if folded in obj.name.casefold() or folded in rig_info.mesh_paths[obj.name].casefold()
         ]
     return matches[0] if len(matches) == 1 else None

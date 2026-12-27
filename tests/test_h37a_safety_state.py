@@ -27,10 +27,11 @@ class SourceSafety(unittest.TestCase):
     def restored(self, tracks, transforms=()):
         meta = safety.metadata
         action = safety.Action()
-        action[meta.PASSTHROUGH_FLOATS] = json.dumps([asdict(t) for t in tracks])
+        action[meta.PASSTHROUGH_FLOATS] = json.dumps([dict(asdict(t), script=str(t.script)) for t in tracks])
         action[meta.PASSTHROUGH_TRANSFORMS] = json.dumps([asdict(t) for t in transforms])
         clip = AnimClipIR('Opaque', sample_rate=30)
-        meta.restore_clip_metadata(action, clip)
+        self.context = safety.service.ExportBuildContext()
+        meta.restore_clip_metadata(action, clip, context=self.context)
         return clip
 
     def test_glow_and_subframe_transform(self):
@@ -39,14 +40,14 @@ class SourceSafety(unittest.TestCase):
         peak = [Keyframe(0, 0), Keyframe(.005, 1), Keyframe(.01, 0)]
         prop = TransformTrack('Prop', position=(peak, peak, peak))
         clip = self.restored([glow], [prop])
-        service._sample_crop_clip_range(clip, 0, 1/30, zero_origin=True)
+        service._sample_crop_clip_range(clip, 0, 1/30, zero_origin=True, context=self.context)
         self.assertEqual(clip.transform_tracks, [prop])
         self.assertEqual(clip.float_tracks, [glow])
         self.assertAlmostEqual(evaluate_curve(clip.float_tracks[0].keyframes, 1/60), 1)
         with self.assertRaisesRegex(ValueError, 'material._Glow'):
-            service._sample_crop_clip_range(clip, .002, .020, zero_origin=True)
+            service._sample_crop_clip_range(clip, .002, .020, zero_origin=True, context=self.context)
         warnings = []
-        service._sample_crop_clip_range(clip, .002, .020, zero_origin=True, warn=warnings.append)
+        service._sample_crop_clip_range(clip, .002, .020, zero_origin=True, context=self.context, warn=warnings.append)
         self.assertIn('Prop/position', warnings[0])
         self.assertIn('material._Glow', warnings[0])
 
@@ -54,11 +55,11 @@ class SourceSafety(unittest.TestCase):
         keys = [Keyframe(1, 0, out_slope=4, weighted_mode=2, out_weight=.4), Keyframe(2, 1)]
         track = FloatTrack('', 'weight', 114, keys)
         clip = self.restored([track, FloatTrack('', 'constant', 23, [Keyframe(0, 3)])])
-        service._sample_crop_clip_range(clip, 1, 2, zero_origin=True)
+        service._sample_crop_clip_range(clip, 1, 2, zero_origin=True, context=self.context)
         self.assertEqual(clip.float_tracks[0].keyframes, [replace(k, time=k.time-1) for k in keys])
         self.assertEqual(clip.float_tracks[1].keyframes, [Keyframe(0, 3)])
         with self.assertRaisesRegex(ValueError, 'weight'):
-            service._sample_crop_clip_range(self.restored([replace(track, post_infinity=3)]), 0, 3, zero_origin=True)
+            service._sample_crop_clip_range(self.restored([replace(track, post_infinity=3)]), 0, 3, zero_origin=True, context=self.context)
 
     def test_conflicting_runtime_sections_and_restored_records(self):
         floats = [FloatTrack('Prop', 'm_IsActive', 1, [Keyframe(0, v)]) for v in (0, 1)]

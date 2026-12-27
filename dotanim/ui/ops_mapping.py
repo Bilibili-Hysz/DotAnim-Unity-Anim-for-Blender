@@ -9,6 +9,7 @@ from pathlib import Path
 
 import bpy
 
+from ..core.bind_scale import load_bind_scales_from_file
 from ..core.humanoid import (
     HUMAN_BONES,
     REQUIRED_HUMAN_BONES,
@@ -25,7 +26,8 @@ from ..core.humanoid import (
     write_human_template_file,
 )
 from ..core.humanoid.bone_mapper import BoneHierarchyIssue, DuplicateBoneBinding
-from ..pipeline.clip_inspector import inspect_rig_clip, refresh_clip_list_cache
+from ..pipeline.bind_scale_io import apply_bind_scale_table_detailed, clear_rig_bind_scales
+from ..pipeline.clip_inspector import inspect_rig_clip, refresh_clip_list_cache, visible_rig_action_mask
 from ..pipeline.clip_metadata import get_source_path
 from ..pipeline.clip_switcher import preview_tpose_snapshot
 from ..pipeline.humanoid_calibration import (
@@ -49,6 +51,7 @@ from ..state.rig_profile import (
     set_stored_bone_map,
     validate_utf8_strings,
 )
+from ..state.session_notice import clear_notice, get_notice
 from . import support
 from .common import (
     active_anim_target,
@@ -87,6 +90,94 @@ class EditableMappingOperator(MappingOperator):
             cls.poll_message_set("The armature is not editable")
             return False
         return True
+
+
+def report_negative_bind_parents(operator, bones: tuple[str, ...]) -> None:
+    if bones:
+        message = bpy.app.translations.pgettext_rpt(
+            "Negative bind scale on parent bones ({count}) may affect child orientation in Blender.", CONTEXT,
+        )
+        operator.report({"WARNING"}, message.format(count=len(bones)))
+
+
+class _BindScaleOperator:
+    @classmethod
+    def poll(cls, context):
+        rig = active_armature(context)
+        if rig is None:
+            cls.poll_message_set("Select an armature")
+            return False
+        if not (rig.is_editable and rig.data.is_editable):
+            cls.poll_message_set("The armature is not editable")
+            return False
+        return True
+
+
+class DOTANIM_OT_capture_bind_scale(_BindScaleOperator, FilePicker, bpy.types.Operator):
+    """Replace bind scales from an FBX, Unity prefab, scene, reference clip or JSON file."""
+
+    bl_idname = "dotanim.capture_bind_scale"
+    bl_label = "DotAnim: Capture Bind Scale"
+    bl_description = __doc__
+    bl_translation_context = CONTEXT
+    bl_options = {"REGISTER", "UNDO"}
+
+    filepath: bpy.props.StringProperty(
+        name="File Path", translation_context=CONTEXT, subtype="FILE_PATH", options={"SKIP_SAVE"}
+    )
+    filter_glob: bpy.props.StringProperty(default="*.fbx;*.prefab;*.unity;*.anim;*.json", options={"HIDDEN", "SKIP_SAVE"})
+
+    def execute(self, context):
+        rig = active_armature(context)
+        if rig is None or not revalidate_picker(self, context):
+            return {"CANCELLED"}
+        try:
+            table = load_bind_scales_from_file(Path(bpy.path.abspath(self.filepath)))
+            result = apply_bind_scale_table_detailed(rig, table, clear_existing=True)
+        except (OSError, ValueError, RuntimeError, OverflowError, TypeError) as error:
+            record_error("Mapping", error)
+            message = bpy.app.translations.pgettext_rpt("Could not capture bind scales from this file: {error}", CONTEXT)
+            self.report({"ERROR"}, message.format(error=support.error_detail(error)))
+            return {"CANCELLED"}
+        if not result.matched_bone_count:
+            self.report({"WARNING"}, "No matching bones in reference file. Existing bind scale data preserved.")
+            return {"CANCELLED"}
+        notice = get_notice()
+        if notice and "CAPTURE_BIND_SCALE" in notice.actions and notice.binding in (None, picker_binding(context)):
+            clear_notice()
+        if result.bind_scale_count:
+            message = bpy.app.translations.pgettext_rpt(
+                "Recorded bind scales for {count} bones ({rot} mirrored rotations)" if result.rot_offset_count
+                else "Recorded bind scales for {count} bones", CONTEXT,
+            )
+            self.report({"INFO"}, message.format(count=result.bind_scale_count, rot=result.rot_offset_count))
+            report_negative_bind_parents(self, result.non_leaf_negative_bones)
+            if rig_action(rig) is not None or any(
+                visible_rig_action_mask(rig, bpy.data.actions, filter_mode="IMPORTED", scene=context.scene)
+            ):
+                self.report({"INFO"}, "Re-import existing .anim clips to apply the captured bind scales.")
+        else:
+            self.report({"INFO"}, "No matching bones with non-unit bind scale")
+        return {"FINISHED"}
+
+
+class DOTANIM_OT_clear_bind_scale(_BindScaleOperator, bpy.types.Operator):
+    """Remove stored bind scales from the active armature."""
+
+    bl_idname = "dotanim.clear_bind_scale"
+    bl_label = "DotAnim: Clear Bind Scale"
+    bl_description = __doc__
+    bl_translation_context = CONTEXT
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        rig = active_armature(context)
+        if rig is None:
+            return {"CANCELLED"}
+        count = clear_rig_bind_scales(rig)
+        message = bpy.app.translations.pgettext_iface("Cleared bind scales for {count} bones", CONTEXT)
+        self.report({"INFO"}, message.format(count=count))
+        return {"FINISHED"}
 
 
 class _MappingCommand(MappingOperator):
@@ -611,7 +702,9 @@ def load_avatar_mapping(
             set_stored_bone_map(armature, mapping)
             if AVATAR_DESCRIPTION_KEY in armature:
                 del armature[AVATAR_DESCRIPTION_KEY]
-            rig_options(armature).calibration_source = "EXTERNAL_AVATAR"
+            settings = rig_options(armature)
+            if settings.calibration_source == "EXTERNAL_AVATAR":
+                settings.calibration_source = "AUTO_VIRTUAL"
             operator.report({"WARNING"} if unresolved or missing or hierarchy else {"INFO"}, "; ".join(summary))
         return True
     _apply_avatar_description(
@@ -821,6 +914,8 @@ class DOTANIM_OT_clear_tpose_snapshot(_EditableMappingCommand, bpy.types.Operato
 
 
 CLASSES = (
+    DOTANIM_OT_capture_bind_scale,
+    DOTANIM_OT_clear_bind_scale,
     DOTANIM_OT_initialize_rig,
     DOTANIM_OT_copy_diagnostic_info,
     DOTANIM_OT_auto_map_bones,

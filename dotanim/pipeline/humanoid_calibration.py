@@ -29,15 +29,16 @@ from ..core.math_utils import (
     quat_dot,
     unity_pos_to_blender,
 )
+from ..platform import blend_schema as schema
 from ..platform.namespace import rig_options, stored_rig_options
 from ..platform.rig_inspector import RigInfo, estimate_mesh_origin_y_unity, estimate_rig_ground_y_unity
 from ..state import rig_profile
 from .track_codec import mat4_from_bpy
 
-FOOT_LENGTHS_KEY = "unity_anim_clip_foot_lengths"
-LEG_STRETCH_KEY = "unity_anim_leg_stretch"
-ARM_STRETCH_KEY = "unity_anim_arm_stretch"
-AVATAR_DESCRIPTION_KEY = "unity_anim_clip_avatar_description"
+FOOT_LENGTHS_KEY = schema.FOOT_LENGTHS_KEY
+LEG_STRETCH_KEY = schema.LEG_STRETCH_KEY
+ARM_STRETCH_KEY = schema.ARM_STRETCH_KEY
+AVATAR_DESCRIPTION_KEY = schema.AVATAR_DESCRIPTION_KEY
 _GROUND_SNAP_HIP_FRACTION = 0.005
 _Z_UP_ORIGIN_MAX_ANKLE_HIP_FRACTION = 0.15
 

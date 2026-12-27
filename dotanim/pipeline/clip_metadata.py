@@ -9,11 +9,14 @@ versions the payload. Unversioned Actions use schema 0 and acquire defaults on r
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import warnings
+import zlib
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from hashlib import sha256
 from math import isfinite, isnan
 from pathlib import Path
@@ -21,11 +24,14 @@ from pathlib import Path
 import bpy
 from idprop.types import IDPropertyArray, IDPropertyGroup
 
+from ..core.codec import DEFAULT_MAX_ANIM_BYTES
 from ..core.codec.yaml_bindings import (
     binding_hash,
     binding_key,
     float_clip_binding,
     is_blendshape_float_track,
+    is_activation_float_track,
+    is_valid_binary_activation_track,
     is_empty_script_ref,
     is_humanoid_float_track,
     script_binding_key,
@@ -46,7 +52,11 @@ from ..core.ir import (
     is_valid_document_file_id,
     iter_keyframe_channels,
 )
-from ..platform.action_io import is_hierarchy_action, iter_action_slots, iter_slot_fcurves, missing_hierarchy_paths
+from ..core.yaml_lexer import RAW_REFERENCE_FIELDS
+from ..platform import blend_schema as schema
+from ..platform.action_io import (
+    hierarchy_slot_paths, is_hierarchy_action, iter_action_slots, iter_slot_fcurves, missing_hierarchy_paths,
+)
 from ..platform.backup_store import SyncStamp
 from ..platform.clip_properties import (
     BINDING_METADATA,
@@ -74,8 +84,10 @@ from ..platform.clip_properties import (
     object_slot_handle,
     set_clip_property,
 )
-from ..platform.rig_inspector import resolve_bone_name
+from ..platform.i18n_catalog import CONTEXT
+from ..platform.rig_inspector import bone_export_path, resolve_bone_name
 from ..platform.session_state import has_multiple_object_slots, mark_action_dirty
+from .options import ExportBuildContext
 
 
 def _ik_goal_attributes() -> frozenset[str]:
@@ -88,12 +100,31 @@ def _ik_goal_attributes() -> frozenset[str]:
 
 IK_GOAL_ATTRS = _ik_goal_attributes()
 
-SOURCE_PATH_KEY = "dotanim_source_path"
-_LOSSY_ORIGINALS = "dotanim_lossy_originals"
-SYNC_STAMP_KEY = "dotanim_sync_stamp"
-LINKED_ACTION_NAME_KEY = "dotanim_linked_action_name"
+
+# v1.8 stores this IDProperty under the original private field name.
+_ZERO_STOP_KEY = "_preserve_" + "zero_stop"
+
+
+def _metadata_row(record):
+    row = {}
+    for field in fields(record):
+        value = getattr(record, field.name)
+        row[field.name] = str(value) if field.name in RAW_REFERENCE_FIELDS else value
+    return row
+
+
+def _settings_row(settings):
+    row = _metadata_row(settings)
+    row[_ZERO_STOP_KEY] = row.pop("explicit_zero_stop")
+    return row
+
+
+SOURCE_PATH_KEY = schema.SOURCE_PATH_KEY
+_LOSSY_ORIGINALS = schema.LOSSY_ORIGINALS
+SYNC_STAMP_KEY = schema.SYNC_STAMP_KEY
+LINKED_ACTION_NAME_KEY = schema.LINKED_ACTION_NAME_KEY
 # Quick Re-Export requires explicit confirmation before overwriting a clip tagged with a newer schema.
-CLIP_METADATA_SCHEMA_VERSION = 1
+CLIP_METADATA_SCHEMA_VERSION = schema.BLEND_SCHEMA_BY_KEY[METADATA].schema_version
 BLENDSHAPE_TO_UNITY = 100.0
 BLENDSHAPE_FROM_UNITY = 1.0 / BLENDSHAPE_TO_UNITY
 MOTION_CHANNELS = {"MotionT": "xyz", "MotionQ": "wxyz"}
@@ -131,15 +162,48 @@ def _float_binding(track):
     return track.path, track.attribute, track.class_id, script_binding_key(track.script)
 
 
-def protected_components(clip: AnimClipIR, *, preserved_by: AnimClipIR | None = None) -> tuple[str, ...]:
+def _component_metadata(track, overrides):
+    derived = float_clip_binding(track)
+    binding = overrides.get(binding_key(derived), derived)
+    return (
+        derived.is_int_curve or binding.is_int_curve,
+        binding.is_serialize_reference_curve,
+        binding.metadata,
+        binding.custom_type,
+    )
+
+
+def protected_components(
+    clip: AnimClipIR,
+    *,
+    preserved_by: AnimClipIR | None = None,
+    editable_activation_paths=(),
+) -> tuple[str, ...]:
     """Report Unity-owned curves that would lose their binding or opaque payload."""
     outgoing = {} if preserved_by is None else {_float_binding(t): t for t in preserved_by.float_tracks}
+    original_bindings = {binding_key(row): row for row in clip.bindings}
+    outgoing_bindings = {} if preserved_by is None else {binding_key(row): row for row in preserved_by.bindings}
     missing = {}
     for track in clip.float_tracks:
+        if is_activation_float_track(track) and track.path in editable_activation_paths:
+            if not is_valid_binary_activation_track(track, clip.bindings):
+                missing[track.attribute] = None
+                continue
+            if preserved_by is None:
+                continue
+            other = outgoing.get(_float_binding(track))
+            if other is not None and is_valid_binary_activation_track(other, preserved_by.bindings):
+                continue
+            missing[track.attribute] = None
+            continue
         if not is_component_track(track) or is_humanoid_float_track(track):
             continue
         other = outgoing.get(_float_binding(track))
-        if other is None or replace(other, script=track.script) != track:
+        if (
+            other is None
+            or replace(other, script=track.script, is_int_curve=track.is_int_curve) != track
+            or _component_metadata(other, outgoing_bindings) != _component_metadata(track, original_bindings)
+        ):
             missing[track.attribute] = None
     return tuple(missing)
 
@@ -147,15 +211,15 @@ def protected_components(clip: AnimClipIR, *, preserved_by: AnimClipIR | None = 
 # The dotanim_studio_is_* keys protect originals when opening .blend files from other editions.
 def is_derived_action(action):
     return (
-        "dotanim_backup_source" in action
-        or "unity_anim_root_preview_source" in action
+        schema.BACKUP_SOURCE in action
+        or schema.ROOT_PREVIEW_SOURCE in action
         or any(
             action.get(key)
             for key in (
-                "dotanim_is_backup",
-                "dotanim_is_preview",
-                "dotanim_studio_is_backup",
-                "dotanim_studio_is_preview",
+                schema.IS_BACKUP,
+                schema.IS_PREVIEW,
+                schema.COMPANION_BACKUP,
+                schema.COMPANION_PREVIEW,
             )
         )
     )
@@ -223,8 +287,7 @@ def is_copied_or_renamed_action(action: bpy.types.Action, slot=None) -> bool:
 
 
 def _schema_version(meta):
-    version = as_mapping(meta).get("schema_version", 0)
-    return version if type(version) is int else 0
+    return schema.normalize_schema_version(as_mapping(meta).get("schema_version"))
 
 
 def read_clip_metadata_schema_version(action: bpy.types.Action, slot=None) -> int:
@@ -341,10 +404,42 @@ def _mark_malformed(clip, key):
         logging.getLogger(__name__).warning("Skipped malformed clip metadata in %s", key)
 
 
+_PASSTHROUGH_PREFIX = "z85:"
+_MAX_PASSTHROUGH_BYTES = 4 * 1024 * 1024
+
+
+def _encode_passthrough(tracks) -> str | None:
+    raw = json.dumps([_metadata_row(track) for track in tracks], default=asdict, separators=(",", ":"))
+    if len(raw) < 4096:
+        return raw
+    # JSON is ASCII. Enforce the same expansion bound here and when reading untrusted files.
+    if len(raw) > DEFAULT_MAX_ANIM_BYTES:
+        return None
+    compressed = zlib.compress(raw.encode("ascii"))
+    if len(compressed) > _MAX_PASSTHROUGH_BYTES:
+        return None
+    return _PASSTHROUGH_PREFIX + base64.b85encode(compressed).decode("ascii")
+
+
+def _decode_passthrough(payload: str) -> bytes:
+    if len(payload) - len(_PASSTHROUGH_PREFIX) > (_MAX_PASSTHROUGH_BYTES * 5 + 3) // 4:
+        raise ValueError("Oversized passthrough metadata")
+    compressed = base64.b85decode(payload[len(_PASSTHROUGH_PREFIX):])
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(compressed, DEFAULT_MAX_ANIM_BYTES + 1)
+    if len(raw) > DEFAULT_MAX_ANIM_BYTES or not decoder.eof or decoder.unused_data:
+        raise ValueError("Invalid passthrough metadata")
+    return raw
+
+
 def _json_rows(action: bpy.types.Action, key: str, slot=None, *, clip=None) -> list[dict]:
     try:
-        rows = json.loads(get_clip_property(action, slot, key, "[]"))
-    except (ValueError, TypeError, RecursionError):
+        payload = get_clip_property(action, slot, key, "[]")
+        if key in (PASSTHROUGH_FLOATS, PASSTHROUGH_TRANSFORMS) and isinstance(payload, str):
+            if payload.startswith(_PASSTHROUGH_PREFIX):
+                payload = _decode_passthrough(payload)
+        rows = json.loads(payload)
+    except (ValueError, TypeError, RecursionError, zlib.error):
         rows = None
     if clip is not None and (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)):
         _mark_malformed(clip, key)
@@ -384,7 +479,7 @@ def read_decoded_root_level(action, slot) -> float:
 
 def _inspector_events(action: bpy.types.Action, slot=None, *, clip=None) -> tuple[AnimEvent, ...]:
     events = []
-    defaults = asdict(AnimEvent())
+    defaults = _metadata_row(AnimEvent())
     for row in _json_rows(action, EVENTS, slot, clip=clip):
         if _finite_number(row.get("time")) is None:
             if clip is not None:
@@ -499,6 +594,7 @@ def store_clip_metadata(
     exclude_float_ids: set[int] | None = None,
     passthrough_transforms: list[TransformTrack | FloatTrack] | None = None,
     decoded_root_level: float = 0.0,
+    sampled_rotations: dict[str, TransformTrack] | None = None,
 ) -> None:
     source_max_time = max(
         (key.time for keys in iter_keyframe_channels(clip) for key in keys),
@@ -519,6 +615,10 @@ def store_clip_metadata(
     }
     if decoded_root_level:
         clip_metadata["decoded_root_level"] = decoded_root_level
+    if sampled_rotations:
+        payload = json.dumps(sampled_rotations, default=asdict, separators=(",", ":"))
+        clip_metadata["sampled_rotations"] = payload
+        clip_metadata["sampled_rotations_digest"] = sha256(payload.encode()).hexdigest()
     if is_valid_document_file_id(clip.document_file_id):
         clip_metadata["document_file_id"] = clip.document_file_id
     if flags := clip.object_hide_flags:
@@ -534,15 +634,14 @@ def store_clip_metadata(
     set_clip_property(action, slot, CLIP_TYPE_KEY, clip.clip_type.value)
     set_clip_property(action, slot, CLIP_SAMPLE_RATE_KEY, clip.sample_rate if rate is None else rate)
     set_clip_property(action, slot, CLIP_FRAME_START_KEY, frame_start)
-    set_clip_property(action, slot, SETTINGS, asdict(clip.settings))
-    set_clip_property(action, slot, EVENTS, json.dumps([asdict(event) for event in clip.events]))
+    set_clip_property(action, slot, SETTINGS, _settings_row(clip.settings))
+    set_clip_property(action, slot, EVENTS, json.dumps([_metadata_row(event) for event in clip.events]))
     set_clip_property(
         action,
         slot,
         BINDING_METADATA,
-        json.dumps([asdict(binding) for binding in clip.bindings]) if clip.bindings else None,
+        json.dumps([_metadata_row(binding) for binding in clip.bindings]) if clip.bindings else None,
     )
-    set_skipped_sections(action, clip.overwrite_blockers, slot)
     if exclude_float_ids is None:
         passthrough = [track for track in clip.float_tracks if _default_passthrough(track, clip.clip_type)]
     else:
@@ -554,8 +653,14 @@ def store_clip_metadata(
         not curve.is_empty for slot in iter_action_slots(action) for curve in iter_slot_fcurves(action, slot)
     ):
         raise ValueError("The clip has no usable curves, events or passthrough tracks")
+    skipped = list(clip.overwrite_blockers)
     for key, tracks in ((PASSTHROUGH_FLOATS, passthrough), (PASSTHROUGH_TRANSFORMS, vectors)):
-        set_clip_property(action, slot, key, json.dumps([asdict(track) for track in tracks]) if tracks else None)
+        payload = _encode_passthrough(tracks) if tracks else None
+        if tracks and payload is None:
+            skipped.append(key)
+            warnings.warn(f"Skipped {key}: passthrough metadata exceeds the storage limit", stacklevel=2)
+        set_clip_property(action, slot, key, payload)
+    set_skipped_sections(action, dict.fromkeys(skipped), slot)
     action.update_tag()
     mark_action_dirty(action, slot)
 
@@ -587,6 +692,8 @@ def restore_clip_metadata(
     slot=None,
     rig=None,
     hierarchy_bindings=None,
+    planned_fields=None,
+    track_owners=None,
     preserve_imported_paths: bool = False,
     include_transforms: bool = True,
     include_blendshapes: bool = True,
@@ -595,21 +702,27 @@ def restore_clip_metadata(
     encoded_motion: Iterable[str] = (),
     include_tdof: bool = True,
     goal_source_rate: float | None = None,
+    context: ExportBuildContext | None = None,
 ) -> None:
     clip.events = list(_inspector_events(action, slot, clip=clip))
-    path_changes = _restore_transforms(
-        action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings
+    stored_floats = list(_stored_tracks(action, PASSTHROUGH_FLOATS, slot, clip))
+    if track_owners is None:
+        track_owners = context.track_owners if context is not None else {}
+    path_changes, authored_conflicts = _restore_transforms(
+        action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings,
+        stored_floats, track_owners, context, planned_fields,
     )
     _restore_floats(
-        action,
+        stored_floats,
+        authored_conflicts,
         clip,
-        slot,
         include_transforms,
         include_blendshapes,
         include_ik_goals,
         set(solved_ik_goals),
         include_tdof,
         goal_source_rate,
+        context,
     )
     _restore_settings(action, clip, set(encoded_motion), slot)
     _apply_binding_metadata(clip, path_changes)
@@ -648,7 +761,7 @@ def _stored_track(entry, *, transform):
         if (
             not isinstance(entry.get("attribute"), str)
             or "class_id" not in entry
-            or not is_valid_object_reference(entry.get("script", "{fileID: 0}") or "{fileID: 0}")
+            or not is_valid_object_reference(entry.get("script", "{fileID: 0}"))
             or type(entry.get("is_int_curve", False)) is not bool
         ):
             raise ValueError
@@ -667,6 +780,21 @@ def _stored_track(entry, *, transform):
     return TransformTrack(**entry)
 
 
+def stored_sampled_rotations(action, slot):
+    """Read optional per-clip tangent provenance. Fall back to the sampled curves on damage."""
+    metadata = clip_metadata_record(action, slot)
+    payload = metadata.get("sampled_rotations")
+    if not isinstance(payload, str) or sha256(payload.encode()).hexdigest() != metadata.get("sampled_rotations_digest"):
+        return {}
+    try:
+        entries = json.loads(payload)
+        if isinstance(entries, dict) and all(isinstance(row, dict) for row in entries.values()):
+            return {digest: _stored_track(row, transform=True) for digest, row in entries.items()}
+    except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        pass
+    return {}
+
+
 def _stored_tracks(action, key, slot, clip, *, transform=False):
     for entry in _json_rows(action, key, slot, clip=clip):
         try:
@@ -675,24 +803,29 @@ def _stored_tracks(action, key, slot, clip, *, transform=False):
             _mark_malformed(clip, key)
 
 
-def _resolve_imported_paths(paths, rig):
-    legacy = {}
-    for path, source in paths.items():
-        relative = path.partition("/")[2]
-        if relative in rig.path_to_bone:
-            legacy.setdefault(relative, source)
+def _bone_path_aliases(rig, bone):
+    return bone.path, bone_export_path(rig, bone, True), f"{rig.armature_name}/{bone.path}", f"Armature/{bone.path}"
+
+
+def _resolve_imported_paths(paths, rig, *, by_owner=False):
+    # Current imports key by Blender name. Only unclaimed keys can be legacy
+    # Unity paths, and a full relative path takes priority over stripping a prefix.
+    legacy = {path: source for path, source in paths.items() if path not in rig.bones}
+    for path, source in tuple(legacy.items()):
+        if path not in rig.path_to_bone and "/" in path:
+            legacy.setdefault(path.partition("/")[2], source)
     resolved = {}
     for bone in rig.bones.values():
-        prefixed = f"{rig.armature_name}/{bone.path}"
-        for key in (bone.name, bone.path, prefixed):
-            if key in paths:
-                source = paths[key]
-                break
+        aliases = _bone_path_aliases(rig, bone)
+        source = paths.get(bone.name, legacy.get(bone.path))
+        if source is None:
+            continue
+        if by_owner:
+            resolved[bone.name] = (source, source in aliases)
         else:
-            source = legacy.get(bone.path)
-        if source is not None:
-            exact = source in (bone.path, prefixed, f"Armature/{bone.path}")
-            resolved[bone.path] = resolved[prefixed] = (source, exact)
+            for alias in aliases:
+                if rig.path_to_bone.get(alias, bone.name) == bone.name:
+                    resolved[alias] = (source, source in aliases)
     return resolved
 
 
@@ -711,10 +844,12 @@ def _read_imported_paths(action, clip, slot):
     return paths
 
 
-def store_exported_transform_bindings(action, slot, clip, rig, *, include_armature_prefix):
+def store_exported_transform_bindings(
+    action, slot, clip, rig, *, include_armature_prefix, context: ExportBuildContext | None = None
+):
     """Store the paths and binding metadata from the published clip."""
-    if rig.objects:
-        paths = clip.hierarchy_paths
+    if rig.objects or (context is not None and context.hierarchy_paths):
+        paths = context.hierarchy_paths if context is not None else {}
     else:
         paths = _exported_bone_paths(action, slot, clip, rig, include_armature_prefix)
     set_clip_property(action, slot, CONFLICTING_BONE_PATHS, json.dumps(paths) if paths else None)
@@ -722,17 +857,19 @@ def store_exported_transform_bindings(action, slot, clip, rig, *, include_armatu
         action,
         slot,
         BINDING_METADATA,
-        json.dumps([asdict(binding) for binding in clip.bindings]) if clip.bindings else None,
+        json.dumps([_metadata_row(binding) for binding in clip.bindings]) if clip.bindings else None,
     )
 
 
 def _exported_bone_paths(action, slot, clip, rig, include_armature_prefix):
     previous = _resolve_imported_paths(_read_imported_paths(action, None, slot), rig)
     names = {
-        f"{rig.armature_name}/{bone.path}" if include_armature_prefix else bone.path: bone.name
+        bone_export_path(rig, bone, include_armature_prefix): bone.name
         for bone in rig.bones.values()
     }
     for bone in rig.bones.values():
+        for alias in _bone_path_aliases(rig, bone):
+            names.setdefault(alias, bone.name)
         if binding := previous.get(bone.path):
             names.setdefault(binding[0], bone.name)
     paths = {}
@@ -743,47 +880,105 @@ def _exported_bone_paths(action, slot, clip, rig, include_armature_prefix):
     return paths
 
 
-def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings):
+def _transform_fields(track):
+    fields = {name for name in ("position", "scale", "rotation") if any(getattr(track, name) or ())}
+    if any(track.euler or ()):
+        fields.add("rotation")
+    return fields
+
+
+def _scalar_transform_field(track):
+    if track.class_id == 4 and track.attribute in TRANSFORM_FLOAT_ATTRS:
+        field = TRANSFORM_FLOAT_ATTRS[track.attribute][0]
+        return "rotation" if field == "euler" else field
+    return None
+
+
+def _blocker_text(template, path):
+    message = bpy.app.translations.pgettext_iface(template, CONTEXT)
+    return (message if isinstance(message, str) else template).format(path=path)
+
+
+def _restore_transforms(
+    action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings,
+    stored_floats, track_owners, context: ExportBuildContext | None = None, planned_fields=None,
+):
     stored = list(_stored_tracks(action, PASSTHROUGH_TRANSFORMS, slot, clip, transform=True))
-    occupied = {track.path for track in stored}
+    occupied = {}
+    if include_transforms:
+        for track in stored:
+            occupied.setdefault(track.path, set()).update(_transform_fields(track))
+        for track in stored_floats:
+            if field := _scalar_transform_field(track):
+                occupied.setdefault(track.path, set()).add(field)
     paths = _read_imported_paths(action, clip, slot)
+    original = {}
     if hierarchy_bindings is not None:
+        slots = hierarchy_slot_paths(action, hierarchy_bindings)
+        if rig is not None:
+            original = {path: slots[obj] for path, obj in rig.objects.items() if obj in slots}
         # Check only authored objects here, before adding unbound Unity tracks.
         missing = missing_hierarchy_paths(
-            action, hierarchy_bindings, published=paths, authored=(track.path for track in clip.transform_tracks)
+            action, hierarchy_bindings, published=paths,
+            authored=(original.get(track.path, track.path) for track in clip.transform_tracks),
         )
-        clip.unsupported_sections += tuple(f"Missing object: {path}" for path in missing)
+        if context is not None:
+            context.missing_hierarchy_paths = tuple(missing)
+        for path in missing:
+            _transform_blocker(clip, context, _blocker_text("Missing object: {path}", path))
         paths = {key: (source, True) for key, source in paths.items()}
+        for key in original.values():
+            paths.setdefault(key, (key, True))
     elif rig is not None:
-        paths = _resolve_imported_paths(paths, rig)
+        paths = _resolve_imported_paths(paths, rig, by_owner=bool(track_owners))
     else:
         paths = {key: (source, False) for key, source in paths.items()}
     path_changes = {}
+    authored_conflicts = set()
+    by_path = {}
     for track in clip.transform_tracks:
         local_path = track.path
-        source, exact = paths.get(track.path, (track.path, True))
-        if preserve_imported_paths or not exact or track.path in occupied:
+        bone_name = track_owners.get(id(track))
+        # A generated prefix can be another bone's exact relative path.
+        key = bone_name or original.get(local_path, local_path)
+        source, exact = paths.get(key, (local_path, True))
+        # Publishing a position channel at this path does not transfer ownership
+        # of a previously unmatched scale or rotation channel.
+        requested = source if preserve_imported_paths else local_path
+        if preserve_imported_paths or not exact or local_path in occupied:
             track.path = source
         elif source != track.path:
             new_path = binding_hash(track.path)
             for binding in transform_clip_bindings((track,)):
                 old_binding = replace(binding, path=binding_hash(source))
                 path_changes[binding_key(old_binding)] = new_path
-        if hierarchy_bindings is not None:
-            clip.hierarchy_paths[local_path] = track.path
-    by_path = {track.path: track for track in clip.transform_tracks}
-    if hierarchy_bindings is not None and len(by_path) != len(clip.transform_tracks):
-        raise ValueError("Conflicting Unity paths for animated hierarchy objects")
+        if requested in occupied or track.path in occupied:
+            fields = planned_fields[local_path] if planned_fields is not None else _transform_fields(track)
+            for path in dict.fromkeys((requested, track.path)):
+                if conflicts := fields.intersection(occupied.get(path, ())):
+                    _transform_blocker(clip, context, _blocker_text("Conflicting passthrough transform: {path}", path))
+                    if path == track.path:
+                        authored_conflicts.update((path, field) for field in conflicts)
+        if context is not None and (hierarchy_bindings is not None or bone_name):
+            context.hierarchy_paths[key] = track.path
+        shadowed = (bone_name and not preserve_imported_paths
+                    and rig.path_to_bone.get(track.path, bone_name) != bone_name)
+        if shadowed or track.path in by_path:
+            _transform_blocker(clip, context, _blocker_text("Conflicting authored Unity path: {path}", track.path))
+        if track.path in by_path:
+            continue
+        by_path[track.path] = track
+    clip.transform_tracks[:] = by_path.values()
     by_bone = {}
     bone_counts = Counter()
     if (
-        rig is not None
+        rig is not None and hierarchy_bindings is None
         and clip.clip_type is not ClipType.HUMANOID
         and export_clip_type(action, None, slot=slot) is ClipType.HUMANOID
     ):
         bone_counts.update(name for track in stored if (name := resolve_bone_name(rig, track.path)) is not None)
         for track in clip.transform_tracks:
-            if bone := resolve_bone_name(rig, track.path):
+            if bone := track_owners.get(id(track)) or resolve_bone_name(rig, track.path):
                 by_bone.setdefault(bone, track)
     for track in stored:
         if not include_transforms:
@@ -792,21 +987,27 @@ def _restore_transforms(action, clip, slot, rig, include_transforms, preserve_im
         if existing is None and by_bone and (name := resolve_bone_name(rig, track.path)) and bone_counts[name] == 1:
             # Leaf resolution can map distinct imported Unity paths to the same Blender bone.
             # Collapse the canonical relative/prefixed aliases while retaining those conflicting paths.
-            relative = rig.bones[name].path
-            if track.path in {relative, f"{rig.armature_name}/{relative}", f"Armature/{relative}"}:
+            if track.path in _bone_path_aliases(rig, rig.bones[name]):
                 existing = by_bone.get(name)
         if existing is None:
             clip.transform_tracks.append(track)
             by_path[track.path] = track
             for field in ("position", "scale", "rotation", "euler"):
-                if any(getattr(track, field) or ()):
-                    clip.passthrough_sections.append((track, field))
+                if context is not None and any(getattr(track, field) or ()):
+                    context.passthrough_sections.append((track, field))
         else:
-            _restore_transform_channels(clip, existing, track)
-    return path_changes
+            _restore_transform_channels(existing, track, context)
+    return path_changes, authored_conflicts
 
 
-def _restore_transform_channels(clip, existing, track):
+def _transform_blocker(clip, context, message):
+    if context is None:
+        clip.unsupported_sections += (message,)
+    else:
+        context.add_blocker(message)
+
+
+def _restore_transform_channels(existing, track, context):
     fields = ("position", "scale")
     if not (any(existing.rotation or ()) or any(existing.euler or ())):
         fields += ("rotation", "euler")
@@ -814,33 +1015,41 @@ def _restore_transform_channels(clip, existing, track):
         channel = getattr(track, field)
         if any(channel or ()) and not any(getattr(existing, field) or ()):
             setattr(existing, field, channel)
-            clip.passthrough_sections.append((existing, field))
+            if context is not None:
+                context.passthrough_sections.append((existing, field))
             existing.section_meta[field] = track.curve_meta(field)
             if field == "euler":
                 existing.rotation_order = track.rotation_order
 
 
 def _restore_floats(
-    action,
+    stored_floats,
+    authored_conflicts,
     clip,
-    slot,
     include_transforms,
     include_blendshapes,
     include_ik_goals,
     solved_ik_goals,
     include_tdof,
     goal_source_rate,
+    context: ExportBuildContext | None = None,
 ):
     existing = {_float_binding(t) for t in clip.float_tracks}
-    for track in _stored_tracks(action, PASSTHROUGH_FLOATS, slot, clip):
+    for track in stored_floats:
         key = _float_binding(track)
-        if key in existing and (is_blendshape_float_track(track) or is_humanoid_float_track(track)):
-            continue
-        if not include_transforms and track.class_id == 4 and track.attribute in TRANSFORM_FLOAT_ATTRS:
-            continue
-        if not include_blendshapes and is_blendshape_float_track(track):
-            continue
+        if field := _scalar_transform_field(track):
+            if not include_transforms or (track.path, field) in authored_conflicts:
+                continue
+        if is_blendshape_float_track(track):
+            if not include_blendshapes:
+                continue
+            if key in existing:
+                label = f"{track.path} ({track.attribute})" if track.path else track.attribute
+                _transform_blocker(clip, context, _blocker_text("Conflicting passthrough BlendShape: {path}", label))
+                continue
         if is_humanoid_float_track(track):
+            if key in existing:
+                continue
             if not include_tdof and track.attribute in TDOF_CHANNELS:
                 continue
             if track.attribute in IK_GOAL_ATTRS:
@@ -852,7 +1061,8 @@ def _restore_floats(
                         point.time *= factor
                         point.in_slope /= factor
                         point.out_slope /= factor
-        clip.passthrough_sections.append((track, "keyframes"))
+        if context is not None:
+            context.passthrough_sections.append((track, "keyframes"))
         clip.float_tracks.append(track)
     populated = {}
     for track in clip.float_tracks:
@@ -932,6 +1142,8 @@ def _restore_clip_bindings(action, clip, slot):
     bindings = []
     for row in _json_rows(action, BINDING_METADATA, slot, clip=clip):
         try:
+            if "script" in row and not is_valid_object_reference(row["script"]):
+                raise ValueError
             binding = ClipBinding(**row)
             if (
                 not all(
@@ -946,7 +1158,6 @@ def _restore_clip_bindings(action, clip, slot):
                 )
                 or type(binding.is_int_curve) is not bool
                 or type(binding.is_serialize_reference_curve) is not bool
-                or not is_valid_object_reference(binding.script)
             ):
                 raise ValueError
         except (TypeError, ValueError):
@@ -982,9 +1193,10 @@ def _restore_settings(action: bpy.types.Action, clip: AnimClipIR, encoded_motion
     stored = as_mapping(raw)
     if not isinstance(raw, (Mapping, IDPropertyGroup)):
         _mark_malformed(clip, SETTINGS)
-    values = asdict(ClipSettings())
+    values = _metadata_row(ClipSettings())
     for name, default in values.items():
-        value = stored.get(name, default)
+        key = _ZERO_STOP_KEY if name == "explicit_zero_stop" else name
+        value = stored.get(key, default)
         if isinstance(default, float):
             value = _finite_number(value)
         elif isinstance(default, bool) and type(value) in (int, bool) and value in (0, 1):

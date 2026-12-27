@@ -67,6 +67,7 @@ TDOF_TOOLTIP = (
 ZERO_ORIGIN_TOOLTIP = "Shift cropped clip timing to start at 0.0s without moving the character in 3D space"
 TRANSFORM_TOOLTIP = "Include transform curves, for example a keyed accessory bone"
 BLENDSHAPE_TOOLTIP = "Include facial curves, for example blendShape.Blink"
+ACTIVATION_TOOLTIP = "Bridge Unity GameObject.m_IsActive tracks to editable timeline keys"
 
 
 def _mapping_changed(item: bpy.types.PropertyGroup, _context: bpy.types.Context) -> None:
@@ -97,31 +98,36 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     """Stored mapping, calibration and clip sync preferences for an armature."""
 
     bone_mappings: bpy.props.CollectionProperty(type=DOTANIM_PG_bone_mapping_item)
-    bone_mapping_index: bpy.props.IntProperty(min=0)
+    bone_mapping_index: bpy.props.IntProperty(override={"LIBRARY_OVERRIDABLE"}, min=0)
     bone_mapping_filter: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Mapping State",
         items=(("ALL", "All", ""), ("MAPPED", "Mapped", ""), ("MISSING", "Missing", ""), ("INVALID", "Invalid", "")),
     )
     bone_region_filter: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Bone Region",
         default=0,
         items=(("ALL", "All", ""), ("REQUIRED", "Required", ""), ("BODY", "Body", ""), ("HANDS", "Hands", "")),
     )
     hud_tab: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="2D Map Tab",
         default=0,
         items=HUD_TAB_ITEMS,
     )
     hud_dock_corner: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Dock Corner",
         default=0,
         items=HUD_DOCK_ITEMS,
     )
     hud_scale: bpy.props.FloatProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Map Scale",
         default=1.0,
@@ -130,6 +136,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         subtype="FACTOR",
     )
     hud_opacity: bpy.props.FloatProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Map Opacity",
         default=0.86,
@@ -137,22 +144,49 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         max=1.0,
         subtype="FACTOR",
     )
-    hud_labels: bpy.props.BoolProperty(translation_context=CONTEXT, name="Show Binding Label", default=True)
+    hud_labels: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
+        translation_context=CONTEXT, name="Show Binding Label", default=True,
+    )
     clip_list_filter: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Clip Filter",
         default=0,
         items=(("ALL", "All", ""), ("IMPORTED", "Imported (.anim)", "")),
     )
-    clip_list_index: bpy.props.IntProperty(min=0)
-    show_export_advanced: bpy.props.BoolProperty(translation_context=CONTEXT, name="Advanced", default=False)
-    show_armature_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name="Armature", default=False)
-    show_blendshape_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name="BlendShapes", default=True)
-    show_events_detail: bpy.props.BoolProperty(translation_context=CONTEXT, name="Events", default=False)
-    blendshape_filter: bpy.props.StringProperty(translation_context=CONTEXT, name="Search BlendShapes", default="")
-    bone_detail_filter: bpy.props.StringProperty(translation_context=CONTEXT, name="Search Bones", default="")
+    clip_list_index: bpy.props.IntProperty(override={"LIBRARY_OVERRIDABLE"}, min=0)
+    show_export_advanced: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
+        translation_context=CONTEXT, name="Advanced", default=False,
+    )
+    show_armature_detail: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
+        translation_context=CONTEXT, name="Armature", default=False,
+    )
+    show_blendshape_detail: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
+        translation_context=CONTEXT, name="BlendShapes", default=True,
+    )
+    show_events_detail: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
+        translation_context=CONTEXT, name="Events", default=False,
+    )
+    show_activation_detail: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
+        translation_context=CONTEXT, name="Activation", default=False,
+    )
+    blendshape_filter: bpy.props.StringProperty(
+        override={"LIBRARY_OVERRIDABLE"},
+        translation_context=CONTEXT, name="Search BlendShapes", default="",
+    )
+    bone_detail_filter: bpy.props.StringProperty(
+        override={"LIBRARY_OVERRIDABLE"},
+        translation_context=CONTEXT, name="Search Bones", default="",
+    )
     tpose_snapshot: bpy.props.CollectionProperty(type=DOTANIM_PG_pose_matrix)
     calibration_source: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Calibration",
         items=rig_profile.CALIBRATION_SOURCES,
@@ -161,6 +195,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         update=rig_profile.calibration_changed,
     )
     use_tpose_snapshot: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Use Snapshot",
         set=rig_profile.set_use_snapshot,
@@ -168,24 +203,35 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         update=rig_profile.calibration_changed,
     )
     use_clip_fps: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Use Clip FPS",
         default=False,
         description=CLIP_FPS_TOOLTIP,
     )
+    include_activation_tracks: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
+        translation_context=CONTEXT,
+        name="Unity Activation Tracks",
+        default=False,
+        description=ACTIVATION_TOOLTIP,
+    )
     set_frame_range_on_import: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Set Scene Frame Range",
         default=False,
         description=FRAME_RANGE_TOOLTIP,
     )
     include_ik_goals: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Include Humanoid IK Goals",
         default=True,
         description=IK_TOOLTIP,
     )
     has_translation_dof: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Export Bone Translation",
         default=False,
@@ -193,24 +239,28 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         update=rig_profile.calibration_changed,
     )
     export_evaluation_mode: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Evaluation",
         items=EXPORT_EVALUATION_MODES,
         default=0,
     )
     export_yaml_version: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Unity YAML Version",
         items=EXPORT_YAML_VERSIONS,
         default=0,
     )
     export_loop_mode: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Loop Time",
         items=EXPORT_LOOP_MODES,
         default=0,
     )
     export_frame_range_mode: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Export Frame Range",
         description="Choose which Blender frames to export",
@@ -218,30 +268,35 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         default=0,
     )
     export_zero_origin: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Start Clip at 0.0s",
         default=True,
         description=ZERO_ORIGIN_TOOLTIP,
     )
     export_include_extra_transforms: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Include Transform Animation",
         default=True,
         description=TRANSFORM_TOOLTIP,
     )
     export_include_blendshapes: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Include BlendShapes",
         default=True,
         description=BLENDSHAPE_TOOLTIP,
     )
     export_include_armature_prefix: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Include Armature Prefix",
         default=True,
         description=PREFIX_TOOLTIP,
     )
     auto_tpose: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Auto T-Pose",
         get=rig_profile.auto_tpose,
@@ -250,12 +305,14 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         description="Calibrate the rig's rest pose to Unity's neutral T-pose",
     )
     object_clip_type: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Export Clip Type",
         default=0,
         items=OBJECT_CLIP_TYPES,
     )
     export_clip_type: bpy.props.EnumProperty(
+        override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Export Clip Type",
         default=0,

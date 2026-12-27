@@ -10,9 +10,11 @@ if "options" in locals():
     curve_infinity = importlib.reload(curve_infinity)
     visual_binding = importlib.reload(visual_binding)
     clip_metadata = importlib.reload(clip_metadata)
+    bind_scale_io = importlib.reload(bind_scale_io)
     curve_import = importlib.reload(curve_import)
     curve_export = importlib.reload(curve_export)
     track_codec = importlib.reload(track_codec)
+    activation_tracks = importlib.reload(activation_tracks)
     source_fidelity = importlib.reload(source_fidelity)
     clip_inspector = importlib.reload(clip_inspector)
     clip_switcher = importlib.reload(clip_switcher)
@@ -20,7 +22,9 @@ if "options" in locals():
     humanoid_samples = importlib.reload(humanoid_samples)
     object_hierarchy = importlib.reload(object_hierarchy)
     generic_pipeline = importlib.reload(generic_pipeline)
+    humanoid_import = importlib.reload(humanoid_import)
     humanoid_pipeline = importlib.reload(humanoid_pipeline)
+    export_planner = importlib.reload(export_planner)
     service = importlib.reload(service)
 else:
     from . import (
@@ -28,9 +32,11 @@ else:
         curve_infinity,
         visual_binding,
         clip_metadata,
+        bind_scale_io,
         curve_import,
         curve_export,
         track_codec,
+        activation_tracks,
         source_fidelity,
         clip_inspector,
         clip_switcher,
@@ -38,6 +44,8 @@ else:
         humanoid_samples,
         object_hierarchy,
         generic_pipeline,
+        humanoid_import,
         humanoid_pipeline,
+        export_planner,
         service,
     )

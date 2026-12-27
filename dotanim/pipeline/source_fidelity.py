@@ -27,7 +27,8 @@ from ..core.humanoid import (
     HumanoidCalibration,
 )
 from ..core.humanoid.muscle_solver import folded_muscle_sources, muscle_fold_target, twist_links
-from ..core.ir import FloatTrack, Keyframe
+from ..core.ir import FloatTrack, Keyframe, ObjectRef
+from ..platform import blend_schema as schema
 from ..platform.action_io import (
     POSE_CHANNEL_DEFAULTS,
     curve_modifier_state,
@@ -37,9 +38,11 @@ from ..platform.action_io import (
 )
 from ..platform.session_state import has_multiple_object_slots
 from .clip_metadata import IK_GOAL_ATTRS, MOTION_CHANNELS
-from .track_codec import rotation_channel
+from .track_codec import parent_rest, rotation_channel
 
-SOURCE_FIDELITY_KEY = "dotanim_source_fidelity"
+SOURCE_FIDELITY_KEY = schema.SOURCE_FIDELITY_KEY
+SNAPSHOT_VERSION = 1
+DIGEST_VERSION = 1
 _MAX_SOURCE_FIDELITY_BYTES = 4 * 1024 * 1024
 _MAX_SOURCE_FIDELITY_EXPANDED_BYTES = 16 * 1024 * 1024
 _MAX_SOURCE_FIDELITY_KEYS = 200_000
@@ -264,6 +267,17 @@ def _source_group(attribute, calibration):
     return None
 
 
+def sampled_rotation_digest(armature, rig, name, fcurves, rate, start, bind_rot_offset=None):
+    """Bind packed tangents to the sampled pose curves, rest basis and timebase."""
+    bone = rig.bones[name]
+    curves = _bone_digest(armature, name, fcurves, _curve_digest, location=False, is_active=False)
+    basis = (curves, bone.rest_local, parent_rest(rig, bone), float(rate), float(start))
+    # Preserve the original digest for clips without mirrored rotation compensation.
+    if bind_rot_offset is not None:
+        basis += (bind_rot_offset,)
+    return sha256(_bytes(basis)).hexdigest()
+
+
 def location_digest(bone, fcurves):
     path = bone.path_from_id("location")
     curves = (fcurves.get((path, index)) for index in range(3))
@@ -273,13 +287,13 @@ def location_digest(bone, fcurves):
 def motion_curve_digest(group, fcurves):
     if group == "motion_q":
         components = [
-            fcurves.get(('["unity_anim_MotionQ"]', index)) for index in range(len(MOTION_CHANNELS["MotionQ"]))
+            fcurves.get((f'["{schema.MOTION_Q}"]', index)) for index in range(len(MOTION_CHANNELS["MotionQ"]))
         ]
         return sha256(
             _bytes(tuple(_curve_digest(curve) if curve is not None else None for curve in components))
         ).hexdigest()
     prefix, axis = group.split(".")
-    curve = fcurves.get((f'["unity_anim_{prefix}"]', MOTION_CHANNELS[prefix].index(axis)))
+    curve = fcurves.get((f'["{schema.MOTION_PROPERTIES[prefix]}"]', MOTION_CHANNELS[prefix].index(axis)))
     return _curve_digest(curve) if curve is not None else None
 
 
@@ -293,7 +307,7 @@ class SourceFidelityStatus:
     size_bytes: int = 0
 
 
-_SIZE_KEY = "dotanim_source_fidelity_sizes"
+_SIZE_KEY = schema.SIZE_KEY
 # A fresh capture has a validated digest but no live inspection status yet.
 _snapshot_validation: OrderedDict[tuple[int, str], tuple[bytes | None, SourceFidelityStatus | None]] = OrderedDict()
 
@@ -411,14 +425,23 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
                 cal_digest=None, fc_digest=motion_curve_digest(group, fcurves), present=False, tracks=[]
             )
         if group in groups:
-            record = {name: getattr(track, name) for name in _TRACK_FIELDS}
+            record = {
+                name: track.script.to_yaml() if name == "script" else getattr(track, name)
+                for name in _TRACK_FIELDS
+            }
             record["keyframes"] = [_KEY_FIELDS(key) for key in track.keyframes]
             groups[group]["tracks"].append(record)
             groups[group]["present"] = True
     if groups["root_t"]["present"]:
         hips = armature.pose.bones[calibration.bone_map["Hips"]]
         groups["root_t"]["location_digest"] = location_digest(hips, fcurves)
-    data = dict(version=1, rate=rate, frame_start=frame_start, groups=groups)
+    data = dict(
+        version=SNAPSHOT_VERSION,
+        digest_version=DIGEST_VERSION,
+        rate=rate,
+        frame_start=frame_start,
+        groups=groups,
+    )
     raw = json.dumps(data, separators=(",", ":")).encode("ascii")
     if len(raw) + _CHECKSUM_HEADER_SIZE - 1 > _MAX_SOURCE_FIDELITY_EXPANDED_BYTES:
         clear_source_fidelity(action, slot)
@@ -477,7 +500,14 @@ def _decode_snapshot(raw):
 
 def _snapshot_records(data, *, captured):
     row_type = tuple if captured else list
-    if not isinstance(data, dict) or data["version"] != 1 or not isinstance(data["groups"], dict):
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != SNAPSHOT_VERSION
+        or not isinstance(data.get("groups"), dict)
+    ):
+        return None
+    digest_version = data.get("digest_version", 1)
+    if type(digest_version) is not int or digest_version != DIGEST_VERSION:
         return None
     if not all(
         type(data[key]) in (float, int) and abs(data[key]) <= sys.float_info.max and isfinite(data[key])
@@ -497,7 +527,9 @@ def _snapshot_records(data, *, captured):
         tracks = []
         for row in group["tracks"]:
             track = FloatTrack(**row)
-            if not all(isinstance(v, str) for v in (track.attribute, track.path, track.script)):
+            if not isinstance(track.script, ObjectRef) or not track.script.is_valid:
+                return None
+            if not all(isinstance(v, str) for v in (track.attribute, track.path)):
                 return None
             if not is_humanoid_float_track(track) or not isinstance(track.keyframes, list) or not track.keyframes:
                 return None

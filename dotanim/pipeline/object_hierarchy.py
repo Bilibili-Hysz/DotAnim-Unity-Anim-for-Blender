@@ -7,30 +7,37 @@ from math import floor
 
 from mathutils import Quaternion
 
-from ..core.codec.yaml_bindings import binding_key, float_clip_binding
+from ..core.codec.yaml_bindings import binding_key, float_clip_binding, is_activation_float_track
 from ..core.ir import AnimClipIR, FloatTrack, TransformTrack
-from ..core.math_utils import blender_local_trs_to_unity
+from ..core.math_utils import blender_local_trs_to_unity, quat_mul
+from ..platform import edition_hooks
 from ..platform.action_io import (
     action_has_multiple_layers,
     action_owns_binding,
     hierarchy_bindings,
+    hierarchy_slot_paths,
     is_active_action,
+    slot_channelbag,
 )
 from ..platform.rig_inspector import SUPPORTED_OBJECT_TYPES, inspect_anim_target
 from .clip_metadata import (
     BLENDSHAPE_TO_UNITY,
+    get_skipped_sections,
     is_component_track,
     protected_components,
     restore_clip_metadata,
     set_skipped_sections,
     store_clip_metadata,
 )
+from .activation_tracks import export_activation_tracks, import_activation_tracks
+from .options import ExportBuildContext
 from .clip_switcher import import_action_bindings
 from .curve_export import direct_frame_range, encode_curve, encode_scalar, visual_grid
 from .curve_infinity import CLAMPED, shared_curve_infinity
 from .track_codec import (
     OBJECT_DELTA_CHANNELS,
     basis_rotation,
+    blendshape_export_path,
     blendshape_paths,
     export_blendshapes,
     export_object_transform,
@@ -39,7 +46,7 @@ from .track_codec import (
     import_hierarchy_transforms,
     object_camera_axes,
     object_rotation_channels,
-    rotation_channel,
+    polar_rotation_scale,
     shape_key_binding,
 )
 from .visual_binding import active_driver_channels, slot_fcurves, visual_evaluation
@@ -62,6 +69,8 @@ def import_hierarchy_clip(
     linear_samples,
     transaction,
     scene,
+    include_activation_tracks=False,
+    unmatched_paths=None,
 ):
     """Create transactional OBJECT and KEY bindings in a single logical clip."""
     rig = inspect_anim_target(root, scene=scene)
@@ -86,6 +95,8 @@ def import_hierarchy_clip(
             exact_source=exact_source,
             linear_samples=linear_samples,
         )
+        if unmatched_paths is not None:
+            unmatched_paths.update(track.path for track in unmatched)
         if assign and previous:
             for obj in rig.objects.values():
                 if obj not in bindings and action_owns_binding(previous, obj):
@@ -104,6 +115,12 @@ def import_hierarchy_clip(
             consumed_floats=consumed,
             dense_rate=dense_rate,
         )
+        bridged_paths = import_activation_tracks(
+            action, clip, root, rig, root_slot=slot, root_bag=slot_channelbag(action, slot),
+            bindings=bindings, assign=assign, rate=rate, frame_start=frame_start,
+            consumed_floats=consumed, transaction=rollback,
+            include_activation_tracks=include_activation_tracks, scene=scene,
+        )
         store_clip_metadata(
             action,
             clip,
@@ -114,9 +131,9 @@ def import_hierarchy_clip(
             passthrough_transforms=unmatched,
         )
         # Keep component data in passthrough metadata only. A separate transform copy must disclose omissions.
-        protected = protected_components(clip)
+        protected = protected_components(clip, editable_activation_paths=bridged_paths)
         if protected:
-            set_skipped_sections(action, dict.fromkeys((*clip.overwrite_blockers, *protected)), slot)
+            set_skipped_sections(action, dict.fromkeys((*get_skipped_sections(action, slot), *protected)), slot)
     return action
 
 
@@ -129,7 +146,10 @@ def _visual_objects(rig, bindings, curves, mode):
         visual = mode == "DEPSGRAPH" or not paths.isdisjoint(OBJECT_DELTA_CHANNELS)
         if mode == "AUTO":
             visual = visual or constrained or drivers or (obj.parent and obj.parent_type != "OBJECT") or (
-                obj in bindings and action_has_multiple_layers(bindings[obj][0])
+                obj in bindings and (
+                    action_has_multiple_layers(bindings[obj][0])
+                    or edition_hooks.active_combine_strips(obj, bindings[obj][0])
+                )
             )
         if not visual:
             continue
@@ -149,18 +169,41 @@ def _visual_objects(rig, bindings, curves, mode):
     return result
 
 
-def _signed_scale(evaluated, matrix):
-    # Decomposition can move two signs into a half turn. Resolve the scale in
-    # the unkeyed rotation's axes, including zero-length and reflected axes.
-    channel = rotation_channel(evaluated)
-    rotation = Quaternion(basis_rotation(evaluated, channel, tuple(getattr(evaluated, channel))))
-    local = rotation.to_matrix().transposed() @ matrix.to_3x3()
+def _hierarchy_matrix(evaluated, is_root):
+    if not evaluated.parent or evaluated.parent_type != "OBJECT":
+        return evaluated.matrix_local
+    inverse = evaluated.matrix_parent_inverse
+    if not evaluated.constraints and not evaluated.rigid_body:
+        # matrix_local loses axes when the parent's animated scale crosses zero.
+        basis = evaluated.matrix_basis
+        return basis if is_root else inverse @ basis
+    local = evaluated.matrix_local
+    return inverse.inverted_safe() @ local if is_root else local
+
+
+def _signed_scale(evaluated, matrix, is_root):
+    channel, *delta = object_rotation_channels(evaluated)
+    rotation = basis_rotation(evaluated, channel, tuple(getattr(evaluated, channel)))
+    if delta:
+        offset = basis_rotation(evaluated, channel, tuple(getattr(evaluated, delta[0])))
+        rotation = quat_mul(offset, rotation)
+    axes = Quaternion(rotation).to_matrix()
+    if not is_root and evaluated.parent and evaluated.parent_type == "OBJECT":
+        # Only the child's inverse belongs to the clip. A half turn can look
+        # like two scale sign changes, even when the resulting matrix is diagonal.
+        inherited = axes.transposed() @ evaluated.matrix_parent_inverse.to_3x3() @ axes
+        if any(inherited[i][i] < 0 for i in range(3)):
+            return None
+    local = axes.transposed() @ matrix.to_3x3()
     if all(abs(local[i][j]) <= 1e-5 * max(1, abs(local[j][j])) for i in range(3) for j in range(3) if i != j):
         return rotation, tuple(local[i][i] for i in range(3))
     return None
 
 
-def _sample_hierarchy(clip, root, rig, bindings, curves, objects, shapes, scene, start, fps, frame_range):
+def _sample_hierarchy(
+    clip, root, rig, bindings, curves, objects, shapes, scene, start, fps, frame_range,
+    preserve_imported_paths, original_paths,
+):
     grid = visual_grid(
         [curve for group in curves.values() for curve in group.values()],
         scene,
@@ -178,17 +221,15 @@ def _sample_hierarchy(clip, root, rig, bindings, curves, objects, shapes, scene,
             scene.frame_set(whole, subframe=frame - whole)
             for obj, (_, channels, _) in objects.items():
                 evaluated = obj.evaluated_get(depsgraph)
-                matrix = evaluated.matrix_local
-                if obj == root and obj.parent and obj.parent_type == "OBJECT":
-                    matrix = evaluated.matrix_parent_inverse.inverted() @ matrix
-                pos, quat, scale = matrix.decompose()
-                if obj in rotations:
-                    if signed := _signed_scale(evaluated, matrix):
-                        quat, scale = signed
-                    else:
+                matrix = _hierarchy_matrix(evaluated, obj == root)
+                if obj in rotations and (signed := _signed_scale(evaluated, matrix, obj == root)):
+                    quat, scale = signed
+                else:
+                    if obj in rotations:
                         channels["rotation"] = rotations.pop(obj)
+                    quat, scale = polar_rotation_scale(matrix, evaluated.scale * evaluated.delta_scale)
                 sample = blender_local_trs_to_unity(
-                    tuple(pos), tuple(quat), tuple(scale), **object_camera_axes(obj, root)
+                    tuple(matrix.translation), quat, scale, **object_camera_axes(obj, root)
                 )
                 if obj in rotations:
                     rotations[obj].append(sample[1])
@@ -210,16 +251,43 @@ def _sample_hierarchy(clip, root, rig, bindings, curves, objects, shapes, scene,
                 track.section_meta[field] = (*infinity, track.rotation_order)
             setattr(track, field, encode_curve(field_grid, values, fps, start, quaternion=field == "rotation"))
         clip.transform_tracks.append(track)
-    for path, mesh in rig.objects.items():
-        if mesh not in shapes:
-            continue
+    for mesh, samples in shapes.items():
         keys = mesh.data.shape_keys
         paths = blendshape_paths(*bindings[keys])
-        for name, values in shapes[mesh].items():
-            source = paths.get(keys.key_blocks[name].path_from_id("value"), path)
+        for name, values in samples.items():
+            source = blendshape_export_path(
+                rig, mesh, paths.get(keys.key_blocks[name].path_from_id("value")), preserve_imported_paths, original_paths,
+            )
             clip.float_tracks.append(
                 FloatTrack(source, f"blendShape.{name}", 137, encode_scalar(grid, values, fps, start))
             )
+
+
+def hierarchy_export_channels(
+    action, root, rig, slot, evaluation_mode, include_extra_transforms, include_blendshapes, include_live_shapekeys,
+):
+    """Resolve bindings and visual channels without evaluating or rebinding the scene."""
+    if evaluation_mode not in {"AUTO", "FCURVE", "DEPSGRAPH"}:
+        raise ValueError(f"Unknown export evaluation mode {evaluation_mode!r}")
+    active = is_active_action(root, action, slot)
+    bindings = hierarchy_bindings(action, rig.objects, slot, include_live=active)
+    curves = {obj: slot_fcurves(*binding) for obj, binding in bindings.items()}
+    objects = _visual_objects(rig, bindings, curves, evaluation_mode) if include_extra_transforms else {}
+    shapes = {}
+    if include_blendshapes:
+        for mesh in rig.meshes.values():
+            keys = mesh.data.shape_keys
+            if keys is None or keys in bindings:
+                continue
+            binding = shape_key_binding(action, keys, is_active=active and include_live_shapekeys)
+            bindings[keys] = binding
+            curves[keys] = slot_fcurves(*binding)
+            if evaluation_mode != "FCURVE":
+                paths = {p for p, _ in active_driver_channels(keys.animation_data)} if include_live_shapekeys else set()
+                paths.update(c.data_path for c in curves[keys].values() if has_curve_modifiers(c))
+                if names := {block.name: [] for block in keys.key_blocks if block.path_from_id("value") in paths}:
+                    shapes[mesh] = names
+    return active, bindings, curves, objects, shapes
 
 
 def export_hierarchy_clip(
@@ -239,32 +307,19 @@ def export_hierarchy_clip(
     evaluation_mode,
     visual_frame_range,
     scene,
+    context: ExportBuildContext | None = None,
+    include_activation_tracks=False,
 ):
     """Collect relative transforms and Shape Keys across the selected clip and live child bindings."""
-    if evaluation_mode not in {"AUTO", "FCURVE", "DEPSGRAPH"}:
-        raise ValueError(f"Unknown export evaluation mode {evaluation_mode!r}")
     clip = AnimClipIR(action.name, clip_type, rate)
-    active = is_active_action(root, action, slot)
-    bindings = hierarchy_bindings(action, rig.objects, slot, include_live=active)
-    curves = {obj: slot_fcurves(*binding) for obj, binding in bindings.items()}
-    objects = _visual_objects(rig, bindings, curves, evaluation_mode) if include_extra_transforms else {}
-    shapes = {}
-    if include_blendshapes:
-        for mesh in rig.meshes.values():
-            keys = mesh.data.shape_keys
-            if keys is None or keys in bindings:
-                continue
-            binding = shape_key_binding(action, keys, is_active=active and include_live_shapekeys)
-            bindings[keys] = binding
-            curves[keys] = slot_fcurves(*binding)
-            if evaluation_mode != "FCURVE":
-                paths = {p for p, _ in active_driver_channels(keys.animation_data)} if include_live_shapekeys else set()
-                paths.update(c.data_path for c in curves[keys].values() if has_curve_modifiers(c))
-                if names := {block.name: [] for block in keys.key_blocks if block.path_from_id("value") in paths}:
-                    shapes[mesh] = names
+    active, bindings, curves, objects, shapes = hierarchy_export_channels(
+        action, root, rig, slot, evaluation_mode, include_extra_transforms, include_blendshapes, include_live_shapekeys,
+    )
+    original_paths = hierarchy_slot_paths(action, bindings)
     if objects or shapes:
         _sample_hierarchy(
-            clip, root, rig, bindings, curves, objects, shapes, scene, frame_start, fps, visual_frame_range
+            clip, root, rig, bindings, curves, objects, shapes, scene, frame_start, fps, visual_frame_range,
+            preserve_imported_paths, original_paths,
         )
     if include_extra_transforms:
         for path, obj in rig.objects.items():
@@ -292,6 +347,8 @@ def export_hierarchy_clip(
                 rate,
                 frame_start,
                 sampled_shapes=shapes,
+                preserve_imported_paths=preserve_imported_paths,
+                original_paths=original_paths,
                 is_active=active,
                 include_live_shapekeys=include_live_shapekeys,
                 sample_cycles=visual_frame_range is not None,
@@ -302,19 +359,37 @@ def export_hierarchy_clip(
         action,
         clip,
         slot=slot,
+        rig=rig,
         hierarchy_bindings=bindings,
         preserve_imported_paths=preserve_imported_paths,
         include_transforms=include_extra_transforms,
         include_blendshapes=include_blendshapes,
+        context=context,
     )
-    omitted = {binding_key(float_clip_binding(track)) for track in clip.float_tracks if is_component_track(track)}
+    activation, editable, blockers = export_activation_tracks(
+        action, root, rig, slot, rate=rate, frame_start=frame_start,
+        include_activation_tracks=include_activation_tracks, scene=scene,
+    )
+    clip.float_tracks.extend(activation)
+    if context is not None:
+        context.bridged_activation_paths.update(editable)
+        for blocker in blockers:
+            context.add_blocker(blocker)
+    bridged = context.bridged_activation_paths if context is not None else editable
+    def is_bridged_activation(track):
+        return is_activation_float_track(track) and track.path in bridged
+
+    omitted = {binding_key(float_clip_binding(track)) for track in clip.float_tracks if is_component_track(track) and not is_bridged_activation(track)}
     clip.bindings = tuple(binding for binding in clip.bindings if binding_key(binding) not in omitted)
-    clip.float_tracks = [track for track in clip.float_tracks if not is_component_track(track)]
-    clip.passthrough_sections = [
-        (track, field)
-        for track, field in clip.passthrough_sections
-        if not isinstance(track, FloatTrack) or not is_component_track(track)
-    ]
+    clip.float_tracks = [track for track in clip.float_tracks if not is_component_track(track) or is_bridged_activation(track)]
+    if context is not None:
+        context.passthrough_sections = [
+            (track, field)
+            for track, field in context.passthrough_sections
+            if not isinstance(track, FloatTrack)
+            or not is_component_track(track)
+            or is_bridged_activation(track)
+        ]
     if any(not track.path for track in clip.transform_tracks):
         clip.has_generic_root_transform = True
     return clip
