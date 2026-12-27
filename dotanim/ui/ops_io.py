@@ -399,7 +399,8 @@ class DOTANIM_OT_capture_fbx_names(_UnityNameOperator, FilePicker, bpy.types.Ope
             return {"CANCELLED"}
         path = Path(bpy.path.abspath(self.filepath))
         if path.suffix.lower() != ".fbx" or not path.is_file():
-            self.report({"ERROR"}, "Select an FBX file")
+            message = bpy.app.translations.pgettext_rpt("Select an FBX file", CONTEXT)
+            self.report({"ERROR"}, message)
             return {"CANCELLED"}
         try:
             hierarchy = load_fbx_hierarchy_from_file(path)
@@ -520,7 +521,8 @@ class DOTANIM_OT_import_unity_fbx(FilePicker, bpy.types.Operator):
     def execute(self, context):
         path = Path(bpy.path.abspath(self.filepath))
         if path.suffix.lower() != ".fbx" or not path.is_file():
-            self.report({"ERROR"}, "Select an FBX file")
+            message = bpy.app.translations.pgettext_rpt("Select an FBX file", CONTEXT)
+            self.report({"ERROR"}, message)
             return {"CANCELLED"}
         try:
             result = import_unity_fbx_file(
@@ -1303,18 +1305,23 @@ class DOTANIM_OT_select_notice_target(bpy.types.Operator):
     bl_label = "Select Child Armature"
     bl_description = "Select the child Armature suggested by the last import"
     bl_translation_context = CONTEXT
+    bl_options = {"INTERNAL"}
 
     target_uid: bpy.props.IntProperty(options={"SKIP_SAVE"})
 
     def execute(self, context):
         target = next((obj for obj in context.view_layer.objects if obj.session_uid == self.target_uid), None)
         if target is None or target.type != "ARMATURE":
-            self.report({"WARNING"}, "The suggested Armature is unavailable in this view layer")
+            message = bpy.app.translations.pgettext_rpt(
+                "The suggested Armature is unavailable in this view layer", CONTEXT
+            )
+            self.report({"WARNING"}, message)
             return {"CANCELLED"}
         try:
             activate_object(context, target)
         except (ValueError, RuntimeError) as error:
-            self.report({"WARNING"}, str(error))
+            message = bpy.app.translations.pgettext_rpt(str(error), CONTEXT)
+            self.report({"WARNING"}, message)
             return {"CANCELLED"}
         clear_notice()
         return {"FINISHED"}

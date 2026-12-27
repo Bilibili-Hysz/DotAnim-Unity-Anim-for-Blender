@@ -7,6 +7,10 @@ CONTEXT = "DotAnim"
 
 TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
     "zh_HANS": {
+        ("DotAnim", "Select an FBX file"): "请选择 FBX 文件",
+        ("DotAnim", "The suggested Armature is unavailable in this view layer"): "当前视图层中无法使用建议的骨架",
+        ("DotAnim", "The target object is hidden or unavailable in this view layer"): "目标物体在当前视图层中隐藏或不可用",
+        ("DotAnim", "Could not enter Object Mode"): "无法进入物体模式",
         ("DotAnim", "Missing object: {path}"): "缺少对象：{path}",
         ("DotAnim", "Conflicting passthrough transform: {path}"): "与原样保留的变换曲线冲突：{path}",
         ("DotAnim", "Conflicting authored Unity path: {path}"): "编辑后的 Unity 路径冲突：{path}",
@@ -948,6 +952,10 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "zh_HANT": {
+        ("DotAnim", "Select an FBX file"): "請選取 FBX 檔案",
+        ("DotAnim", "The suggested Armature is unavailable in this view layer"): "目前的視圖層無法使用建議的骨架",
+        ("DotAnim", "The target object is hidden or unavailable in this view layer"): "目標物件在目前視圖層中隱藏或無法使用",
+        ("DotAnim", "Could not enter Object Mode"): "無法進入物件模式",
         ("DotAnim", "Missing object: {path}"): "缺少物件：{path}",
         ("DotAnim", "Conflicting passthrough transform: {path}"): "與原樣保留的變換曲線衝突：{path}",
         ("DotAnim", "Conflicting authored Unity path: {path}"): "編輯後的 Unity 路徑衝突：{path}",
@@ -1888,6 +1896,10 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "ja_JP": {
+        ("DotAnim", "Select an FBX file"): "FBX ファイルを選択してください",
+        ("DotAnim", "The suggested Armature is unavailable in this view layer"): "このビューレイヤーでは提案されたアーマチュアを使用できません",
+        ("DotAnim", "The target object is hidden or unavailable in this view layer"): "対象オブジェクトはこのビューレイヤーで非表示か使用できません",
+        ("DotAnim", "Could not enter Object Mode"): "オブジェクトモードに切り替えられませんでした",
         ("DotAnim", "Missing object: {path}"): "オブジェクトが見つかりません：{path}",
         ("DotAnim", "Conflicting passthrough transform: {path}"): "そのまま保持するトランスフォームカーブと競合しています：{path}",
         ("DotAnim", "Conflicting authored Unity path: {path}"): "編集後の Unity パスが競合しています：{path}",

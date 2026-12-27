@@ -118,7 +118,10 @@ _ACCESSORY_TOKENS = {
     "bow",
     "hat",
 }
-_JAPANESE_ACCESSORY_TERMS = ("髪", "スカート", "リボン", "尻尾", "しっぽ", "ケモミミ", "羽根", "マント")
+_CJK_ACCESSORY_TERMS = (
+    "髪", "スカート", "リボン", "尻尾", "しっぽ", "ケモミミ", "羽根", "マント",
+    "头发", "刘海", "頭髮", "劉海",
+)
 _SEGMENT_SEPARATOR = re.compile(r"[\W_\d]+")
 _MMD_HELPER = re.compile(
     r"捩|肩[pc]|足d|(?:ひざ|膝)d|足首d|足先ex"
@@ -443,7 +446,7 @@ def _shoulder_branch_parent(shoulder: str, parents: Mapping[str, str | None]) ->
     visited = {shoulder}
     while parent and parent not in visited:
         tokens = _NAME_BOUNDARIES.split(_bone_leaf(parent))
-        if not {token.casefold() for token in tokens} & {"helper", "twist", "deltoid"}:
+        if not {token.casefold().rstrip("0123456789") for token in tokens} & {"helper", "twist", "deltoid"}:
             return parent
         visited.add(parent)
         parent = parents.get(parent)
@@ -739,8 +742,8 @@ def resolve_template_bones(
 
 
 def _accessory_name(name: str) -> bool:
-    tokens = (token.lower() for token in _NAME_BOUNDARIES.split(name))
-    return bool(_ACCESSORY_TOKENS.intersection(tokens)) or any(term in name for term in _JAPANESE_ACCESSORY_TERMS)
+    tokens = (token.lower().rstrip("0123456789") for token in _NAME_BOUNDARIES.split(name))
+    return bool(_ACCESSORY_TOKENS.intersection(tokens)) or any(term in name for term in _CJK_ACCESSORY_TERMS)
 
 
 def find_suspicious_bindings(bone_map: Mapping[str, str]) -> list[tuple[str, str]]:
