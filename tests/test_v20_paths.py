@@ -2,7 +2,9 @@
 """Unity path resolution, FBX name matching and skinning bind data."""
 
 from hashlib import sha1
+from itertools import permutations
 import json
+from math import cos, hypot, sin
 from struct import pack
 import sys
 import unittest
@@ -11,7 +13,7 @@ import zlib
 
 import _core_import  # noqa: F401
 from dotanim.core.bind_scale import (
-    BlenderBoneSnapshot as Bone, BlenderObjectSnapshot as Obj, match_fbx_unity_names,
+    BlenderBoneSnapshot as Bone, BlenderObjectSnapshot as Obj, _table, match_fbx_unity_names,
     parse_bind_scale_json, parse_fbx_bind_scales, parse_fbx_hierarchy,
 )
 from dotanim.core.math_utils import IDENTITY_MAT4
@@ -210,6 +212,42 @@ class Paths(unittest.TestCase):
 
         table = parse_bind_scale_json(json.dumps({shirt[0]: shirt[1], body[0]: [1.00001e-4, 1, 1]}))
         self.assertEqual(table.resolve('Rig/Hips', 'Hips'), tuple(shirt[1]))
+
+    def test_three_branch_scale_consensus(self):
+        for values, expected in (
+            ((100, 100.009, 100.018), None),
+            ((0.01, 0.0100009, 0.0100018), None),
+            ((1e-5, 1e-4, 5.5e-5), None),
+            ((100, 100.004, 100.008), (100, 1, 1)),
+        ):
+            entries = [(f'{branch}/Rig/Hips', [x, 1, 1]) for branch, x in zip('ABC', values)]
+            for order in permutations(entries):
+                with self.subTest(order=order):
+                    table = parse_bind_scale_json(json.dumps(dict(order)))
+                    self.assertEqual(table.resolve_source_scale('Rig/Hips', 'Hips'), expected)
+
+    def test_three_branch_rotation_consensus(self):
+        scale = (-2, 1, 1)
+        for step, agrees in ((0.00008, False), (0.00004, True)):
+            entries = []
+            for index, branch in enumerate('ABC'):
+                half = index * step / 2
+                factor = -2 if index == 1 else 2
+                rotation = (factor * cos(half), factor * sin(half), 0, 0)
+                entries.append((f'{branch}/Rig/Hips', scale, rotation))
+            results = set()
+            for order in permutations(entries):
+                with self.subTest(order=order):
+                    table = _table(order, 'fbx')
+                    self.assertEqual(table.resolve_source_scale('Rig/Hips', 'Hips'), scale if agrees else None)
+                    rotation = table.resolve_rotation('Rig/Hips', 'Hips')
+                    if agrees:
+                        self.assertGreater(rotation[0], 0)
+                        self.assertAlmostEqual(hypot(*rotation), 1)
+                    else:
+                        self.assertIsNone(rotation)
+                    results.add(rotation)
+            self.assertEqual(len(results), 1)
 
     def test_unit_source_scale_is_distinct_from_ambiguous_suffix(self):
         table = parse_bind_scale_json(json.dumps({'Body/Rig/Hips': [1, 1, 1], 'Shirt/Rig/Hips': BIND}))

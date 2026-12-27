@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha1
 from io import BytesIO, SEEK_END
 import json
+from itertools import combinations
 from math import acos, copysign, hypot, isclose, isfinite
 from operator import attrgetter, mul, truediv
 from pathlib import Path
@@ -136,27 +137,40 @@ class BindScaleTable:
         return None
 
 
-def _same_bind_value(first, second):
-    if first == second:
-        return True
-    left, left_rot = first
-    right, right_rot = second
-    if left is None or right is None or (left == _UNIT) != (right == _UNIT):
-        return False
-    if any((a < 0) != (b < 0) or not isclose(a, b, rel_tol=1e-4, abs_tol=1e-7)
-           for a, b in zip(left, right)):
-        return False
-    if left_rot is None or right_rot is None:
-        return left_rot is right_rot
-    # q and -q represent the same rotation. Allow 1e-4 radians of angular noise.
-    cosine = abs(quat_dot(quat_normalize(left_rot), quat_normalize(right_rot)))
-    return 2 * acos(min(1.0, cosine)) <= 1e-4
+def _canonical_rotation(rotation: Quat) -> Quat:
+    quat = quat_normalize(rotation)
+    if next(component for component in quat if component) < 0:
+        return tuple(-component for component in quat)
+    return quat
+
+
+def _suffix_consensus(candidates):
+    scales = {scale for scale, _ in candidates}
+    if None in scales:
+        return None, None
+    if _UNIT in scales:
+        return (_UNIT, None) if len(scales) == 1 else (None, None)
+
+    # Closeness is not transitive, so compare the full span of each axis.
+    for axis in range(3):
+        lo = min(scale[axis] for scale in scales)
+        hi = max(scale[axis] for scale in scales)
+        if (lo < 0) != (hi < 0) or not isclose(lo, hi, rel_tol=1e-4, abs_tol=1e-7):
+            return None, None
+
+    rotations = {_canonical_rotation(rot) if rot is not None else None for _, rot in candidates}
+    if None in rotations:
+        return (min(scales), None) if len(rotations) == 1 else (None, None)
+    for left, right in combinations(rotations, 2):
+        if 2 * acos(min(1.0, abs(quat_dot(left, right)))) > 1e-4:
+            return None, None
+    return min(scales), min(rotations)
 
 
 def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str, *, wrapper_paths=()) -> BindScaleTable:
     paths = {}
     names = {}
-    relative = {}
+    candidates = defaultdict(list)
     ambiguous = set()
     remaining_chars = 64 << 20
     for path, scale, rotation in entries:
@@ -183,14 +197,14 @@ def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str, *, wrapp
             remaining_chars -= len(suffix)
             if remaining_chars < 0:
                 raise ValueError("Bind scale suffix index exceeds the limit")
-            previous = relative.setdefault(suffix, value)
-            if not _same_bind_value(previous, value):
-                relative[suffix] = (None, None)
+            candidates[suffix].append(value)
             suffix = suffix.partition("/")[2]
     # An exact path also wins when a component is absent or ambiguous.
-    relative_scales = {path: scale for path, (scale, _) in relative.items()}
+    relative_scales = {}
+    relative_rotations = {}
+    for suffix, values in candidates.items():
+        relative_scales[suffix], relative_rotations[suffix] = _suffix_consensus(values)
     relative_scales.update((path, scale) for path, (scale, _) in paths.items() if scale in (None, _UNIT))
-    relative_rotations = {path: rot for path, (_, rot) in relative.items()}
     relative_rotations.update((path, None) for path, (_, rot) in paths.items() if rot is None)
     return BindScaleTable(
         {path: scale for path, (scale, _) in paths.items() if scale and scale != _UNIT},
@@ -200,7 +214,7 @@ def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str, *, wrapp
         rotations_by_path={path: rot for path, (_, rot) in paths.items() if rot},
         rotations_by_name={name: rot for name, (_, rot) in names.items() if rot and name not in ambiguous},
         _relative_rotations=relative_rotations,
-        _unit_names=frozenset(name for name, (scale, _) in names.items() if scale == _UNIT),
+        _unit_names=frozenset(name for name, (scale, _) in names.items() if scale == _UNIT and name not in ambiguous),
     )
 
 

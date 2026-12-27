@@ -320,7 +320,7 @@ def apply_bind_scale_table_detailed(
     rig = None if armature.mode == "EDIT" else inspect_armature(armature)
     paths = bone_unity_paths(bones) if rig is None else {name: bone.path for name, bone in rig.bones.items()}
     matches = {}
-    unit_scale_count = 0
+    unit_matched: set[str] = set()
     offsets = {}
     negative_parents = []
     source_names = set(table.by_name) | table.ambiguous_names
@@ -335,10 +335,9 @@ def apply_bind_scale_table_detailed(
         if scale is None or not is_valid_bind_scale(scale):
             continue
         if not is_non_unit_bind_scale(scale):
-            unit_scale_count += 1
+            unit_matched.add(bone.name)
             continue
         matches[bone.name] = scale
-        offsets[bone.name] = None
         if has_negative_bind_scale(scale):
             if any(child.name != f"{bone.name}_end" or child.children or child.name in source_names
                    for child in bone.children):
@@ -346,7 +345,7 @@ def apply_bind_scale_table_detailed(
             if source := table.resolve_rotation(path, leaf):
                 offsets[bone.name] = compute_bind_rot_offset(source, _rest_rotation(bone, rig))
 
-    if not matches and not unit_scale_count:
+    if not matches and not unit_matched:
         return BindScaleApplyResult(0, 0, ())
 
     count = len(matches)
@@ -354,17 +353,19 @@ def apply_bind_scale_table_detailed(
     for bone in bones:
         if bone.name in matches:
             bone[UNITY_BIND_SCALE_KEY] = list(map(float, matches[bone.name]))
-        elif clear_existing and UNITY_BIND_SCALE_KEY in bone:
-            del bone[UNITY_BIND_SCALE_KEY]
-        elif not clear_existing and _bone_scale(bone):
+            if offset := offsets.get(bone.name):
+                bone[UNITY_BIND_ROT_OFFSET_KEY] = list(map(float, offset))
+                rotations += 1
+            elif UNITY_BIND_ROT_OFFSET_KEY in bone:
+                del bone[UNITY_BIND_ROT_OFFSET_KEY]
+        elif clear_existing and bone.name in unit_matched:
+            for key in (UNITY_BIND_SCALE_KEY, UNITY_BIND_ROT_OFFSET_KEY):
+                if key in bone:
+                    del bone[key]
+        elif _bone_scale(bone):
             count += 1
-        if offset := offsets.get(bone.name):
-            bone[UNITY_BIND_ROT_OFFSET_KEY] = list(map(float, offset))
-            rotations += 1
-        elif (clear_existing or bone.name in offsets) and UNITY_BIND_ROT_OFFSET_KEY in bone:
-            del bone[UNITY_BIND_ROT_OFFSET_KEY]
     _cache_count(armature, count)
-    return BindScaleApplyResult(len(matches), rotations, tuple(negative_parents), unit_scale_count)
+    return BindScaleApplyResult(len(matches), rotations, tuple(negative_parents), len(unit_matched))
 
 
 def clear_rig_bind_scales(armature: bpy.types.Object) -> int:

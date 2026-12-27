@@ -86,6 +86,30 @@ class BindScale(ClipOperators):
             self.assertNotIn('unity_bind_scale', bone)
             self.assertNotIn('unity_bind_rot_offset', bone)
 
+    def test_partial_unit_capture_preserves_unmatched_parent(self):
+        bones = self.arm.data.bones
+        hips = bones[MUSCLE]
+        hips.name = 'Hips'
+        bones[MIRROR].name = 'Spine'
+        hips['unity_bind_scale'] = [-2, 1, 1]
+        hips['unity_bind_rot_offset'] = [0, 1, 0, 0]
+        path = self.directory / 'reference.json'
+        for source in ('Rig/Hips/Spine', 'OtherRig/Spine'):
+            with self.subTest(source=source):
+                bones['Spine']['unity_bind_scale'] = [3, 1, 1]
+                path.write_text(json.dumps({source: [1, 1, 1]}), encoding='utf8')
+                self.assertEqual(bpy.ops.dotanim.capture_bind_scale(filepath=str(path)), {'FINISHED'})
+                self.assertNotIn('unity_bind_scale', bones['Spine'])
+                self.assertEqual(tuple(hips['unity_bind_scale']), (-2, 1, 1))
+                self.assertEqual(tuple(hips['unity_bind_rot_offset']), (0, 1, 0, 0))
+                self.assertEqual(bind_scale_io.cached_bind_scale_count(self.arm), 1)
+
+        path.write_text(json.dumps({'Rig/Hips': [1, 1, 1], 'Rig/Hips/Spine': [1, 1, 1]}), encoding='utf8')
+        self.assertEqual(bpy.ops.dotanim.capture_bind_scale(filepath=str(path)), {'FINISHED'})
+        self.assertNotIn('unity_bind_scale', hips)
+        self.assertNotIn('unity_bind_rot_offset', hips)
+        self.assertEqual(bind_scale_io.cached_bind_scale_count(self.arm), 0)
+
     def test_capture_and_constant_time_draw(self):
         for ext in ('fbx', 'anim', 'prefab', 'json'):
             self.capture(ext)
