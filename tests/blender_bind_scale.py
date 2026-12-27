@@ -64,6 +64,28 @@ class BindScale(ClipOperators):
         for name, scale in SCALES.items():
             self.check_vector(self.arm.data.bones[name]['unity_bind_scale'], scale)
 
+    def test_recapture_unrelated_then_unit_reference(self):
+        self.capture('fbx')
+        data = self.arm.data
+        mirror = data.bones[MIRROR]
+        offset = tuple(mirror['unity_bind_rot_offset'])
+        path = self.directory / 'reference.json'
+        path.write_text(json.dumps({'OtherRig/OtherBone': BIND}), encoding='utf8')
+        self.assertEqual(bpy.ops.dotanim.capture_bind_scale(filepath=str(path)), {'CANCELLED'})
+        self.assertEqual(bind_scale_io.cached_bind_scale_count(self.arm), 2)
+        self.assertEqual(data[UNITY_BIND_SCALE_COUNT_KEY], 2)
+        for name, scale in SCALES.items():
+            self.check_vector(data.bones[name]['unity_bind_scale'], scale)
+        self.assertEqual(tuple(mirror['unity_bind_rot_offset']), offset)
+
+        path.write_text(json.dumps({name: [1, 1, 1] for name in SCALES}), encoding='utf8')
+        self.assertEqual(bpy.ops.dotanim.capture_bind_scale(filepath=str(path)), {'FINISHED'})
+        self.assertEqual(bind_scale_io.cached_bind_scale_count(self.arm), 0)
+        self.assertNotIn(UNITY_BIND_SCALE_COUNT_KEY, data)
+        for bone in data.bones:
+            self.assertNotIn('unity_bind_scale', bone)
+            self.assertNotIn('unity_bind_rot_offset', bone)
+
     def test_capture_and_constant_time_draw(self):
         for ext in ('fbx', 'anim', 'prefab', 'json'):
             self.capture(ext)

@@ -1,7 +1,12 @@
 # DotAnim changelog
 
-## 1.9.0
+## [2.0.0] - 2026-12-27
 
+DotAnim 2.0.0 is the direct public upgrade from 1.8.0 and includes the hardening work from the internal 1.9.0 milestone.
+
+- Add **Import Unity FBX** to capture signed bind scales and mirrored bone rotation offsets during import. **Capture Bind Scale** can refresh existing rigs. An unrelated reference preserves existing data, and a matching unit-scale reference clears stale compensation.
+- Resolve Unity paths across multiple ancestors and preserve original object and bone names in `dotanim_unity_name`. Reject ambiguous relative paths when small bind scales differ significantly.
+- Improve Humanoid auto-mapping for the pelvis, chest, and jaw and filter numbered accessory and helper bones.
 - Add optional opt-in Unity Activation Tracks for editing GameObject.m_IsActive binary step timelines through _dotanim_unity_active. The feature defaults OFF, stores timeline data only, and was verified on Unity 6 playback.
 - Give actionable guidance for binary or embedded FBX .anim files, including Force Text and Ctrl+D.
 - Add the optional MIT-licensed Unity Editor helper at unity-helper/DotAnimUnityHelper.cs, verified on Unity 2022.3 LTS and Unity 6. It extracts embedded FBX clips, exports .ht HumanTemplate mappings, preflights .anim files, and launches the offline Studio CLI through dotanim-cli.exe or Python .pyz.

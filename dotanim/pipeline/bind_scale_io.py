@@ -44,6 +44,11 @@ class BindScaleApplyResult:
     bind_scale_count: int
     rot_offset_count: int
     non_leaf_negative_bones: tuple[str, ...]
+    unit_scale_count: int = 0
+
+    @property
+    def matched_bone_count(self) -> int:
+        return self.bind_scale_count + self.unit_scale_count
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,6 +320,7 @@ def apply_bind_scale_table_detailed(
     rig = None if armature.mode == "EDIT" else inspect_armature(armature)
     paths = bone_unity_paths(bones) if rig is None else {name: bone.path for name, bone in rig.bones.items()}
     matches = {}
+    unit_scale_count = 0
     offsets = {}
     negative_parents = []
     source_names = set(table.by_name) | table.ambiguous_names
@@ -325,8 +331,11 @@ def apply_bind_scale_table_detailed(
             continue
         path = f"{prefix}/{paths[bone.name]}"
         leaf = path.rsplit("/", 1)[-1]
-        scale = table.resolve(path, leaf)
-        if not scale or not is_non_unit_bind_scale(scale):
+        scale = table.resolve_source_scale(path, leaf)
+        if scale is None or not is_valid_bind_scale(scale):
+            continue
+        if not is_non_unit_bind_scale(scale):
+            unit_scale_count += 1
             continue
         matches[bone.name] = scale
         offsets[bone.name] = None
@@ -336,6 +345,9 @@ def apply_bind_scale_table_detailed(
                 negative_parents.append(bone.name)
             if source := table.resolve_rotation(path, leaf):
                 offsets[bone.name] = compute_bind_rot_offset(source, _rest_rotation(bone, rig))
+
+    if not matches and not unit_scale_count:
+        return BindScaleApplyResult(0, 0, ())
 
     count = len(matches)
     rotations = 0
@@ -352,7 +364,7 @@ def apply_bind_scale_table_detailed(
         elif (clear_existing or bone.name in offsets) and UNITY_BIND_ROT_OFFSET_KEY in bone:
             del bone[UNITY_BIND_ROT_OFFSET_KEY]
     _cache_count(armature, count)
-    return BindScaleApplyResult(len(matches), rotations, tuple(negative_parents))
+    return BindScaleApplyResult(len(matches), rotations, tuple(negative_parents), unit_scale_count)
 
 
 def clear_rig_bind_scales(armature: bpy.types.Object) -> int:

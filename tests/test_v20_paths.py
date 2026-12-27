@@ -196,6 +196,31 @@ class Paths(unittest.TestCase):
             self.assertEqual(exact_bone_name(rig, path), 'Hip')
         self.assertIsNone(exact_bone_name(rig, 'Foreign/Hip'))
 
+    def test_small_relative_scales_and_exact_path_priority(self):
+        body = ('Body/Rig/Hips', [1e-5, 1, 1])
+        shirt = ('Shirt/Rig/Hips', [1e-4, 1, 1])
+        for entries in ((body, shirt), (shirt, body)):
+            table = parse_bind_scale_json(json.dumps(dict(entries)))
+            self.assertIsNone(table.resolve_source_scale('Rig/Hips', 'Hips'))
+            self.assertIsNone(table.resolve('Rig/Hips', 'Hips'))
+            for path, scale in entries:
+                self.assertEqual(table.resolve(path, 'Hips'), tuple(scale))
+            table = parse_bind_scale_json(json.dumps({**dict(entries), 'Rig/Hips': BIND}))
+            self.assertEqual(table.resolve('Rig/Hips', 'Hips'), BIND)
+
+        table = parse_bind_scale_json(json.dumps({shirt[0]: shirt[1], body[0]: [1.00001e-4, 1, 1]}))
+        self.assertEqual(table.resolve('Rig/Hips', 'Hips'), tuple(shirt[1]))
+
+    def test_unit_source_scale_is_distinct_from_ambiguous_suffix(self):
+        table = parse_bind_scale_json(json.dumps({'Body/Rig/Hips': [1, 1, 1], 'Shirt/Rig/Hips': BIND}))
+        self.assertIsNone(table.resolve_source_scale('Rig/Hips', 'Hips'))
+        self.assertIsNone(table.resolve('Body/Rig/Hips', 'Hips'))
+        self.assertEqual(table.resolve_source_scale('Body/Rig/Hips', 'Hips'), (1, 1, 1))
+        table = parse_bind_scale_json(json.dumps({'Body/Rig/Hips': [1.00001, 1, 1]}))
+        for path in ('Rig/Hips', 'Hips'):
+            self.assertEqual(table.resolve_source_scale(path, 'Hips'), (1, 1, 1))
+            self.assertIsNone(table.resolve(path, 'Hips'))
+
     def test_opposite_small_signs_are_ambiguous(self):
         table = parse_bind_scale_json(json.dumps({'A/R/Tip': [-1e-5, 1, 1], 'B/R/Tip': [1e-5, 1, 1]}))
         self.assertIsNone(table.resolve('R/Tip', 'Tip'))

@@ -75,6 +75,7 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("*", "Imported FBX without armatures"): "已导入 FBX，文件中没有骨架",
         ("*", "FBX imported, but bind scale capture failed"): "FBX 已导入，绑定缩放采集失败",
         ("DotAnim", "Could not capture bind scales from this file: {error}"): "无法从该文件采集绑定缩放：{error}",
+        ("*", "No matching bones in reference file. Existing bind scale data preserved."): "参考文件中没有匹配的骨骼。已保留现有绑定缩放数据。",
         ("*", "No matching bones with non-unit bind scale"): "匹配的骨骼中没有非单位绑定缩放",
         ("DotAnim", "Repair Decompiler Slopes"): "修复反编译器斜率",
         (
@@ -1020,6 +1021,7 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("*", "Imported FBX without armatures"): "已匯入 FBX，檔案中沒有骨架",
         ("*", "FBX imported, but bind scale capture failed"): "FBX 已匯入，綁定縮放擷取失敗",
         ("DotAnim", "Could not capture bind scales from this file: {error}"): "無法從此檔案擷取綁定縮放：{error}",
+        ("*", "No matching bones in reference file. Existing bind scale data preserved."): "參考檔案中沒有符合的骨骼。已保留現有綁定縮放資料。",
         ("*", "No matching bones with non-unit bind scale"): "符合的骨骼中沒有非單位綁定縮放",
         ("DotAnim", "Repair Decompiler Slopes"): "修復反編譯器斜率",
         (
@@ -1964,6 +1966,7 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("*", "Imported FBX without armatures"): "FBX を読み込みました。アーマチュアはありません",
         ("*", "FBX imported, but bind scale capture failed"): "FBX を読み込みましたが、バインドスケールの取得に失敗しました",
         ("DotAnim", "Could not capture bind scales from this file: {error}"): "このファイルからバインドスケールを取得できません：{error}",
+        ("*", "No matching bones in reference file. Existing bind scale data preserved."): "参照ファイルに一致するボーンがありません。既存のバインドスケールデータを保持しました。",
         ("*", "No matching bones with non-unit bind scale"): "一致するボーンに単位スケール以外のバインドスケールはありません",
         ("DotAnim", "Repair Decompiler Slopes"): "逆コンパイラの傾きを修復",
         (

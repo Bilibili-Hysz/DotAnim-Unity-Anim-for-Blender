@@ -139,6 +139,9 @@ class DOTANIM_OT_capture_bind_scale(_BindScaleOperator, FilePicker, bpy.types.Op
             message = bpy.app.translations.pgettext_rpt("Could not capture bind scales from this file: {error}", CONTEXT)
             self.report({"ERROR"}, message.format(error=support.error_detail(error)))
             return {"CANCELLED"}
+        if not result.matched_bone_count:
+            self.report({"WARNING"}, "No matching bones in reference file. Existing bind scale data preserved.")
+            return {"CANCELLED"}
         notice = get_notice()
         if notice and "CAPTURE_BIND_SCALE" in notice.actions and notice.binding in (None, picker_binding(context)):
             clear_notice()

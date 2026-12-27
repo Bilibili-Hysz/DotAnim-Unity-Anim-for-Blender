@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha1
 from io import BytesIO, SEEK_END
 import json
-from math import acos, copysign, hypot, isfinite
+from math import acos, copysign, hypot, isclose, isfinite
 from operator import attrgetter, mul, truediv
 from pathlib import Path
 import re
@@ -21,7 +21,7 @@ from .hierarchy import normalize_unity_path
 from .ir import AnimClipIR, Keyframe, TransformTrack
 from .math_utils import (
     Mat4, Quat, Vec3, blender_bone_quat_to_unity, cross, divide, dot, mat3_to_quat, mat4_inv_trs, mat4_mul,
-    quat_conjugate, quat_mul, quat_normalize,
+    quat_conjugate, quat_dot, quat_mul, quat_normalize,
     unity_bone_quat_to_blender, unity_euler_to_quat,
 )
 from .yaml_lexer import flow_mapping, parse_string, parse_vector, read_bounded_text, regular_file_size
@@ -107,14 +107,21 @@ class BindScaleTable:
     rotations_by_path: dict[str, Quat] = field(default_factory=dict)
     rotations_by_name: dict[str, Quat] = field(default_factory=dict)
     _relative_rotations: dict[str, Quat | None] = field(default_factory=dict, repr=False, compare=False)
+    _unit_names: frozenset[str] = field(default_factory=frozenset, repr=False)
 
     def resolve(self, path: str, leaf_name: str) -> Vec3 | None:
-        return self._resolve(path, leaf_name, self.by_path, self.by_name, self._relative)
+        scale = self.resolve_source_scale(path, leaf_name)
+        return None if scale == _UNIT else scale
+
+    def resolve_source_scale(self, path: str, leaf_name: str) -> Vec3 | None:
+        """Include unit matches so recapture can distinguish a reset from a missing bone."""
+        default = _UNIT if leaf_name in self._unit_names else None
+        return self._resolve(path, leaf_name, self.by_path, self.by_name, self._relative, default)
 
     def resolve_rotation(self, path: str, leaf_name: str) -> Quat | None:
         return self._resolve(path, leaf_name, self.rotations_by_path, self.rotations_by_name, self._relative_rotations)
 
-    def _resolve(self, path, leaf_name, by_path, by_name, relative_paths):
+    def _resolve(self, path, leaf_name, by_path, by_name, relative_paths, default=None):
         path = normalize_unity_path(path)
         while path:
             if path in by_path:
@@ -125,19 +132,25 @@ class BindScaleTable:
             if "/" not in path:
                 break
         if leaf_name not in self.ambiguous_names:
-            return by_name.get(leaf_name)
+            return by_name.get(leaf_name, default)
         return None
 
 
 def _same_bind_value(first, second):
-    for left, right in zip(first, second):
-        if left == right:
-            continue
-        if left is None or right is None or any(
-            (a < 0) != (b < 0) or abs(a - b) > UNIT_SCALE_TOL for a, b in zip(left, right)
-        ):
-            return False
-    return True
+    if first == second:
+        return True
+    left, left_rot = first
+    right, right_rot = second
+    if left is None or right is None or (left == _UNIT) != (right == _UNIT):
+        return False
+    if any((a < 0) != (b < 0) or not isclose(a, b, rel_tol=1e-4, abs_tol=1e-7)
+           for a, b in zip(left, right)):
+        return False
+    if left_rot is None or right_rot is None:
+        return left_rot is right_rot
+    # q and -q represent the same rotation. Allow 1e-4 radians of angular noise.
+    cosine = abs(quat_dot(quat_normalize(left_rot), quat_normalize(right_rot)))
+    return 2 * acos(min(1.0, cosine)) <= 1e-4
 
 
 def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str, *, wrapper_paths=()) -> BindScaleTable:
@@ -151,12 +164,13 @@ def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str, *, wrapp
         if not path:
             continue
         # Unit and invalid siblings still make a leaf or relative path ambiguous.
+        non_unit = is_non_unit_bind_scale(scale)
         value = (
-            scale if is_non_unit_bind_scale(scale) else None,
+            scale if non_unit else (_UNIT if is_valid_bind_scale(scale) else None),
             rotation if rotation is not None and has_negative_bind_scale(scale) else None,
         )
         leaf = path.rsplit("/", 1)[-1]
-        if path not in wrapper_paths or value[0] is not None:
+        if path not in wrapper_paths or non_unit:
             if leaf in names:
                 ambiguous.add(leaf)
             names[leaf] = value
@@ -175,17 +189,18 @@ def _table(entries: Iterable[tuple[str, Vec3, Quat | None]], kind: str, *, wrapp
             suffix = suffix.partition("/")[2]
     # An exact path also wins when a component is absent or ambiguous.
     relative_scales = {path: scale for path, (scale, _) in relative.items()}
-    relative_scales.update((path, None) for path, (scale, _) in paths.items() if scale is None)
+    relative_scales.update((path, scale) for path, (scale, _) in paths.items() if scale in (None, _UNIT))
     relative_rotations = {path: rot for path, (_, rot) in relative.items()}
     relative_rotations.update((path, None) for path, (_, rot) in paths.items() if rot is None)
     return BindScaleTable(
-        {path: scale for path, (scale, _) in paths.items() if scale},
-        {name: scale for name, (scale, _) in names.items() if scale and name not in ambiguous},
+        {path: scale for path, (scale, _) in paths.items() if scale and scale != _UNIT},
+        {name: scale for name, (scale, _) in names.items() if scale and scale != _UNIT and name not in ambiguous},
         frozenset(ambiguous), kind,
         _relative=relative_scales,
         rotations_by_path={path: rot for path, (_, rot) in paths.items() if rot},
         rotations_by_name={name: rot for name, (_, rot) in names.items() if rot and name not in ambiguous},
         _relative_rotations=relative_rotations,
+        _unit_names=frozenset(name for name, (scale, _) in names.items() if scale == _UNIT),
     )
 
 
