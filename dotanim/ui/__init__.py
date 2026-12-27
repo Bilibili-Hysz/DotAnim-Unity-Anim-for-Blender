@@ -13,7 +13,9 @@ if "common" in locals():
     ops_mapping = importlib.reload(ops_mapping)
     ops_clip = importlib.reload(ops_clip)
     ops_hud = importlib.reload(ops_hud)
-    ops_io = importlib.reload(ops_io)
+    ops_import = importlib.reload(ops_import)
+    ops_export = importlib.reload(ops_export)
+    ops_batch_io = importlib.reload(ops_batch_io)
     panels = importlib.reload(panels)
 else:
     from . import (
@@ -24,6 +26,8 @@ else:
         ops_mapping,
         ops_clip,
         ops_hud,
-        ops_io,
+        ops_import,
+        ops_export,
+        ops_batch_io,
         panels,
     )

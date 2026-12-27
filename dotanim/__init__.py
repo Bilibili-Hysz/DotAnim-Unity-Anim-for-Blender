@@ -21,6 +21,11 @@ else:
     )
 
 import bpy
+from contextlib import ExitStack
+
+
+_registered = False
+_registration_stack: ExitStack | None = None
 
 
 def _classes() -> tuple[type, ...]:
@@ -30,7 +35,9 @@ def _classes() -> tuple[type, ...]:
         *ui.ops_mapping.CLASSES,
         *ui.ops_hud.CLASSES,
         *ui.ops_clip.CLASSES,
-        *ui.ops_io.CLASSES,
+        *ui.ops_import.CLASSES,
+        *ui.ops_export.CLASSES,
+        *ui.ops_batch_io.CLASSES,
         *ui.panels.CLASSES,
     )
 
@@ -50,7 +57,7 @@ def _clear_session_caches() -> None:
     pipeline.track_codec.clear_rotation_cache()
     pipeline.clip_inspector.clear_inspector_cache()
     pipeline.clip_inspector.clear_clip_list_cache()
-    ui.ops_io.clear_last_import_summary()
+    ui.ops_import.clear_last_import_summary()
     ui.common.clear_mapping_cache()
 
 
@@ -83,35 +90,95 @@ def _watch_history() -> None:
             handlers.append(_on_history_post)
 
 
+def _check_registration(classes: tuple[type, ...], rig_prop: str) -> None:
+    if hasattr(bpy.types.Object, rig_prop):
+        raise RuntimeError(f"Object.{rig_prop} is already registered")
+    for cls in classes:
+        if issubclass(cls, bpy.types.Operator):
+            # Blender derives the RNA name from the operator ID, even when the Python name differs.
+            prefix, op = cls.bl_idname.split(".", 1)
+            identifier = f"{prefix.upper()}_OT_{op}"
+        else:
+            identifier = getattr(cls, "bl_idname", cls.__name__)
+        if getattr(cls, "is_registered", False) or hasattr(bpy.types, identifier):
+            raise RuntimeError(f"{identifier} is already registered")
+        if identifier != cls.__name__ and hasattr(bpy.types, cls.__name__):
+            raise RuntimeError(f"{cls.__name__} is already registered")
+
+
+def _unregister_class(cls: type) -> None:
+    if cls.is_registered:
+        bpy.utils.unregister_class(cls)
+
+
+def _remove_rig_property(rig_prop: str) -> None:
+    if hasattr(bpy.types.Object, rig_prop):
+        delattr(bpy.types.Object, rig_prop)
+
+
+def _remove_callback(owner, callback) -> None:
+    try:
+        owner.remove(callback)
+    except ValueError:
+        pass  # Blender already removed the callback.
+
+
+def _remove_history_handlers() -> None:
+    for handlers in _history_handlers():
+        _remove_callback(handlers, _on_history_post)
+
+
 def register() -> None:
-    bpy.app.translations.register(__package__, platform.i18n_catalog.TRANSLATIONS_DICT)
-    for cls in _classes():
-        bpy.utils.register_class(cls)
-    bpy.types.Object.dotanim_settings = bpy.props.PointerProperty(
-        type=state.rig_settings.DOTANIM_PG_rig_settings,
-        override={"LIBRARY_OVERRIDABLE"},
-    )
-    bpy.types.TOPBAR_MT_file_import.append(ui.ops_io.draw_import_menu)
-    bpy.types.TOPBAR_MT_file_export.append(ui.ops_io.draw_export_menu)
-    bpy.app.handlers.load_post.append(_on_load_post)
-    _watch_history()
-    platform.session_state.set_history_hook(_watch_history)
-    pipeline.track_codec.set_rotation_cache_hook(platform.session_state.watch_history)
+    global _registered, _registration_stack
+    if _registered:
+        return
+
+    classes = _classes()
+    rig_prop = platform.namespace.RIG_PROPERTY
+    _check_registration(classes, rig_prop)
+    with ExitStack() as stack:
+        bpy.app.translations.register(__package__, platform.i18n_catalog.TRANSLATIONS_DICT)
+        stack.callback(bpy.app.translations.unregister, __package__)
+        for cls in classes:
+            bpy.utils.register_class(cls)
+            stack.callback(_unregister_class, cls)
+
+        settings = bpy.props.PointerProperty(
+            type=state.rig_settings.DOTANIM_PG_rig_settings,
+            override={"LIBRARY_OVERRIDABLE"},
+        )
+        setattr(bpy.types.Object, rig_prop, settings)
+        stack.callback(_remove_rig_property, rig_prop)
+
+        for owner, callback in (
+            (bpy.types.TOPBAR_MT_file_import, ui.ops_import.draw_import_menu),
+            (bpy.types.TOPBAR_MT_file_export, ui.ops_export.draw_export_menu),
+            (bpy.app.handlers.load_post, _on_load_post),
+        ):
+            owner.append(callback)
+            stack.callback(_remove_callback, owner, callback)
+
+        # Disconnect both hooks before removing the handlers they can reinstall.
+        stack.callback(_remove_history_handlers)
+        _watch_history()
+        platform.session_state.set_history_hook(_watch_history)
+        stack.callback(platform.session_state.set_history_hook, None)
+        # An existing rotation cache can invoke the hook inside the setter.
+        stack.callback(pipeline.track_codec.set_rotation_cache_hook, None)
+        pipeline.track_codec.set_rotation_cache_hook(platform.session_state.watch_history)
+
+        _registration_stack = stack.pop_all()
+        _registered = True
 
 
 def unregister() -> None:
-    _clear_session_caches()
-    if _on_load_post in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.remove(_on_load_post)
-    pipeline.track_codec.set_rotation_cache_hook(None)
-    platform.session_state.set_history_hook(None)
-    for handlers in _history_handlers():
-        if _on_history_post in handlers:
-            handlers.remove(_on_history_post)
-    bpy.types.TOPBAR_MT_file_export.remove(ui.ops_io.draw_export_menu)
-    bpy.types.TOPBAR_MT_file_import.remove(ui.ops_io.draw_import_menu)
-    if hasattr(bpy.types.Object, "dotanim_settings"):
-        del bpy.types.Object.dotanim_settings
-    for cls in reversed(_classes()):
-        bpy.utils.unregister_class(cls)
-    bpy.app.translations.unregister(__package__)
+    global _registered, _registration_stack
+    if not _registered:
+        return
+    _registered = False
+    stack, _registration_stack = _registration_stack, None
+    try:
+        _clear_session_caches()
+    finally:
+        if stack is not None:
+            stack.close()

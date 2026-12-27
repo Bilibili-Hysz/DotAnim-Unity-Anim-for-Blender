@@ -25,7 +25,7 @@ from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
 from dotanim.platform.clip_properties import CLIP_FRAME_START_KEY, set_clip_property
 from dotanim.state.rig_profile import set_stored_bone_map
 from dotanim.state.session_notice import clear_notice, get_notice
-from dotanim.ui import ops_io, panels
+from dotanim.ui import ops_export, panels
 
 
 def setUpModule():
@@ -99,7 +99,7 @@ class Planner(unittest.TestCase):
         plan = inspect_export_plan(action, self.arm)
         self.assertIn('motion_q', {entry.group for entry in plan.resolved_groups})
         preview = SimpleNamespace(layout=e2e.RecordingLayout(), _plan=plan)
-        ops_io.DOTANIM_OT_inspect_export_plan.draw(preview, bpy.context)
+        ops_export.DOTANIM_OT_inspect_export_plan.draw(preview, bpy.context)
         self.assertIn('Re-solved (Curves)', preview.layout.labels)
         self.assertIn('bone:LeftUpperArm', ' '.join(preview.layout.labels))
         constraint = bone.constraints.new('LIMIT_ROTATION')
@@ -123,7 +123,7 @@ class Planner(unittest.TestCase):
             export_anim_file(action, self.arm, self.source, options=ExportOptions())
         self.assertEqual(caught.exception.blockers, plan.blockers)
         op = SimpleNamespace(report=Mock())
-        self.assertEqual(ops_io.DOTANIM_OT_quick_reexport.invoke(op, bpy.context, None), {'CANCELLED'})
+        self.assertEqual(ops_export.DOTANIM_OT_quick_reexport.invoke(op, bpy.context, None), {'CANCELLED'})
         self.assertEqual(get_notice().actions, plan.suggested_actions)
         self.assertEqual(self.source.read_bytes(), original)
         self.check_panels()
@@ -163,17 +163,17 @@ class Planner(unittest.TestCase):
         self.assertEqual(plan.suggested_actions, ('SAVE_AS_COPY',))
         self.assertEqual(bpy.ops.dotanim.inspect_export_plan(), {'FINISHED'})
         preview = SimpleNamespace(layout=e2e.RecordingLayout(), _plan=plan)
-        ops_io.DOTANIM_OT_inspect_export_plan.draw(preview, bpy.context)
+        ops_export.DOTANIM_OT_inspect_export_plan.draw(preview, bpy.context)
         self.assertIn('m_PPtrCurves', preview.layout.labels)
         quick = SimpleNamespace(report=Mock())
-        self.assertEqual(ops_io.DOTANIM_OT_quick_reexport.invoke(quick, bpy.context, None), {'CANCELLED'})
+        self.assertEqual(ops_export.DOTANIM_OT_quick_reexport.invoke(quick, bpy.context, None), {'CANCELLED'})
         self.assertEqual(get_notice().actions, plan.suggested_actions)
         self.check_panels()
         wm = Mock()
         ctx = SimpleNamespace(active_object=self.arm, scene=self.scene, window_manager=wm)
         picker = SimpleNamespace(properties=Mock(), suggest_copy=True)
         picker.properties.is_property_set.return_value = False
-        self.assertEqual(ops_io.DOTANIM_OT_export_anim.invoke(picker, ctx, None), {'RUNNING_MODAL'})
+        self.assertEqual(ops_export.DOTANIM_OT_export_anim.invoke(picker, ctx, None), {'RUNNING_MODAL'})
         wm.fileselect_add.assert_called_once_with(picker)
         self.assertEqual(Path(picker.filepath), self.directory / 'input_copy.anim')
         self.assertFalse(Path(picker.filepath).exists())

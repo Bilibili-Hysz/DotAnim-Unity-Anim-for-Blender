@@ -855,11 +855,16 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
     blockers = tuple(dict.fromkeys((*clip.unsupported_sections, *context.export_blockers)))
     if blockers:
         if overwrites_source:
+            # The Humanoid exporter also formats the removed mappings for the error and copy warning.
+            unsupported = blockers
+            if removed := context.removed_humanoid_mappings:
+                mapping_message = f"removed Humanoid bone mappings ({', '.join(removed)})"
+                unsupported = tuple(section for section in blockers if section != mapping_message)
             _require_lossless_destination(blockers, clip_type, inputs=ExportPlanInputs(
                 clip_type, overwriting_source=True,
                 removed_humanoid_mappings=context.removed_humanoid_mappings,
                 missing_hierarchy_paths=context.missing_hierarchy_paths,
-                unsupported_sections=blockers,
+                unsupported_sections=unsupported,
             ))
         warnings.append(f"The copy has unsupported sections ({', '.join(blockers)}).")
     if options.loop_mode in {"ON", "OFF"}:

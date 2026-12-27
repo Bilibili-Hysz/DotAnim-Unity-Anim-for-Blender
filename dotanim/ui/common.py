@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import contextmanager
 from textwrap import wrap
 
 import bpy
@@ -29,6 +30,7 @@ from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import WEBSITE
 from ..platform.rig_inspector import SUPPORTED_OBJECT_TYPES, mesh_armatures
 from ..platform.session_state import cache_revision
+from ..state.session_notice import set_notice
 
 
 def active_armature(context: bpy.types.Context) -> bpy.types.Object | None:
@@ -46,6 +48,44 @@ def active_anim_target(context: bpy.types.Context) -> bpy.types.Object | None:
         return rig
     obj = getattr(context, "active_object", None)
     return obj if obj is not None and obj.type in SUPPORTED_OBJECT_TYPES else None
+
+
+class ActiveTargetOperator:
+    @classmethod
+    def poll(cls, context):
+        return active_anim_target(context) is not None
+
+
+def report_io_messages(
+    operator: bpy.types.Operator,
+    warnings: tuple[str, ...],
+    info: tuple[str, ...] = (),
+) -> None:
+    for warning in warnings:
+        operator.report({"WARNING"}, warning)
+    for message in info:
+        operator.report({"INFO"}, message)
+
+
+def set_io_notice(level: str, text: str, *, summary: str) -> None:
+    # Keep English keys so the panel resolves summary and details with bpy.app.translations.pgettext_iface.
+    if summary:
+        set_notice(level, summary, details=text)
+    else:
+        set_notice(level, text)
+
+
+@contextmanager
+def batch_progress(context, total):
+    wm = getattr(context, "window_manager", None)
+    if total <= 1 or bpy.app.background or wm is None:
+        yield None
+        return
+    wm.progress_begin(0, total)
+    try:
+        yield wm.progress_update
+    finally:
+        wm.progress_end()
 
 
 def active_bone(rig: bpy.types.Object) -> bpy.types.EditBone | bpy.types.PoseBone | None:

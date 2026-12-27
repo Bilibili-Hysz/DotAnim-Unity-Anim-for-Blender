@@ -103,6 +103,144 @@ def draw_with_layout(owner_type, layout):
 
 
 class Registration(unittest.TestCase):
+    def _menus(self):
+        return (
+            (bpy.types.TOPBAR_MT_file_import, dotanim.ui.ops_import.draw_import_menu),
+            (bpy.types.TOPBAR_MT_file_export, dotanim.ui.ops_export.draw_export_menu),
+        )
+
+    def _assert_registration(self, enabled, *, external_property=False):
+        self.assertEqual(dotanim._registered, enabled)
+        self.assertEqual(dotanim._registration_stack is not None, enabled)
+        for cls in dotanim._classes():
+            self.assertEqual(cls.is_registered, enabled, cls.__name__)
+        self.assertEqual(hasattr(bpy.types.Object, 'dotanim_settings'), enabled or external_property)
+        for menu, draw in self._menus():
+            self.assertEqual(getattr(menu.draw, '_draw_funcs', ()).count(draw), int(enabled))
+        handlers = bpy.app.handlers
+        self.assertEqual(handlers.load_post.count(dotanim._on_load_post), int(enabled))
+        for items in (handlers.undo_post, handlers.redo_post):
+            self.assertEqual(items.count(dotanim._on_history_post), int(enabled))
+        if enabled:
+            self.assertIs(dotanim.pipeline.track_codec._rotation_cache_hook, session_state.watch_history)
+        else:
+            self.assertIsNone(dotanim.pipeline.track_codec._rotation_cache_hook)
+            self.assertIsNone(session_state._history_hook)
+            # Blender rejects a second catalog registered under the same package.
+            bpy.app.translations.register(dotanim.__package__, dotanim.platform.i18n_catalog.TRANSLATIONS_DICT)
+            bpy.app.translations.unregister(dotanim.__package__)
+
+    def test_double_register_and_unregister(self):
+        self.addCleanup(dotanim.unregister)
+        dotanim.register()
+        dotanim.register()
+        self._assert_registration(True)
+        dotanim.unregister()
+        revision = session_state.cache_revision()
+        dotanim.unregister()
+        self.assertEqual(session_state.cache_revision(), revision)
+        self._assert_registration(False)
+
+    def test_registration_preserves_external_property(self):
+        bpy.types.Object.dotanim_settings = bpy.props.IntProperty(default=37)
+        self.addCleanup(delattr, bpy.types.Object, 'dotanim_settings')
+        self.addCleanup(dotanim.unregister)
+        prop = bpy.types.Object.bl_rna.properties['dotanim_settings']
+        with self.assertRaisesRegex(RuntimeError, r'Object\.dotanim_settings is already registered'):
+            dotanim.register()
+        dotanim.unregister()
+        self.assertEqual(bpy.types.Object.bl_rna.properties['dotanim_settings'], prop)
+        self.assertEqual(prop.default, 37)
+        self._assert_registration(False, external_property=True)
+
+    def _assert_external_class_preserved(self, cls):
+        bpy.utils.register_class(cls)
+        self.addCleanup(bpy.utils.unregister_class, cls)
+        self.addCleanup(dotanim.unregister)
+        identifier = cls.bl_rna.identifier
+        with patch.object(bpy.utils, 'register_class', wraps=bpy.utils.register_class) as register_class:
+            with self.assertRaisesRegex(RuntimeError, f'{identifier} is already registered'):
+                dotanim.register()
+            register_class.assert_not_called()
+        dotanim.unregister()
+        self.assertTrue(cls.is_registered)
+        self.assertIs(getattr(bpy.types, identifier), cls)
+        self._assert_registration(False)
+
+    def test_registration_preserves_external_operator_by_rna_id(self):
+        class DOTANIM_OT_import_clip(bpy.types.Operator):
+            bl_idname = 'dotanim.import_clip'
+            bl_label = 'External import'
+
+            def execute(self, context):
+                return {'FINISHED'}
+
+        self._assert_external_class_preserved(DOTANIM_OT_import_clip)
+
+    def test_registration_preserves_external_file_handler(self):
+        class DOTANIM_FH_anim_import(bpy.types.FileHandler):
+            bl_idname = 'DOTANIM_FH_anim_import'
+            bl_label = 'External file handler'
+            bl_import_operator = 'wm.open_mainfile'
+            bl_file_extensions = '.blend'
+
+            @classmethod
+            def poll_drop(cls, context):
+                return False
+
+        self._assert_external_class_preserved(DOTANIM_FH_anim_import)
+
+    def test_registration_rolls_back_after_installing_hooks_and_can_retry(self):
+        self.addCleanup(dotanim.unregister)
+        codec = dotanim.pipeline.track_codec
+        set_hook = codec.set_rotation_cache_hook
+
+        def fail_after_install(hook):
+            set_hook(hook)
+            if hook is not None:
+                raise RuntimeError('injected hook failure')
+
+        with patch.object(codec, 'set_rotation_cache_hook', side_effect=fail_after_install):
+            with self.assertRaisesRegex(RuntimeError, 'injected hook failure'):
+                dotanim.register()
+        self._assert_registration(False)
+        dotanim.register()
+        self._assert_registration(True)
+
+    def test_unregister_releases_resources_even_if_cache_cleanup_fails(self):
+        self.addCleanup(dotanim.unregister)
+        dotanim.register()
+        with patch.object(dotanim, '_clear_session_caches', side_effect=RuntimeError('cache failure')):
+            with self.assertRaisesRegex(RuntimeError, 'cache failure'):
+                dotanim.unregister()
+        self._assert_registration(False)
+
+    def test_io_module_registration_contract(self):
+        from dotanim.ui import ops_batch_io, ops_export, ops_import
+
+        dotanim.register()
+        self.addCleanup(dotanim.unregister)
+        expected = {
+            ops_import: (
+                'dotanim.import_unity_fbx', 'dotanim.capture_fbx_names', 'dotanim.edit_unity_name',
+                'dotanim.clear_unity_names', 'dotanim.import_clip', 'dotanim.dismiss_notice',
+                'dotanim.select_notice_target', 'dotanim.import_drop_dispatch', 'DOTANIM_FH_anim_import',
+            ),
+            ops_export: (
+                'dotanim.export_clip', 'dotanim.quick_reexport', 'dotanim.inspect_export_plan',
+                'dotanim.restore_previous_export',
+            ),
+            ops_batch_io: ('dotanim.batch_export_clips',),
+        }
+        for module, identifiers in expected.items():
+            self.assertEqual(tuple(cls.bl_idname for cls in module.CLASSES), identifiers)
+            self.assertEqual(hasattr(module, '_last_import_summary'), module is ops_import)
+            for cls in module.CLASSES:
+                self.assertTrue(cls.is_registered)
+                self.assertEqual(cls.__module__, module.__name__)
+                base = bpy.types.FileHandler if cls is ops_import.DOTANIM_FH_anim_import else bpy.types.Operator
+                self.assertTrue(issubclass(cls, base))
+
     def test_io_directory_prefers_existing_source_parent(self):
         folder = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.addCleanup(session_state.clear_io_directory)
@@ -163,12 +301,6 @@ class Registration(unittest.TestCase):
             if dotanim._on_load_post in handlers:
                 dotanim.unregister()
 
-        def menus():
-            return (
-                (bpy.types.TOPBAR_MT_file_import, dotanim.ui.ops_io.draw_import_menu),
-                (bpy.types.TOPBAR_MT_file_export, dotanim.ui.ops_io.draw_export_menu),
-            )
-
         def assert_released(classes, menus):
             self.assertFalse(any(cls.is_registered for cls in classes))
             self.assertFalse(hasattr(bpy.types.Object, 'dotanim_settings'))
@@ -182,7 +314,7 @@ class Registration(unittest.TestCase):
         self.addCleanup(unregister_if_enabled)
         dotanim.register()
         old_classes = dotanim._classes()
-        old_menus = menus()
+        old_menus = self._menus()
         old_handler = dotanim._on_load_post
         self.assertTrue(all(cls.is_registered for cls in old_classes))
         self.assertTrue(hasattr(bpy.types.Object, 'dotanim_settings'))
@@ -194,7 +326,7 @@ class Registration(unittest.TestCase):
 
         importlib.reload(dotanim)
         classes = dotanim._classes()
-        new_menus = menus()
+        new_menus = self._menus()
         self.assertIsNot(dotanim._on_load_post, old_handler)
         assert_released((*old_classes, *classes), (*old_menus, *new_menus))
 
@@ -232,10 +364,10 @@ class Registration(unittest.TestCase):
     def test_labels_and_notices_use_native_translations(self):
         from dotanim.platform.i18n_catalog import CONTEXT, TRANSLATIONS_DICT
         from dotanim.state.session_notice import clear_notice, get_notice, set_notice
-        from dotanim.ui.common import label_joined, label_multiline
+        from dotanim.ui.common import label_joined, label_multiline, set_io_notice
         from dotanim.pipeline.service import INT_CURVE_DOWNGRADE_WARNING
         from dotanim.ui import panels
-        from dotanim.ui.ops_io import _export_messages, _set_io_notice
+        from dotanim.ui.ops_export import report_export_messages
         from dotanim.ui.panels import _draw_notice
 
         dotanim.register()
@@ -264,7 +396,7 @@ class Registration(unittest.TestCase):
                 self.assertIn(entries[CONTEXT, 'Import'], layout.labels)
                 error = 'Invalid path {literal}'
                 operator = SimpleNamespace(report=lambda levels, text: self.assertEqual((levels, text), ({'ERROR'}, error)))
-                _export_messages(operator, (), error=ValueError(error))
+                report_export_messages(operator, (), error=ValueError(error))
                 self.assertEqual(get_notice().details, error)
                 layout = RecordingLayout()
                 _draw_notice(layout, context)
@@ -282,7 +414,7 @@ class Registration(unittest.TestCase):
                 for message in messages:
                     with self.subTest(notice=message):
                         summary = 'Export warning\n{details}'
-                        _set_io_notice('WARNING', message, summary=summary)
+                        set_io_notice('WARNING', message, summary=summary)
                         self.assertEqual((get_notice().text, get_notice().details), (summary, message))
                         layout = RecordingLayout()
                         lookup = Mock(wraps=bpy.app.translations.pgettext_iface)
@@ -299,7 +431,7 @@ class Registration(unittest.TestCase):
                             self.assertIn('dotanim.export_clip', layout.operators)
                 view.use_translate_reports = True
                 reports = Mock()
-                _export_messages(reports, (INT_CURVE_DOWNGRADE_WARNING,))
+                report_export_messages(reports, (INT_CURVE_DOWNGRADE_WARNING,))
                 reports.report.assert_called_once_with({'WARNING'}, INT_CURVE_DOWNGRADE_WARNING)
                 self.assertEqual(bpy.app.translations.pgettext_rpt(INT_CURVE_DOWNGRADE_WARNING),
                                  entries['*', INT_CURVE_DOWNGRADE_WARNING])
@@ -1472,8 +1604,8 @@ class ClipOperators(unittest.TestCase):
     def test_shared_native_key_slot_blocks_quick_export_and_restore_for_both_rigs(self):
         from dotanim.pipeline import service
         from dotanim.platform import action_io
-        from dotanim.ui.ops_io import DOTANIM_OT_quick_reexport as quick
-        from dotanim.ui.ops_io import DOTANIM_OT_restore_previous_export as restore
+        from dotanim.ui.ops_export import DOTANIM_OT_quick_reexport as quick
+        from dotanim.ui.ops_export import DOTANIM_OT_restore_previous_export as restore
 
         if not action_io.supports_slotted_actions():
             self.skipTest('Requires native Action slots')
@@ -1613,7 +1745,7 @@ class ClipOperators(unittest.TestCase):
     def test_combined_facial_export_keeps_its_link_alongside_scoped_links(self):
         from dotanim.pipeline import clip_inspector, clip_metadata as meta, service
         from dotanim.platform import action_io
-        from dotanim.ui.ops_io import DOTANIM_OT_quick_reexport as quick
+        from dotanim.ui.ops_export import DOTANIM_OT_quick_reexport as quick
         from dotanim.ui.panels import DOTANIM_PT_main
 
         if not action_io.supports_slotted_actions():
@@ -2253,7 +2385,8 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(inspect_rig_clip(self.arm, action, force=True).frame_range, (1., 25.))
 
     def test_file_browser_draw_uses_operator_properties_rna(self):
-        from dotanim.ui.ops_io import DOTANIM_OT_export_anim, DOTANIM_OT_import_anim
+        from dotanim.ui.ops_export import DOTANIM_OT_export_anim
+        from dotanim.ui.ops_import import DOTANIM_OT_import_anim
         from dotanim.ui.ops_mapping import DOTANIM_OT_delete_mapping_preset
 
         self.key_location(self.spine)
@@ -2302,7 +2435,7 @@ class ClipOperators(unittest.TestCase):
                     self.assertIn(label, ' '.join(layout.labels))
 
     def test_file_browser_recovers_preview_after_invalid_selection(self):
-        from dotanim.ui.ops_io import DOTANIM_OT_import_anim
+        from dotanim.ui.ops_import import DOTANIM_OT_import_anim
 
         valid = self.directory / 'valid.anim'
         invalid = self.directory / 'invalid.anim'
@@ -2327,7 +2460,7 @@ class ClipOperators(unittest.TestCase):
             self.assertEqual(bpy.ops.dotanim.import_clip(filepath=str(valid)), {'FINISHED'})
 
     def test_file_browser_refreshes_when_size_changes_at_same_mtime(self):
-        from dotanim.ui.ops_io import DOTANIM_OT_import_anim
+        from dotanim.ui.ops_import import DOTANIM_OT_import_anim
 
         path = self.directory / 'preview.anim'
         write_anim_file(AnimClipIR('Short', sample_rate=24), path)
@@ -2460,7 +2593,7 @@ class ClipOperators(unittest.TestCase):
 
     def test_import_info_card_live_range_uses_cached_header(self):
         from dotanim.ui import file_browser
-        from dotanim.ui.ops_io import DOTANIM_OT_import_anim
+        from dotanim.ui.ops_import import DOTANIM_OT_import_anim
 
         path = self.directory / 'preview.anim'
         clip = AnimClipIR('Live Preview', ClipType.HUMANOID, sample_rate=60,
@@ -2492,7 +2625,7 @@ class ClipOperators(unittest.TestCase):
             self.assertEqual(bpy.ops.dotanim.import_clip(filepath=str(path), frame_start=1, use_clip_fps=False), {'FINISHED'})
 
     def test_import_info_card_defaults_to_clip_rate_and_omits_inverted_timing(self):
-        from dotanim.ui.ops_io import DOTANIM_OT_import_anim
+        from dotanim.ui.ops_import import DOTANIM_OT_import_anim
 
         path = self.directory / 'preview.anim'
         self.scene.render.fps_base = 1.0
@@ -2787,7 +2920,7 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(backup_store.latest_backup(target).path.read_bytes(), external)
 
     def test_confirmation_dialogs_and_disk_free_polls(self):
-        from dotanim.ui import ops_io
+        from dotanim.ui import ops_export
         from dotanim.platform import backup_store
         from unittest.mock import Mock
         self.import_clip(AnimClipIR('Dialog', events=[AnimEvent()]))
@@ -2795,8 +2928,8 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(bpy.ops.dotanim.quick_reexport(), {'FINISHED'})
         entry = backup_store.latest_backup(target)
         target.write_bytes(b'external')
-        quick = ops_io.DOTANIM_OT_quick_reexport
-        restore = ops_io.DOTANIM_OT_restore_previous_export
+        quick = ops_export.DOTANIM_OT_quick_reexport
+        restore = ops_export.DOTANIM_OT_restore_previous_export
         wm = Mock()
         wm.invoke_props_dialog.return_value = {'RUNNING_MODAL'}
         ctx = SimpleNamespace(active_object=self.arm, scene=self.scene, window_manager=wm)
@@ -2830,7 +2963,7 @@ class ClipOperators(unittest.TestCase):
     def test_quick_reexport_blocks_skipped_sections_before_conflict_dialog(self):
         from unittest.mock import Mock
         from dotanim.pipeline.clip_metadata import set_skipped_sections
-        from dotanim.ui.ops_io import DOTANIM_OT_quick_reexport
+        from dotanim.ui.ops_export import DOTANIM_OT_quick_reexport
 
         self.import_clip(AnimClipIR('Skipped', events=[AnimEvent()]))
         set_skipped_sections(self.arm.animation_data.action, ('m_EditorCurves',))
@@ -3039,7 +3172,7 @@ class ClipOperators(unittest.TestCase):
         from dotanim.pipeline import service
         from dotanim.pipeline.clip_metadata import set_source_path
         from dotanim.platform.action_io import active_action_slot
-        from dotanim.ui.ops_io import DOTANIM_OT_quick_reexport as quick
+        from dotanim.ui.ops_export import DOTANIM_OT_quick_reexport as quick
 
         self.import_clip(AnimClipIR('Saved link', events=[AnimEvent(function_name='Notify')]))
         target = (self.directory / 'input.anim').resolve()
@@ -3158,11 +3291,11 @@ class ClipOperators(unittest.TestCase):
 
     def test_fbx_menu_axes_and_advanced(self):
         from dotanim.pipeline import bind_scale_io
-        from dotanim.ui import ops_io, panels
+        from dotanim.ui import ops_import, panels
 
         layout = RecordingLayout()
         panel = SimpleNamespace(layout=layout)
-        ops_io.draw_import_menu(panel, context)
+        ops_import.draw_import_menu(panel, context)
         self.assertIn('dotanim.import_unity_fbx', layout.operators)
         layout.operators.clear()
         context.view_layer.objects.active = self.object('Standalone')
@@ -3175,43 +3308,43 @@ class ClipOperators(unittest.TestCase):
         owner = Mock()
         owner.properties.is_property_set.return_value = False
         picker = Mock()
-        with patch.object(ops_io, 'preferred_io_directory', return_value=self.directory):
-            self.assertEqual(ops_io.DOTANIM_OT_import_unity_fbx.invoke(owner, picker, None), {'RUNNING_MODAL'})
+        with patch.object(ops_import, 'preferred_io_directory', return_value=self.directory):
+            self.assertEqual(ops_import.DOTANIM_OT_import_unity_fbx.invoke(owner, picker, None), {'RUNNING_MODAL'})
             self.assertEqual(Path(owner.filepath), self.directory)
             picker.window_manager.fileselect_add.assert_called_once_with(owner)
         for axes in ([], ['primary_bone_axis', 'secondary_bone_axis']):
             owner.layout.reset_mock()
             with patch.object(bind_scale_io, '_fbx_importer') as importer:
                 importer.return_value.get_rna_type.return_value.properties = axes
-                ops_io.DOTANIM_OT_import_unity_fbx.draw(owner, context)
+                ops_import.DOTANIM_OT_import_unity_fbx.draw(owner, context)
             self.assertEqual([call.args[1] for call in owner.layout.prop.call_args_list], [*axes, 'use_anim'])
 
     def test_batch_progress_cleanup(self):
-        from dotanim.ui import ops_io
+        from dotanim.ui import common
 
         window = Mock()
-        with patch.object(ops_io, 'bpy') as api:
+        with patch.object(common, 'bpy') as api:
             api.app.background = False
-            with self.assertRaises(RuntimeError), ops_io._batch_progress(window, 2) as update:
+            with self.assertRaises(RuntimeError), common.batch_progress(window, 2) as update:
                 update(1)
                 raise RuntimeError('cancel')
             window.window_manager.progress_begin.assert_called_once_with(0, 2)
             window.window_manager.progress_update.assert_called_once_with(1)
             window.window_manager.progress_end.assert_called_once_with()
-            with ops_io._batch_progress(window, 1) as update:
+            with common.batch_progress(window, 1) as update:
                 self.assertIsNone(update)
 
     def test_multi_import_progress(self):
-        from dotanim.ui import ops_io
+        from dotanim.ui import common, ops_import
 
         window = SimpleNamespace(scene=self.scene, window_manager=Mock())
         paths = [self.directory / name for name in ('one.anim', 'two.anim')]
         for path in paths:
             write_anim_file(AnimClipIR(path.stem, events=[AnimEvent(function_name='Start')]), path)
-        with patch.object(ops_io, 'bpy', wraps=bpy, app=SimpleNamespace(background=False, translations=bpy.app.translations)):
-            result = ops_io._import_paths(Mock(), window, self.arm, paths, use_clip_fps=False)
+        with patch.object(common, 'bpy', wraps=bpy, app=SimpleNamespace(background=False, translations=bpy.app.translations)):
+            result = ops_import.import_paths(Mock(), window, self.arm, paths, use_clip_fps=False)
         self.assertEqual(result, {'FINISHED'})
-        for name, _ in ops_io._last_import_summary.actions:
+        for name, _ in ops_import._last_import_summary.actions:
             self.addCleanup(bpy.data.actions.remove, bpy.data.actions[name])
         window.window_manager.progress_begin.assert_called_once_with(0, 2)
         updates = window.window_manager.progress_update.call_args_list
@@ -3441,7 +3574,7 @@ class ClipOperators(unittest.TestCase):
         from dotanim.pipeline.clip_metadata import get_linked_action_name, set_linked_action_name
         from dotanim.pipeline.service import quick_reexport_action
         from dotanim.platform.action_io import active_action_slot, assign_action_slot, iter_action_slots
-        from dotanim.ui.ops_io import DOTANIM_OT_quick_reexport as quick
+        from dotanim.ui.ops_export import DOTANIM_OT_quick_reexport as quick
 
         self.import_clip(AnimClipIR('Copied source', events=[AnimEvent(function_name='Notify')]))
         original = self.arm.animation_data.action
@@ -3583,7 +3716,7 @@ class ClipOperators(unittest.TestCase):
         from dotanim.pipeline.clip_metadata import get_sync_stamp
         from dotanim.platform.action_io import active_action_slot
         from dotanim.platform.backup_store import latest_backup
-        from dotanim.ui.ops_io import DOTANIM_OT_quick_reexport as quick
+        from dotanim.ui.ops_export import DOTANIM_OT_quick_reexport as quick
 
         self.import_clip(AnimClipIR('Reviewed overwrite', events=[AnimEvent()]))
         action, slot = self.arm.animation_data.action, active_action_slot(self.arm)
@@ -3743,14 +3876,14 @@ class ClipOperators(unittest.TestCase):
     def test_preview_auto_map_is_read_only_and_commit_is_atomic(self):
         from dotanim.pipeline import service
         from dotanim.state import rig_profile
-        from dotanim.ui import file_browser, ops_io
+        from dotanim.ui import file_browser, ops_import
 
         path = self.directory / 'auto.anim'
         track = FloatTrack('', 'Spine Front-Back', 95, [Keyframe(0, .3)])
         write_anim_file(AnimClipIR('Automatic', ClipType.HUMANOID, float_tracks=[track]), path)
         draw_context = SimpleNamespace(active_object=self.arm, region=SimpleNamespace(width=800),
                                        scene=self.scene, preferences=context.preferences)
-        cls = ops_io.DOTANIM_OT_import_anim
+        cls = ops_import.DOTANIM_OT_import_anim
         layout = RecordingLayout()
         before = tuple(self.arm.keys()), self.arm.is_property_set('dotanim_settings')
 
@@ -3808,7 +3941,7 @@ class ClipOperators(unittest.TestCase):
 
     def test_cancelled_import_picker_and_failed_import_leave_rig_uninitialized(self):
         from dotanim.pipeline import service
-        from dotanim.ui.ops_io import DOTANIM_OT_import_anim
+        from dotanim.ui.ops_import import DOTANIM_OT_import_anim
 
         kind = DOTANIM_OT_import_anim
         picker = Mock()
@@ -3868,7 +4001,7 @@ class ClipOperators(unittest.TestCase):
         self.assertFalse(self.arm.dotanim_settings.export_include_armature_prefix)
 
     def test_cancelled_export_picker_and_failed_export_leave_rig_uninitialized(self):
-        from dotanim.ui.ops_io import DOTANIM_OT_export_anim
+        from dotanim.ui.ops_export import DOTANIM_OT_export_anim
 
         self.key_location(self.spine)
         kind = DOTANIM_OT_export_anim
@@ -3892,7 +4025,7 @@ class ClipOperators(unittest.TestCase):
     def test_failed_quick_reexport_leaves_fresh_rig_uninitialized(self):
         from dotanim.platform.action_io import active_action_slot
         from dotanim.platform.clip_properties import CLIP_TYPE_KEY, set_clip_property
-        from dotanim.ui.ops_io import DOTANIM_OT_quick_reexport as quick
+        from dotanim.ui.ops_export import DOTANIM_OT_quick_reexport as quick
 
         self.arm.data.bones['Hips'].name = 'BoneA'
         self.arm.data.bones['Spine'].name = 'BoneB'
@@ -3917,7 +4050,7 @@ class ClipOperators(unittest.TestCase):
     def test_redo_summary_frame_defaults_and_multifile(self):
         from dotanim.pipeline import service
         from dotanim.platform.action_io import authored_key_count
-        from dotanim.ui import ops_io
+        from dotanim.ui import ops_export, ops_import
 
         self.addCleanup(setattr, self.scene, 'frame_end', self.scene.frame_end)
         self.addCleanup(setattr, self.scene, 'frame_start', self.scene.frame_start)
@@ -3926,10 +4059,10 @@ class ClipOperators(unittest.TestCase):
         write_anim_file(AnimClipIR('Redo', sample_rate=48, transform_tracks=[TransformTrack('Spine', position=position)]), path)
         settings = self.arm.dotanim_settings
         settings.use_clip_fps = settings.set_frame_range_on_import = False
-        cls = ops_io.DOTANIM_OT_import_anim
+        cls = ops_import.DOTANIM_OT_import_anim
         forbidden = {'curve_mode', 'rotation_mode', 'fit_tolerance_deg', 'push_to_nla'}
         self.assertFalse(forbidden.intersection(bpy.ops.dotanim.import_clip.get_rna_type().properties.keys()))
-        self.assertNotIn('UNDO', ops_io.DOTANIM_OT_export_anim.bl_options)
+        self.assertNotIn('UNDO', ops_export.DOTANIM_OT_export_anim.bl_options)
         with patch.object(service, 'parse_anim_bytes', wraps=service.parse_anim_bytes) as parse:
             bpy.ops.dotanim.import_clip(filepath=str(path), frame_start=1, use_clip_fps=False)
             bpy.ops.dotanim.import_clip(filepath=str(path), frame_start=9, use_clip_fps=True, set_frame_range=True)
@@ -3938,7 +4071,7 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(tuple(action.frame_range), (9., 57.))
         self.assertEqual((settings.use_clip_fps, settings.set_frame_range_on_import), (False, False))
         for operator, kind in ((bpy.ops.dotanim.import_clip, cls),
-                               (bpy.ops.dotanim.import_drop_dispatch, ops_io.DOTANIM_OT_import_drop_dispatch)):
+                               (bpy.ops.dotanim.import_drop_dispatch, ops_import.DOTANIM_OT_import_drop_dispatch)):
             layout = RecordingLayout()
 
             def draw(op, current):
@@ -3975,17 +4108,17 @@ class ClipOperators(unittest.TestCase):
         for name in ('load_post',):
             bpy.ops.dotanim.import_clip(filepath=str(path))
             self.assertTrue(service._PARSED_CLIP_CACHE)
-            self.assertIsNotNone(ops_io._last_import_summary)
+            self.assertIsNotNone(ops_import._last_import_summary)
             handler, = [f for f in getattr(bpy.app.handlers, name) if f.__module__ == dotanim.__name__]
             handler('')
             self.assertFalse(service._PARSED_CLIP_CACHE)
-            self.assertIsNone(ops_io._last_import_summary)
+            self.assertIsNone(ops_import._last_import_summary)
 
     def test_import_and_export_browser_directories_follow_clip_and_session(self):
         from dotanim.pipeline import service
         from dotanim.pipeline.clip_metadata import get_source_path
         from dotanim.platform.action_io import active_action_slot
-        from dotanim.ui import ops_io
+        from dotanim.ui import ops_batch_io, ops_export, ops_import
 
         self.addCleanup(session_state.clear_io_directory)
         folder_a, folder_b = (self.directory.resolve() / name for name in ('folder_a', 'folder_b'))
@@ -4019,11 +4152,11 @@ class ClipOperators(unittest.TestCase):
             return defaults
 
         filename = f'{service.action_filename_stem(action.name)}.anim'
-        self.assertEqual(browser_defaults(bpy.ops.dotanim.export_clip, ops_io.DOTANIM_OT_export_anim, 'filepath'),
+        self.assertEqual(browser_defaults(bpy.ops.dotanim.export_clip, ops_export.DOTANIM_OT_export_anim, 'filepath'),
                          (str(folder_a / filename),))
-        self.assertEqual(browser_defaults(bpy.ops.dotanim.batch_export_clips, ops_io.DOTANIM_OT_batch_export_clips,
+        self.assertEqual(browser_defaults(bpy.ops.dotanim.batch_export_clips, ops_batch_io.DOTANIM_OT_batch_export_clips,
                                           'directory'), (str(folder_a) + sep,))
-        self.assertEqual(browser_defaults(bpy.ops.dotanim.import_clip, ops_io.DOTANIM_OT_import_anim,
+        self.assertEqual(browser_defaults(bpy.ops.dotanim.import_clip, ops_import.DOTANIM_OT_import_anim,
                                           'directory', 'filepath'), (str(folder_a) + sep,) * 2)
 
         target = folder_b / 'out.anim'
@@ -4036,11 +4169,11 @@ class ClipOperators(unittest.TestCase):
         self.addCleanup(bpy.data.actions.remove, fresh)
         self.assertIsNone(get_source_path(fresh, active_action_slot(self.arm)))
         filename = f'{service.action_filename_stem(fresh.name)}.anim'
-        self.assertEqual(browser_defaults(bpy.ops.dotanim.export_clip, ops_io.DOTANIM_OT_export_anim, 'filepath'),
+        self.assertEqual(browser_defaults(bpy.ops.dotanim.export_clip, ops_export.DOTANIM_OT_export_anim, 'filepath'),
                          (str(folder_b / filename),))
 
     def test_export_filename_and_per_file_options(self):
-        from dotanim.ui.ops_io import DOTANIM_OT_export_anim
+        from dotanim.ui.ops_export import DOTANIM_OT_export_anim
 
         self.key_location(self.spine)
         self.arm.animation_data.action.name = 'Walk:Run?'
@@ -4209,7 +4342,7 @@ class ClipOperators(unittest.TestCase):
         from dotanim.pipeline.clip_metadata import get_source_path, get_sync_stamp
         from dotanim.ui.panels import DOTANIM_UL_rig_clips
         from dotanim.platform.action_io import create_slotted_action
-        from dotanim.ui import ops_io
+        from dotanim.ui import ops_batch_io
 
         position = tuple([Keyframe(0, 0), Keyframe(1, value)] for value in (1, 0, 0))
         self.import_clip(AnimClipIR('Batch Operator Clip', transform_tracks=[TransformTrack('', position=position)]))
@@ -4233,7 +4366,7 @@ class ClipOperators(unittest.TestCase):
         self.addCleanup(bpy.data.actions.remove, unrelated)
         self.assertEqual(bpy.ops.dotanim.refresh_clip_summary(), {'FINISHED'})
         self.arm.dotanim_settings.clip_list_filter = 'IMPORTED'
-        with patch.object(ops_io, 'bpy', wraps=bpy, data=SimpleNamespace(actions=[action, second, unrelated])):
+        with patch.object(ops_batch_io, 'bpy', wraps=bpy, data=SimpleNamespace(actions=[action, second, unrelated])):
             ui = SimpleNamespace(filter_name='bAtCh OpErAtOr', bitflag_filter_item=1)
             flags, _ = DOTANIM_UL_rig_clips.filter_items(ui, context, bpy.data, 'actions')
             self.assertEqual(flags[bpy.data.actions.find(action.name)], 1)
@@ -4277,7 +4410,7 @@ class ClipOperators(unittest.TestCase):
 
     def test_batch_export_captures_invoking_view_query_and_skips_removed_action(self):
         from dotanim.pipeline.clip_inspector import cached_rig_action_mask, clip_list_query
-        from dotanim.ui.ops_io import DOTANIM_OT_batch_export_clips
+        from dotanim.ui.ops_batch_io import DOTANIM_OT_batch_export_clips
         from dotanim.ui.panels import DOTANIM_UL_rig_clips
 
         imported = []
@@ -4366,7 +4499,7 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(parse_anim_file(source).object_hide_flags, 0xFFFFFFFF)
 
     def test_quick_reexport_dialog_wraps_full_path_at_enlarged_scale(self):
-        from dotanim.ui.ops_io import DOTANIM_OT_quick_reexport
+        from dotanim.ui.ops_export import DOTANIM_OT_quick_reexport
 
         target = self.directory / ('W' * 36 + '  Unity ??') / 'Walk cycle.anim'
         layout = RecordingLayout()
@@ -4380,7 +4513,7 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual(''.join(lines), str(target))
 
     def test_restore_dialog_handles_datetime_conversion_errors(self):
-        from dotanim.ui import ops_io
+        from dotanim.ui import ops_export
 
         target = self.directory / 'Extremes.anim'
         for created_ns, error in ((0, OSError), (10**100, OverflowError), (-1, ValueError)):
@@ -4388,9 +4521,9 @@ class ClipOperators(unittest.TestCase):
                 entry = SimpleNamespace(created_ns=created_ns, source_path=target, backup_id='fallback-id')
                 layout = RecordingLayout()
                 op = SimpleNamespace(layout=layout, _selected=entry, _reviewed_binding=(None, target))
-                with patch.object(ops_io, 'datetime') as date:
+                with patch.object(ops_export, 'datetime') as date:
                     date.fromtimestamp.side_effect = error
-                    ops_io.DOTANIM_OT_restore_previous_export.draw(op, context)
+                    ops_export.DOTANIM_OT_restore_previous_export.draw(op, context)
                 self.assertIn('fallback-id', layout.labels[0])
 
     def test_mirror_clear_and_preview_mapping_operators(self):
