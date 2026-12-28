@@ -1,22 +1,27 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Persist armature mappings and calibration in saved Blender files."""
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from json import dumps, loads
-from math import isfinite
+from json import dumps
 
 import bpy
 
 from ..core.humanoid import HUMAN_BONES
 from ..platform import blend_schema as schema
 from ..platform.namespace import RIG_PROPERTY, rig_options, stored_rig_options
+from .rig_profile_codec import (
+    decode_profile,
+    profile_bone_map,
+    profile_snapshot,
+    validate_utf8_string,
+    validate_utf8_strings,
+)
 
 MANUAL_SNAPSHOT_MODE = 2
 PROFILE_KEY = schema.PROFILE_KEY
 _LEGACY_SETTINGS = (schema.LEGACY_RIG, schema.UNITY_RIG)
 _LEGACY_PROFILE_KEY = schema.LEGACY_PROFILE_KEY
-_MAX_PROFILE_CHARS = 4 * 1024 * 1024
 _LOADED_PROFILE = schema.LOADED_PROFILE
 
 CALIBRATION_SOURCES = (
@@ -145,29 +150,11 @@ def _legacy_profile(armature: bpy.types.Object) -> dict:
     }
 
 
-def _is_finite_number(value: object) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return isfinite(value)
-    except OverflowError:
-        return False
-
-
 def _read_profile(armature: bpy.types.Object, raw: object) -> tuple[dict, bool]:
-    try:
-        profile = loads(raw) if isinstance(raw, str) and len(raw) <= _MAX_PROFILE_CHARS else None
-    except (ValueError, RecursionError):
-        profile = None
-    if isinstance(profile, dict):
+    profile = decode_profile(raw)
+    if profile is not None:
         return profile, False
     return _legacy_profile(armature), True
-
-
-def _profile_bone_map(mapping: object) -> dict[str, str]:
-    if not isinstance(mapping, dict):
-        return {}
-    return {human: bone for human, bone in mapping.items() if human in HUMAN_BONES and _is_utf8_string(bone) and bone}
 
 
 def _peek_pending_profile(armature: bpy.types.Object, settings: bpy.types.PropertyGroup | None) -> dict:
@@ -191,7 +178,7 @@ def peek_stored_bone_map(armature: bpy.types.Object) -> dict[str, str]:
     settings = stored_rig_options(armature)
     if settings is not None and (mapping := _bone_map(settings)):
         return mapping
-    return _profile_bone_map(_peek_pending_profile(armature, settings).get("bone_map"))
+    return profile_bone_map(_peek_pending_profile(armature, settings).get("bone_map"))
 
 
 def peek_calibration_source(armature: bpy.types.Object) -> str | None:
@@ -206,21 +193,6 @@ def peek_calibration_source(armature: bpy.types.Object) -> str | None:
 def pending_calibration_profile(armature, settings):
     """Read calibration fields awaiting hydration without changing the rig's RNA."""
     return {} if settings and _bone_map(settings) else _peek_pending_profile(armature, settings)
-
-
-def profile_snapshot(profile):
-    snapshots = profile.get("tpose_snapshot")
-    if isinstance(snapshots, dict):
-        return {
-            name: matrix
-            for name, matrix in snapshots.items()
-            if _is_utf8_string(name)
-            and name
-            and isinstance(matrix, list)
-            and len(matrix) == 16
-            and all(_is_finite_number(v) for v in matrix)
-        }
-    return None
 
 
 def hydrate_rig_profile(armature: bpy.types.Object) -> bool:
@@ -246,10 +218,7 @@ def hydrate_rig_profile(armature: bpy.types.Object) -> bool:
     with _restoring_profile.hold():
         mapping = profile.get("bone_map")
         if isinstance(mapping, dict):
-            _replace_mapping(
-                armature,
-                {human: bone for human, bone in mapping.items() if human in HUMAN_BONES and _is_utf8_string(bone)},
-            )
+            _replace_mapping(armature, profile_bone_map(mapping))
         mode = profile.get("calibration_source")
         if any(mode == identifier for identifier, _, _ in CALIBRATION_SOURCES):
             settings.calibration_source = mode
@@ -292,28 +261,6 @@ def _replace_mapping(armature_obj: bpy.types.Object, bone_map: dict[str, str]) -
     settings = rig_options(armature_obj)
     _write_mapping_rows(settings, ((human, human, bone_map.get(human, "")) for human in HUMAN_BONES))
     settings.bone_mapping_index = 0
-
-
-def _is_utf8_string(value: object) -> bool:
-    if not isinstance(value, str) or "\x00" in value:
-        return False
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
-def _validate_utf8_string(value: str) -> None:
-    if not _is_utf8_string(value):
-        raise ValueError("Bone mapping names must be valid UTF-8 strings")
-
-
-def validate_utf8_strings(mapping: Mapping[str, str]) -> None:
-    """Reject invalid names before passing them to Blender RNA or IDProperties."""
-    for key, value in mapping.items():
-        _validate_utf8_string(key)
-        _validate_utf8_string(value)
 
 
 def _mapping_rows(settings: bpy.types.PropertyGroup) -> list[tuple[str, str, str]]:
@@ -398,8 +345,8 @@ def ensure_mapping_rows(armature: bpy.types.Object) -> None:
 
 def set_bone_binding(armature_obj: bpy.types.Object, human: str, name: str) -> None:
     """Edit a Humanoid binding, filling any missing canonical rows first."""
-    _validate_utf8_string(human)
-    _validate_utf8_string(name)
+    validate_utf8_string(human)
+    validate_utf8_string(name)
     hydrate_rig_profile(armature_obj)
     rows = rig_options(armature_obj).bone_mappings
     row = next((row for row in rows if row.human_bone == human), None)

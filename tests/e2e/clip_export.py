@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from .helpers import bpy
-from blender_dotanim_e2e_test import ClipOperators
+from blender_dotanim_e2e_test import ClipFixture
 from dotanim.core.ir import AnimClipIR, ClipSettings, ClipType
 
 
-class ClipExport(ClipOperators):
+class ClipExport(ClipFixture):
     def test_humanoid_authored_limb_defaults_and_clip_settings(self):
         from mathutils import Quaternion, Vector
         from dotanim.core.humanoid import posed_humanoid_world, solve_humanoid_frame_forward

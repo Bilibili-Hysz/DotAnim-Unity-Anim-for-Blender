@@ -97,9 +97,7 @@ from .curve_infinity import CLAMPED, curve_infinity, shared_curve_infinity
 from .activation_tracks import export_activation_tracks
 from .generic_pipeline import (
     action_rate,
-    orthogonal_quaternion,
     sample_visual_export,
-    uniform_rotation,
     use_visual_export,
     validate_rate,
 )
@@ -138,6 +136,7 @@ from .track_codec import (
     mat4_from_bpy,
 )
 from .visual_binding import FCurves, active_driver_channels, slot_fcurves
+from .visual_math import orthogonal_quaternion, uniform_rotation
 _IDENTITY = (1.0, 0.0, 0.0, 0.0)
 _UNBOUND_HIPS_PARENT = schema.UNBOUND_HIPS_PARENT
 _align_humanoid_rotations = align_humanoid_rotations

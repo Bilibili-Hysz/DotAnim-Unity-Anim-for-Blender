@@ -22,6 +22,7 @@ if "options" in locals():
     humanoid_calibration = importlib.reload(humanoid_calibration)
     humanoid_samples = importlib.reload(humanoid_samples)
     object_hierarchy = importlib.reload(object_hierarchy)
+    visual_math = importlib.reload(visual_math)
     generic_pipeline = importlib.reload(generic_pipeline)
     humanoid_import = importlib.reload(humanoid_import)
     humanoid_pipeline = importlib.reload(humanoid_pipeline)
@@ -45,6 +46,7 @@ else:
         humanoid_calibration,
         humanoid_samples,
         object_hierarchy,
+        visual_math,
         generic_pipeline,
         humanoid_import,
         humanoid_pipeline,

@@ -1318,7 +1318,7 @@ class HeadlessPipeline(unittest.TestCase):
         self.assertEqual(raised.exception.warnings, (warning,))
 
 
-class ClipOperators(unittest.TestCase):
+class ClipFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         dotanim.register()
@@ -1383,6 +1383,8 @@ class ClipOperators(unittest.TestCase):
         face.shape_key_add(name='Basis')
         return face, face.shape_key_add(name='Smile')
 
+
+class ClipOperators(ClipFixture):
     def test_exact_source_long_clip_integer_frame(self):
         from dotanim.core.codec.yaml_bindings import make_activation_float_track
         from dotanim.pipeline.activation_tracks import ACTIVATION_DATA_PATH
@@ -2047,7 +2049,7 @@ class ClipOperators(unittest.TestCase):
         self.assertTrue(all(key.value == -4 for key in root.position[0]))
 
     def test_visual_export_preserves_live_pose_edits_on_success_and_failure(self):
-        from dotanim.pipeline import generic_pipeline
+        from dotanim.pipeline import generic_pipeline, visual_math
 
         hips = self.arm.pose.bones['Hips']
         self.key_location(hips)
@@ -2083,7 +2085,7 @@ class ClipOperators(unittest.TestCase):
         export(action, self.arm, evaluation_mode='DEPSGRAPH')
         assert_restored()
         with (
-            patch.object(generic_pipeline._VisualTransforms, 'append', side_effect=fail_during_sample),
+            patch.object(visual_math.VisualTransforms, 'append', side_effect=fail_during_sample),
             self.assertRaisesRegex(RuntimeError, 'sampling failed'),
         ):
             export(action, self.arm, evaluation_mode='DEPSGRAPH')
@@ -7966,9 +7968,9 @@ class ClipOperators(unittest.TestCase):
         self.assertEqual((binding.is_serialize_reference_curve, binding.metadata), (True, 68719476736))
 
     def test_deep_and_oversized_pending_profile_are_ignored(self):
-        from dotanim.state import rig_profile
+        from dotanim.state import rig_profile, rig_profile_codec
 
-        for payload in ('[' * 4000 + '0' + ']' * 4000, ' ' * (rig_profile._MAX_PROFILE_CHARS + 1)):
+        for payload in ('[' * 4000 + '0' + ']' * 4000, ' ' * (rig_profile_codec.MAX_PROFILE_CHARS + 1)):
             self.arm[rig_profile.PROFILE_KEY] = payload
             self.assertEqual(rig_profile.peek_stored_bone_map(self.arm), {})
             self.assertFalse(rig_profile.hydrate_rig_profile(self.arm))
@@ -8190,6 +8192,18 @@ class SnapshotUndo(unittest.TestCase):
         action = rig.animation_data.action
         self.assertFalse(inspect_rig_clip(rig, action, force=True).blendshapes[0].muted)
         self.assertEqual(session_state.action_sync_status(action, active_action_slot(rig)), 'SYNCED')
+
+
+def load_tests(loader, tests, pattern):
+    """Keep file reload and undo tests after all other legacy cases."""
+    regular = unittest.TestSuite()
+    undo = unittest.TestSuite()
+    for group in tests:
+        for case in group:
+            target = undo if isinstance(case, SnapshotUndo) else regular
+            target.addTest(case)
+    regular.addTests(undo)
+    return regular
 
 
 if __name__ == '__main__':

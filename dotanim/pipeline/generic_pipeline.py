@@ -5,29 +5,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
-from dataclasses import dataclass
-from math import floor, isfinite, sqrt
-from typing import TYPE_CHECKING, cast
+from math import floor, isfinite
+from typing import TYPE_CHECKING
 
 import bpy
 from mathutils import Matrix
 
-from ..core.bind_scale import BindCompensation, denormalize_rot_sample, denormalize_scale_sample
+from ..core.bind_scale import BindCompensation
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, TransformTrack
-from ..core.math_utils import (
-    IDENTITY_MAT4,
-    Quat,
-    Vec3,
-    blender_bone_pos_to_unity,
-    blender_bone_quat_to_unity,
-    blender_bone_scale_to_unity,
-    blender_pos_to_unity,
-    blender_quat_to_unity,
-    blender_scale_to_unity,
-    pose_basis_to_local_transform,
-    quat_dot,
-    quat_normalize,
-)
+from ..core.math_utils import IDENTITY_MAT4, Quat, Vec3, pose_basis_to_local_transform
 from ..platform import edition_hooks
 from ..platform.action_io import (
     action_has_multiple_layers,
@@ -55,20 +41,17 @@ from .clip_switcher import import_action_bindings
 from .curve_export import (
     ExportGrid,
     direct_frame_range,
-    encode_curve,
-    encode_scalar,
     visual_grid,
     warn_fcurve,
 )
 from .curve_import import validate_import_timing
-from .curve_infinity import CLAMPED, Infinity, shared_curve_infinity
+from .curve_infinity import CLAMPED, shared_curve_infinity
 from .object_hierarchy import export_hierarchy_clip, hierarchy_export_channels, import_hierarchy_clip
 from .options import ExportBuildContext
 from .source_fidelity import sampled_rotation_digest
 from .track_codec import (
     BONE_CHANNELS,
     ROTATION_CHANNELS,
-    blendshape_export_path,
     blendshape_paths,
     export_blendshapes,
     export_extra_transforms,
@@ -79,7 +62,6 @@ from .track_codec import (
     import_extra_transforms,
     object_rotation_channels,
     parent_rest,
-    polar_rotation_scale,
     rotation_channel,
     shape_key_binding,
 )
@@ -89,6 +71,15 @@ from .visual_binding import (
     slot_fcurves,
     visual_channels,
     visual_evaluation,
+)
+from .visual_math import (
+    TRS_FIELDS,
+    VisualTrack,
+    VisualTransforms,
+    encode_visual_bones,
+    encode_visual_object,
+    encode_visual_shapes,
+    visual_trs,
 )
 
 if TYPE_CHECKING:
@@ -250,78 +241,6 @@ def use_visual_export(
     )
 
 
-def uniform_rotation(matrix: Matrix) -> tuple[Matrix, float] | None:
-    """Identify a proper rotation with positive uniform scale at Blender float precision."""
-    linear = matrix.to_3x3()
-    if not linear.determinant() > 1e-12:
-        return None
-    x, y, z = linear.col
-    xx, yy, zz = x.length_squared, y.length_squared, z.length_squared
-    largest, smallest = max(xx, yy, zz), min(xx, yy, zz)
-    tolerance = 8e-7 * largest
-    if (
-        not isfinite(tolerance)
-        or smallest <= 0.0
-        or largest - smallest > tolerance
-        or max(abs(x.dot(y)), abs(x.dot(z)), abs(y.dot(z))) > tolerance
-    ):
-        return None
-    return linear, sqrt(xx)
-
-
-def orthogonal_quaternion(linear: Matrix, scale: float) -> Quat:
-    w, x, y, z = linear.to_quaternion()
-    (a, b, c), (d, e, f), (g, h, i) = linear
-    # Refine the float32 seed in double precision. Shifting the quaternion
-    # eigenproblem by the uniform scale cancels the three non-dominant terms
-    # for a scaled rotation, so one step also corrects float32 matrix drift.
-    wx, wy, wz = h - f, c - g, d - b
-    xy, xz, yz = b + d, c + g, f + h
-    trace = a + e + i
-    q = quat_normalize(
-        (
-            (scale + trace) * w + wx * x + wy * y + wz * z,
-            wx * w + (scale + a - e - i) * x + xy * y + xz * z,
-            wy * w + xy * x + (scale - a + e - i) * y + yz * z,
-            wz * w + xz * x + yz * y + (scale - a - e + i) * z,
-        )
-    )
-    # Match the polar converter's quaternion hemisphere before curve alignment.
-    diagonal = tuple(abs(value) for value in q[1:])
-    component = 0 if abs(q[0]) > 0.5 else diagonal.index(max(diagonal)) + 1
-    return cast(Quat, tuple(-v for v in q)) if q[component] < 0.0 else q
-
-
-def _visual_trs(matrix: Matrix, *, bone: bool = False, authored_scale: Vec3 | None = None) -> tuple[Vec3, Quat, Vec3]:
-    if bone:
-        to_pos, to_quat, to_scale = blender_bone_pos_to_unity, blender_bone_quat_to_unity, blender_bone_scale_to_unity
-    else:
-        to_pos, to_quat, to_scale = blender_pos_to_unity, blender_quat_to_unity, blender_scale_to_unity
-    position = to_pos(tuple(matrix.translation))
-    if (authored_scale is None or min(authored_scale) >= 0) and (uniform := uniform_rotation(matrix)) is not None:
-        linear, scale = uniform
-        return (
-            position,
-            to_quat(orthogonal_quaternion(linear, scale)),
-            to_scale(tuple(linear.to_scale())),
-        )
-    rotation, scale = polar_rotation_scale(matrix, authored_scale)
-    return position, to_quat(rotation), to_scale(scale)
-
-
-def _visual_bone_trs(local: Matrix, pose_scale: Vec3) -> tuple[Vec3, Quat, Vec3]:
-    # Polar decomposition assigns a reflection to X. Move any authored Y/Z
-    # signs there in pairs before decomposition, then restore the signed axes.
-    if pose_scale[1] >= 0 and pose_scale[2] >= 0:
-        return _visual_trs(local, bone=True)
-    y = -1 if pose_scale[1] < 0 else 1
-    z = -1 if pose_scale[2] < 0 else 1
-    signs = (y * z, y, z)
-    position, rotation, scale = _visual_trs(local @ Matrix.Diagonal((*signs, 1)), bone=True)
-    return position, rotation, tuple(s * sign for s, sign in zip(scale, signs, strict=True))
-
-
-_TRS = tuple[Vec3, Quat, Vec3]
 _ShapeSamples = dict[bpy.types.Object, dict[str, list[float]]]
 _Bindings = dict[bpy.types.ID, tuple[bpy.types.Action | None, "ActionSlot | None"]]
 
@@ -358,7 +277,6 @@ def _visual_shape_bindings(
     return bindings, curves, samples, source_paths
 
 
-_TRS_FIELDS = ("position", "rotation", "scale")
 _TRANSFORM_FIELD = {"location": "position", **dict.fromkeys(ROTATION_CHANNELS, "rotation"), "scale": "scale"}
 
 
@@ -383,54 +301,11 @@ def _constraint_fields(owner: bpy.types.Object | bpy.types.PoseBone) -> set[str]
         elif kind in {"COPY_SCALE", "LIMIT_SCALE", "MAINTAIN_VOLUME"}:
             fields.add("scale")
         elif kind == "COPY_TRANSFORMS":
-            fields.update(_TRS_FIELDS)
+            fields.update(TRS_FIELDS)
         elif kind == "TRANSFORM":
             fields.add({"LOCATION": "position", "ROTATION": "rotation", "SCALE": "scale"}[constraint.map_to])
         # For solvers such as IK, detect the actual affected channels across the chain.
     return fields
-
-
-@dataclass
-class _VisualTrack:
-    rest: _TRS | None
-    channels: dict[str, list[tuple[float, ...]]]
-    cycles: dict[str, tuple[Infinity, tuple[float, float]]]
-
-    def append(self, sample: _TRS, index: int) -> None:
-        if self.rest is None:
-            self.rest = sample
-        for field, value, rest in zip(_TRS_FIELDS, sample, self.rest, strict=True):
-            if field not in self.channels:
-                if field == "rotation":
-                    changed = 1.0 - abs(quat_dot(value, rest)) > 1e-11
-                else:
-                    changed = any(abs(a - b) > 1e-5 for a, b in zip(value, rest, strict=True))
-                if not changed:
-                    continue
-                self.channels[field] = [rest] * index
-            self.channels[field].append(value)
-
-
-@dataclass
-class _VisualTransforms:
-    bones: dict[str, _VisualTrack]
-    root: _VisualTrack
-
-    def append(self, evaluated: bpy.types.Object, index: int, *, include_root: bool) -> None:
-        if include_root:
-            authored_scale = tuple(evaluated.scale * evaluated.delta_scale)
-            # Use the initial object placement as rest. A constant constraint offset
-            # is visible too, so compare it with the unconstrained local placement.
-            if self.root.rest is None and evaluated.constraints:
-                basis = evaluated.matrix_basis
-                if evaluated.parent:
-                    basis = evaluated.matrix_parent_inverse @ basis
-                self.root.rest = _visual_trs(basis, authored_scale=authored_scale)
-            self.root.append(_visual_trs(evaluated.matrix_local, authored_scale=authored_scale), index)
-        for name, track in self.bones.items():
-            pb = evaluated.pose.bones[name]
-            local = pb.parent.matrix.inverted_safe() @ pb.matrix if pb.parent else pb.matrix
-            track.append(_visual_bone_trs(local, pb.scale), index)
 
 
 def _visual_transforms(
@@ -442,7 +317,7 @@ def _visual_transforms(
     exclude: set[str],
     hybrid: bool,
     preserve_cycles: bool,
-) -> _VisualTransforms:
+) -> VisualTransforms:
     def cycles(owner: bpy.types.Object | bpy.types.PoseBone, fields: set[str], properties: Iterable[str]):
         grouped: dict[str, list[bpy.types.FCurve]] = {}
         for prop in properties:
@@ -471,7 +346,7 @@ def _visual_transforms(
         fields = _transform_fields(pb, paths, properties) | _constraint_fields(pb)
         rest = Matrix(pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest(rig, bone)))
         cyclic = cycles(pb, fields, properties) if preserve_cycles else {}
-        bones[bone.name] = _VisualTrack(_visual_trs(rest, bone=True), {field: [] for field in fields}, cyclic)
+        bones[bone.name] = VisualTrack(visual_trs(rest, bone=True), {field: [] for field in fields}, cyclic)
     base_properties = ("location", rotation_channel(armature), "scale")
     properties = ("location", "scale", "delta_location", "delta_scale", *object_rotation_channels(armature))
     fields = _transform_fields(armature, paths, properties) | _constraint_fields(armature)
@@ -481,71 +356,7 @@ def _visual_transforms(
             cyclic = cycles(armature, fields, base_properties)
         elif armature.parent_type == "OBJECT":
             cyclic = cycles(armature, fields & {"position"}, ("location",))
-    return _VisualTransforms(bones, _VisualTrack(None, {field: [] for field in fields}, cyclic))
-
-
-def _encode_visual_transforms(
-    transforms: _VisualTransforms,
-    bind_compensation: BindCompensation,
-    rig: RigInfo,
-    include_prefix: bool,
-    grid: ExportGrid,
-    fps: float,
-    start: float,
-    track_owners: dict[int, str] | None = None,
-) -> list[TransformTrack]:
-    def track(
-        path: str, samples: _VisualTrack, bind: Vec3 | None = None, rot_offset: Quat | None = None,
-    ) -> TransformTrack:
-        output = TransformTrack(path)
-        for field, values in samples.channels.items():
-            field_grid = grid
-            if field in samples.cycles:
-                infinity, bounds = samples.cycles[field]
-                field_grid, indices = grid.visual_subrange(*bounds)
-                values = [values[index] for index in indices]
-                output.section_meta[field] = (*infinity, output.rotation_order)
-            if field == "scale" and bind:
-                values = [denormalize_scale_sample(value, bind) for value in values]
-            elif field == "rotation" and rot_offset:
-                values = [denormalize_rot_sample(value, rot_offset) for value in values]
-            setattr(output, field, encode_curve(field_grid, values, fps, start, quaternion=field == "rotation"))
-        return output
-
-    result = []
-    root = transforms.root
-    if root.rest is not None and root.channels:
-        result.append(track("", root))
-    for name, samples in transforms.bones.items():
-        if samples.channels:
-            bone = rig.bones[name]
-            path = bone_export_path(rig, bone, include_prefix)
-            output = track(path, samples, bind_compensation.scales.get(name), bind_compensation.rot_offsets.get(name))
-            if track_owners is not None:
-                track_owners[id(output)] = name
-            result.append(output)
-    return result
-
-
-def _encode_visual_shapes(
-    rig: RigInfo,
-    shape_samples: _ShapeSamples,
-    source_paths: dict[bpy.types.Object, dict[str, str]],
-    grid: ExportGrid,
-    fps: float,
-    start: float,
-    preserve_imported_paths: bool = True,
-    original_paths: dict[bpy.types.Object, str] | None = None,
-) -> list[FloatTrack]:
-    result = []
-    for mesh, names in shape_samples.items():
-        blocks = mesh.data.shape_keys.key_blocks
-        for name, values in names.items():
-            source = source_paths[mesh].get(blocks[name].path_from_id("value"))
-            path = blendshape_export_path(rig, mesh, source, preserve_imported_paths, original_paths)
-            keys = encode_scalar(grid, values, fps, start)
-            result.append(FloatTrack(path, f"blendShape.{name}", 137, keys))
-    return result
+    return VisualTransforms(bones, VisualTrack(None, {field: [] for field in fields}, cyclic))
 
 
 def _visual_object_curves(action: bpy.types.Action, armature: bpy.types.Object, slot: ActionSlot | None) -> FCurves:
@@ -672,9 +483,12 @@ def sample_visual_export(
                 for name, values in names.items():
                     values.append(BLENDSHAPE_TO_UNITY * blocks[name].value)
 
+    root = encode_visual_object(transforms.root, grid, fps, frame_start)
+    if root is not None:
+        clip.transform_tracks.append(root)
     clip.transform_tracks.extend(
-        _encode_visual_transforms(
-            transforms,
+        encode_visual_bones(
+            transforms.bones,
             bind_compensation,
             rig,
             include_armature_prefix,
@@ -700,7 +514,7 @@ def sample_visual_export(
             )
         )
         clip.float_tracks.extend(
-            _encode_visual_shapes(
+            encode_visual_shapes(
                 rig,
                 shape_samples,
                 shape_paths,
