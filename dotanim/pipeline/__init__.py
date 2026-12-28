@@ -9,6 +9,7 @@ if "options" in locals():
     options = importlib.reload(options)
     curve_infinity = importlib.reload(curve_infinity)
     visual_binding = importlib.reload(visual_binding)
+    passthrough_codec = importlib.reload(passthrough_codec)
     clip_metadata = importlib.reload(clip_metadata)
     bind_scale_io = importlib.reload(bind_scale_io)
     curve_import = importlib.reload(curve_import)
@@ -31,6 +32,7 @@ else:
         options,
         curve_infinity,
         visual_binding,
+        passthrough_codec,
         clip_metadata,
         bind_scale_io,
         curve_import,

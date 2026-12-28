@@ -130,6 +130,35 @@ class Registration(unittest.TestCase):
             bpy.app.translations.register(dotanim.__package__, dotanim.platform.i18n_catalog.TRANSLATIONS_DICT)
             bpy.app.translations.unregister(dotanim.__package__)
 
+    def test_passthrough_cache_lifecycle(self):
+        codec = dotanim.pipeline.passthrough_codec
+        self.addCleanup(dotanim.unregister)
+        dotanim.register()
+        action = bpy.data.actions.new('Passthrough history')
+        self.addCleanup(bpy.data.actions.remove, action)
+        key = dotanim.pipeline.clip_metadata.PASSTHROUGH_FLOATS
+        payloads = [codec.encode_passthrough([FloatTrack('Rig', 'speed', 114, [Keyframe(0, value)])], compact=True)
+                    for value in (1, 2)]
+        handlers = bpy.app.handlers
+        for index, callbacks in enumerate((handlers.undo_post, handlers.redo_post, handlers.load_post)):
+            action[key] = payloads[index % 2]
+            tracks, malformed = codec.decode_passthrough(action[key], transform=False)
+            self.assertFalse(malformed)
+            self.assertEqual(tracks[0].keyframes[0].value, index % 2 + 1)
+            self.assertTrue(codec._CACHE)
+            callback = dotanim._on_load_post if callbacks is handlers.load_post else dotanim._on_history_post
+            self.assertIn(callback, callbacks)
+            callback(None)
+            self.assertFalse(codec._CACHE)
+        codec.decode_passthrough(action[key], transform=False)
+        self.assertTrue(codec._CACHE)
+        dotanim.unregister()
+        self.assertFalse(codec._CACHE)
+        codec.decode_passthrough(action[key], transform=False)
+        self.assertTrue(codec._CACHE)
+        importlib.reload(dotanim)
+        self.assertFalse(codec._CACHE)
+
     def test_double_register_and_unregister(self):
         self.addCleanup(dotanim.unregister)
         dotanim.register()

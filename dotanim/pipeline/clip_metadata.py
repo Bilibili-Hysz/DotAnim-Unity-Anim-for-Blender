@@ -9,22 +9,20 @@ versions the payload. Unversioned Actions use schema 0 and acquire defaults on r
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import warnings
-import zlib
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, replace
 from hashlib import sha256
-from math import isfinite, isnan
+from math import isfinite
 from pathlib import Path
 
 import bpy
 from idprop.types import IDPropertyArray, IDPropertyGroup
 
-from ..core.codec import DEFAULT_MAX_ANIM_BYTES
+from ..core.codec import DEFAULT_MAX_ANIM_BYTES  # noqa: F401 - public metadata API
 from ..core.codec.yaml_bindings import (
     binding_hash,
     binding_key,
@@ -47,12 +45,12 @@ from ..core.ir import (
     ClipSettings,
     ClipType,
     FloatTrack,
-    Keyframe,
+    Keyframe,  # noqa: F401 - public metadata API
     TransformTrack,
     is_valid_document_file_id,
     iter_keyframe_channels,
 )
-from ..core.yaml_lexer import RAW_REFERENCE_FIELDS
+from ..core.yaml_lexer import RAW_REFERENCE_FIELDS  # noqa: F401 - public metadata API
 from ..platform import blend_schema as schema
 from ..platform.action_io import (
     hierarchy_slot_paths, is_hierarchy_action, iter_action_slots, iter_slot_fcurves, missing_hierarchy_paths,
@@ -87,7 +85,9 @@ from ..platform.clip_properties import (
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.rig_inspector import bone_export_path, resolve_bone_name
 from ..platform.session_state import has_multiple_object_slots, mark_action_dirty
+from . import passthrough_codec
 from .options import ExportBuildContext
+from .passthrough_codec import metadata_row
 
 
 def _ik_goal_attributes() -> frozenset[str]:
@@ -105,16 +105,8 @@ IK_GOAL_ATTRS = _ik_goal_attributes()
 _ZERO_STOP_KEY = "_preserve_" + "zero_stop"
 
 
-def _metadata_row(record):
-    row = {}
-    for field in fields(record):
-        value = getattr(record, field.name)
-        row[field.name] = str(value) if field.name in RAW_REFERENCE_FIELDS else value
-    return row
-
-
 def _settings_row(settings):
-    row = _metadata_row(settings)
+    row = metadata_row(settings)
     row[_ZERO_STOP_KEY] = row.pop("explicit_zero_stop")
     return row
 
@@ -404,42 +396,14 @@ def _mark_malformed(clip, key):
         logging.getLogger(__name__).warning("Skipped malformed clip metadata in %s", key)
 
 
-_PASSTHROUGH_PREFIX = "z85:"
-_MAX_PASSTHROUGH_BYTES = 4 * 1024 * 1024
-
-
-def _encode_passthrough(tracks) -> str | None:
-    raw = json.dumps([_metadata_row(track) for track in tracks], default=asdict, separators=(",", ":"))
-    if len(raw) < 4096:
-        return raw
-    # JSON is ASCII. Enforce the same expansion bound here and when reading untrusted files.
-    if len(raw) > DEFAULT_MAX_ANIM_BYTES:
-        return None
-    compressed = zlib.compress(raw.encode("ascii"))
-    if len(compressed) > _MAX_PASSTHROUGH_BYTES:
-        return None
-    return _PASSTHROUGH_PREFIX + base64.b85encode(compressed).decode("ascii")
-
-
-def _decode_passthrough(payload: str) -> bytes:
-    if len(payload) - len(_PASSTHROUGH_PREFIX) > (_MAX_PASSTHROUGH_BYTES * 5 + 3) // 4:
-        raise ValueError("Oversized passthrough metadata")
-    compressed = base64.b85decode(payload[len(_PASSTHROUGH_PREFIX):])
-    decoder = zlib.decompressobj()
-    raw = decoder.decompress(compressed, DEFAULT_MAX_ANIM_BYTES + 1)
-    if len(raw) > DEFAULT_MAX_ANIM_BYTES or not decoder.eof or decoder.unused_data:
-        raise ValueError("Invalid passthrough metadata")
-    return raw
-
-
 def _json_rows(action: bpy.types.Action, key: str, slot=None, *, clip=None) -> list[dict]:
     try:
         payload = get_clip_property(action, slot, key, "[]")
-        if key in (PASSTHROUGH_FLOATS, PASSTHROUGH_TRANSFORMS) and isinstance(payload, str):
-            if payload.startswith(_PASSTHROUGH_PREFIX):
-                payload = _decode_passthrough(payload)
-        rows = json.loads(payload)
-    except (ValueError, TypeError, RecursionError, zlib.error):
+        if key in (PASSTHROUGH_FLOATS, PASSTHROUGH_TRANSFORMS):
+            rows = passthrough_codec.read_rows(payload)
+        else:
+            rows = json.loads(payload)
+    except (ValueError, TypeError, RecursionError):
         rows = None
     if clip is not None and (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)):
         _mark_malformed(clip, key)
@@ -479,7 +443,7 @@ def read_decoded_root_level(action, slot) -> float:
 
 def _inspector_events(action: bpy.types.Action, slot=None, *, clip=None) -> tuple[AnimEvent, ...]:
     events = []
-    defaults = _metadata_row(AnimEvent())
+    defaults = metadata_row(AnimEvent())
     for row in _json_rows(action, EVENTS, slot, clip=clip):
         if _finite_number(row.get("time")) is None:
             if clip is not None:
@@ -635,12 +599,12 @@ def store_clip_metadata(
     set_clip_property(action, slot, CLIP_SAMPLE_RATE_KEY, clip.sample_rate if rate is None else rate)
     set_clip_property(action, slot, CLIP_FRAME_START_KEY, frame_start)
     set_clip_property(action, slot, SETTINGS, _settings_row(clip.settings))
-    set_clip_property(action, slot, EVENTS, json.dumps([_metadata_row(event) for event in clip.events]))
+    set_clip_property(action, slot, EVENTS, json.dumps([metadata_row(event) for event in clip.events]))
     set_clip_property(
         action,
         slot,
         BINDING_METADATA,
-        json.dumps([_metadata_row(binding) for binding in clip.bindings]) if clip.bindings else None,
+        json.dumps([metadata_row(binding) for binding in clip.bindings]) if clip.bindings else None,
     )
     if exclude_float_ids is None:
         passthrough = [track for track in clip.float_tracks if _default_passthrough(track, clip.clip_type)]
@@ -655,7 +619,7 @@ def store_clip_metadata(
         raise ValueError("The clip has no usable curves, events or passthrough tracks")
     skipped = list(clip.overwrite_blockers)
     for key, tracks in ((PASSTHROUGH_FLOATS, passthrough), (PASSTHROUGH_TRANSFORMS, vectors)):
-        payload = _encode_passthrough(tracks) if tracks else None
+        payload = passthrough_codec.encode_passthrough(tracks) if tracks else None
         if tracks and payload is None:
             skipped.append(key)
             warnings.warn(f"Skipped {key}: passthrough metadata exceeds the storage limit", stacklevel=2)
@@ -705,7 +669,7 @@ def restore_clip_metadata(
     context: ExportBuildContext | None = None,
 ) -> None:
     clip.events = list(_inspector_events(action, slot, clip=clip))
-    stored_floats = list(_stored_tracks(action, PASSTHROUGH_FLOATS, slot, clip))
+    stored_floats = _stored_tracks(action, PASSTHROUGH_FLOATS, slot, clip)
     if track_owners is None:
         track_owners = context.track_owners if context is not None else {}
     path_changes, authored_conflicts = _restore_transforms(
@@ -728,58 +692,6 @@ def restore_clip_metadata(
     _apply_binding_metadata(clip, path_changes)
 
 
-def _stored_keys(rows):
-    if not isinstance(rows, list):
-        raise ValueError
-    keys = []
-    for row in rows:
-        if not isinstance(row, dict) or not {"time", "value"} <= row.keys():
-            raise ValueError
-        for name, value in row.items():
-            if name in ("tangent_mode", "weighted_mode"):
-                valid = type(value) is int
-            elif name in ("in_slope", "out_slope"):
-                valid = type(value) in (float, int) and not isnan(value)
-            else:
-                valid = _finite_number(value) is not None
-            if not valid:
-                raise ValueError
-        keys.append(Keyframe(**row))
-    return keys
-
-
-def _stored_track(entry, *, transform):
-    if not isinstance(entry.get("path"), str):
-        raise ValueError
-    if any(
-        type(entry[name]) is not int
-        for name in ("pre_infinity", "post_infinity", "rotation_order", "flags", "class_id")
-        if name in entry
-    ):
-        raise ValueError
-    if not transform:
-        if (
-            not isinstance(entry.get("attribute"), str)
-            or "class_id" not in entry
-            or not is_valid_object_reference(entry.get("script", "{fileID: 0}"))
-            or type(entry.get("is_int_curve", False)) is not bool
-        ):
-            raise ValueError
-        return FloatTrack(**(entry | {"keyframes": _stored_keys(entry["keyframes"])}))
-    for name, width in (("position", 3), ("scale", 3), ("euler", 3), ("rotation", 4)):
-        if (channels := entry.get(name)) is not None:
-            if not isinstance(channels, list) or len(channels) != width:
-                raise ValueError
-            entry[name] = tuple(_stored_keys(keys) for keys in channels)
-    meta = entry.get("section_meta", {})
-    if not isinstance(meta, dict) or not all(
-        isinstance(v, list) and len(v) == 3 and all(type(i) is int for i in v) for v in meta.values()
-    ):
-        raise ValueError
-    entry["section_meta"] = {name: tuple(v) for name, v in meta.items()}
-    return TransformTrack(**entry)
-
-
 def stored_sampled_rotations(action, slot):
     """Read optional per-clip tangent provenance. Fall back to the sampled curves on damage."""
     metadata = clip_metadata_record(action, slot)
@@ -789,18 +701,21 @@ def stored_sampled_rotations(action, slot):
     try:
         entries = json.loads(payload)
         if isinstance(entries, dict) and all(isinstance(row, dict) for row in entries.values()):
-            return {digest: _stored_track(row, transform=True) for digest, row in entries.items()}
+            return {digest: passthrough_codec.stored_track(row, transform=True) for digest, row in entries.items()}
     except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
         pass
     return {}
 
 
 def _stored_tracks(action, key, slot, clip, *, transform=False):
-    for entry in _json_rows(action, key, slot, clip=clip):
-        try:
-            yield _stored_track(entry, transform=transform)
-        except (KeyError, TypeError, ValueError, OverflowError):
-            _mark_malformed(clip, key)
+    try:
+        payload = get_clip_property(action, slot, key, "[]")
+        tracks, malformed = passthrough_codec.decode_passthrough(payload, transform=transform)
+    except (ValueError, TypeError, RecursionError):
+        tracks, malformed = [], True
+    if malformed:
+        _mark_malformed(clip, key)
+    return tracks
 
 
 def _bone_path_aliases(rig, bone):
@@ -857,7 +772,7 @@ def store_exported_transform_bindings(
         action,
         slot,
         BINDING_METADATA,
-        json.dumps([_metadata_row(binding) for binding in clip.bindings]) if clip.bindings else None,
+        json.dumps([metadata_row(binding) for binding in clip.bindings]) if clip.bindings else None,
     )
 
 
@@ -903,7 +818,7 @@ def _restore_transforms(
     action, clip, slot, rig, include_transforms, preserve_imported_paths, hierarchy_bindings,
     stored_floats, track_owners, context: ExportBuildContext | None = None, planned_fields=None,
 ):
-    stored = list(_stored_tracks(action, PASSTHROUGH_TRANSFORMS, slot, clip, transform=True))
+    stored = _stored_tracks(action, PASSTHROUGH_TRANSFORMS, slot, clip, transform=True)
     occupied = {}
     if include_transforms:
         for track in stored:
@@ -1193,7 +1108,7 @@ def _restore_settings(action: bpy.types.Action, clip: AnimClipIR, encoded_motion
     stored = as_mapping(raw)
     if not isinstance(raw, (Mapping, IDPropertyGroup)):
         _mark_malformed(clip, SETTINGS)
-    values = _metadata_row(ClipSettings())
+    values = metadata_row(ClipSettings())
     for name, default in values.items():
         key = _ZERO_STOP_KEY if name == "explicit_zero_stop" else name
         value = stored.get(key, default)

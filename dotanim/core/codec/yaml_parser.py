@@ -683,6 +683,18 @@ def _editor_entry(fields: Iterable[tuple[str, str]], lines: Lines, indent: int, 
     return track
 
 
+def _try_editor_entry(fields, lines, depth, budget) -> _EditorCurve | None:
+    try:
+        return _editor_entry(fields, lines, depth, budget)
+    except _DecodedLimitError:
+        raise
+    except ValueError:
+        # Recover at the next sequence item so later tracks still consume budget.
+        while lines.current and lines.current[0] >= depth:
+            lines.advance()
+        return None
+
+
 def _read_editor_bindings(
     value: str, lines: Lines, indent: int, budget: _DecodeBudget
 ) -> Iterator[_EditorCurve | None]:
@@ -691,11 +703,11 @@ def _read_editor_bindings(
             if "".join(plain_scalar(value).split()) == "{}":
                 return
             for item in _flow_sequence(value, lines, indent):
-                yield _editor_entry(flow_mapping(item), lines, indent, budget)
+                yield _try_editor_entry(flow_mapping(item), lines, indent + 1, budget)
         else:
             for depth, first in sequence(lines, indent):
                 fields = flow_mapping(first) if first.startswith("{") else mapping(lines, depth, first)
-                yield _editor_entry(fields, lines, depth, budget)
+                yield _try_editor_entry(fields, lines, depth, budget)
         if lines.current and lines.current[0] > indent:
             yield None
     except _DecodedLimitError:
@@ -862,57 +874,91 @@ def _euler_matches_rotation(prefix: str, axes: dict[str, _EditorCurve], track: T
     return _euler_samples_match(samples, rotations, channels, order, unwrap, euler_times, curves, baked)
 
 
-def _editor_section_is_backed(
-    bindings: list[_EditorCurve | None],
-    transforms: dict[str, TransformTrack],
-    floats: dict[_FloatIdentity, list[FloatTrack]],
-) -> bool:
-    euler_groups: dict[tuple[str, str], dict[str, _EditorCurve]] = {}
-    for editor in bindings:
-        if editor is None:
-            return False
+class _EditorMirrors:
+    """Release verified mirrors as they arrive, keeping unresolved axes per section."""
+
+    def __init__(self, transforms: dict[str, TransformTrack]):
+        self.transforms = transforms
+        self.floats: dict[_FloatIdentity, list[FloatTrack]] = {}
+        self.indexed = 0
+        self.pending: dict[str, list[_EditorCurve]] = {}
+        self.failed: set[str] = set()
+
+    def index_floats(self, tracks: list[FloatTrack]) -> None:
+        # Repeated runtime sections append to the same clip.
+        for index in range(self.indexed, len(tracks)):
+            track = tracks[index]
+            if track.keyframes:
+                self.floats.setdefault(_float_identity(track), []).append(track)
+        self.indexed = len(tracks)
+
+    def match(self, editor: _EditorCurve, euler_groups=None) -> bool:
+        """Collect quaternion-backed Euler axes only once all scalar bindings are known."""
         keys = editor.keyframes
+        candidates = self.floats.get(_float_identity(editor), ())
         if any(
             _infinity_matches(editor, track.pre_infinity, track.post_infinity) and _keys_match(keys, track.keyframes)
-            for track in floats.get(_float_identity(editor), ())
+            for track in candidates
         ):
-            continue
+            return True
         prefix, _, axis = editor.attribute.rpartition(".")
         transform = _EDITOR_TRANSFORMS.get(prefix) if editor.class_id == 4 else None
-        track = transforms.get(editor.path)
-        if not keys:
-            # Unity emits explicit empty baked Euler placeholders alongside authored runtime Euler curves.
-            if (
-                transform == ("euler", "xyz")
-                and prefix == "m_LocalEulerAngles"
-                and axis in ("x", "y", "z")
-                and not script_binding_key(editor.script)
-                and track
-                and any(track.euler or ())
-            ):
-                continue
-            return False
-        if transform is None:
+        if not transform or len(axis) != 1 or axis not in transform[1] or script_binding_key(editor.script):
             return False
         channel, axes = transform
-        if track is None or len(axis) != 1 or axis not in axes or script_binding_key(editor.script):
-            return False
-        runtime = getattr(track, channel)
-        pre, post, _ = track.curve_meta(channel)
+        track = self.transforms.get(editor.path)
+        runtime = getattr(track, channel, None)
+        if not keys:
+            # Unity emits empty baked placeholders alongside authored Euler curves.
+            return prefix == "m_LocalEulerAngles" and any(runtime or ())
         if channel == "euler" and not any(runtime or ()):
+            if euler_groups is None or track is None:
+                return False
             group = euler_groups.setdefault((editor.path, prefix), {})
             if axis in group:
                 return False
             group[axis] = editor
-        elif (
-            not runtime
-            or not _infinity_matches(editor, pre, post)
-            or not _keys_match(keys, runtime[axes.index(axis)], tol=1e-2 if channel == "euler" else 1e-3)
-        ):
+            return True
+        if runtime is None:
             return False
-    return all(
-        _euler_matches_rotation(prefix, group, transforms[path]) for (path, prefix), group in euler_groups.items()
-    )
+        pre, post, _ = track.curve_meta(channel)
+        return _infinity_matches(editor, pre, post) and _keys_match(
+            keys, runtime[axes.index(axis)], tol=1e-2 if channel == "euler" else 1e-3,
+        )
+
+    def record(self, section: str, entries: Iterator[_EditorCurve | None], tracks, unsupported) -> None:
+        pending = None
+        # Drain even failed sections so later fields and the shared budgets still apply.
+        for editor in entries:
+            if section in self.failed:
+                del editor
+                continue
+            if pending is None:
+                # Reserve the first occurrence's position even if a later duplicate fails.
+                unsupported[section] = None
+                pending = self.pending.setdefault(section, [])
+                self.index_floats(tracks)
+            if editor is None:
+                self.failed.add(section)
+                del self.pending[section]
+                pending = None
+            elif not self.match(editor):
+                # A repeated m_FloatCurves can add a matching candidate even
+                # when another track already has this binding identity.
+                pending.append(editor)
+            del editor
+
+    def finish(self, tracks, unsupported) -> None:
+        if not self.pending:
+            return
+        self.index_floats(tracks)
+        for section, editors in self.pending.items():
+            groups: dict[tuple[str, str], dict[str, _EditorCurve]] = {}
+            if all(self.match(editor, groups) for editor in editors) and all(
+                _euler_matches_rotation(prefix, group, self.transforms[path])
+                for (path, prefix), group in groups.items()
+            ):
+                del unsupported[section]
 
 
 def _unsupported_flow_row(value: str) -> bool:
@@ -989,31 +1035,11 @@ def _read_events(key, value, lines, indent, clip, budget, unsupported):
         clip.events.append(event)
 
 
-def _finalize_editor_backing(clip, editor_bindings, transforms, unsupported):
-    if editor_bindings:
-        floats: dict[_FloatIdentity, list[FloatTrack]] = {}
-        for track in clip.float_tracks:
-            if track.keyframes:
-                floats.setdefault(_float_identity(track), []).append(track)
-        for section, bindings in editor_bindings.items():
-            if _editor_section_is_backed(bindings, transforms, floats):
-                del unsupported[section]
-
-
 def _read_runtime_section(key, value, lines, indent, clip, transforms, budget, unsupported):
     if not plain_scalar(value):
         _read_tracks(lines, indent, key, clip, transforms, budget, unsupported)
     elif "".join(plain_scalar(value).split()) != "[]":
         unsupported[key] = None
-
-
-def _record_editor_bindings(key, value, lines, indent, budget, unsupported, editor_bindings):
-    # Standard Unity editor curves are scalar mirrors of runtime tracks. Unity
-    # regenerates those mirrors, so only unbacked keyed curves are unsupported.
-    bindings = list(_read_editor_bindings(value, lines, indent, budget))
-    if bindings:
-        unsupported[key] = None
-        editor_bindings.setdefault(key, []).extend(bindings)
 
 
 def _restore_binding_metadata(clip: AnimClipIR, bindings: list[ClipBinding], unsupported) -> None:
@@ -1055,7 +1081,7 @@ def _is_bone_transform_axis(track: FloatTrack) -> bool:
     return bool(track.path) and track.class_id == 4 and track.attribute in _TRANSFORM_AXES
 
 
-def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy):
+def _finish_clip(clip, transforms, bindings, mirrors, unsupported, legacy):
     clip.transform_tracks.extend(transforms.values())
     rotation_paths = {path for path, track in transforms.items() if any(track.rotation or ())}
     euler_paths = {path for path, track in transforms.items() if any(track.euler or ())}
@@ -1080,7 +1106,7 @@ def _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legac
     if not rotation_paths.isdisjoint(euler_paths):
         unsupported["dual rotation/euler curves"] = None
     _restore_binding_metadata(clip, bindings, unsupported)
-    _finalize_editor_backing(clip, editor_bindings, transforms, unsupported)
+    mirrors.finish(clip.float_tracks, unsupported)
     clip.unsupported_sections = tuple(unsupported)
     # Generic clips can carry Animator root motion alongside their skeleton curves.
     has_bone_transforms = any(track.path for track in clip.transform_tracks) or any(
@@ -1099,7 +1125,7 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
     clip = AnimClipIR("")
     transforms: dict[str, TransformTrack] = {}
     unsupported: dict[str, None] = {}
-    editor_bindings: dict[str, list[_EditorCurve | None]] = {}
+    mirrors = _EditorMirrors(transforms)
     bindings: list[ClipBinding] = []
     budget = _DecodeBudget()
     legacy = False
@@ -1129,7 +1155,8 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
             if _populated_section(value, lines, indent):
                 unsupported[key] = None
         elif key in _EDITOR_SECTIONS:
-            _record_editor_bindings(key, value, lines, indent, budget, unsupported, editor_bindings)
+            entries = _read_editor_bindings(value, lines, indent, budget)
+            mirrors.record(key, entries, clip.float_tracks, unsupported)
         elif key in ("m_Bounds", "m_AnimationClipSettings"):
             _read_bounds_or_settings(key, value, lines, indent, clip, unsupported)
         elif key == "m_Events":
@@ -1137,7 +1164,7 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
     # Minimal clips can use the default rate. A serialized clip may have been cut after its curves.
     clip.missing_sample_rate = serialized and not has_sample_rate
     clip.has_unicode_infinity = budget.has_unicode_infinity
-    return _finish_clip(clip, transforms, bindings, editor_bindings, unsupported, legacy)
+    return _finish_clip(clip, transforms, bindings, mirrors, unsupported, legacy)
 
 
 def _parse_lines(source: str | TextIO) -> AnimClipIR:
