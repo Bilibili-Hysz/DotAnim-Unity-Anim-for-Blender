@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_v19_m2_planner as planner
 from dotanim.core.codec import parse_anim_file
 from dotanim.core.humanoid import HUMAN_BONE_PARENTS
-from dotanim.pipeline.export_planner import inspect_export_plan
+from dotanim.pipeline.export_planner import ExportBlockedError, inspect_export_plan
 from dotanim.pipeline.humanoid_calibration import calibrate_rig
 from dotanim.pipeline.options import ExportOptions
 from dotanim.pipeline.service import export_anim_file
@@ -23,7 +23,7 @@ from dotanim.pipeline.source_fidelity import (
     load_humanoid_source_fidelity,
 )
 from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves, slot_binding_key
-from dotanim.platform.clip_properties import CLIP_FRAME_START_KEY, set_clip_property
+from dotanim.platform.clip_properties import CLIP_FRAME_START_KEY, CLIP_SAMPLE_RATE_KEY, set_clip_property
 from dotanim.platform.rig_inspector import inspect_anim_target
 from dotanim.state.rig_profile import set_stored_bone_map
 
@@ -207,17 +207,45 @@ class InvalidationMatrix(unittest.TestCase):
             bones['Spine'].roll += .1
         finally:
             bpy.ops.object.mode_set(mode='OBJECT')
-        plan = self.plan()
-        self.assertIn('root_t', {entry.group for entry in plan.resolved_groups})
-        self.assertTrue(plan.can_overwrite)
-        self.assertTrue(any(t.attribute == 'RootT.y' for t in self.export()))
+        original = self.source.read_bytes()
+        options = ExportOptions(include_ik_goals=False)
+        timings = ((1, 24), (12, 24), (1, 60), (12, 60))
+        reference = None
+        for start, rate in timings:
+            with self.subTest(start=start, rate=rate, edited=False):
+                set_clip_property(self.action, self.slot, CLIP_FRAME_START_KEY, float(start))
+                set_clip_property(self.action, self.slot, CLIP_SAMPLE_RATE_KEY, float(rate))
+                plan = self.plan()
+                self.assertIn('root_t', {entry.group for entry in plan.resolved_groups})
+                self.assertTrue(plan.can_overwrite)
+                output = self.directory / f'travel-{start}-{rate}.anim'
+                export_anim_file(self.action, self.arm, output, options=options, update_source_link=False)
+                clip = parse_anim_file(output)
+                self.assertEqual(clip.sample_rate, rate)
+                keys = next(t.keyframes for t in clip.float_tracks if t.attribute == 'RootT.y')
+                self.assertAlmostEqual(keys[0].time, (1 - start) / rate, places=6)
+                self.assertAlmostEqual(keys[-1].time, (25 - start) / rate, places=6)
+                if reference is None:
+                    # Recalibration slightly shifts the imported displacement.
+                    reference = keys[0].value, keys[-1].value
+                    self.assertAlmostEqual(reference[1] - reference[0], .15, delta=.001)
+                self.assertAlmostEqual(keys[0].value, reference[0], places=6)
+                self.assertAlmostEqual(keys[-1].value, reference[1], places=6)
+
         path = self.arm.pose.bones['Hips'].path_from_id('location')
         curve = next(c for c in iter_slot_fcurves(self.action, self.slot) if c.data_path == path)
         curve.keyframe_points[0].co.y += .3
         curve.update()
-        plan = self.plan()
-        self.assertFalse(plan.can_overwrite)
-        self.assertIn('connected Hips travel', ' '.join(plan.all_blocked_sections))
+        for start, rate in timings:
+            with self.subTest(start=start, rate=rate, edited=True):
+                set_clip_property(self.action, self.slot, CLIP_FRAME_START_KEY, float(start))
+                set_clip_property(self.action, self.slot, CLIP_SAMPLE_RATE_KEY, float(rate))
+                plan = self.plan()
+                self.assertFalse(plan.can_overwrite)
+                self.assertIn('connected Hips travel', ' '.join(plan.all_blocked_sections))
+                with self.assertRaisesRegex(ExportBlockedError, 'connected Hips travel'):
+                    export_anim_file(self.action, self.arm, self.source, options=options)
+                self.assertEqual(self.source.read_bytes(), original)
         self.assertEqual(load_humanoid_source_fidelity(self.action, self.slot), self.snapshot)
 
 

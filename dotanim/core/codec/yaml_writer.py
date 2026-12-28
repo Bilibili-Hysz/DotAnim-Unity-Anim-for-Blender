@@ -2,12 +2,16 @@
 """Deterministic Unity YAML serialization for the AnimationClip IR."""
 
 import os
+import stat
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import replace
 from functools import lru_cache
+from hashlib import sha256
 from io import StringIO
 from itertools import chain
 from pathlib import Path
+from shutil import copyfileobj
 from tempfile import NamedTemporaryFile
 from typing import TextIO
 
@@ -37,7 +41,13 @@ from .yaml_bindings import (
     float_clip_binding,
     transform_clip_bindings,
 )
-from .yaml_parser import DEFAULT_MAX_ANIM_BYTES, parse_anim_file, validate_key_numbers, validate_key_time
+from .yaml_parser import (
+    DEFAULT_MAX_ANIM_BYTES,
+    parse_anim_bytes,
+    read_anim_bytes,
+    validate_key_numbers,
+    validate_key_time,
+)
 
 _DEFAULT_WEIGHTS = f"        inWeight: {format_float(1 / 3)}\n        outWeight: {format_float(1 / 3)}\n"
 
@@ -331,13 +341,60 @@ def write_anim_text(clip: AnimClipIR, *, yaml_version: int | None = None) -> str
     return target.getvalue()
 
 
+def _file_signature(info: os.stat_result) -> tuple[int, ...]:
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Expected a regular .anim destination")
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
+
+
+def _destination_snapshot(path: Path, max_bytes: int | None):
+    """Return the file identity and digest alongside the exact bytes to review."""
+    try:
+        before = _file_signature(os.lstat(path))
+    except FileNotFoundError:
+        return None, b""
+    if path.suffix.casefold() != ".anim":
+        raise ValueError("Expected a regular .anim destination")
+    try:
+        raw, info = read_anim_bytes(path, max_bytes=max_bytes)
+        digest = sha256(raw).digest()
+        if before != _file_signature(info) or before != _file_signature(os.lstat(path)):
+            raise ValueError("Animation destination changed during verification")
+    except FileNotFoundError as error:
+        raise ValueError("Animation destination disappeared during verification") from error
+    return (before, digest), raw
+
+
+def _publish_new(temporary: Path, destination: Path) -> None:
+    try:
+        os.link(temporary, destination)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        # Filesystems without hard links still support exclusive creation.
+        pass
+    partial = None
+    try:
+        with temporary.open("rb") as source, destination.open("xb") as target:
+            partial = os.fstat(target.fileno())
+            copyfileobj(source, target)
+        partial = None
+    finally:
+        if partial is not None:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(partial, os.lstat(destination)):
+                    destination.unlink()
+
+
 def write_anim_file(
     clip: AnimClipIR, path: str | os.PathLike[str], *, yaml_version: int | None = None,
     max_bytes: int | None = DEFAULT_MAX_ANIM_BYTES,
 ) -> None:
-    """Atomically replace a .anim file with a UTF-8, LF-terminated clip."""
+    """Create exclusively or replace a reviewed .anim file with a UTF-8, LF-terminated clip."""
     validate_byte_limit(max_bytes)
     destination = Path(os.path.abspath(path))
+    baseline, original = _destination_snapshot(destination, max_bytes)
     temporary = None
     try:
         with NamedTemporaryFile(
@@ -349,12 +406,18 @@ def write_anim_file(
         ) as target:
             temporary = Path(target.name)
             write_anim_stream(clip, target, yaml_version=yaml_version)
-        if destination.exists():
-            if destination.suffix.casefold() != ".anim" or destination.is_symlink():
-                raise ValueError("Expected a regular .anim destination")
-            if skipped := parse_anim_file(destination, max_bytes=max_bytes).overwrite_blockers:
+        if baseline is None:
+            _publish_new(temporary, destination)
+        else:
+            # Preserve serialization error precedence while reviewing the pre-serialization bytes.
+            if skipped := parse_anim_bytes(original).overwrite_blockers:
                 raise ValueError(f"Cannot overwrite a clip with skipped sections ({', '.join(skipped)})")
-        os.replace(temporary, destination)
+            del original
+            # Standard replace has no compare-and-swap. Keep verification adjacent to the rename.
+            current, _ = _destination_snapshot(destination, max_bytes)
+            if current != baseline:
+                raise ValueError("Animation destination changed before replacement")
+            os.replace(temporary, destination)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

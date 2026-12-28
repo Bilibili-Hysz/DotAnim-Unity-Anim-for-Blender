@@ -238,18 +238,22 @@ def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, f
         entries = tuple(
             GroupPlanEntry(group, "VISUAL_BYPASS", "Visual evaluation bypasses snapshot") for group in groups
         )
-    elif not (rate_ok and start_ok):
-        entries = tuple(
-            GroupPlanEntry(group, "RESOLVE_CURVES", "Snapshot rate or start frame differs") for group in groups
-        )
     else:
         bounds = direct_frame_range(action, object_slot, scene, frames)
-        _, fingerprints, projected, _ = keyed_group_decisions(target, pose, motion, curves, groups, rate, start, bounds)
+        source_groups = groups if rate_ok and start_ok else {}
+        _, fingerprints, projected, _ = keyed_group_decisions(
+            target, pose, motion, curves, source_groups, rate, start, bounds, travel_record=groups.get("root_t"),
+        )
         if pose.travel_blocker:
             inputs = replace(inputs, unsupported_sections=(*inputs.unsupported_sections, pose.travel_blocker))
-        entries = tuple(
-            _group_entry(group, record, pose, curves, fingerprints, projected) for group, record in groups.items()
-        )
+        if rate_ok and start_ok:
+            entries = tuple(
+                _group_entry(group, record, pose, curves, fingerprints, projected) for group, record in groups.items()
+            )
+        else:
+            entries = tuple(
+                GroupPlanEntry(group, "RESOLVE_CURVES", "Snapshot rate or start frame differs") for group in groups
+            )
     return replace(
         inputs, has_source_snapshot=True, snapshot_valid=True, snapshot_rate_matches=rate_ok,
         snapshot_start_matches=start_ok, group_statuses=entries,

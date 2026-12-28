@@ -4,6 +4,9 @@
 from hashlib import sha256
 from io import StringIO
 import math
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -37,6 +40,76 @@ def curve(axes, count=3):
 
 
 HEADER = "      - serializedVersion: 3\n"
+
+
+class FilePublication(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name, 'clip.anim')
+        self.clip = AnimClipIR('Export')
+
+    def test_create_and_overwrite(self):
+        for clip in (AnimClipIR('Initial'), self.clip):
+            yaml_writer.write_anim_file(clip, self.path)
+            self.assertEqual(self.path.read_bytes(), write_anim_text(clip).encode('utf-8'))
+            self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def assert_concurrent_write_preserved(self, external, error):
+        serialize = yaml_writer.write_anim_stream
+
+        def concurrent_write(*args, **kwargs):
+            serialize(*args, **kwargs)
+            incoming = self.path.with_suffix('.incoming')
+            incoming.write_bytes(external)
+            incoming.replace(self.path)
+
+        with patch.object(yaml_writer, 'write_anim_stream', concurrent_write), self.assertRaises(error):
+            yaml_writer.write_anim_file(self.clip, self.path)
+        self.assertEqual(self.path.read_bytes(), external)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_create_race(self):
+        external = write_anim_text(self.clip).replace('m_PPtrCurves: []', 'm_PPtrCurves: [{}]')
+        self.assert_concurrent_write_preserved(external.encode(), FileExistsError)
+        self.path.unlink()
+        with patch.object(os, 'link', side_effect=OSError):
+            self.assert_concurrent_write_preserved(external.encode(), FileExistsError)
+
+    def test_overwrite_race(self):
+        original = write_anim_text(AnimClipIR('Initial'))
+        self.path.write_bytes(original.encode())
+        external = original.replace('m_PPtrCurves: []', 'm_PPtrCurves: [{}]')
+        self.assert_concurrent_write_preserved(external.encode(), ValueError)
+
+    def test_changed_content_with_same_size_and_mtime(self):
+        original = write_anim_text(AnimClipIR('Initial')).encode()
+        self.path.write_bytes(original)
+        before = self.path.stat()
+        external = original.replace(b'Initial', b'Updated')
+        serialize = yaml_writer.write_anim_stream
+
+        def concurrent_edit(*args, **kwargs):
+            serialize(*args, **kwargs)
+            self.path.write_bytes(external)
+            os.utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        with patch.object(yaml_writer, 'write_anim_stream', concurrent_edit), self.assertRaises(ValueError):
+            yaml_writer.write_anim_file(self.clip, self.path)
+        self.assertEqual(self.path.read_bytes(), external)
+
+    def test_exclusive_copy_cleans_up_failed_write(self):
+        def fail_copy(source, target):
+            target.write(b'partial')
+            raise OSError('copy failed')
+
+        with (
+            patch.object(os, 'link', side_effect=OSError),
+            patch.object(yaml_writer, 'copyfileobj', fail_copy),
+            self.assertRaisesRegex(OSError, 'copy failed'),
+        ):
+            yaml_writer.write_anim_file(self.clip, self.path)
+        self.assertFalse(list(self.path.parent.iterdir()))
 
 
 class CurveCodec(unittest.TestCase):

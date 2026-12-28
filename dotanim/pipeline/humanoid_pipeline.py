@@ -1173,17 +1173,15 @@ def _restore_connected_travel(armature, pose, motion, fcurves, record, fingerpri
     hips = armature.pose.bones[name]
     if not hips.bone.use_connect:
         return
-    # Re-sample the imported travel after a calibration change only when the
-    # location curves (or the entire body for older v1 records) still match.
+    # AUTO cleared these channels. Restore only verified imported travel,
+    # including when new timing requires sampling instead of source reuse.
     curves = bone_channels(hips, "location", 3, fcurves)
-    recalibrated = record["cal_digest"] != fingerprint[0]
     if "location_digest" in record:
         verified = location_digest(hips, fcurves) == record["location_digest"]
     else:
-        verified = not recalibrated or record["fc_digest"] == fingerprint[1]
+        verified = record["fc_digest"] == fingerprint[1]
     if not all(curves) or not verified:
-        if recalibrated:
-            pose.travel_blocker = "Cannot verify connected Hips travel after recalibration"
+        pose.travel_blocker = "Cannot verify connected Hips travel against the imported curves"
         return
     motion[name].location = curves
     pose.locations.add(name)
@@ -1205,16 +1203,19 @@ def _needs_limb_solve(armature, pose, motion, chain, names, links, schedule, rat
     return False
 
 
-def keyed_group_decisions(armature, pose, motion, fcurves, source_groups, rate, start, frame_range):
+def keyed_group_decisions(armature, pose, motion, fcurves, source_groups, rate, start, frame_range, *, travel_record):
     """Share snapshot fingerprints and coupled limb projection with the read-only inspector."""
     calibration = pose.calibration
     dependencies = humanoid_dependencies(calibration)
     fingerprints = {}
     if source_groups:
         fingerprints = group_fingerprints(armature, calibration, fcurves, dependencies, is_active=pose.is_active)
-        _restore_connected_travel(
-            armature, pose, motion, fcurves, source_groups.get("root_t"), fingerprints["root_t"],
+    elif travel_record and travel_record["present"] and "location_digest" not in travel_record:
+        # Legacy snapshots verify travel using the full body curve digest.
+        fingerprints = group_fingerprints(
+            armature, calibration, fcurves, {"root_t": dependencies["root_t"]}, is_active=pose.is_active,
         )
+    _restore_connected_travel(armature, pose, motion, fcurves, travel_record, fingerprints.get("root_t"))
     schedule = _keyed_schedule(start, frame_range)
     links = twist_links(calibration)
     projected = set()
@@ -1253,6 +1254,7 @@ def _sample_keyed_humanoid(
 ) -> tuple[list[FloatTrack], set[str]]:
     dependencies, fingerprints, projected, schedule = keyed_group_decisions(
         armature, pose, motion, fcurves, source_groups, rate, start, frame_range,
+        travel_record=original_groups.get("root_t"),
     )
     tracks, batches, suppressed_goals = _collect_keyed_batches(
         pose,
