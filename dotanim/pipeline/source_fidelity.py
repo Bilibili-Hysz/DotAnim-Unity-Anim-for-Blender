@@ -26,6 +26,7 @@ from ..core.humanoid import (
     BoneCalibration,
     HumanoidCalibration,
 )
+from ..core.humanoid.body_frame import COMPLETE_BODY_BONES
 from ..core.humanoid.muscle_solver import folded_muscle_sources, muscle_fold_target, twist_links
 from ..core.ir import FloatTrack, Keyframe, ObjectRef
 from ..platform import blend_schema as schema
@@ -164,9 +165,16 @@ def calibration_group_digest(
             # so existing snapshots keep their original False bit on standard arm chains.
             fold_flag = (not folded) != (bone.parent_human_bone == human.removesuffix("UpperArm") + "Shoulder")
         records.append((name, human, _BONE_FIELDS(bone), parent_frame, fold_flag, links.get(human)))
-    return sha256(
-        _bytes((_GLOBAL_FIELDS(calibration), _ROOT_FIELDS(calibration) if include_root_frame else None, records))
-    ).hexdigest()
+    root = _ROOT_FIELDS(calibration) if include_root_frame else None
+    # Partial rigs can change horizontal mass landmarks without changing scale.
+    # Distinguish their RootT/IK records even when the rest pose is symmetric.
+    if (
+        include_root_frame and not COMPLETE_BODY_BONES <= calibration.bones.keys()
+        and {"LeftUpperArm", "RightUpperArm", "LeftUpperLeg", "RightUpperLeg"} <= calibration.bones.keys()
+        and root_t_dependency_bones(calibration) <= dep_rig_bones
+    ):
+        root = (*root, calibration.body_rest_pos)
+    return sha256(_bytes((_GLOBAL_FIELDS(calibration), root, records))).hexdigest()
 
 
 def _curve_digest(curve):

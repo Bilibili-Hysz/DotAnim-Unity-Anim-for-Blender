@@ -42,8 +42,7 @@ def _avg(*points: Vec3) -> Vec3:
 
 
 def _mass_center(positions: dict[str, Vec3]) -> Vec3:
-    """Match Unity's measured landmarks, including the left-only forearm offset, on complete rigs."""
-    complete = COMPLETE_BODY_BONES <= positions.keys()
+    """Match Unity's segment landmarks, folding missing torso mass into the top chest joint."""
     hips = positions["Hips"]
     spine = positions.get("Spine", hips)
     chest = positions.get("Chest", spine)
@@ -64,7 +63,17 @@ def _mass_center(positions: dict[str, Vec3]) -> Vec3:
     if "Chest" in positions:
         centers["Spine"] = _avg(spine, chest)
         centers["Chest"] = _avg(chest, positions.get("UpperChest", upper_torso))
-        if complete and "UpperChest" in positions:
+        if not {"Neck", "LeftShoulder", "RightShoulder"} <= positions.keys():
+            # With an incomplete shoulder girdle Unity uses the upper arms directly.
+            # Missing segments share this center, retaining the full mass denominator.
+            top = _avg(positions.get("UpperChest", chest), positions["LeftUpperArm"], positions["RightUpperArm"])
+            centers["UpperChest"] = top
+            if "UpperChest" not in positions:
+                centers["Chest"] = top
+            for joint in ("Neck", "LeftShoulder", "RightShoulder"):
+                if joint not in positions:
+                    centers[joint] = top
+        elif "UpperChest" in positions and COMPLETE_BODY_BONES <= positions.keys():
             centers["UpperChest"] = _avg(positions["UpperChest"], *torso_landmarks)
     else:
         centers["Spine"] = centers["Chest"] = _avg(spine, upper_torso) if "Spine" in positions else upper_torso
@@ -76,15 +85,18 @@ def _mass_center(positions: dict[str, Vec3]) -> Vec3:
         toes = positions.get(side + "Toes", foot)
         centers[side + "UpperLeg"] = _avg(thigh, shin)
         centers[side + "LowerLeg"] = _avg(shin, foot)
-        centers[side + "Foot"] = foot if complete else _avg(foot, toes)
+        centers[side + "Foot"] = foot if side + "Foot" in positions else _avg(foot, toes)
         centers[side + "Toes"] = toes
 
         arm = positions[side + "UpperArm"]
         forearm = positions.get(side + "LowerArm", arm)
         hand = positions.get(side + "Hand", forearm)
-        centers[side + "Shoulder"] = _avg(positions.get(side + "Shoulder", arm), arm)
+        shoulder = side + "Shoulder"
+        if shoulder not in centers:
+            centers[shoulder] = _avg(positions.get(shoulder, arm), arm)
         centers[side + "UpperArm"] = _avg(arm, forearm)
-        centers[side + "LowerArm"] = _avg(arm if complete and side == "Left" else forearm, hand)
+        left_offset = side == "Left" and "LeftLowerArm" in positions and "LeftHand" in positions
+        centers[side + "LowerArm"] = _avg(arm if left_offset else forearm, hand)
         centers[side + "Hand"] = hand
 
     return cast(

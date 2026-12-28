@@ -729,13 +729,34 @@ def _project_limb(
     end_q = quat_mul(end_frame, _decode_rotation(end_frame_data, values[end_name]))
     split_roll = not upper_share and 0.0 < lower_share < 1.0
     baseline = _limb_error(lower, end, target, upper_q, lower_q, end_q, split_roll)
-    if branch_hint is None and not outside_centered_range and sum(baseline) < 1e-10:
-        return
+    length = hypot(*lower.ancestor_offset) + hypot(*end.ancestor_offset)
+    first = rotate_vector(upper_target, lower.ancestor_offset)
+    second = rotate_vector(lower_target, end.ancestor_offset)
+    bend = atan2(hypot(*cross(first, second)), dot(first, second))
+    center, distal_center = _roll_center(upper), _roll_center(lower)
+    # The angular term in _limb_error is sin(half-angle). Only absorb sub-microdegree
+    # terminal noise: a small pole error can hide a large change of hinge branch.
+    if branch_hint is None and not outside_centered_range and length > 0:
+        residual = sum(baseline) / length
+        if residual < 1e-12:
+            return
+        if (
+            residual <= radians(0.5e-6) / 2 and upper_share and lower_share
+            and _EXTENSION_LIMIT <= bend <= pi - _EXTENSION_LIMIT
+            and hypot(*quat_mul(quat_conjugate(upper_q), upper_target)[1:]) < 1e-12
+            and hypot(*quat_mul(quat_conjugate(lower_q), lower_target)[1:]) < 1e-12
+        ):
+            roll = _roll_angle(upper, values[upper_name])
+            twist = _roll_angle(lower, values[lower_name])
+            if (
+                max(abs(roll + center), abs(twist + distal_center)) < _ROLL_LIMIT
+                and (prior is None or max(abs(roll - prior[0]), abs(twist - prior[1])) < _ROLL_STEP)
+            ):
+                return
 
     swing, lost_upper = _encode_rotation(upper_joint.rotation, upper_target)
     swing_q, base = upper_joint.pose(_IDENTITY, (0.0, swing[1], swing[2]))
     local = quat_mul(quat_conjugate(base), lower_target)
-    center, distal_center = _roll_center(upper), _roll_center(lower)
     authored = _roll_angle(upper, swing)
     if not upper_share:
         relative = quat_mul(quat_conjugate(base), _child_frame(upper_target, lower))
@@ -759,11 +780,7 @@ def _project_limb(
             if not lost_end:
                 values[upper_name], values[lower_name], values[end_name] = proximal, distal, terminal
                 return
-    length = hypot(*lower.ancestor_offset) + hypot(*end.ancestor_offset)
-    first = rotate_vector(upper_target, lower.ancestor_offset)
-    second = rotate_vector(lower_target, end.ancestor_offset)
     goal = _add_vec3(first, second)
-    bend = atan2(hypot(*cross(first, second)), dot(first, second))
     best = None
     for roll in branches:
         roll = remainder(roll + center, 2 * pi) - center

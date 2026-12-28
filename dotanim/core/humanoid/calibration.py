@@ -596,9 +596,9 @@ class _RigFit:
             canonical = _frame((-1.0 if human.startswith("Left") else 1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
             if self.heading != _IDENTITY:
                 canonical = quat_mul(self.heading, canonical)
-        if human in ("Chest", "Spine", "Neck", "UpperChest"):
+        elif human in ("Chest", "Spine", "Neck", "UpperChest"):
             canonical = muscle_frame
-        if human in FINGER_BONES and not compatible_pose and meta_aim is None:
+        elif human in FINGER_BONES and not compatible_pose and meta_aim is None:
             canonical = muscle_frame
         axis_length = 0.0
         if human.endswith("Foot"):

@@ -4,12 +4,14 @@
 import unittest
 from itertools import product
 from math import cos, dist, isfinite, radians, sin
+from struct import pack, unpack
+from unittest.mock import patch
 
 import _core_import  # noqa: F401
 
 from dotanim.core.humanoid import calibrate_humanoid_rig, muscle_solver
 from dotanim.core.humanoid.human_trait import BONE_MUSCLES
-from dotanim.core.math_utils import compose_trs, quat_dot, quat_mul
+from dotanim.core.math_utils import compose_trs, quat_conjugate, quat_dot, quat_mul, quat_normalize
 
 
 def rotation(axis, angle):
@@ -47,6 +49,53 @@ def authored(calibration, chain, rotations):
 
 
 class LimbProjection(unittest.TestCase):
+    def terminal_noise(self, fit, chain, angle, stretch=.2):
+        hinge = BONE_MUSCLES[chain[1]][2].name
+        pose = muscle_solver.solve_humanoid_frame_forward({hinge: stretch}, None, None, fit)
+        end = chain[-1]
+        post = fit.bones[end].post_q
+        twist = quat_mul(quat_mul(post, rotation(0, angle)), quat_conjugate(post))
+        local = quat_mul(pose[end][1], twist)
+        pose[end] = None, quat_normalize(unpack('4f', pack('4f', *local)))
+        return pose
+
+    def test_float32_terminal_residual_and_projection_trigger(self):
+        for kind, scale, share in product(('Arm', 'Leg'), (.001, 1., 1000.), (.5, 1.)):
+            fit, chain = limb('Right', kind, share, share)
+            for name in chain:
+                bone = fit.bones[name]
+                bone.ancestor_offset = tuple(scale*x for x in bone.ancestor_offset)
+            links = muscle_solver.twist_links(fit)
+            solve = muscle_solver.prepare_humanoid_inverse(fit, continuous=True)
+            for microdegrees in (.09, .11, .49, .51):
+                with self.subTest(kind=kind, scale=scale, share=share, microdegrees=microdegrees):
+                    pose = self.terminal_noise(fit, chain, microdegrees * 1e-6)
+                    requires = muscle_solver.limb_requires_projection(pose, fit, links, chain)
+                    self.assertEqual(requires, microdegrees > .1)
+                    with patch.object(muscle_solver, '_child_rolls', wraps=muscle_solver._child_rolls) as rolls:
+                        result = solve(pose)
+                    self.assertEqual(rolls.called, microdegrees > .5)
+                    actual = muscle_solver.solve_humanoid_frame_forward(*result, fit)
+                    for name in chain:
+                        self.assertLess(min(dist(actual[name][1], pose[name][1]),
+                                            dist(actual[name][1], tuple(-x for x in pose[name][1]))), radians(1e-6)/2)
+
+    def test_projection_guards_keep_branch_search(self):
+        for guard in ('hint', 'outside', 'prior', 'straight', 'carried'):
+            with self.subTest(guard=guard):
+                fit, chain = limb('Right', 'Arm', 0. if guard == 'carried' else .5, .5)
+                pose = self.terminal_noise(fit, chain, .25e-6, 1. if guard == 'straight' else .2)
+                links = muscle_solver.twist_links(fit)
+                bindings, _ = muscle_solver._inverse_bindings(fit, links, fit.bones, ())
+                _, values, _ = muscle_solver._encode_local_muscles(pose, fit, links, bindings)
+                prior = (radians(50), 0., (0.,)*3, (0.,)*3) if guard == 'prior' else None
+                with patch.object(muscle_solver, '_child_rolls', wraps=muscle_solver._child_rolls) as rolls:
+                    muscle_solver._project_limb(
+                        *(fit.bones[n] for n in chain), fit.upper_arm_twist, fit.lower_arm_twist,
+                        pose, values, fit, prior, True, guard == 'outside', (0., -1.) if guard == 'hint' else None,
+                    )
+                self.assertTrue(rolls.called)
+
     def check_pose(self, calibration, chain, pose, solve=None):
         target = muscle_solver.posed_humanoid_world(pose, calibration)
         result = solve(pose) if solve else muscle_solver.solve_humanoid_frame_inverse(pose, calibration)

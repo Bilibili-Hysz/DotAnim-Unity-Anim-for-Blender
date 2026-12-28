@@ -245,6 +245,8 @@ def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, f
     else:
         bounds = direct_frame_range(action, object_slot, scene, frames)
         _, fingerprints, projected, _ = keyed_group_decisions(target, pose, motion, curves, groups, rate, start, bounds)
+        if pose.travel_blocker:
+            inputs = replace(inputs, unsupported_sections=(*inputs.unsupported_sections, pose.travel_blocker))
         entries = tuple(
             _group_entry(group, record, pose, curves, fingerprints, projected) for group, record in groups.items()
         )
@@ -448,7 +450,7 @@ def inspect_export_plan(
         _, unsafe = preserve_passthrough(context.passthrough_sections, start, end, start if options.zero_origin else 0.0)
     inputs = replace(
         inputs, missing_hierarchy_paths=context.missing_hierarchy_paths,
-        unsupported_sections=(*metadata.unsupported_sections, *unsafe, *context.export_blockers),
+        unsupported_sections=(*inputs.unsupported_sections, *metadata.unsupported_sections, *unsafe, *context.export_blockers),
         integer_curve_downgrade=integer_curve_downgrade(metadata, options.yaml_version),
     )
     if target_path is not None:

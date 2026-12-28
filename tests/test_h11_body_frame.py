@@ -61,7 +61,7 @@ class BodyFrame(unittest.TestCase):
         positions['UpperChest'] = (1, 1, 1)
         self.assert_numerator(positions, (12.5, 12.25, 12.25))
 
-    def test_incomplete_body_keeps_original_weights(self):
+    def test_incomplete_body_uses_local_limb_landmarks(self):
         for missing in complete_body():
             with self.subTest(missing=missing):
                 positions = complete_body()
@@ -76,8 +76,11 @@ class BodyFrame(unittest.TestCase):
                 if missing in ('LeftUpperArm', 'RightUpperArm', 'LeftUpperLeg', 'RightUpperLeg'):
                     self.assertEqual(body_frame(positions), (ORIGIN, IDENTITY))
                     continue
-                elbow = {'LeftLowerArm': 0, 'LeftHand': 3}.get(missing, 1.75)
-                self.assert_numerator(positions, (0.6, elbow, 0 if missing == 'Chest' else 6))
+                elbow = {'LeftLowerArm': 0, 'LeftHand': 3}.get(missing, 1)
+                toe = 0.6 if missing == 'LeftFoot' else 0.2
+                chest = {'Chest': 0, 'Neck': 6 + 13/3, 'LeftShoulder': 6 + 12.5/3,
+                         'RightShoulder': 6 + 12.5/3}.get(missing, 6)
+                self.assert_numerator(positions, (toe, elbow, chest))
 
     def test_translation_rotation_and_unit_scale(self):
         positions = complete_body()

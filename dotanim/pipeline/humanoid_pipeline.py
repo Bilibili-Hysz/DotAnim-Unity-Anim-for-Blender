@@ -704,6 +704,11 @@ def export_humanoid_clip(
             use_tdof=use_tdof,
             frame_range=bounds,
         )
+        if pose.travel_blocker:
+            if context is None:
+                clip.unsupported_sections += (pose.travel_blocker,)
+            else:
+                context.add_blocker(pose.travel_blocker)
         _export_keyed_extras(
             clip,
             action,
@@ -790,6 +795,7 @@ class _HumanoidExportPose:
     is_active: bool
     travel_root: str | None
     review_limbs: bool = False
+    travel_blocker: str | None = None
 
     @property
     def mapped(self) -> set[str]:
@@ -1091,7 +1097,10 @@ def _collect_keyed_batches(
             locations.discard(calibration.bone_map["Hips"])
         curves = frozenset(c for name in rotations for c in motion[name].rotation if c is not None)
         curves |= frozenset(c for name in locations for c in motion[name].location if c is not None)
-        changed_pose = record and record["fc_digest"] != fingerprints[group][1]
+        changed_pose = record and (
+            record["fc_digest"] != fingerprints[group][1]
+            or (record["present"] and record["cal_digest"] != fingerprints[group][0])
+        )
         if not curves and not changed_pose and group not in projected:
             continue
         if kind == "bone" and not any(BONE_MUSCLES.get(human, ())):
@@ -1157,7 +1166,7 @@ _removed_mappings = removed_mappings
 
 
 def _restore_connected_travel(armature, pose, motion, fcurves, record, fingerprint):
-    if not record or not record["present"] or pose.travel_root or record["cal_digest"] != fingerprint[0]:
+    if not record or not record["present"] or pose.travel_root:
         return
     name = pose.calibration.bone_map["Hips"]
     if name not in motion or any(motion[name].location):
@@ -1165,10 +1174,17 @@ def _restore_connected_travel(armature, pose, motion, fcurves, record, fingerpri
     hips = armature.pose.bones[name]
     if not hips.bone.use_connect:
         return
-    # Older v1 snapshots have only the combined body digest. Their imported
-    # three-axis location curves still carry the body translation in AUTO.
+    # Re-sample the imported travel after a calibration change only when the
+    # location curves (or the entire body for older v1 records) still match.
     curves = bone_channels(hips, "location", 3, fcurves)
-    if not all(curves) or ("location_digest" in record and location_digest(hips, fcurves) != record["location_digest"]):
+    recalibrated = record["cal_digest"] != fingerprint[0]
+    if "location_digest" in record:
+        verified = location_digest(hips, fcurves) == record["location_digest"]
+    else:
+        verified = not recalibrated or record["fc_digest"] == fingerprint[1]
+    if not all(curves) or not verified:
+        if recalibrated:
+            pose.travel_blocker = "Cannot verify connected Hips travel after recalibration"
         return
     motion[name].location = curves
     pose.locations.add(name)

@@ -196,6 +196,30 @@ class InvalidationMatrix(unittest.TestCase):
                 self.assertFalse(self.plan().reused_groups)
         self.assert_resolved_export()
 
+    def test_14_connected_travel_after_recalibration(self):
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            bones = self.arm.data.edit_bones
+            parent = bones.new('Carrier')
+            parent.head, parent.tail = (0, 0, -1), bones['Hips'].head
+            bones['Hips'].parent = parent
+            bones['Hips'].use_connect = True
+            bones['Spine'].roll += .1
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        plan = self.plan()
+        self.assertIn('root_t', {entry.group for entry in plan.resolved_groups})
+        self.assertTrue(plan.can_overwrite)
+        self.assertTrue(any(t.attribute == 'RootT.y' for t in self.export()))
+        path = self.arm.pose.bones['Hips'].path_from_id('location')
+        curve = next(c for c in iter_slot_fcurves(self.action, self.slot) if c.data_path == path)
+        curve.keyframe_points[0].co.y += .3
+        curve.update()
+        plan = self.plan()
+        self.assertFalse(plan.can_overwrite)
+        self.assertIn('connected Hips travel', ' '.join(plan.all_blocked_sections))
+        self.assertEqual(load_humanoid_source_fidelity(self.action, self.slot), self.snapshot)
+
 
 if __name__ == '__main__':
     if not unittest.main(argv=[__file__], verbosity=2, exit=False).result.wasSuccessful():
