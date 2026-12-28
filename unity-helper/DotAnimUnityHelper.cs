@@ -61,7 +61,7 @@ namespace HyszStudio.DotAnim
             var created = new List<string>();
             foreach (var assetPath in paths)
             {
-                created.AddRange(ExtractEditableClips(assetPath));
+                created.AddRange(ExtractEditableClips(assetPath, null, created.Count == 0));
             }
 
             if (created.Count == 0)
@@ -74,6 +74,11 @@ namespace HyszStudio.DotAnim
         }
 
         public static string[] ExtractEditableClips(string assetPath, string outputDirectory = null)
+        {
+            return ExtractEditableClips(assetPath, outputDirectory, true);
+        }
+
+        private static string[] ExtractEditableClips(string assetPath, string outputDirectory, bool warnAboutSerialization)
         {
             if (string.IsNullOrEmpty(assetPath))
             {
@@ -94,7 +99,7 @@ namespace HyszStudio.DotAnim
                 return Array.Empty<string>();
             }
 
-            if (EditorSettings.serializationMode != SerializationMode.ForceText)
+            if (warnAboutSerialization && EditorSettings.serializationMode != SerializationMode.ForceText)
             {
                 Debug.LogWarning("[DotAnim] " + ForceTextGuidance);
                 if (!Application.isBatchMode)
@@ -699,7 +704,10 @@ namespace HyszStudio.DotAnim
             private string _outputPath;
             private string _extraArgs;
             private string _logOutput = string.Empty;
-            private const double ProcessTimeoutSeconds = 60.0;
+            private static readonly string[] TimeoutLabels = { "60s", "300s", "Unlimited" };
+            private static readonly int[] TimeoutSeconds = { 60, 300, 0 };
+            private int _timeoutIndex;
+            private bool _refreshOnSuccess;
             private const double DrainSeconds = 0.2;
             private readonly object _outputLock = new object();
             private Process _activeProcess;
@@ -721,7 +729,7 @@ namespace HyszStudio.DotAnim
             public static void ShowWindow()
             {
                 var window = GetWindow<StudioCliRunnerWindow>("DotAnim Studio CLI");
-                window.minSize = new Vector2(460f, 320f);
+                window.minSize = new Vector2(520f, 360f);
                 window.Show();
             }
 
@@ -735,6 +743,7 @@ namespace HyszStudio.DotAnim
                 _inputPath = EditorPrefs.GetString(PrefPrefix + "inputPath", string.Empty);
                 _outputPath = EditorPrefs.GetString(PrefPrefix + "outputPath", string.Empty);
                 _extraArgs = EditorPrefs.GetString(PrefPrefix + "extraArgs", string.Empty);
+                _timeoutIndex = Mathf.Clamp(EditorPrefs.GetInt(PrefPrefix + "timeoutIndex", 1), 0, TimeoutLabels.Length - 1);
             }
 
             private void OnGUI()
@@ -767,6 +776,19 @@ namespace HyszStudio.DotAnim
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     _inputPath = EditorGUILayout.TextField("Input File / Folder", _inputPath);
+                    if (GUILayout.Button("Use Selected", GUILayout.Width(96f)))
+                    {
+                        var paths = GetSelectedAssetPaths();
+                        if (paths.Length > 0)
+                        {
+                            _inputPath = Path.GetFullPath(paths[0]);
+                            GUI.changed = true;
+                        }
+                        else
+                        {
+                            ShowNotification(new GUIContent("Select a file or folder in the Project window."));
+                        }
+                    }
                     if (GUILayout.Button("File…", GUILayout.Width(58f)))
                     {
                         string selected = EditorUtility.OpenFilePanel("Select CLI input file", "", "");
@@ -789,6 +811,10 @@ namespace HyszStudio.DotAnim
                     }
                 }
                 _extraArgs = EditorGUILayout.TextField("Extra Arguments", _extraArgs);
+                using (new EditorGUI.DisabledScope(_isRunning))
+                {
+                    _timeoutIndex = EditorGUILayout.Popup("Timeout", _timeoutIndex, TimeoutLabels);
+                }
                 if (EditorGUI.EndChangeCheck())
                 {
                     EditorPrefs.SetString(PrefPrefix + "pythonPath", _pythonPath);
@@ -798,6 +824,7 @@ namespace HyszStudio.DotAnim
                     EditorPrefs.SetString(PrefPrefix + "inputPath", _inputPath);
                     EditorPrefs.SetString(PrefPrefix + "outputPath", _outputPath);
                     EditorPrefs.SetString(PrefPrefix + "extraArgs", _extraArgs);
+                    EditorPrefs.SetInt(PrefPrefix + "timeoutIndex", _timeoutIndex);
                 }
 
                 string fileName;
@@ -819,7 +846,7 @@ namespace HyszStudio.DotAnim
                     using (new EditorGUI.DisabledScope(_isRunning))
                     {
                         if (GUILayout.Button("Run Offline CLI"))
-                            StartOfflineProcess(fileName, fullArgs);
+                            StartOfflineProcess(fileName, fullArgs, Subcommands[_subcommandIndex] == "inspect" ? null : _outputPath);
                         if (_useStandaloneExe && GUILayout.Button("Check --version"))
                             StartOfflineProcess(_pythonPath, "--version");
                     }
@@ -841,10 +868,22 @@ namespace HyszStudio.DotAnim
                 EditorGUILayout.EndScrollView();
             }
 
-            private void StartOfflineProcess(string executable, string arguments)
+            private static bool IsAssetOutput(string outputPath)
+            {
+                if (string.IsNullOrWhiteSpace(outputPath)) return false;
+                string assets = Path.GetFullPath(Application.dataPath).TrimEnd(Path.DirectorySeparatorChar);
+                string output = Path.GetFullPath(outputPath.Trim()).TrimEnd(Path.DirectorySeparatorChar);
+                var comparison = Application.platform == RuntimePlatform.WindowsEditor
+                    ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                return output.Equals(assets, comparison) || output.StartsWith(assets + Path.DirectorySeparatorChar, comparison);
+            }
+
+            private void StartOfflineProcess(string executable, string arguments, string outputPath = null)
             {
                 try
                 {
+                    // The user may edit the next command while this one is running.
+                    _refreshOnSuccess = IsAssetOutput(outputPath);
                     var psi = new ProcessStartInfo
                     {
                         FileName = string.IsNullOrWhiteSpace(executable) ? "python" : executable.Trim(),
@@ -852,8 +891,12 @@ namespace HyszStudio.DotAnim
                         UseShellExecute = false,
                         RedirectStandardOutput = true,
                         RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8,
                         CreateNoWindow = true,
                     };
+                    psi.Environment["PYTHONUTF8"] = "1";
+                    psi.Environment["PYTHONIOENCODING"] = "utf-8";
 
                     _activeProcess = Process.Start(psi);
                     if (_activeProcess == null)
@@ -917,12 +960,14 @@ namespace HyszStudio.DotAnim
                         {
                             if (_output.ClosedStreams < 2 && now < _drainDeadline.Value) return;
                         }
-                        FinishProcess("Exit code: " + _activeProcess.ExitCode + "\n");
+                        int exitCode = _activeProcess.ExitCode;
+                        FinishProcess("Exit code: " + exitCode + "\n", exitCode);
                         return;
                     }
-                    if (now - _startedAt >= ProcessTimeoutSeconds)
+                    int timeout = TimeoutSeconds[_timeoutIndex];
+                    if (timeout > 0 && now - _startedAt >= timeout)
                     {
-                        FinishProcess("CLI process timed out after 60 seconds.\n");
+                        FinishProcess($"CLI process timed out after {timeout} seconds.\n");
                         return;
                     }
                 }
@@ -944,12 +989,13 @@ namespace HyszStudio.DotAnim
                 FinishProcess("CLI process cancelled.\n");
             }
 
-            private void FinishProcess(string status)
+            private void FinishProcess(string status, int? exitCode = null)
             {
                 CleanupProcess();
                 _logOutput = status + SnapshotOutput();
                 _output = null;
                 Repaint();
+                if (exitCode == 0 && _refreshOnSuccess) AssetDatabase.Refresh();
             }
 
             private void CleanupProcess()

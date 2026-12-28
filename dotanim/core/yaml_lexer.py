@@ -401,9 +401,16 @@ def format_scalar(value: str | float | int | bool) -> str:
 
 def format_float(value: float) -> str:
     """Format a numeric curve component with Unity's zero and infinity spellings."""
-    if type(value) is not float and isinstance(value, int):
+    if type(value) is float:
+        if value == 0.0:
+            return "0"
+        if value == 1.0:
+            return "1"
+        if value == -1.0:
+            return "-1"
+    elif isinstance(value, int):
         return str(int(value))
-    if value == 0.0:
+    elif value == 0.0:
         return "0"
     if value == 1.0 / 3.0:
         return "0.3333333333333333"

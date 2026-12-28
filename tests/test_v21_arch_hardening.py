@@ -72,10 +72,26 @@ class UnityHelperTests(unittest.TestCase):
         poll = self.method('PollActiveProcess')
         self.assertIn('_activeProcess.HasExited', poll)
         self.assertIn('_activeProcess.ExitCode', poll)
-        self.assertIn('ProcessTimeoutSeconds = 60.0', self.runner)
+        self.assertIn('EditorGUILayout.Popup("Timeout"', gui)
+        self.assertIn('TimeoutSeconds = { 60, 300, 0 }', self.runner)
         self.assertIn('EditorApplication.timeSinceStartup', poll)
-        self.assertIn('now - _startedAt >= ProcessTimeoutSeconds', poll)
-        self.assertIn('CLI process timed out after 60 seconds.', poll)
+        self.assertIn('int timeout = TimeoutSeconds[_timeoutIndex]', poll)
+        self.assertIn('timeout > 0 && now - _startedAt >= timeout', poll)
+        self.assertIn('CLI process timed out after {timeout} seconds.', poll)
+
+    def test_selected_input_utf8_and_asset_refresh(self):
+        gui = self.method('OnGUI')
+        self.assertIn('GUILayout.Button("Use Selected"', gui)
+        self.assertIn('GetSelectedAssetPaths()', gui)
+        start = self.method('StartOfflineProcess')
+        for stream in ('Output', 'Error'):
+            self.assertIn(f'Standard{stream}Encoding = Encoding.UTF8', start)
+        self.assertIn('Environment["PYTHONUTF8"] = "1"', start)
+        self.assertIn('Environment["PYTHONIOENCODING"] = "utf-8"', start)
+        self.assertIn('_refreshOnSuccess = IsAssetOutput(outputPath)', start)
+        self.assertIn('Path.GetFullPath(Application.dataPath)', self.runner)
+        self.assertIn('output.StartsWith(assets + Path.DirectorySeparatorChar', self.runner)
+        self.assertIn('if (exitCode == 0 && _refreshOnSuccess) AssetDatabase.Refresh()', self.method('FinishProcess'))
 
     def test_cancel_and_cleanup(self):
         self.assertIn('GUILayout.Button("Cancel")', self.method('OnGUI'))

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Unity keyframe fast paths and transitions to the general YAML reader."""
 
+from hashlib import sha256
+from io import StringIO
 import math
 import unittest
 from unittest.mock import patch
@@ -8,7 +10,7 @@ from unittest.mock import patch
 import _core_import  # noqa: F401
 
 from dotanim.core import AnimClipIR, FloatTrack, Keyframe, TransformTrack
-from dotanim.core.codec import parse_anim_bytes, parse_anim_text, write_anim_text, yaml_parser
+from dotanim.core.codec import parse_anim_bytes, parse_anim_text, write_anim_text, yaml_parser, yaml_writer
 from dotanim.core.yaml_lexer import Lines, format_float, format_scalar
 
 
@@ -64,6 +66,40 @@ class CurveCodec(unittest.TestCase):
                     "inSlope: {x: -0.0,", "inSlope: {x: -Infinity,"
                 )
                 self.assertIn("Infinity", write_anim_text(self.assert_equivalent(stepped)))
+
+    def test_stream_bytes_across_buffer_boundary(self):
+        # UTF-8 digests from the unbuffered writer at 079f041, including the final partial chunk.
+        for axes, digest in (
+            ("", "e37a3399c5a1f2a7df66006383cf3fafe4bb64cdfdbbc0f48ae4186fb4407a95"),
+            ("xyz", "079c456f01fe80ddc00fd105d3635487227f4e6e4179460d88f31cc5459eebcc"),
+            ("xyzw", "8a0d34faacc00e8ff905b2e7d8424441530140c062f4e0eb89ecacdd6215a3f8"),
+        ):
+            with self.subTest(axes=axes):
+                clip, channels = curve(axes, 257)
+                channels[-1][0].out_slope = math.inf
+                channels[-1][1].in_slope = -math.inf
+                channels[-1][2].in_weight = 0.125
+                target = StringIO()
+                yaml_writer.write_anim_stream(clip, target)
+                self.assertEqual(sha256(target.getvalue().encode()).hexdigest(), digest)
+
+    def test_signed_step_tokens_use_standard_rows(self):
+        for axes in ("", "xyz", "xyzw"):
+            clip, channels = curve(axes)
+            for keys in channels:
+                keys[0].out_slope = math.inf
+                keys[1].in_slope = -math.inf
+                keys[2].in_slope = math.inf
+            text = write_anim_text(clip).replace("Infinity", "+Infinity", 1)
+            with self.subTest(axes=axes):
+                expected = self.assert_equivalent(text)
+                with (
+                    patch.object(yaml_parser, "_scalar_key", side_effect=AssertionError),
+                    patch.object(yaml_parser, "_vector_key", side_effect=AssertionError),
+                ):
+                    self.assertEqual(parse_anim_text(text), expected)
+                self.assertFalse(expected.has_unicode_infinity)
+                self.assertTrue(self.assert_equivalent(text.replace("Infinity", "∞")).has_unicode_infinity)
 
     def test_unusual_middle_row_and_following_row(self):
         before, first, middle, last = write_anim_text(curve("")[0]).split(HEADER)

@@ -573,11 +573,12 @@ class DOTANIM_PT_clip_inspector(bpy.types.Panel):
         row = layout.row(align=True)
         row.operator_context = "INVOKE_DEFAULT"
         row.prop(settings, "clip_list_filter", text="")
-        commands = row.row(align=True)
-        sync_range = commands.row(align=True)
+        sync_range = row.row(align=True)
         sync_range.enabled = action is not None
         sync_range.operator("dotanim.sync_scene_range", text="", icon="PREVIEW_RANGE")
-        commands.operator("dotanim.refresh_clip_summary", text="Refresh", text_ctxt=CONTEXT, icon="FILE_REFRESH")
+        row.operator("dotanim.refresh_clip_summary", text="Refresh", text_ctxt=CONTEXT, icon="FILE_REFRESH")
+        row = layout.row(align=True)
+        row.operator_context = "INVOKE_DEFAULT"
         if rig.type == "ARMATURE":
             row.operator("dotanim.reset_neutral_pose", text="Neutral", text_ctxt=CONTEXT)
         row.operator("dotanim.batch_export_clips", text="Export All…", text_ctxt=CONTEXT)

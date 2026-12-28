@@ -21,7 +21,13 @@ from stat import S_ISREG
 from typing import BinaryIO, TextIO
 from warnings import warn
 
-from ..evaluator import curve_value_range, evaluate_curve, evaluate_quaternion_channels, packed_rotation_samples
+from ..evaluator import (
+    curve_value_range,
+    evaluate_curve,
+    evaluate_quaternion_channels,
+    packed_rotation_samples,
+    prepare_curve_evaluator,
+)
 from ..ir import (
     AnimClipIR,
     AnimEvent,
@@ -258,7 +264,8 @@ def _assign(
 
 
 def _key_pattern(axes: str) -> re.Pattern[str]:
-    number = r"(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+    decimal = r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    number = f"({decimal})"
 
     def field(token: str) -> str:
         if not axes:
@@ -266,6 +273,7 @@ def _key_pattern(axes: str) -> re.Pattern[str]:
         return r"\{" + ", ".join(f"{axis}: {token}" for axis in axes) + r"\}"
 
     component = field(number)
+    slope = field(f"({decimal}|[+-]?Infinity)")
     default = field(r"0\.3333333333333333")
     # Require a visible dedent. Even after outWeight there might be another
     # field overriding an earlier one, possibly after a comment or blank line.
@@ -273,8 +281,8 @@ def _key_pattern(axes: str) -> re.Pattern[str]:
         "      - serializedVersion: 3\n"
         f"        time: {number}\n"
         f"        value: {component}\n"
-        f"        inSlope: {component}\n"
-        f"        outSlope: {component}\n"
+        f"        inSlope: {slope}\n"
+        f"        outSlope: {slope}\n"
         "(?:        tangentMode: 0\n        weightedMode: 0\n"
         f"        inWeight: {default}\n        outWeight: {default}\n"
         "|        tangentMode: (-?[0-9]{1,10})\n        weightedMode: (-?[0-9]{1,10})\n"
@@ -284,6 +292,7 @@ def _key_pattern(axes: str) -> re.Pattern[str]:
 
 
 _KEY_PATTERNS = {axes: _key_pattern(axes) for axes in ("", "xyz", "xyzw")}
+_STEP_TOKENS = ("Infinity", "+Infinity", "-Infinity")
 
 
 def _read_standard_keys(lines: Lines, axes: str, components: tuple[list[Keyframe], ...], budget: _DecodeBudget) -> None:
@@ -291,17 +300,27 @@ def _read_standard_keys(lines: Lines, axes: str, components: tuple[list[Keyframe
     if not axes:
         append = components[0].append
         for row in rows:
-            budget.take("keyframes", 1, MAX_KEYFRAMES)
+            if budget.keyframes >= MAX_KEYFRAMES:
+                raise _DecodedLimitError(f"Animation exceeds the decoded keyframes limit ({MAX_KEYFRAMES})")
+            budget.keyframes += 1
             value = float(row[2])
-            in_slope = _parse_slope(row[3], budget)
-            out_slope = _parse_slope(row[4], budget)
+            in_slope = float(row[3])
+            out_slope = float(row[4])
             if row[5] is None:
                 in_weight = out_weight = 1.0 / 3.0
                 tangent = weighted = 0
             else:
                 in_weight, out_weight = float(row[7]), float(row[8])
                 tangent, weighted = int(row[5]), int(row[6])
-            validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
+            # Decimal overflow can also produce inf. Only the literal step tokens qualify.
+            if not (
+                abs(value) < _FLOAT32_OVERFLOW
+                and (abs(in_slope) < _FLOAT32_OVERFLOW or row[3] in _STEP_TOKENS)
+                and (abs(out_slope) < _FLOAT32_OVERFLOW or row[4] in _STEP_TOKENS)
+                and abs(in_weight) < _FLOAT32_OVERFLOW
+                and abs(out_weight) < _FLOAT32_OVERFLOW
+            ):
+                raise ValueError("Animation keyframe values must be finite")
             time = validate_key_time(float(row[1]))
             append(Keyframe(time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight))
         return
@@ -311,18 +330,29 @@ def _read_standard_keys(lines: Lines, axes: str, components: tuple[list[Keyframe
     mode = 2 + 3 * width
     weights = mode + 2
     for row in rows:
-        budget.take("keyframes", width, MAX_KEYFRAMES)
+        if budget.keyframes + width > MAX_KEYFRAMES:
+            raise _DecodedLimitError(f"Animation exceeds the decoded keyframes limit ({MAX_KEYFRAMES})")
+        budget.keyframes += width
         time = validate_key_time(float(row[1]))
         default = row[mode] is None
         tangent = 0 if default else int(row[mode])
         weighted = 0 if default else int(row[mode + 1])
         for index, channel in enumerate(components):
             value = float(row[2 + index])
-            in_slope = _parse_slope(row[2 + width + index], budget)
-            out_slope = _parse_slope(row[2 + 2 * width + index], budget)
+            in_token = row[2 + width + index]
+            out_token = row[2 + 2 * width + index]
+            in_slope = float(in_token)
+            out_slope = float(out_token)
             in_weight = 1.0 / 3.0 if default else float(row[weights + index])
             out_weight = 1.0 / 3.0 if default else float(row[weights + width + index])
-            validate_key_numbers(value, in_slope, out_slope, in_weight, out_weight)
+            if not (
+                abs(value) < _FLOAT32_OVERFLOW
+                and (abs(in_slope) < _FLOAT32_OVERFLOW or in_token in _STEP_TOKENS)
+                and (abs(out_slope) < _FLOAT32_OVERFLOW or out_token in _STEP_TOKENS)
+                and abs(in_weight) < _FLOAT32_OVERFLOW
+                and abs(out_weight) < _FLOAT32_OVERFLOW
+            ):
+                raise ValueError("Animation keyframe values must be finite")
             channel.append(Keyframe(time, value, in_slope, out_slope, tangent, weighted, in_weight, out_weight))
 
 
@@ -747,9 +777,10 @@ def _orientation_matches(angles, rotation, order: int) -> bool:
 
 
 def _euler_samples_match(samples, rotations, channels, order, unwrap, euler_times, curves, baked):
+    evaluators = [prepare_curve_evaluator(keys, before, after) for keys, before, after in channels]
     for time, (x, y, z, w) in zip(samples, rotations, strict=True):
         rotation = (w, x, y, z)
-        angles = [evaluate_curve(keys, time, before, after) for keys, before, after in channels]
+        angles = [evaluate(time) for evaluate in evaluators]
         if _orientation_matches(angles, rotation, order):
             continue
         if not unwrap or not euler_times[0] < time < euler_times[-1]:

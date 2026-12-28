@@ -254,18 +254,23 @@ def _needs_pose_subdivision(
         for path, values in initial.items()
         for v, (h1, h2), w, m in zip(values, controls[path], before[path], mid[path], strict=True)
     )
-    if not split and frame_span > 1.5:
-        quarter = _align_pose(sample(ta + dt / 4.0), one, euler_order, euler_orders)
-        three_quarters = _align_pose(sample(tb - dt / 4.0), two, euler_order, euler_orders)
-        split = any(
-            abs((27.0 * v + 27.0 * h1 + 9.0 * h2 + w) / 64.0 - q) > 1e-5
-            or abs((v + 9.0 * h1 + 27.0 * h2 + 27.0 * w) / 64.0 - r) > 1e-5
-            for path, values in initial.items()
-            for v, (h1, h2), w, q, r in zip(
-                values, controls[path], before[path], quarter[path], three_quarters[path], strict=True
-            )
+    if split or frame_span <= 1.5:
+        return split, None, None
+
+    # Child segments align against different references. Keep the raw poses for them.
+    quarter = sample(ta + dt / 4.0)
+    three_quarters = sample(tb - dt / 4.0)
+    left = _align_pose(quarter.copy(), one, euler_order, euler_orders)
+    right = _align_pose(three_quarters.copy(), two, euler_order, euler_orders)
+    split = any(
+        abs((27.0 * v + 27.0 * h1 + 9.0 * h2 + w) / 64.0 - q) > 1e-5
+        or abs((v + 9.0 * h1 + 27.0 * h2 + 27.0 * w) / 64.0 - r) > 1e-5
+        for path, values in initial.items()
+        for v, (h1, h2), w, q, r in zip(
+            values, controls[path], before[path], left[path], right[path], strict=True
         )
-    return split
+    )
+    return split, quarter, three_quarters
 
 
 def _pose_segment_fitter(sample, curves, euler_order, euler_orders):
@@ -281,13 +286,15 @@ def _pose_segment_fitter(sample, curves, euler_order, euler_orders):
         before: PoseChannels,
         held: bool,
         depth: int = 0,
+        midpoint: PoseChannels | None = None,
     ) -> None:
         nonlocal evaluations
         evaluations += 1
         _check_sample_count(evaluations)
         dt = tb - ta
         one = _align_pose(sample(ta + dt / 3.0), initial, euler_order, euler_orders)
-        mid = _align_pose(sample(ta + dt / 2.0), one, euler_order, euler_orders)
+        tm = ta + dt / 2.0
+        mid = _align_pose(sample(tm) if midpoint is None else midpoint, one, euler_order, euler_orders)
         two = _align_pose(sample(tb - dt / 3.0), mid, euler_order, euler_orders)
         _align_pose(before, two, euler_order, euler_orders)
         if end is not before:
@@ -299,25 +306,19 @@ def _pose_segment_fitter(sample, curves, euler_order, euler_orders):
             path: [cubic_bezier_controls(*v) for v in zip(values, one[path], two[path], before[path], strict=True)]
             for path, values in initial.items()
         }
-        if can_split and _needs_pose_subdivision(
-            initial,
-            before,
-            mid,
-            controls,
-            b - a,
-            ta,
-            tb,
-            dt,
-            one,
-            two,
-            sample,
-            euler_order,
-            euler_orders,
-        ):
-            tm = ta + dt / 2.0
-            fit(a, middle, ta, tm, initial, mid, mid, held, depth + 1)
-            fit(middle, b, tm, tb, mid, end, before, held, depth + 1)
-            return
+        if can_split:
+            split, quarter, three_quarters = _needs_pose_subdivision(
+                initial, before, mid, controls, b - a, ta, tb, dt, one, two, sample, euler_order, euler_orders
+            )
+            if split:
+                # Only reuse identical timestamps, even at a floating-point step boundary.
+                if ta + (tm - ta) / 2.0 != ta + dt / 4.0:
+                    quarter = None
+                if tm + (tb - tm) / 2.0 != tb - dt / 4.0:
+                    three_quarters = None
+                fit(a, middle, ta, tm, initial, mid, mid, held, depth + 1, quarter)
+                fit(middle, b, tm, tb, mid, end, before, held, depth + 1, three_quarters)
+                return
         for path, components in curves.items():
             handles, limits, values = controls[path], before[path], end[path]
             for i, points in enumerate(components):

@@ -175,7 +175,7 @@ class DOTANIM_OT_clear_bind_scale(_BindScaleOperator, bpy.types.Operator):
         if rig is None:
             return {"CANCELLED"}
         count = clear_rig_bind_scales(rig)
-        message = bpy.app.translations.pgettext_iface("Cleared bind scales for {count} bones", CONTEXT)
+        message = bpy.app.translations.pgettext_rpt("Cleared bind scales for {count} bones", CONTEXT)
         self.report({"INFO"}, message.format(count=count))
         return {"FINISHED"}
 

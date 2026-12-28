@@ -673,13 +673,16 @@ except store.ExternalConflictError:
         self.assertEqual(target.read_bytes(), b'export')
         self.assertFalse(list(target.parent.glob('.dotanim_*.tmp')))
 
+    @patch.object(store, '_LOCK_TIMEOUT', 0.1)
     def test_lock_times_out_and_can_be_reacquired(self):
         with store._destination_lock(self.source, self.root):
             start = monotonic()
             with self.assertRaisesRegex(TimeoutError, 'Destination file is busy'):
                 with store._destination_lock(self.source, self.root):
                     self.fail('Second lock unexpectedly acquired')
-            self.assertLess(monotonic() - start, 3)
+            elapsed = monotonic() - start
+            self.assertGreaterEqual(elapsed, store._LOCK_TIMEOUT)
+            self.assertLess(elapsed, 3)
         with store._destination_lock(self.source, self.root):
             self.assertTrue((self.root / 'locks').is_dir())
 

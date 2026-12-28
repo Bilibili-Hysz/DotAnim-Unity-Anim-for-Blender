@@ -433,12 +433,30 @@ def set_fcurve_constant_keys(
 
 
 def _set_bezier_points(keys, points: list[BezierPoint]) -> None:
-    keys.foreach_set("co", array("f", [v for point in points for v in (point.frame, point.value)]))
-    for name in _BEZIER_ENUMS:
-        items = _KEY_ENUMS[name]
-        keys.foreach_set(name, array("i", [items[getattr(point, name)] for point in points]))
-    keys.foreach_set("handle_left", array("f", [v for point in points for v in point.handle_left]))
-    keys.foreach_set("handle_right", array("f", [v for point in points for v in point.handle_right]))
+    count = len(points)
+    co = array("f", [0.0]) * (2 * count)
+    left = array("f", [0.0]) * (2 * count)
+    right = array("f", [0.0]) * (2 * count)
+    left_types = array("i", [0]) * count
+    right_types = array("i", [0]) * count
+    interpolation = array("i", [0]) * count
+    left_modes = _KEY_ENUMS["handle_left_type"]
+    right_modes = _KEY_ENUMS["handle_right_type"]
+    modes = _KEY_ENUMS["interpolation"]
+    for i, point in enumerate(points):
+        offset = 2 * i
+        co[offset], co[offset + 1] = point.frame, point.value
+        left[offset], left[offset + 1] = point.handle_left
+        right[offset], right[offset + 1] = point.handle_right
+        left_types[i] = left_modes[point.handle_left_type]
+        right_types[i] = right_modes[point.handle_right_type]
+        interpolation[i] = modes[point.interpolation]
+    keys.foreach_set("co", co)
+    keys.foreach_set("handle_left_type", left_types)
+    keys.foreach_set("handle_right_type", right_types)
+    keys.foreach_set("interpolation", interpolation)
+    keys.foreach_set("handle_left", left)
+    keys.foreach_set("handle_right", right)
 
 
 def write_fcurve_bezier_bulk(

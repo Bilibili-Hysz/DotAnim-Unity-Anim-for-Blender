@@ -6214,6 +6214,49 @@ class ClipOperators(unittest.TestCase):
                 self.assertGreater(evaluate_curve(axis, seam - 1e-5), .999)
                 self.assertEqual(next(key.in_slope for key in axis if key.time == seam), inf)
 
+    def test_elastic_blendshape_and_held_segment(self):
+        from math import inf
+        from dotanim.pipeline.curve_export import encode_scalar_fcurve
+        from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
+
+        face, smile = self.make_face()
+        for frame, value in ((1, 0.), (11, 1.), (14, .25)):
+            smile.value = value
+            smile.keyframe_insert('value', frame=frame)
+        shapes = face.data.shape_keys
+        curve, = iter_slot_fcurves(shapes.animation_data.action, active_action_slot(shapes))
+        curve.keyframe_points[0].interpolation = 'ELASTIC'
+        curve.keyframe_points[0].easing = 'EASE_OUT'
+        curve.keyframe_points[1].interpolation = 'CONSTANT'
+        curve.update()
+        keys = encode_scalar_fcurve(curve, 24, 1, scale=.01)
+        for i in range(10):
+            frame = 1.5 + i
+            actual = evaluate_curve(keys, (frame - 1) / 24)
+            self.assertAlmostEqual(actual, 100 * curve.evaluate(frame), delta=1.)
+        self.assertEqual(keys[-2].out_slope, inf)
+        self.assertEqual(keys[-1].in_slope, inf)
+        for frame in (11., 11.5, 12.25, 13.5, 13.9999):
+            self.assertAlmostEqual(evaluate_curve(keys, (frame - 1) / 24), 100.)
+        self.assertEqual(keys[-1].value, 25.)
+
+    def test_scalar_bezier_respects_explicit_range(self):
+        from dotanim.pipeline.curve_export import encode_scalar_fcurve
+
+        curve = self.make_location_curve()
+        for key in curve.keyframe_points:
+            key.interpolation = 'BEZIER'
+        curve.update()
+        original = encode_scalar_fcurve(curve, 24, 1)
+        self.assertEqual(len(original), 2)
+        self.assertEqual(encode_scalar_fcurve(curve, 24, 1, frame_range=(0, 6)), original)
+        for motion in (False, True):
+            keys = encode_scalar_fcurve(curve, 24, 1, frame_range=(1.5, 4.25),
+                                        bake_modifiers=motion, humanoid_motion=motion)
+            self.assertEqual((keys[0].time, keys[-1].time), (.5 / 24, 3.25 / 24))
+            for frame in (1.5, 1.75, 2.4, 3.5, 4.25):
+                self.assertAlmostEqual(evaluate_curve(keys, (frame - 1) / 24), curve.evaluate(frame), delta=1e-4)
+
     def test_scalar_fallback_keeps_authored_subframe_over_colliding_tick(self):
         from dotanim.core.math_utils import float32
         from dotanim.pipeline.curve_export import encode_scalar_fcurve

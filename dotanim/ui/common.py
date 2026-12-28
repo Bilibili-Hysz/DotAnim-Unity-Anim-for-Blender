@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from contextlib import contextmanager
 from textwrap import wrap
+from unicodedata import east_asian_width
 
 import bpy
 
@@ -247,6 +248,39 @@ def accepts_rig_drop(context: bpy.types.Context) -> bool:
     return in_view and active_anim_target(context) is not None
 
 
+def _label_lines(text: str, width: int) -> Iterable[str]:
+    """Prefer whitespace, then wide glyph boundaries, then split oversized words."""
+    for paragraph in text.splitlines():
+        if paragraph.isascii():
+            yield from wrap(paragraph, width=width, break_on_hyphens=False)
+            continue
+        start = 0
+        while start < len(paragraph):
+            if paragraph[start].isspace():
+                start += 1
+                continue
+            columns = 0
+            space = boundary = None
+            for end in range(start, len(paragraph)):
+                char = paragraph[end]
+                wide = east_asian_width(char) in {"W", "F"}
+                if char.isspace():
+                    space = end
+                if wide and end > start:
+                    boundary = end
+                columns += 2 if wide else 1
+                if columns > width:
+                    stop = space or boundary or end
+                    yield paragraph[start:stop].rstrip()
+                    start = stop
+                    break
+                if wide:
+                    boundary = end + 1
+            else:
+                yield paragraph[start:].rstrip()
+                break
+
+
 def label_multiline(
     layout: bpy.types.UILayout,
     text: str,
@@ -258,11 +292,11 @@ def label_multiline(
 ) -> None:
     """Wrap translated text into labels sized for the current panel."""
     icon_width = 6 if icon == "NONE" else 9
-    characters = max(4, int(width / max(1.0, ui_scale) / 7) - icon_width)
+    columns = max(4, int(width / max(1.0, ui_scale) / 7) - icon_width)
     column = layout.column(align=True)
     if translate:
         text = bpy.app.translations.pgettext_iface(text, CONTEXT)
-    lines = wrap(text, width=characters)
+    lines = _label_lines(text, columns)
     for index, line in enumerate(lines):
         if index == 0:
             line_icon = icon

@@ -2,6 +2,7 @@
 """Check the standalone extension's source and manifest without importing Blender."""
 
 import ast
+from collections import defaultdict
 from graphlib import TopologicalSorter
 from importlib.util import resolve_name
 from pathlib import Path
@@ -20,17 +21,17 @@ PACKAGE = Path(__file__).resolve().parents[1] / 'dotanim'
 LAYERS = ('core', 'platform', 'state', 'pipeline', 'ui', '__init__')
 
 
-def _imported_modules(tree):
-    for node in ast.walk(tree):
+def _imported_modules(imports):
+    for node in imports:
         if isinstance(node, ast.Import):
             yield from (alias.name.split('.')[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level == 0:
             yield node.module.split('.')[0]
 
 
-def _package_imports(path, tree, modules):
+def _package_imports(path, imports, modules):
     package = '.'.join(('dotanim', *path.parts[:-1]))
-    for node in ast.walk(tree):
+    for node in imports:
         if isinstance(node, ast.Import):
             names = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
@@ -46,23 +47,55 @@ def _package_imports(path, tree, modules):
                 yield node.lineno, name
 
 
+class ASTIndex:
+    """Collect node types and function-local imports during one traversal per source."""
+
+    def __init__(self, path, source):
+        self.tree = ast.parse(source, filename=str(path))
+        self.by_type = defaultdict(list)
+        self.local_imports = []
+        self._visit(self.tree, None)
+        self.imports = tuple(self.nodes(ast.Import, ast.ImportFrom))
+        self.external = set(_imported_modules(self.imports))
+
+    def _visit(self, node, function):
+        self.by_type[type(node)].append(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if function and isinstance(node, ast.ImportFrom) and node.level:
+            self.local_imports.append((function, node.lineno))
+        for child in ast.iter_child_nodes(node):
+            self._visit(child, function)
+
+    def nodes(self, *types):
+        for kind in types:
+            yield from self.by_type.get(kind, ())
+
+
 class StaticGuards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.sources = {path.relative_to(PACKAGE): path.read_bytes() for path in PACKAGE.rglob('*.py')}
-        cls.trees = {path: ast.parse(source, filename=str(path)) for path, source in cls.sources.items()}
+        cls.paths = tuple(path.relative_to(PACKAGE) for path in PACKAGE.rglob('*'))
+        cls.files = {path: (PACKAGE / path).read_bytes() for path in cls.paths
+                     if '__pycache__' not in path.parts and (PACKAGE / path).is_file()}
+        cls.sources = {path: data for path, data in cls.files.items() if path.suffix == '.py'}
+        cls.index = {path: ASTIndex(path, data) for path, data in cls.sources.items()}
+        cls.trees = {path: index.tree for path, index in cls.index.items()}
         cls.modules = {
             '.'.join(('dotanim', *parts)): path
             for path in cls.trees
             for parts in (path.parts[:-1] if path.name == '__init__.py' else path.with_suffix('').parts,)
         }
+        cls.dependencies = {path: tuple(_package_imports(path, index.imports, cls.modules))
+                            for path, index in cls.index.items()}
+        cls.manifest = tomllib.loads(cls.files[Path('blender_manifest.toml')].decode('utf-8'))
 
     def test_core_has_no_blender_imports(self):
         blender_modules = {'bpy', 'bmesh', 'mathutils', 'gpu', 'gpu_extras', 'blf', 'bgl'}
-        for path, tree in self.trees.items():
+        for path, index in self.index.items():
             if path.parts[0] == 'core':
                 with self.subTest(path=path):
-                    self.assertFalse(blender_modules.intersection(_imported_modules(tree)))
+                    self.assertFalse(blender_modules.intersection(index.external))
 
     def test_no_custom_translation_dispatch(self):
         self.assertFalse((PACKAGE / 'core/diagnostics.py').exists())
@@ -79,8 +112,8 @@ class StaticGuards(unittest.TestCase):
                     self.assertNotRegex(source, rb'\bTRANSLATIONS_DICT\b')
 
     def test_humanoid_reexports_without_a_duplicate_export_list(self):
-        tree = self.trees[Path('core/humanoid/__init__.py')]
-        self.assertFalse(any(isinstance(node, ast.Name) and node.id == '__all__' for node in ast.walk(tree)))
+        index = self.index[Path('core/humanoid/__init__.py')]
+        self.assertFalse(any(node.id == '__all__' for node in index.nodes(ast.Name)))
 
     def test_core_has_no_catalog_or_private_yaml_modules(self):
         for path in self.sources:
@@ -91,9 +124,9 @@ class StaticGuards(unittest.TestCase):
                         self.assertFalse(part.startswith('_yaml_'))
 
     def test_extension_has_no_tomllib_imports(self):
-        for path, tree in self.trees.items():
+        for path, index in self.index.items():
             with self.subTest(path=path):
-                self.assertNotIn('tomllib', _imported_modules(tree))
+                self.assertNotIn('tomllib', index.external)
 
     def test_dependency_layers(self):
         blender_imports = {
@@ -104,14 +137,14 @@ class StaticGuards(unittest.TestCase):
             'ui': {'bpy'},
             '__init__': {'bpy'},
         }
-        for path, tree in self.trees.items():
+        for path, index in self.index.items():
             layer = path.parts[0] if len(path.parts) > 1 else path.stem
             allowed = LAYERS[:LAYERS.index(layer) + 1] if layer in LAYERS else ()
             with self.subTest(path=path):
                 self.assertIn(layer, blender_imports)
-                external = set(_imported_modules(tree)) - {'dotanim'}
+                external = index.external - {'dotanim'}
                 self.assertLessEqual(external, stdlib_module_names | blender_imports[layer])
-            for line, name in _package_imports(path, tree, self.modules):
+            for line, name in self.dependencies[path]:
                 with self.subTest(path=path, line=line, module=name):
                     self.assertIn(name, self.modules)
                     target_layer = name.removeprefix('dotanim.').split('.')[0]
@@ -119,7 +152,7 @@ class StaticGuards(unittest.TestCase):
 
     def test_module_imports_are_acyclic(self):
         graph = {
-            name: {dependency for _, dependency in _package_imports(path, self.trees[path], self.modules)}
+            name: {dependency for _, dependency in self.dependencies[path]}
             for name, path in self.modules.items()
         }
         TopologicalSorter(graph).prepare()
@@ -182,32 +215,31 @@ class StaticGuards(unittest.TestCase):
         self.assertCountEqual(order, self.modules)
         positions = {name: index for index, name in enumerate(order)}
         for name, path in self.modules.items():
-            for line, dependency in _package_imports(path, self.trees[path], self.modules):
+            for line, dependency in self.dependencies[path]:
                 with self.subTest(path=path, line=line, dependency=dependency):
                     self.assertLess(positions[dependency], positions[name])
         self.assertNotIn(b'_SUBMODULES', self.sources[Path('__init__.py')])
 
     def test_no_hardcoded_extension_repository_namespace(self):
-        for path in PACKAGE.rglob('*'):
-            if path.is_file() and '__pycache__' not in path.parts:
-                with self.subTest(path=path.relative_to(PACKAGE)):
-                    self.assertNotRegex(path.read_bytes(), rb'bl_ext|user_default')
+        for path, source in self.files.items():
+            with self.subTest(path=path):
+                self.assertNotRegex(source, rb'bl_ext|user_default')
 
     def test_diagnostics_has_no_platform_module_calls(self):
         path = Path('platform/diagnostics_env.py')
-        self.assertNotIn('platform', set(_imported_modules(self.trees[path])))
+        self.assertNotIn('platform', self.index[path].external)
         self.assertNotIn(b'platform.system', self.sources[path])
 
     def test_extension_review_restrictions(self):
         self.assertFalse((PACKAGE / 'addon.py').exists())
         self.assertFalse((PACKAGE / 'platform/registry.py').exists())
         self.assertFalse((PACKAGE / 'platform/i18n.py').exists())
-        for path, tree in self.trees.items():
+        for path, index in self.index.items():
             forbidden = {'bpy.app.timers', 'bpy.msgbus', 'sys.modules', 'import_module',
                          'depsgraph_update_post', 'undo_post', 'redo_post', 'language_override', 'localized_enum'}
             if path != Path('__init__.py'):
                 forbidden.add('bpy.app.handlers')
-            for node in ast.walk(tree):
+            for node in index.nodes(ast.Name, ast.Attribute, ast.FunctionDef, ast.alias, ast.AnnAssign, ast.Call):
                 with self.subTest(path=path, line=getattr(node, 'lineno', None)):
                     if isinstance(node, (ast.Name, ast.Attribute)):
                         name = ast.unparse(node)
@@ -237,27 +269,23 @@ class StaticGuards(unittest.TestCase):
                 self.assertNotIn(b'blender_io', source)
 
     def test_relative_imports_are_at_module_scope(self):
-        for path, tree in self.trees.items():
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    with self.subTest(path=path, function=node.name):
-                        self.assertFalse(any(
-                            isinstance(item, ast.ImportFrom) and item.level for item in ast.walk(node)
-                        ))
+        for path, index in self.index.items():
+            with self.subTest(path=path):
+                self.assertEqual(index.local_imports, [])
 
     def test_gpu_imports_are_limited_to_diagnostics_and_hud(self):
         allowed = {Path('platform/diagnostics_env.py'), Path('platform/gpu_hud.py')}
-        for path, tree in self.trees.items():
+        for path, index in self.index.items():
             with self.subTest(path=path):
-                imports = set(_imported_modules(tree))
+                imports = index.external
                 self.assertNotIn('bgl', imports)
                 if path not in allowed:
                     self.assertFalse({'gpu', 'blf', 'gpu_extras'} & imports)
 
     def test_relative_imports_do_not_import_private_members_or_reexport(self):
-        for path, tree in self.trees.items():
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.level:
+        for path, index in self.index.items():
+            for node in index.nodes(ast.ImportFrom):
+                if node.level:
                     for alias in node.names:
                         with self.subTest(path=path, line=alias.lineno, name=alias.name):
                             if node.module is not None:
@@ -265,29 +293,26 @@ class StaticGuards(unittest.TestCase):
                             self.assertNotEqual(alias.name, alias.asname, 'Relative import re-export')
 
     def test_exception_handlers_name_specific_types(self):
-        for path, tree in self.trees.items():
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ExceptHandler):
-                    with self.subTest(path=path, line=node.lineno):
-                        self.assertIsNotNone(node.type)
-                        self.assertFalse(any(
-                            isinstance(item, ast.Name) and item.id in {'Exception', 'BaseException'}
-                            or isinstance(item, ast.Attribute) and item.attr in {'Exception', 'BaseException'}
-                            for item in ast.walk(node.type)
-                        ))
+        for path, index in self.index.items():
+            for node in index.nodes(ast.ExceptHandler):
+                with self.subTest(path=path, line=node.lineno):
+                    self.assertIsNotNone(node.type)
+                    self.assertFalse(any(
+                        isinstance(item, ast.Name) and item.id in {'Exception', 'BaseException'}
+                        or isinstance(item, ast.Attribute) and item.attr in {'Exception', 'BaseException'}
+                        for item in ast.walk(node.type)
+                    ))
 
     def test_fcurves_are_accessed_through_action_io(self):
-        for path, tree in self.trees.items():
+        for path, index in self.index.items():
             if path != Path('platform/action_io.py'):
                 with self.subTest(path=path):
                     self.assertFalse(any(
-                        isinstance(node, ast.Attribute) and node.attr == 'fcurves'
-                        for node in ast.walk(tree)
+                        node.attr == 'fcurves' for node in index.nodes(ast.Attribute)
                     ))
 
     def test_namespace_literals_match_manifest(self):
-        with (PACKAGE / 'blender_manifest.toml').open('rb') as source:
-            manifest = tomllib.load(source)
+        manifest = self.manifest
         names = {'EXTENSION_ID': 'id', 'DISPLAY_NAME': 'name', 'VERSION': 'version', 'WEBSITE': 'website'}
         namespace = self.trees[Path('platform/namespace.py')]
         assignments = {
@@ -327,10 +352,9 @@ class StaticGuards(unittest.TestCase):
 
         catalog_path = Path('platform/i18n_catalog.py')
         messages = set(HUMAN_BONES)
-        for path, tree in self.trees.items():
+        for path, index in self.index.items():
             if path != catalog_path:
-                messages.update(node.value for node in ast.walk(tree)
-                                if isinstance(node, ast.Constant) and isinstance(node.value, str))
+                messages.update(node.value for node in index.nodes(ast.Constant) if isinstance(node.value, str))
         self.assertLessEqual({message for _, message in TRANSLATIONS_DICT['ja_JP']}, messages)
 
     def test_native_translation_catalog(self):
@@ -389,10 +413,10 @@ class StaticGuards(unittest.TestCase):
     def test_operators_define_descriptions_and_native_strings(self):
         native = set()
         operators = []
-        for path, tree in self.trees.items():
+        for path, index in self.index.items():
             if path.parts[0] != 'ui':
                 continue
-            for node in ast.walk(tree):
+            for node in index.nodes(ast.ClassDef, ast.Call):
                 if isinstance(node, ast.ClassDef) and any(ast.unparse(base) == 'bpy.types.Operator'
                                                           for base in node.bases):
                     with self.subTest(operator=node.name):
@@ -426,10 +450,10 @@ class StaticGuards(unittest.TestCase):
             return constants[node.id] if isinstance(node, ast.Name) else ast.literal_eval(node)
 
         tooltips = set()
-        for path, tree in self.trees.items():
+        for path, index in self.index.items():
             if path.parts[0] not in {'state', 'ui'}:
                 continue
-            for node in ast.walk(tree):
+            for node in index.nodes(ast.ClassDef, ast.Call, ast.Tuple):
                 if isinstance(node, ast.ClassDef):
                     for assignment in node.body:
                         if isinstance(assignment, ast.Assign) and any(
@@ -459,13 +483,13 @@ class StaticGuards(unittest.TestCase):
         for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
             entries = TRANSLATIONS_DICT[locale]
             self.assertTrue(all((CONTEXT, message) in entries or ('*', message) in entries for message in messages))
-        manifest = PACKAGE / 'blender_manifest.toml'
-        self.assertIn(b'SPDX-License-Identifier:', manifest.read_bytes().splitlines()[0])
-        self.assertIn(b'SPDX-License-Identifier:', (PACKAGE / 'NOTICE.md').read_bytes().splitlines()[0])
-        data = tomllib.loads(manifest.read_text('utf-8'))
+        manifest = self.files[Path('blender_manifest.toml')]
+        self.assertIn(b'SPDX-License-Identifier:', manifest.splitlines()[0])
+        self.assertIn(b'SPDX-License-Identifier:', self.files[Path('NOTICE.md')].splitlines()[0])
+        data = self.manifest
         self.assertEqual(data['permissions']['clipboard'], 'Copy names and diagnostics on user request')
         self.assertIn('.ruff_cache/', data['build']['paths_exclude_pattern'])
-        self.assertFalse(any(path.name in {'.ruff_cache', 'CACHEDIR.TAG'} for path in PACKAGE.rglob('*')))
+        self.assertFalse(any(path.name in {'.ruff_cache', 'CACHEDIR.TAG'} for path in self.paths))
 
     def test_minimalist_import_boundary(self):
         forbidden = re.compile(rb'core[./\\](?:curves|authoring|ecosystems)\b|\baction_nla\b|fit_tolerance|'
@@ -479,11 +503,10 @@ class StaticGuards(unittest.TestCase):
 
     def test_extension_has_no_multi_edition_terms(self):
         forbidden = re.compile(rb'dotanim_pro|_edition|\bis_pro\b|workspace_yielded', re.IGNORECASE)
-        for path in PACKAGE.rglob('*'):
-            if not path.is_file() or '__pycache__' in path.parts or path.suffix == '.pyc':
-                continue
-            with self.subTest(path=path.relative_to(PACKAGE)):
-                self.assertIsNone(forbidden.search(path.read_bytes()))
+        for path, source in self.files.items():
+            if path.suffix != '.pyc':
+                with self.subTest(path=path):
+                    self.assertIsNone(forbidden.search(source))
 
 
 if __name__ == '__main__':

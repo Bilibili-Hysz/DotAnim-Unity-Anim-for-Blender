@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import shutil
 import subprocess
 import tomllib
 from pathlib import Path
@@ -38,7 +40,8 @@ def run_blender(blender: Path, args: list[str]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build and validate the DotAnim extension zip.")
-    parser.add_argument("--blender", type=Path, default=DEFAULT_BLENDER, help="Blender executable used to build.")
+    blender = os.environ.get("DOTANIM_BLENDER") or shutil.which("blender") or DEFAULT_BLENDER
+    parser.add_argument("--blender", type=Path, default=Path(blender), help="Blender executable used to build.")
     parser.add_argument(
         "--validate-blender",
         type=Path,

@@ -4,7 +4,7 @@
 import sys
 import unittest
 from itertools import pairwise
-from math import inf
+from math import inf, pi, sin
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -44,6 +44,25 @@ def binary():
 
 
 class CurveMath(unittest.TestCase):
+    def test_quarter_probes_become_child_midpoints(self):
+        calls = []
+
+        def sample_group(time):
+            calls.append(time)
+            return {'location': (sin(2 * pi * time),)}
+
+        # Symmetry fits the midpoint exactly. The quarter probes alone force the first split.
+        knots = [(1, 0., 0., False), (25, 1., 1., False)]
+        result = curves._sample_import_knots(knots, [], [], sample_group, 'XYZ', None, linear_samples=False)
+        points, = result['location']
+        self.assertEqual([point.frame for point in points], [1 + 1.5 * i for i in range(17)])
+        self.assertEqual(calls.count(.25), 1)
+        self.assertEqual(calls.count(.75), 1)
+        self.assertLess(len(calls), 97)
+        keys = blender_bezier_to_unity_keyframes(points, 24, 1)
+        peak = max(abs(evaluate_curve(keys, i / 128) - sin(2 * pi * i / 128)) for i in range(129))
+        self.assertAlmostEqual(peak, 1.2039690655663016e-5, delta=1e-12)  # Original 97-sample fit.
+
     def test_wrap_roundoff(self):
         self.assertEqual(evaluate_curve([Keyframe(-1, 0), Keyframe(.1, 1)], -2.1, 0, 0), 1)
         for time in (.3, .5, 1):

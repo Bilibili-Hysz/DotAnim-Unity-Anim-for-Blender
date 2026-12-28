@@ -620,6 +620,10 @@ def encode_scalar_fcurve(
         curve.keyframe_points
         and not curve.sampled_points
         and transfer
+        and (frame_range is None or (
+            frame_range[0] <= curve.keyframe_points[0].co[0]
+            and curve.keyframe_points[-1].co[0] <= frame_range[1]
+        ))
         and all(key.interpolation in {"BEZIER", "LINEAR", "CONSTANT"} for key in curve.keyframe_points)
     ):
         return blender_bezier_to_unity_keyframes(read_fcurve_bezier(curve), rate, start, scale)
@@ -635,8 +639,9 @@ def encode_scalar_fcurve(
         (curve,), min(knots), max(knots), preserve_cycles=frame_range is None, bake_modifiers=True
     )
     frames = sample_frames(knots | boundaries | jumps, rate=rate, start=start)
+    frames = _refine_cubic_frames([curve], frames, jumps)
     grid = ExportGrid.from_knots(
-        frames, jumps, cubic=False, rate=rate, start=start, humanoid_curves=(curve,) if humanoid_motion else None
+        frames, jumps, cubic=True, rate=rate, start=start, humanoid_curves=(curve,) if humanoid_motion else None
     )
     # A single sample normally shares its probe list with its output timestamps.
     if seams and grid.probes is grid.frames:

@@ -54,12 +54,21 @@ def _xyzw(x: float, y: float, z: float, w: float) -> str:
     return f"{{x: {format_float(x)}, y: {format_float(y)}, z: {format_float(z)}, w: {format_float(w)}}}"
 
 
-def _vector_rows(channels: tuple[list[Keyframe], ...], path: str) -> Iterator[tuple[Keyframe, ...]]:
+_DEFAULT_XYZ = _xyz(1 / 3, 1 / 3, 1 / 3)
+_DEFAULT_XYZW = _xyzw(1 / 3, 1 / 3, 1 / 3, 1 / 3)
+_DEFAULT_XYZ_WEIGHTS = f"        inWeight: {_DEFAULT_XYZ}\n        outWeight: {_DEFAULT_XYZ}\n"
+_DEFAULT_XYZW_WEIGHTS = f"        inWeight: {_DEFAULT_XYZW}\n        outWeight: {_DEFAULT_XYZW}\n"
+
+
+def _vector_rows(channels: tuple[list[Keyframe], ...], path: str) -> Iterator[tuple[tuple[Keyframe, ...], bool]]:
     for keys in zip(*channels, strict=True):
         first = keys[0]
+        default_weights = True
         for key in keys:
             validate_key_time(key.time)
             validate_key_numbers(key.value, key.in_slope, key.out_slope, key.in_weight, key.out_weight)
+            if key.in_weight != 1 / 3 or key.out_weight != 1 / 3:
+                default_weights = False
         for key in keys[1:]:
             if (
                 key.time != first.time
@@ -67,7 +76,7 @@ def _vector_rows(channels: tuple[list[Keyframe], ...], path: str) -> Iterator[tu
                 or key.weighted_mode != first.weighted_mode
             ):
                 raise ValueError(f"Unity vector curve at {path!r} requires matching key times and tangent modes")
-        yield keys
+        yield keys, default_weights
 
 
 def _emit_curve(
@@ -84,7 +93,14 @@ def _emit_curve(
         raise ValueError(f"Unity vector curve at {track.path!r} requires equal component key counts")
     target.write("      serializedVersion: 2\n")
     target.write("      m_Curve:\n" if channels[0] else "      m_Curve: []\n")
-    write = target.write
+    buffer = []
+
+    def write(row: str) -> None:
+        buffer.append(row)
+        if len(buffer) == 256:
+            target.write("".join(buffer))
+            buffer.clear()
+
     if not axes:
         for key in channels[0]:
             validate_key_time(key.time)
@@ -106,7 +122,11 @@ def _emit_curve(
                 f"{weights}"
             )
     elif axes == "xyz":
-        for x, y, z in _vector_rows(channels, track.path):
+        for (x, y, z), default in _vector_rows(channels, track.path):
+            weights = _DEFAULT_XYZ_WEIGHTS if default else (
+                f"        inWeight: {_xyz(x.in_weight, y.in_weight, z.in_weight)}\n"
+                f"        outWeight: {_xyz(x.out_weight, y.out_weight, z.out_weight)}\n"
+            )
             write(
                 "      - serializedVersion: 3\n"
                 f"        time: {format_time(x.time)}\n"
@@ -115,11 +135,14 @@ def _emit_curve(
                 f"        outSlope: {_xyz(x.out_slope, y.out_slope, z.out_slope)}\n"
                 f"        tangentMode: {x.tangent_mode}\n"
                 f"        weightedMode: {x.weighted_mode}\n"
-                f"        inWeight: {_xyz(x.in_weight, y.in_weight, z.in_weight)}\n"
-                f"        outWeight: {_xyz(x.out_weight, y.out_weight, z.out_weight)}\n"
+                f"{weights}"
             )
     else:
-        for x, y, z, w in _vector_rows(channels, track.path):
+        for (x, y, z, w), default in _vector_rows(channels, track.path):
+            weights = _DEFAULT_XYZW_WEIGHTS if default else (
+                f"        inWeight: {_xyzw(x.in_weight, y.in_weight, z.in_weight, w.in_weight)}\n"
+                f"        outWeight: {_xyzw(x.out_weight, y.out_weight, z.out_weight, w.out_weight)}\n"
+            )
             write(
                 "      - serializedVersion: 3\n"
                 f"        time: {format_time(x.time)}\n"
@@ -128,9 +151,10 @@ def _emit_curve(
                 f"        outSlope: {_xyzw(x.out_slope, y.out_slope, z.out_slope, w.out_slope)}\n"
                 f"        tangentMode: {x.tangent_mode}\n"
                 f"        weightedMode: {x.weighted_mode}\n"
-                f"        inWeight: {_xyzw(x.in_weight, y.in_weight, z.in_weight, w.in_weight)}\n"
-                f"        outWeight: {_xyzw(x.out_weight, y.out_weight, z.out_weight, w.out_weight)}\n"
+                f"{weights}"
             )
+    if buffer:
+        target.write("".join(buffer))
     if isinstance(track, TransformTrack) and component:
         meta = track.curve_meta(component)
         for field, val in zip(CURVE_FIELDS, meta, strict=True):
