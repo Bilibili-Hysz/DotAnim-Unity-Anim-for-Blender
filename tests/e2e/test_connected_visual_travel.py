@@ -62,13 +62,13 @@ class ConnectedFixture:
         self.original = self.source.read_bytes()
         precision.Precision.animate_helper(self, 60)
 
-    def export_copy(self, mode, *, external_travel=False, **kwargs):
+    def export_copy(self, mode, *, external_travel=None, **kwargs):
         options = ExportOptions(evaluation_mode=mode, include_ik_goals=False, **kwargs)
         plan = inspect_export_plan(self.action, self.arm, self.source, options=options)
         self.assertEqual(plan.evaluation_mode, 'VISUAL')
         self.assertTrue(plan.can_overwrite, plan.all_blocked_sections)
-        if external_travel:
-            self.assertNotIn('root_t', {entry.group for entry in plan.reused_groups})
+        if external_travel is not None:
+            self.assertEqual('root_t' in {entry.group for entry in plan.reused_groups}, not external_travel)
         output = self.directory / f'{mode}.anim'
         result = export_anim_file(self.action, self.arm, output, options=options, update_source_link=False)
         self.assertNotIn('connected Hips travel', str(result.warnings))
@@ -102,6 +102,19 @@ class ConnectedFixture:
         curve = next(c for c in iter_slot_fcurves(self.action, self.slot) if c.data_path == path)
         curve.keyframe_points[0].co.y += .3
         curve.update()
+
+    def legacy_binding(self, name, path):
+        set_clip_property(self.action, self.slot, IMPORTED_TRANSFORM_BONES, None)
+        set_clip_property(self.action, self.slot, CONFLICTING_BONE_PATHS, json.dumps({name: path, path: path}))
+
+    def check_unknown_motion_blocks(self):
+        for edited in (False, True):
+            if edited:
+                self.edit_hips()
+            for mode in ('AUTO', 'DEPSGRAPH', 'FCURVE'):
+                for extras in (True, False):
+                    with self.subTest(edited=edited, mode=mode, extras=extras):
+                        self.assert_blocked(mode, include_extra_transforms=extras)
 
     def test_edited_location_blocks_overwrite(self):
         self.edit_hips()
@@ -186,6 +199,54 @@ class ConnectedVisualTravel(ConnectedFixture, legacy.ClipFixture):
         self.assert_blocked('AUTO')
 
 
+class UnboundSpacerTravel(ConnectedFixture, legacy.ClipFixture):
+    spacers = ('Spacer',)
+
+    def use_legacy_control(self):
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            control = self.arm.data.edit_bones.new('Control')
+            control.head, control.tail = (0, 0, 0), (0, 1, 0)
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        self.legacy_binding('Control', 'Rig/Control')
+
+    def test_legacy_control_only_moving_carrier(self):
+        self.use_legacy_control()
+        self.key_location(self.arm.pose.bones['Carrier'], end=-.25)
+        self.check_unknown_motion_blocks()
+
+    def test_legacy_control_only_static_chain(self):
+        self.use_legacy_control()
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            self.check_travel(self.export_copy(mode, external_travel=False), 0, .5, 1)
+        self.edit_hips()
+        self.assert_blocked('AUTO')
+        self.check_external_travel(self.arm)
+
+    def test_explicit_empty_owners_allow_external_carrier(self):
+        self.assertEqual(get_clip_property(self.action, self.slot, IMPORTED_TRANSFORM_BONES), '[]')
+        self.edit_hips()
+        self.check_external_travel(self.arm.pose.bones['Carrier'])
+
+    def check_external_travel(self, owner):
+        self.key_location(owner, end=-.25 * precision.Precision.calibrate(self).human_scale)
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            clip = self.export_copy(mode, external_travel=True)
+            keys, = [t.keyframes for t in clip.float_tracks if t.attribute == 'RootT.x']
+            self.assertAlmostEqual(keys[-1].value - keys[0].value, .25, places=5)
+
+
+class LegacyLowerTravel(ConnectedFixture, legacy.ClipFixture):
+    spacers = ('SpacerA', 'Lower')
+    bound_parent = True
+    bound_spacer = True
+
+    def test_legacy_lower_only_moving_carrier(self):
+        self.legacy_binding('Lower', 'Rig/Carrier/SpacerA/Lower')
+        self.check_unknown_motion_blocks()
+
+
 class BoundParentTravel(ConnectedFixture, legacy.ClipFixture):
     bound_parent = True
 
@@ -257,21 +318,40 @@ class BoundParentTravel(ConnectedFixture, legacy.ClipFixture):
         self.edit_hips()
         self.check_external_carrier(self.arm)
 
-    def test_unbound_ancestor_supplies_travel(self):
+    def add_root(self, name):
         bpy.ops.object.mode_set(mode='EDIT')
         try:
             bones = self.arm.data.edit_bones
-            mover = bones.new('Mover')
+            mover = bones.new(name)
             # Identity rest frame keeps the imported Carrier axes and origin.
             mover.head, mover.tail = (0, 0, 0), (0, 1, 0)
             bones['Carrier'].parent = mover
         finally:
             bpy.ops.object.mode_set(mode='OBJECT')
-        self.check_external_carrier(self.arm.pose.bones['Mover'])
+        return self.arm.pose.bones[name]
+
+    def test_unbound_ancestor_supplies_travel(self):
+        self.check_external_carrier(self.add_root('Mover'))
 
 
 class SingleSpacerTravel(BoundParentTravel):
     spacers = ('Spacer',)
+
+    def test_legacy_static_root_preserves_travel(self):
+        self.add_root('ArmatureRoot')
+        self.legacy_binding('Carrier', 'Rig/Carrier')
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            clip = self.export_copy(mode, external_travel=False)
+            self.check_travel(clip, 0, .5, 1)
+            self.check_parent(clip)
+        self.edit_hips()
+        self.assert_blocked('AUTO')
+
+    def test_legacy_moving_root_blocks_overwrite(self):
+        root = self.add_root('ArmatureRoot')
+        self.legacy_binding('Carrier', 'Rig/Carrier')
+        self.key_location(root, end=-.25)
+        self.check_unknown_motion_blocks()
 
     def test_imported_owners_are_scoped_to_the_rig(self):
         if hasattr(self.action, 'slots'):

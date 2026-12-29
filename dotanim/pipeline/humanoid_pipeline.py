@@ -525,8 +525,11 @@ def _connected_parents(hips, calibration, rig, action, slot, visual):
         if unbound is not None or _has_import_evidence(action, slot):
             if parent and parent.name != unbound:
                 owners.add(parent.name)
-            elif len(chain) > 1 and not owners:
-                return None
+            elif len(chain) > 1:
+                # Omitted ancestors must be stationary, even above a known source.
+                unknown = tuple(b.name for b in chain if b.name not in owners)
+                source = next((b.name for b in reversed(chain) if b.name in owners), None)
+                return (), source, unknown
     for index in reversed(range(len(chain))):
         if chain[index].name in owners:
             below = tuple(b.name for b in chain[:index] if b.name not in owners)
@@ -577,7 +580,7 @@ def _spacers_may_move(armature, names, curves, is_active):
 
 
 def _spacer_moved(bone, rest_relative):
-    relative = bone.parent.matrix.inverted_safe() @ bone.matrix
+    relative = bone.parent.matrix.inverted_safe() @ bone.matrix if bone.parent else bone.matrix
     return _matrix_differs(relative, rest_relative)
 
 
@@ -1090,7 +1093,9 @@ def _sample_visual_humanoid(
     spacer_rest = {}
     for name in pose.unbound_below_source:
         bone = armature.data.bones[name]
-        spacer_rest[name] = bone.parent.matrix_local.inverted_safe() @ bone.matrix_local
+        spacer_rest[name] = (
+            bone.parent.matrix_local.inverted_safe() @ bone.matrix_local if bone.parent else bone.matrix_local.copy()
+        )
 
     def travel_head(hips):
         if not pose.source_parent:
