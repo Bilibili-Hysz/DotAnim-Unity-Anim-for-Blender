@@ -548,9 +548,11 @@ def _has_import_evidence(action, slot):
 
 def mark_native_export_origin(action, slot, target: Path):
     """Bind native authoring to the linked export target before updating the source path."""
-    if _has_non_path_import_evidence(action, slot):
-        return
-    if get_source_path(action, slot) is not None and not _is_native_origin(action, slot):
+    if _has_non_path_import_evidence(action, slot) or (
+        get_source_path(action, slot) is not None and not _is_native_origin(action, slot)
+    ):
+        if get_clip_property(action, slot, NATIVE_ORIGIN) is not None:
+            set_clip_property(action, slot, NATIVE_ORIGIN, None)
         return
     payload = json.dumps(
         {"origin": "native", "path_sha256": _native_origin_digest(target)},

@@ -15,7 +15,7 @@ from dotanim.core.codec import parse_anim_file
 from dotanim.core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
 from dotanim.pipeline.clip_metadata import get_source_path, get_sync_stamp
 from dotanim.pipeline.export_planner import ExportBlockedError, inspect_export_plan
-from dotanim.pipeline.humanoid_pipeline import export_humanoid_clip
+from dotanim.pipeline.humanoid_pipeline import _is_native_origin, export_humanoid_clip
 from dotanim.pipeline.options import ExportOptions
 from dotanim.pipeline.service import export_anim_file
 from dotanim.pipeline.source_fidelity import clear_source_fidelity, inspect_source_fidelity
@@ -134,12 +134,14 @@ class NativeLinkedTravel(ConnectedRig, legacy.ClipFixture):
         self.check_consecutive_exports(0.)
 
     def test_relink_native_action(self):
-        self.author_action(.25, True)
-        self.source = self.directory / 'path_a.anim'
-        roots = self.check_linked_export('AUTO', True, True, .25)
-        self.source = self.directory / 'path_b.anim'
-        self.assertEqual(self.check_linked_export('AUTO', True, True, .25), roots)
-        self.assertEqual(self.check_linked_export('AUTO', True, True, .25), roots)
+        for delta in (0., .25):
+            with self.subTest(delta=delta):
+                self.author_action(delta, True)
+                self.source = self.directory / f'path_a_{delta}.anim'
+                roots = self.check_linked_export('AUTO', True, True, delta)
+                self.source = self.directory / f'path_b_{delta}.anim'
+                self.assertEqual(self.check_linked_export('AUTO', True, True, delta), roots)
+                self.assertEqual(self.check_linked_export('AUTO', True, True, delta), roots)
 
     def test_reload_native_link(self):
         with TemporaryDirectory() as directory:
@@ -341,7 +343,7 @@ class UnboundSpacerTravel(ConnectedFixture, legacy.ClipFixture):
         self.edit_hips()
         self.assert_blocked('AUTO')
 
-    def test_forged_native_marker_with_path_only(self):
+    def keep_only_path_and_stamp(self):
         stamp = get_sync_stamp(self.action, self.slot)
         self.assertIsNotNone(stamp)
         for key in list(self.action.keys()):
@@ -349,6 +351,53 @@ class UnboundSpacerTravel(ConnectedFixture, legacy.ClipFixture):
                 del self.action[key]
         self.assertEqual(get_source_path(self.action, self.slot), self.source.resolve())
         self.assertEqual(get_sync_stamp(self.action, self.slot), stamp)
+
+    def check_copied_origin_relink(self, clip_type, end):
+        target = self.directory / 'native.anim'
+        self.arm.animation_data_clear()
+        precision.Precision.animate_helper(self, 60)
+        native = self.arm.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, native)
+        slot = active_action_slot(self.arm)
+        options = ExportOptions(clip_type=clip_type, include_ik_goals=False)
+        export_anim_file(native, self.arm, target, options=options)
+        marker = get_clip_property(native, slot, NATIVE_ORIGIN)
+        self.assertEqual(json.loads(marker), native_record(target))
+        if clip_type == 'HUMANOID':
+            # A limited copy requires a fresh destination at the same path.
+            target.unlink()
+
+        assign_action_slot(self.arm, self.action, self.slot)
+        self.key_location(self.arm.pose.bones['Carrier'], end=end)
+        self.keep_only_path_and_stamp()
+        set_clip_property(self.action, self.slot, NATIVE_ORIGIN, marker, mirror=True)
+        self.assertFalse(_is_native_origin(self.action, self.slot))
+        result = export_anim_file(self.action, self.arm, target, options=options, update_source_link=True)
+        self.assertIsNone(get_clip_property(self.action, self.slot, NATIVE_ORIGIN))
+        self.assertNotIn(NATIVE_ORIGIN, self.action)
+        self.assertFalse(_is_native_origin(self.action, self.slot))
+        self.assertEqual(get_source_path(self.action, self.slot), target.resolve())
+        if clip_type == 'HUMANOID':
+            self.assertIn('connected Hips travel', str(result.warnings))
+        self.assertEqual(self.source.read_bytes(), self.original)
+        self.source = target
+        self.original = target.read_bytes()
+        self.assert_blocked('AUTO', clip_type='HUMANOID')
+
+    def test_generic_relink_moving_carrier(self):
+        self.check_copied_origin_relink('GENERIC', -.25)
+
+    def test_generic_relink_stationary_carrier(self):
+        self.check_copied_origin_relink('GENERIC', 0.)
+
+    def test_limited_copy_relink_moving_carrier(self):
+        self.check_copied_origin_relink('HUMANOID', -.25)
+
+    def test_limited_copy_relink_stationary_carrier(self):
+        self.check_copied_origin_relink('HUMANOID', 0.)
+
+    def test_forged_native_marker_with_path_only(self):
+        self.keep_only_path_and_stamp()
         markers = ('native', '{"origin":"native"}', '{"origin":"native","path_sha256":"0000"}',
                    json.dumps(native_record(self.directory / 'other.anim')))
         for end in (0., -.25):
