@@ -12,7 +12,7 @@ from itertools import pairwise
 from math import ceil, pi
 
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 from ..core.bind_scale import BindCompensation
 from ..core.codec.yaml_bindings import is_humanoid_float_track
@@ -38,6 +38,7 @@ from ..core.math_utils import (
     Mat4,
     Quat,
     Vec3,
+    blender_bone_pos_to_unity,
     blender_pos_to_unity,
     blender_quat_to_unity,
     compose_trs,
@@ -45,6 +46,7 @@ from ..core.math_utils import (
     quat_dot,
     quat_mul,
     quat_normalize,
+    unity_pos_to_blender,
 )
 from ..platform import blend_schema as schema
 from ..platform.action_io import (
@@ -134,6 +136,7 @@ from .track_codec import (
     export_blendshapes,
     export_extra_transforms,
     mat4_from_bpy,
+    rotation_channel,
 )
 from .visual_binding import FCurves, active_driver_channels, slot_fcurves
 from .visual_math import orthogonal_quaternion, uniform_rotation
@@ -239,6 +242,31 @@ def _visual_twist_helpers(calibration: HumanoidCalibration, armature: bpy.types.
         if (helper := armature.pose.bones[calibration.bone_map[child]].parent) is not None
         and helper.name != calibration.bone_map[parent]
     }
+
+
+def _serial_twist_bones(armature, calibration, helpers):
+    # The distal helper's world rotation includes every intermediate bone.
+    for parent, last in helpers.values():
+        helper = armature.pose.bones[last]
+        while helper is not None and helper.name != calibration.bone_map[parent]:
+            yield parent, helper
+            helper = helper.parent
+
+
+def _serial_helper_axes(armature, calibration, helpers, mapped, fold_limb_twist) -> dict[str, Vec3 | None]:
+    axes = {}
+    for parent, helper in _serial_twist_bones(armature, calibration, helpers):
+        limb = calibration.bones[parent]
+        if not fold_limb_twist or limb.rig_bone not in mapped:
+            axes[helper.name] = None
+            continue
+        # Muscle axes use Unity armature coordinates. Extra tracks use the FBX bone basis.
+        axis = rotate_vector(limb.post_q, (1.0, 0.0, 0.0))
+        rest = armature.data.bones[limb.rig_bone].matrix_local.to_3x3()
+        world = rest @ Vector(unity_pos_to_blender(axis))
+        local = helper.bone.matrix_local.to_3x3().transposed() @ world
+        axes[helper.name] = blender_bone_pos_to_unity(tuple(local.normalized()))
+    return axes
 
 
 def _visual_pose_to_local(
@@ -505,6 +533,7 @@ def prepare_humanoid_export_pose(
     include_live_shapekeys,
     include_ik_goals,
     warn,
+    fold_limb_twist=True,
 ):
     extra = set(as_mapping(get_clip_property(action, slot, EXTRA_MAPPED)))
     translated, use_tdof = _humanoid_export_translations(
@@ -521,6 +550,15 @@ def prepare_humanoid_export_pose(
         include_blendshapes=include_blendshapes,
         include_live_shapekeys=include_live_shapekeys,
     ) or (evaluation_mode == "AUTO" and (bool(scaled) or _has_armature_object_motion(armature_obj, fcurves)))
+    if evaluation_mode == "AUTO" and fold_limb_twist and not visual:
+        helpers = _visual_twist_helpers(calibration, armature_obj)
+        keyed_paths = {path for path, _ in fcurves}
+        visual = any(
+            helper.path_from_id(prop) in keyed_paths
+            for parent, helper in _serial_twist_bones(armature_obj, calibration, helpers)
+            if calibration.bone_map[parent] not in extra
+            for prop in ("location", rotation_channel(helper), "scale")
+        )
     motion = human_motion(armature_obj, calibration, fcurves, extra, translated, keyed_export=not visual)
     hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
     root = None
@@ -633,6 +671,7 @@ def export_humanoid_clip(
         translation_dof_override=translation_dof_override,
         evaluation_mode=evaluation_mode,
         is_active=is_active_action(armature_obj, action, slot),
+        fold_limb_twist=fold_limb_twist,
         include_blendshapes=include_blendshapes,
         include_live_shapekeys=include_live_shapekeys,
         include_ik_goals=include_ik_goals,
@@ -915,6 +954,10 @@ def _sample_visual_humanoid(
         fps=fps,
         exclude=pose.human_transforms,
         sample_human=sample,
+        serial_helpers=(
+            _serial_helper_axes(armature, calibration, helpers, pose.mapped, fold_limb_twist)
+            if include_extra_transforms else None
+        ),
         set_human_reference=set_reference,
         include_live_shapekeys=include_live_shapekeys,
         visual_frame_range=visual_frame_range,

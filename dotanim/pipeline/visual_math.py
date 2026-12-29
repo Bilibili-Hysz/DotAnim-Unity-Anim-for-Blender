@@ -8,6 +8,7 @@ from math import isfinite, sqrt
 from typing import TYPE_CHECKING, cast
 
 from ..core.bind_scale import BindCompensation, denormalize_rot_sample, denormalize_scale_sample
+from ..core.humanoid.parallel_twist import strip_limb_twist
 from ..core.humanoid.visual_pose import visual_rotation_quat
 from ..core.ir import FloatTrack, TransformTrack
 from ..core.math_utils import (
@@ -124,11 +125,14 @@ class VisualTrack:
     rest: _TRS | None
     channels: dict[str, list[tuple[float, ...]]]
     cycles: dict[str, tuple[Infinity, tuple[float, float]]]
+    folded_axis: Vec3 | None = None
 
     def append(self, sample: _TRS, index: int) -> None:
         if self.rest is None:
             self.rest = sample
         for field, value, rest in zip(TRS_FIELDS, sample, self.rest, strict=True):
+            if field == "rotation" and self.folded_axis is not None:
+                value = strip_limb_twist(value, rest, self.folded_axis)
             if field not in self.channels:
                 if field == "rotation":
                     changed = 1.0 - abs(quat_dot(value, rest)) > 1e-11

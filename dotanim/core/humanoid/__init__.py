@@ -82,7 +82,7 @@ from .human_trait import (
     is_humanoid_muscle,
     is_humanoid_root,
 )
-from .ik_goals import get_ik_goal_tq, ik_goal_tq_to_world
+from .ik_goals import get_ik_goal_tq, ik_goal_tq_to_world, posed_body_rotation
 from .muscle_solver import (
     angle_deg_to_muscle,
     bone_local_quat_to_muscles,

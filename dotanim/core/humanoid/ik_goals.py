@@ -7,6 +7,11 @@ from ..math_utils import Quat, Vec3, quat_conjugate, quat_mul, quat_normalize
 from .calibration import rotate_vector
 
 
+def posed_body_rotation(root_q: Quat, body_rest_q: Quat) -> Quat:
+    """Restore the rig-world Body orientation from Unity's rest-relative RootQ."""
+    return quat_mul(root_q, body_rest_q)
+
+
 def get_ik_goal_tq(
     skeleton: tuple[Vec3, Quat],
     body_frame: tuple[Vec3, Quat],
@@ -14,7 +19,7 @@ def get_ik_goal_tq(
     post_q: Quat,
     axis_length: float = 0.0,
 ) -> tuple[Vec3, Quat]:
-    """Rebase the post-rotated goal into Body-local space; feet offset along goal +X."""
+    """Use the posed rig-world Body frame to encode a canonical +Z Body-local goal."""
     skeleton_pos, skeleton_q = skeleton
     body_pos, body_q = body_frame
     goal_q = quat_normalize(quat_mul(skeleton_q, post_q))
@@ -38,7 +43,7 @@ def ik_goal_tq_to_world(
     post_q: Quat,
     axis_length: float = 0.0,
 ) -> tuple[Vec3, Quat]:
-    """Invert a Body-local goal, removing the sole offset to recover the FK joint."""
+    """Recover the FK joint using the same posed rig-world Body frame as encoding."""
     center, body_q = body_frame
     body_q = quat_normalize(body_q)
     world_q = quat_normalize(quat_mul(body_q, quat_normalize(goal_q)))

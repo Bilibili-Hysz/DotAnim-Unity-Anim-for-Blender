@@ -19,6 +19,7 @@ from ..core.humanoid import (
     TDOF_CHANNELS,
     HumanoidCalibration,
     get_ik_goal_tq,
+    posed_body_rotation,
     posed_humanoid_world,
 )
 from ..core.humanoid.muscle_solver import LimbBranchReview, prepare_humanoid_inverse
@@ -251,12 +252,13 @@ class HumanoidSamples:
                 local, calibration, bones=self.goal_bones,
             )
             center = cast(Vec3, tuple(component * calibration.human_scale for component in root_t))
+            body_frame = center, posed_body_rotation(root_q, calibration.body_rest_q)
             for human, samples in self.goals.items():
                 if human in world:
                     bone = calibration.bones[human]
                     position, rotation = get_ik_goal_tq(
                         world[human],
-                        (center, root_q),
+                        body_frame,
                         calibration.human_scale,
                         bone.ik_post_q,
                         bone.axis_length,

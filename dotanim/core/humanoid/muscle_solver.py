@@ -31,6 +31,7 @@ from ..math_utils import (
 from .body_frame import HUMAN_BONE_DEFAULT_MASS, body_frame
 from .calibration import BoneCalibration, HumanoidCalibration, rotate_vector
 from .human_trait import BONE_MUSCLES, TDOF_BONES, MuscleSpec
+from .ik_goals import posed_body_rotation
 
 _IDENTITY: Quat = (1.0, 0.0, 0.0, 0.0)
 _ZERO: Vec3 = (0.0, 0.0, 0.0)
@@ -361,7 +362,8 @@ def _forward_kinematics(
         if human == "Hips" or ancestor not in world:
             continue
         parent_pos, parent_q = world[ancestor]
-        position, rotation = transforms.get(bone.rig_bone, (None, bone.rest_local_q))
+        # Missing sparse channels use the same snapshot origin as a decoded zero TDOF.
+        position, rotation = transforms.get(bone.rig_bone, (bone.tpose_local_pos, bone.rest_local_q))
         parent_frame = _child_frame(parent_q, bone)
         offset = rotate_vector(parent_q, bone.ancestor_offset)
         if position is not None and position != bone.rest_local_pos:
@@ -481,7 +483,8 @@ def _solve_hips(
 ) -> None:
     center, orientation = _posed_body(result, calib, body)
     parent = calib.hips_parent_q
-    delta = quat_mul(quat_mul(quat_normalize(root_q or _IDENTITY), calib.body_rest_q), quat_conjugate(orientation))
+    body_q = posed_body_rotation(quat_normalize(root_q or _IDENTITY), calib.body_rest_q)
+    delta = quat_mul(body_q, quat_conjugate(orientation))
     inverse_parent = quat_conjugate(parent)
     rotation = quat_mul(quat_mul(inverse_parent, delta), calib.hips_tpose_q or calib.hips_rest_rot_unity)
     position = calib.bones["Hips"].tpose_local_pos

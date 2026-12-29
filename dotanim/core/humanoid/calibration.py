@@ -381,8 +381,8 @@ class _RigFit:
         self.nearest_human: dict[str, str | None] = {}
         self.visiting: set[str] = set()
         self.avatar_deltas: dict[str, Quat] = {}
-        self.skeleton = human_description.skeleton if human_description and auto_tpose else {}
-        self.heading = self._heading() if auto_tpose and not self.skeleton else _IDENTITY
+        self.skeleton = human_description.skeleton if human_description else {}
+        self.heading = self._heading() if not self.skeleton else _IDENTITY
         self.aligned_meta_positions: dict[str, Vec3] | None = None
 
     def _heading(self) -> Quat:
@@ -440,7 +440,7 @@ class _RigFit:
         world = quat_normalize(quat_mul(parent_rest, rest_local))
         human = self.inverse_map.get(rig)
         delta = parent_delta
-        pose = self.skeleton.get(rig)
+        pose = self.skeleton.get(rig) if self.auto_tpose else None
         avatar_delta = self.avatar_deltas.get(parent, _IDENTITY)
         compatible_pose = (
             pose is not None
@@ -1034,7 +1034,8 @@ def calibrate_humanoid_rig(
         local = mat4_mul(mat4_inv_trs(effective_parent), pose[name]) if effective_parent else pose[name]
         _set_tpose_local(bone, local)
         reference = fitted.bones[human]
-        bone.post_q = bone.neutral_frame_q = reference.post_q
+        bone.post_q = reference.post_q
+        bone.neutral_frame_q = reference.neutral_frame_q
         bone.pre_q = quat_mul(bone.tpose_local_q, bone.neutral_frame_q)
         bone.ik_post_q = reference.ik_post_q
         bone.axis_length = reference.axis_length

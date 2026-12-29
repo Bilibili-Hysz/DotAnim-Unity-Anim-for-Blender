@@ -16,7 +16,7 @@ from math import (
     tau,
 )
 
-from ..math_utils import Quat, quat_conjugate, quat_dot, quat_mul, quat_normalize
+from ..math_utils import Quat, Vec3, quat_conjugate, quat_dot, quat_mul, quat_normalize
 from .calibration import BoneCalibration, HumanoidCalibration, rotate_vector
 from .human_trait import BONE_MUSCLES
 from .muscle_solver import (
@@ -39,6 +39,13 @@ _ANGLE_EPS = 1e-7
 
 def _relative(parent: Quat, child: Quat) -> Quat:
     return quat_normalize(quat_mul(quat_conjugate(parent), child))
+
+
+def strip_limb_twist(local: Quat, rest: Quat, axis: Vec3) -> Quat:
+    """Keep rest times swing, removing the folded roll about the helper-local axis."""
+    delta = _relative(rest, local)
+    twist = fold_limb_twist_quats(_IDENTITY, delta, _IDENTITY, axis=axis)
+    return quat_normalize(quat_mul(local, quat_conjugate(twist)))
 
 
 def _axial_rotation(frame: Quat, angle: float) -> Quat:
@@ -227,13 +234,14 @@ def resolve_effective_limb_rotations(
         if parent in serial:
             chain = quat_mul(quat_conjugate(primary), serial[parent])
             axis = rotate_vector(calibration.bones[parent].post_q, (1.0, 0.0, 0.0))
-            effective[parent] = fold_limb_twist_quats(primary, chain, distal.parent_rest_offset_q, axis=axis)
-            continue
+            primary = fold_limb_twist_quats(primary, chain, distal.parent_rest_offset_q, axis=axis)
+            effective[parent] = primary
         if not rebalance_parallel_twist or child not in _HANDS or child not in effective or share <= 0.0:
             continue
         wrist = effective[child]
         bind = quat_mul(quat_mul(primary, distal.parent_rest_offset_q), distal.rest_local_q)
-        if 1.0 - abs(quat_dot(bind, wrist)) <= 1e-12:
+        # Even a locally stationary hand receives Unity's share of a folded serial roll.
+        if parent not in serial and 1.0 - abs(quat_dot(bind, wrist)) <= 1e-12:
             continue
 
         lower = calibration.bones[parent]
@@ -342,4 +350,5 @@ __all__ = [
     "measure_parallel_twist_error",
     "rebalance_parallel_distal_twist",
     "resolve_effective_limb_rotations",
+    "strip_limb_twist",
 ]

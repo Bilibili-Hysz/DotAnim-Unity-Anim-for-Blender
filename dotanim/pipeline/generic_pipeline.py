@@ -321,6 +321,7 @@ def _visual_transforms(
     include_transforms: bool,
     exclude: set[str],
     hybrid: bool,
+    serial_helpers: dict[str, Vec3 | None],
     preserve_cycles: bool,
 ) -> VisualTransforms:
     def cycles(owner: bpy.types.Object | bpy.types.PoseBone, fields: set[str], properties: Iterable[str]):
@@ -347,11 +348,17 @@ def _visual_transforms(
         pb = armature.pose.bones[bone.name]
         properties = ("location", rotation_channel(pb), "scale")
         if hybrid and not _transform_fields(pb, keyed_paths, properties):
-            continue  # Hybrid clips own only extra transforms authored alongside the muscles.
+            # A driven or constrained serial helper can also own non-axial motion.
+            if bone.name not in serial_helpers or not (pb.constraints or _transform_fields(pb, paths, properties)):
+                continue
         fields = _transform_fields(pb, paths, properties) | _constraint_fields(pb)
         rest = Matrix(pose_basis_to_local_transform(IDENTITY_MAT4, bone.rest_local, parent_rest(rig, bone)))
         cyclic = cycles(pb, fields, properties) if preserve_cycles else {}
-        bones[bone.name] = VisualTrack(visual_trs(rest, bone=True), {field: [] for field in fields}, cyclic)
+        axis = serial_helpers.get(bone.name)
+        if axis is not None:
+            # Let VisualTrack open this channel only if swing survives the fold.
+            fields.discard("rotation")
+        bones[bone.name] = VisualTrack(visual_trs(rest, bone=True), {field: [] for field in fields}, cyclic, axis)
     base_properties = ("location", rotation_channel(armature), "scale")
     properties = ("location", "scale", "delta_location", "delta_scale", *object_rotation_channels(armature))
     fields = _transform_fields(armature, paths, properties) | _constraint_fields(armature)
@@ -402,6 +409,7 @@ def sample_visual_export(
     exclude: set[str] | None = None,
     relevant_bones: set[str] | None = None,
     sample_human: Callable[[bpy.types.Object], None] | None = None,
+    serial_helpers: dict[str, Vec3 | None] | None = None,
     set_human_reference: Callable[[bpy.types.Object], None] | None = None,
     warn: Callable[[str], None] | None = None,
     visual_frame_range: tuple[float, float] | None = None,
@@ -437,6 +445,7 @@ def sample_visual_export(
         include_transforms=include_transforms,
         exclude=exclude or set(),
         hybrid=sample_human is not None,
+        serial_helpers=serial_helpers or {},
         preserve_cycles=visual_frame_range is None
         and not strips
         and not action_has_multiple_layers(action)
