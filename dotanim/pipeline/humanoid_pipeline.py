@@ -16,7 +16,7 @@ from mathutils import Matrix, Vector
 
 from ..core.bind_scale import BindCompensation
 from ..core.codec.yaml_bindings import is_humanoid_float_track
-from ..core.evaluator import CYCLE_INFINITY
+from ..core.evaluator import CYCLE_INFINITY, evaluate_curve_at_times
 from ..core.humanoid import (
     BONE_MUSCLES,
     IK_GOALS,
@@ -50,6 +50,7 @@ from ..core.math_utils import (
 )
 from ..platform import blend_schema as schema
 from ..platform.action_io import (
+    action_has_multiple_layers,
     ensure_armature_pose,
     is_active_action,
     keyframe_samples,
@@ -122,6 +123,7 @@ from .humanoid_samples import (
 )
 from .source_fidelity import (
     SOURCE_FIDELITY_KEY,
+    calibration_group_digest,
     group_fingerprints,
     humanoid_dependencies,
     humanoid_snapshot_metadata,
@@ -129,6 +131,7 @@ from .source_fidelity import (
     load_humanoid_source_fidelity,
     location_digest,
     motion_curve_digest,
+    root_t_dependency_bones,
 )
 from .track_codec import (
     BONE_CHANNELS,
@@ -143,6 +146,7 @@ from .visual_binding import FCurves, active_driver_channels, slot_fcurves
 from .visual_math import orthogonal_quaternion, uniform_rotation
 _IDENTITY = (1.0, 0.0, 0.0, 0.0)
 _UNBOUND_HIPS_PARENT = schema.UNBOUND_HIPS_PARENT
+_TRAVEL_BLOCKER = "Cannot verify connected Hips travel against the imported curves"
 _align_humanoid_rotations = align_humanoid_rotations
 _humanoid_dense_rates = humanoid_dense_rates
 _import_root_level = import_root_level
@@ -517,6 +521,41 @@ def _travel_root(root, rig, fcurves, is_active):
     return root
 
 
+def _translation_changes(curves, frames):
+    for curve in curves:
+        if curve is None:
+            continue
+        first, last = frames or curve.range()
+        initial = curve.evaluate(first)
+        if abs(curve.evaluate(last) - initial) > 1e-6:
+            return True
+        if any(first < t < last and abs(curve.evaluate(t) - initial) > 1e-6 for t in curve_frames(curve)):
+            return True
+    return False
+
+
+def _has_direct_travel_carrier(armature, hips, curves, frames):
+    """Prove simple translation in preflight without binding or sampling the scene."""
+    if armature.parent or armature.constraints or hips.constraints:
+        return False
+    parent = hips.parent
+    if not parent or parent.parent or parent.constraints or parent.is_in_ik_chain:
+        return False
+    parent_path = parent.path_from_id("location")
+    if any(
+        path in BONE_CHANNELS or path in OBJECT_DELTA_CHANNELS or pose_bone_from_path(path) == parent.name
+        for path, _ in active_driver_channels(armature.animation_data)
+    ):
+        return False
+    paths = {
+        path for path, _ in curves
+        if pose_bone_from_path(path) == parent.name or path in BONE_CHANNELS or path in OBJECT_DELTA_CHANNELS
+    }
+    if len(paths) != 1 or not paths <= {parent_path, "location", "delta_location"}:
+        return False
+    return _translation_changes((curve for (path, _), curve in curves.items() if path in paths), frames)
+
+
 def prepare_humanoid_export_pose(
     action,
     slot,
@@ -563,20 +602,25 @@ def prepare_humanoid_export_pose(
     motion = human_motion(armature_obj, calibration, fcurves, extra, translated, keyed_export=not visual)
     hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
     root = None
-    if evaluation_mode == "AUTO" and hips.bone.use_connect and hips.name not in extra:
+    if hips.bone.use_connect and hips.name not in extra and evaluation_mode != "FCURVE":
         parent = top_hips_parent(hips, calibration)
+        unbound = get_clip_property(action, slot, _UNBOUND_HIPS_PARENT)
         bound = False
-        if parent and any(bone_channels(parent, "location", 3, fcurves)):
+        if parent and (evaluation_mode == "AUTO" or unbound == parent.name):
+            channels = bone_channels(parent, "location", 3, fcurves)
+        else:
+            channels = ()
+        if any(channels):
             bound = _has_source_parent(parent, rig, action, slot)
-            if not bound:
+            if not bound and (visual or not unbound or _translation_changes(channels, None)):
                 root = _travel_root(parent, rig, fcurves, is_active)
         if root and not visual:
-            motion[hips.name].location = bone_channels(root, "location", 3, fcurves)
+            motion[hips.name].location = channels
             motion[hips.name].location_default = tuple(root.location)
             local_rest[hips.name] = compose_trs(
                 calibration.bones["Hips"].rest_local_pos, _IDENTITY, (rig.humanoid_unit_scale,) * 3
             )
-        elif not bound and hips.name in motion:
+        elif evaluation_mode == "AUTO" and not bound and hips.name in motion:
             motion[hips.name].location = (None,) * 3
             motion[hips.name].location_default = (0.0, 0.0, 0.0)
     locations = {name for name, moved in motion.items() if any(moved.location)}
@@ -605,6 +649,20 @@ def _restore_solved_root_level(tracks: list[FloatTrack], level: float) -> None:
 
 def snapshot_timing_matches(snapshot, rate, start):
     return abs(snapshot["rate"] - rate) <= 1e-9, abs(snapshot["frame_start"] - start) <= 1e-9
+
+
+def _replace_visual_travel(tracks, travel, grid, fps, start, *, sample):
+    """Replace the stationary visual solve with verified, detached RootT tracks."""
+    if sample:
+        times = [(frame - start) / fps for frame in grid.probes]
+        for track in travel:
+            values = evaluate_curve_at_times(
+                track.keyframes, times, pre_infinity=track.pre_infinity, post_infinity=track.post_infinity,
+            )
+            track.keyframes = encode_scalar(grid, values, fps, start)
+            track.pre_infinity, track.post_infinity = CLAMPED
+    tracks[:] = [track for track in tracks if track.attribute not in ROOT_T]
+    tracks.extend(travel)
 
 
 def export_humanoid_clip(
@@ -696,17 +754,6 @@ def export_humanoid_clip(
     )
     source_groups = {}
     suppressed_goals = set()
-    load_snapshot = humanoid_snapshot_metadata if visual else load_humanoid_source_fidelity
-    snapshot = load_snapshot(action, metadata_slot)
-    if snapshot:
-        removed = removed_mappings(snapshot["groups"], calibration)
-        if removed:
-            blocker = f"removed Humanoid bone mappings ({', '.join(removed)})"
-            if context is None:
-                clip.unsupported_sections += (blocker,)
-            else:
-                context.removed_humanoid_mappings = tuple(removed)
-                context.add_blocker(blocker)
     grid = None
     visual_motion: _VisualMotion = {}
     if visual:
@@ -725,7 +772,36 @@ def export_humanoid_clip(
             relevant_bones=relevant_bones,
             **extra_options,
         )
+    hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
+    if visual and (not hips.bone.use_connect or pose.hips_moved):
+        snapshot = humanoid_snapshot_metadata(action, metadata_slot)
+    else:
+        snapshot = load_humanoid_source_fidelity(action, metadata_slot)
+    if snapshot:
+        removed = removed_mappings(snapshot["groups"], calibration)
+        if removed:
+            blocker = f"removed Humanoid bone mappings ({', '.join(removed)})"
+            if context is None:
+                clip.unsupported_sections += (blocker,)
+            else:
+                context.removed_humanoid_mappings = tuple(removed)
+                context.add_blocker(blocker)
+    restore_travel = verify_connected_travel(
+        action, metadata_slot, armature_obj, pose, motion, fcurves, snapshot, source_fps, frame_start,
+        visual=visual,
+    )
+    if pose.travel_blocker:
+        if context is None:
+            clip.unsupported_sections += (pose.travel_blocker,)
+        else:
+            context.add_blocker(pose.travel_blocker)
+    if visual:
         human_tracks = encode_humanoid_curves(samples, pose.names, pose.locations, grid, source_fps, frame_start)
+        if restore_travel:
+            _replace_visual_travel(
+                human_tracks, snapshot["groups"]["root_t"]["tracks"], grid, source_fps, frame_start,
+                sample=visual_frame_range is not None or rate != source_fps,
+            )
         _restore_solved_root_level(human_tracks, root_level)
     else:
         warn_fcurve(armature_obj, action, warn, relevant_bones=relevant_bones)
@@ -745,11 +821,6 @@ def export_humanoid_clip(
             use_tdof=use_tdof,
             frame_range=bounds,
         )
-        if pose.travel_blocker:
-            if context is None:
-                clip.unsupported_sections += (pose.travel_blocker,)
-            else:
-                context.add_blocker(pose.travel_blocker)
         _export_keyed_extras(
             clip,
             action,
@@ -838,6 +909,7 @@ class _HumanoidExportPose:
     travel_root: str | None
     review_limbs: bool = False
     travel_blocker: str | None = None
+    hips_moved: bool = False
 
     @property
     def mapped(self) -> set[str]:
@@ -912,16 +984,28 @@ def _sample_visual_humanoid(
 
     reference: Mat4 | None = None
     reference_inverse: Matrix | None = None
+    hips_name = calibration.bone_map["Hips"]
+    hips_reference = None
 
     def set_reference(evaluated: bpy.types.Object) -> None:
-        nonlocal reference, reference_inverse
+        nonlocal reference, reference_inverse, hips_reference
         reference = mat4_from_bpy(evaluated.matrix_world)
         reference_inverse = evaluated.matrix_world.inverted_safe()
+        hips = evaluated.pose.bones[hips_name]
+        if hips.bone.use_connect and hips_name not in pose.extra:
+            hips_reference = evaluated.matrix_world @ hips.head
 
     def sample(evaluated: bpy.types.Object) -> None:
         world = mat4_from_bpy(evaluated.matrix_world)
         if reference_inverse is None:
             set_reference(evaluated)
+        # A keyed parent can be stationary or constrained. Only actual world
+        # displacement supersedes the independent travel hidden by use_connect.
+        if hips_reference is not None and not pose.hips_moved:
+            position = evaluated.matrix_world @ evaluated.pose.bones[hips_name].head
+            if (position - hips_reference).length > 1e-6:
+                pose.hips_moved = True
+                pose.locations.add(hips_name)
         delta = None if world == reference else reference_inverse @ evaluated.matrix_world
         if rig.humanoid_basis is not None:
             delta = rig.humanoid_basis @ delta if delta is not None else rig.humanoid_basis
@@ -1211,28 +1295,76 @@ def removed_mappings(groups, calibration):
 _removed_mappings = removed_mappings
 
 
-def _restore_connected_travel(armature, pose, motion, fcurves, record, fingerprint):
-    if not record or not record["present"] or pose.travel_root:
-        return
+def verify_connected_travel(
+    action, slot, armature, pose, motion, fcurves, snapshot, rate, start, *, visual, preflight=False, frames=None,
+):
+    """Validate hidden imported translation for both inspection and export."""
     name = pose.calibration.bone_map["Hips"]
-    if name not in motion or any(motion[name].location):
-        return
     hips = armature.pose.bones[name]
-    if not hips.bone.use_connect:
-        return
-    # AUTO cleared these channels. Restore only verified imported travel,
-    # including when new timing requires sampling instead of source reuse.
+    if not hips.bone.use_connect or name in pose.extra:
+        return False
+    if visual and preflight:
+        carrier = not action_has_multiple_layers(action) and _has_direct_travel_carrier(armature, hips, fcurves, frames)
+    else:
+        carrier = pose.hips_moved if visual else pose.travel_root
+    if carrier:
+        return False
+    record = snapshot["groups"].get("root_t") if snapshot else None
+    if record is None:
+        # A native Action has no imported travel to protect. An import with
+        # missing evidence cannot establish that its hidden channels are safe.
+        if (
+            snapshot or get_clip_property(action, slot, CLIP_TYPE_KEY)
+            or get_clip_property(action, slot, _UNBOUND_HIPS_PARENT) or get_source_path(action, slot)
+        ):
+            pose.travel_blocker = _TRAVEL_BLOCKER
+        return False
+    if not record["present"]:
+        if "location_digest" in record:
+            pose.travel_blocker = _TRAVEL_BLOCKER
+        return False
+    path = hips.path_from_id("location")
+    if action_has_multiple_layers(action) or any(
+        channel == path for channel, _ in active_driver_channels(armature.animation_data)
+    ):
+        pose.travel_blocker = _TRAVEL_BLOCKER
+        return False
+    fingerprint = None
+    deps = root_t_dependency_bones(pose.calibration)
+    if "location_digest" not in record:
+        # Legacy snapshots only carry a full body curve digest.
+        fingerprint = group_fingerprints(
+            armature, pose.calibration, fcurves, {"root_t": deps}, is_active=pose.is_active,
+        )["root_t"]
+    if visual:
+        # Only keyed export can solve verified local channels in a changed
+        # calibration or timebase. Visual export restores source seconds.
+        if (
+            not all(snapshot_timing_matches(snapshot, rate, start))
+            or pose.scaled
+            or record["cal_digest"] != calibration_group_digest(deps, pose.calibration, include_root_frame=True)
+        ):
+            pose.travel_blocker = _TRAVEL_BLOCKER
+            return False
+    return _restore_connected_travel(armature, pose, motion, fcurves, record, fingerprint, visual=visual)
+
+
+def _restore_connected_travel(armature, pose, motion, fcurves, record, fingerprint, *, visual=False):
+    name = pose.calibration.bone_map["Hips"]
+    hips = armature.pose.bones[name]
     curves = bone_channels(hips, "location", 3, fcurves)
     if "location_digest" in record:
         verified = location_digest(hips, fcurves) == record["location_digest"]
     else:
         verified = record["fc_digest"] == fingerprint[1]
     if not all(curves) or not verified:
-        pose.travel_blocker = "Cannot verify connected Hips travel against the imported curves"
-        return
-    motion[name].location = curves
-    pose.locations.add(name)
-    pose.names.add(name)
+        pose.travel_blocker = _TRAVEL_BLOCKER
+        return False
+    if not visual:
+        motion[name].location = curves
+        pose.locations.add(name)
+        pose.names.add(name)
+    return True
 
 
 def _needs_limb_solve(armature, pose, motion, chain, names, links, schedule, rate, start):
@@ -1250,19 +1382,13 @@ def _needs_limb_solve(armature, pose, motion, chain, names, links, schedule, rat
     return False
 
 
-def keyed_group_decisions(armature, pose, motion, fcurves, source_groups, rate, start, frame_range, *, travel_record):
+def keyed_group_decisions(armature, pose, motion, fcurves, source_groups, rate, start, frame_range):
     """Share snapshot fingerprints and coupled limb projection with the read-only inspector."""
     calibration = pose.calibration
     dependencies = humanoid_dependencies(calibration)
     fingerprints = {}
     if source_groups:
         fingerprints = group_fingerprints(armature, calibration, fcurves, dependencies, is_active=pose.is_active)
-    elif travel_record and travel_record["present"] and "location_digest" not in travel_record:
-        # Legacy snapshots verify travel using the full body curve digest.
-        fingerprints = group_fingerprints(
-            armature, calibration, fcurves, {"root_t": dependencies["root_t"]}, is_active=pose.is_active,
-        )
-    _restore_connected_travel(armature, pose, motion, fcurves, travel_record, fingerprints.get("root_t"))
     schedule = _keyed_schedule(start, frame_range)
     links = twist_links(calibration)
     projected = set()
@@ -1301,7 +1427,6 @@ def _sample_keyed_humanoid(
 ) -> tuple[list[FloatTrack], set[str]]:
     dependencies, fingerprints, projected, schedule = keyed_group_decisions(
         armature, pose, motion, fcurves, source_groups, rate, start, frame_range,
-        travel_record=original_groups.get("root_t"),
     )
     tracks, batches, suppressed_goals = _collect_keyed_batches(
         pose,

@@ -64,6 +64,7 @@ from .humanoid_pipeline import (
     prepare_humanoid_export_pose,
     removed_mappings,
     snapshot_timing_matches,
+    verify_connected_travel,
 )
 from .options import ExportBuildContext, ExportOptions
 from .source_fidelity import humanoid_snapshot_metadata, inspect_source_fidelity
@@ -229,23 +230,29 @@ def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, f
         target, rig, curves, options, visual=visual, human_transforms=pose.human_transforms,
     ))
     snapshot = humanoid_snapshot_metadata(action, slot)
+    start = export_origin(action, 1.0, slot)
+    reuse_travel = verify_connected_travel(
+        action, slot, target, pose, motion, curves, snapshot, rate, start, visual=visual, preflight=True, frames=frames,
+    )
+    if pose.travel_blocker:
+        inputs = replace(inputs, unsupported_sections=(*inputs.unsupported_sections, pose.travel_blocker))
     if snapshot is None:
         return inputs
-    start = export_origin(action, 1.0, slot)
     rate_ok, start_ok = snapshot_timing_matches(snapshot, rate, start)
     groups = snapshot["groups"]
     if visual:
         entries = tuple(
-            GroupPlanEntry(group, "VISUAL_BYPASS", "Visual evaluation bypasses snapshot") for group in groups
+            GroupPlanEntry(group, "REUSE_SOURCE", "Verified connected Hips travel")
+            if group == "root_t" and reuse_travel and frames is None
+            else GroupPlanEntry(group, "VISUAL_BYPASS", "Visual evaluation bypasses snapshot")
+            for group in groups
         )
     else:
         bounds = direct_frame_range(action, object_slot, scene, frames)
         source_groups = groups if rate_ok and start_ok else {}
         _, fingerprints, projected, _ = keyed_group_decisions(
-            target, pose, motion, curves, source_groups, rate, start, bounds, travel_record=groups.get("root_t"),
+            target, pose, motion, curves, source_groups, rate, start, bounds,
         )
-        if pose.travel_blocker:
-            inputs = replace(inputs, unsupported_sections=(*inputs.unsupported_sections, pose.travel_blocker))
         if rate_ok and start_ok:
             entries = tuple(
                 _group_entry(group, record, pose, curves, fingerprints, projected) for group, record in groups.items()
