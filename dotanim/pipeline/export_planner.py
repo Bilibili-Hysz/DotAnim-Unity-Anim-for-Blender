@@ -206,7 +206,7 @@ def _group_entry(group, record, pose, curves, fingerprints, projected):
         reuse = can_reuse_motion(group, record, curves)
     else:
         reuse = can_reuse_group(group, record, fingerprints, projected)
-        if group == "root_t" and pose.travel_root:
+        if group == "root_t" and (pose.travel_root or pose.travel_blocker):
             reuse = False
     if reuse:
         return GroupPlanEntry(group, "REUSE_SOURCE", "Unchanged source curves")

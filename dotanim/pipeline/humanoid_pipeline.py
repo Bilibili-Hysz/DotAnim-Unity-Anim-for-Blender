@@ -50,6 +50,7 @@ from ..core.math_utils import (
 )
 from ..platform import blend_schema as schema
 from ..platform.action_io import (
+    POSE_CHANNEL_DEFAULTS,
     action_has_multiple_layers,
     ensure_armature_pose,
     is_active_action,
@@ -493,7 +494,7 @@ def _source_bones(rig, action, slot) -> set[str] | None:
 
 def _has_source_parent(parent, owners, action, slot):
     """Older imports can omit nonconflicting paths. Only a known unbound parent is new travel."""
-    if owners is None or parent.name in owners:
+    if parent.name in owners:
         return True
     unbound = get_clip_property(action, slot, _UNBOUND_HIPS_PARENT)
     if unbound is not None:
@@ -506,29 +507,71 @@ def _has_source_parent(parent, owners, action, slot):
 
 
 def _connected_parents(hips, calibration, rig, action, slot, visual):
-    """Find a candidate travel root and the highest bound parent below it."""
-    parent = top_hips_parent(hips, calibration)
+    """Split the full Hips ancestry at its highest imported Transform."""
+    chain = hips.parent_recursive
     owners = _source_bones(rig, action, slot)
-    if parent:
-        if _has_source_parent(parent, owners, action, slot):
-            return None, parent.name
-        return parent, None
-    # Only a direct top parent has the legacy unbound marker. For a longer
-    # visual chain, skip the contiguous imported Transform tracks.
-    if not visual or not owners:
-        return None, None
-    ancestor = hips.parent
-    source_parent = None
-    while ancestor and ancestor.name in owners:
-        source_parent = ancestor.name
-        ancestor = ancestor.parent
-    if source_parent and ancestor and not ancestor.parent and ancestor.name not in calibration.rig_to_human:
-        return ancestor, source_parent
-    return None, source_parent
+    if owners is None:
+        return None
+    # Only a direct top parent has the legacy unbound marker.
+    parent = top_hips_parent(hips, calibration)
+    if parent and _has_source_parent(parent, owners, action, slot):
+        owners.add(parent.name)
+    for index in reversed(range(len(chain))):
+        if chain[index].name in owners:
+            below = tuple(b.name for b in chain[:index] if b.name not in owners)
+            above = chain[index + 1:] if visual else ()
+            return above, chain[index].name, below
+    # Keyed export can only substitute a direct top bone for connected Hips.
+    if not visual:
+        chain = (parent,) if parent else ()
+    return chain, None, ()
+
+
+def _curve_may_vary(curve):
+    if any(m.is_valid and not m.mute for m in curve.modifiers) or _translation_changes((curve,), None):
+        return True
+    # Equal keys can still have an excursion between Bezier handles.
+    return any(
+        left.interpolation == "BEZIER" and (
+            abs(left.handle_right.y - left.co.y) > 1e-6 or abs(right.handle_left.y - right.co.y) > 1e-6
+        )
+        for left, right in pairwise(curve.keyframe_points)
+    )
+
+
+def _matrix_differs(matrix, rest):
+    return any(abs(value) > 1e-6 for row in matrix - rest for value in row)
+
+
+def _spacers_may_move(armature, names, curves, is_active):
+    """Reject unprovable intermediate motion even if sampling misses it."""
+    for name in names:
+        bone = armature.pose.bones[name]
+        if bone.is_in_ik_chain or any(c.is_valid and not c.mute and c.influence for c in bone.constraints):
+            return True
+        if is_active and _matrix_differs(bone.matrix_basis, Matrix.Identity(4)):
+            return True
+    if any(pose_bone_from_path(path) in names for path, _ in active_driver_channels(armature.animation_data)):
+        return True
+    for (path, index), curve in curves.items():
+        if pose_bone_from_path(path) not in names:
+            continue
+        if _curve_may_vary(curve):
+            return True
+        # An inactive Action will be bound with neutral pose defaults.
+        defaults = POSE_CHANNEL_DEFAULTS.get(path.rsplit(".", 1)[-1])
+        if defaults and 0 <= index < len(defaults) and abs(curve.evaluate(curve.range()[0]) - defaults[index]) > 1e-6:
+            return True
+    return False
+
+
+def _spacer_moved(bone, rest_relative):
+    relative = bone.parent.matrix.inverted_safe() @ bone.matrix
+    return _matrix_differs(relative, rest_relative)
 
 
 def _travel_root(root, rig, fcurves, is_active):
-    """Only consume an unbound, translation-only top bone dedicated to the Hips."""
+    """Only consume an unbound, translation-only ancestor dedicated to the Hips."""
     armature = root.id_data
     drivers = active_driver_channels(armature.animation_data)
     if (
@@ -563,26 +606,30 @@ def _translation_changes(curves, frames):
     return False
 
 
-def _has_direct_travel_carrier(armature, hips, curves, frames, source_parent):
-    """Prove simple translation in preflight without binding or sampling the scene."""
+def _has_direct_travel_carrier(armature, hips, curves, frames, source_parent) -> bool | None:
+    """Return None when only evaluated motion can establish travel ownership."""
     if armature.parent or armature.constraints or hips.constraints:
-        return False
-    parent = armature.pose.bones[source_parent].parent if source_parent else hips.parent
-    if parent and (parent.parent or parent.constraints or parent.is_in_ik_chain):
-        return False
-    parent_path = parent.path_from_id("location") if parent else None
+        return None
+    anchor = armature.pose.bones[source_parent] if source_parent else hips
+    parents = anchor.parent_recursive
+    if any(parent.constraints or parent.is_in_ik_chain for parent in parents):
+        return None
+    parent_names = {parent.name for parent in parents}
 
     def carrier_path(path):
-        return path in BONE_CHANNELS or path in OBJECT_DELTA_CHANNELS or (
-            parent is not None and pose_bone_from_path(path) == parent.name
-        )
+        return path in BONE_CHANNELS or path in OBJECT_DELTA_CHANNELS or pose_bone_from_path(path) in parent_names
 
     if any(carrier_path(path) for path, _ in active_driver_channels(armature.animation_data)):
+        return None
+    paths = {path for (path, _), curve in curves.items() if carrier_path(path) and _curve_may_vary(curve)}
+    if not paths:
         return False
-    paths = {path for path, _ in curves if carrier_path(path)}
-    if len(paths) != 1 or not paths <= {parent_path, "location", "delta_location"}:
-        return False
-    return _translation_changes((curve for (path, _), curve in curves.items() if path in paths), frames)
+    translations = {parent.path_from_id("location") for parent in parents} | {"location", "delta_location"}
+    if len(paths) != 1 or not paths <= translations:
+        return None
+    if _translation_changes((curve for (path, _), curve in curves.items() if path in paths), frames):
+        return True
+    return None
 
 
 def prepare_humanoid_export_pose(
@@ -632,13 +679,25 @@ def prepare_humanoid_export_pose(
     hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
     root = None
     source_parent = None
-    if hips.bone.use_connect and hips.name not in extra and evaluation_mode != "FCURVE":
-        parent, source_parent = _connected_parents(hips, calibration, rig, action, slot, visual)
+    unbound_below_source = ()
+    connected = hips.bone.use_connect and hips.name not in extra
+    parents = _connected_parents(hips, calibration, rig, action, slot, visual) if connected else None
+    if parents is not None:
+        ancestors, source_parent, unbound_below_source = parents
+    if parents is not None and evaluation_mode != "FCURVE":
         unbound = get_clip_property(action, slot, _UNBOUND_HIPS_PARENT)
-        if parent and (evaluation_mode == "AUTO" or unbound == parent.name or source_parent):
+        for parent in ancestors:
+            if parent.name in calibration.rig_to_human:
+                continue
+            if evaluation_mode != "AUTO" and unbound != parent.name and not source_parent:
+                continue
             channels = bone_channels(parent, "location", 3, fcurves)
+            if len(ancestors) > 1 and not any(_curve_may_vary(curve) for curve in channels if curve):
+                continue
             if any(channels) and (visual or not unbound or _translation_changes(channels, None)):
                 root = _travel_root(parent, rig, fcurves, is_active)
+                if root:
+                    break
         if root and not visual:
             motion[hips.name].location = channels
             motion[hips.name].location_default = tuple(root.location)
@@ -660,6 +719,8 @@ def prepare_humanoid_export_pose(
         calibration, extra, translated, names, locations, include_ik_goals, use_tdof, bool(scaled), is_active,
         travel_root=root.name if root else None,
         source_parent=source_parent,
+        unbound_below_source=unbound_below_source,
+        inseparable_travel=connected and parents is None,
     )
     return pose, motion, visual, relevant_bones
 
@@ -934,6 +995,8 @@ class _HumanoidExportPose:
     is_active: bool
     travel_root: str | None
     source_parent: str | None = None
+    unbound_below_source: tuple[str, ...] = ()
+    inseparable_travel: bool = False
     review_limbs: bool = False
     travel_blocker: str | None = None
     hips_moved: bool = False
@@ -1013,6 +1076,10 @@ def _sample_visual_humanoid(
     reference_inverse: Matrix | None = None
     hips_name = calibration.bone_map["Hips"]
     hips_reference = None
+    spacer_rest = {}
+    for name in pose.unbound_below_source:
+        bone = armature.data.bones[name]
+        spacer_rest[name] = bone.parent.matrix_local.inverted_safe() @ bone.matrix_local
 
     def travel_head(hips):
         if not pose.source_parent:
@@ -1042,6 +1109,10 @@ def _sample_visual_humanoid(
         delta = None if world == reference else reference_inverse @ evaluated.matrix_world
         if hips_reference is not None:
             hips = evaluated.pose.bones[hips_name]
+            if spacer_rest and not pose.inseparable_travel:
+                pose.inseparable_travel = any(
+                    _spacer_moved(evaluated.pose.bones[name], rest) for name, rest in spacer_rest.items()
+                )
             head = travel_head(hips)
             if not pose.hips_moved and (evaluated.matrix_world @ head - hips_reference).length > 1e-6:
                 pose.hips_moved = True
@@ -1346,12 +1417,18 @@ def verify_connected_travel(
     hips = armature.pose.bones[name]
     if not hips.bone.use_connect or name in pose.extra:
         return False
+    if pose.inseparable_travel or (
+        pose.unbound_below_source
+        and _spacers_may_move(armature, set(pose.unbound_below_source), fcurves, pose.is_active)
+    ):
+        pose.travel_blocker = _TRAVEL_BLOCKER
+        return False
     if visual and preflight:
         carrier = not action_has_multiple_layers(action) and _has_direct_travel_carrier(
             armature, hips, fcurves, frames, pose.source_parent,
         )
     else:
-        carrier = pose.hips_moved if visual else pose.travel_root
+        carrier = pose.hips_moved if visual else bool(pose.travel_root)
     if carrier:
         return False
     record = snapshot["groups"].get("root_t") if snapshot else None
@@ -1391,7 +1468,10 @@ def verify_connected_travel(
         ):
             pose.travel_blocker = _TRAVEL_BLOCKER
             return False
-    return _restore_connected_travel(armature, pose, motion, fcurves, record, fingerprint, visual=visual)
+    verified = _restore_connected_travel(armature, pose, motion, fcurves, record, fingerprint, visual=visual)
+    # An uncertain carrier still needs the safety checks above, but preflight
+    # cannot promise source reuse until visual sampling establishes stationarity.
+    return verified and carrier is not None
 
 
 def _restore_connected_travel(armature, pose, motion, fcurves, record, fingerprint, *, visual=False):

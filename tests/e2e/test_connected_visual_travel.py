@@ -12,12 +12,14 @@ from dotanim.pipeline.options import ExportOptions
 from dotanim.pipeline.service import export_anim_file
 from dotanim.pipeline.source_fidelity import clear_source_fidelity
 from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
-from dotanim.platform.clip_properties import CLIP_FRAME_START_KEY, set_clip_property
+from dotanim.platform.clip_properties import CLIP_FRAME_START_KEY, CONFLICTING_BONE_PATHS, set_clip_property
 from dotanim.state.rig_profile import set_stored_bone_map
 
 
 class ConnectedFixture:
     bound_parent = False
+    spacers = ()
+    bound_spacer = False
 
     def setUp(self):
         super().setUp()
@@ -27,6 +29,11 @@ class ConnectedFixture:
             bones = self.arm.data.edit_bones
             parent = bones.new('Carrier')
             parent.head, parent.tail = (0, 0, -1), bones['Hips'].head
+            for name in self.spacers:
+                spacer = bones.new(name)
+                spacer.head, spacer.tail = (0, 0, -.5), bones['Hips'].head
+                spacer.parent = parent
+                parent = spacer
             bones['Hips'].parent = parent
             bones['Hips'].use_connect = True
         finally:
@@ -38,6 +45,9 @@ class ConnectedFixture:
         if self.bound_parent:
             position = tuple([Keyframe(0, 0), Keyframe(1, end)] for end in (0, 0, .125))
             clip.transform_tracks.append(TransformTrack('Rig/Carrier', position=position))
+            if self.bound_spacer:
+                position = tuple([Keyframe(0, 0), Keyframe(1, end)] for end in (.0625, 0, 0))
+                clip.transform_tracks.append(TransformTrack('Rig/Carrier/SpacerA/Lower', position=position))
             tracks.append(FloatTrack('', 'Spine Front-Back', 95, [Keyframe(0, 0), Keyframe(1, 0)]))
         self.import_clip(clip)
         self.action = self.arm.animation_data.action
@@ -46,11 +56,13 @@ class ConnectedFixture:
         self.original = self.source.read_bytes()
         precision.Precision.animate_helper(self, 60)
 
-    def export_copy(self, mode, **kwargs):
+    def export_copy(self, mode, *, external_travel=False, **kwargs):
         options = ExportOptions(evaluation_mode=mode, include_ik_goals=False, **kwargs)
         plan = inspect_export_plan(self.action, self.arm, self.source, options=options)
         self.assertEqual(plan.evaluation_mode, 'VISUAL')
         self.assertTrue(plan.can_overwrite, plan.all_blocked_sections)
+        if external_travel:
+            self.assertNotIn('root_t', {entry.group for entry in plan.reused_groups})
         output = self.directory / f'{mode}.anim'
         result = export_anim_file(self.action, self.arm, output, options=options, update_source_link=False)
         self.assertNotIn('connected Hips travel', str(result.warnings))
@@ -71,6 +83,7 @@ class ConnectedFixture:
         options = ExportOptions(evaluation_mode=mode, include_ik_goals=False)
         plan = inspect_export_plan(self.action, self.arm, self.source, options=options)
         self.assertFalse(plan.can_overwrite)
+        self.assertNotIn('root_t', {entry.group for entry in plan.reused_groups})
         self.assertIn('connected Hips travel', str(plan.all_blocked_sections))
         clip = export_humanoid_clip(self.action, self.arm, auto_tpose=None, evaluation_mode=mode)
         self.assertIn('connected Hips travel', str(clip.unsupported_sections))
@@ -132,7 +145,7 @@ class ConnectedVisualTravel(ConnectedFixture, legacy.ClipFixture):
         scale = precision.Precision.calibrate(self).human_scale
         self.key_location(owner, end=-.25 * scale)
         for mode in ('AUTO', 'DEPSGRAPH'):
-            clip = self.export_copy(mode)
+            clip = self.export_copy(mode, external_travel=True)
             precision.Precision.check_roll(self, clip, 60)
             self.assertFalse(any(t.path.split('/')[-1] == 'Carrier' for t in clip.transform_tracks))
             keys, = [t.keyframes for t in clip.float_tracks if t.attribute == 'RootT.x']
@@ -171,6 +184,9 @@ class BoundParentTravel(ConnectedFixture, legacy.ClipFixture):
     bound_parent = True
 
     def check_parent(self, clip):
+        if self.bound_spacer:
+            lower, = [t for t in clip.transform_tracks if t.path == 'Rig/Carrier/SpacerA/Lower']
+            self.assertAlmostEqual(lower.position[0][-1].value, .0625, places=6)
         parent, = [t for t in clip.transform_tracks if t.path == 'Rig/Carrier']
         for keys, end in zip(parent.position, (0, 0, .125), strict=True):
             self.assertAlmostEqual(keys[0].value, 0, places=6)
@@ -197,7 +213,7 @@ class BoundParentTravel(ConnectedFixture, legacy.ClipFixture):
         self.key_location(owner, end=-.25 * precision.Precision.calibrate(self).human_scale)
         for mode in ('AUTO', 'DEPSGRAPH'):
             with self.subTest(mode=mode):
-                clip = self.export_copy(mode)
+                clip = self.export_copy(mode, external_travel=True)
                 self.check_parent(clip)
                 self.assertFalse(any(t.path.split('/')[-1] == 'Mover' for t in clip.transform_tracks))
                 precision.Precision.check_roll(self, clip, 60)
@@ -223,3 +239,86 @@ class BoundParentTravel(ConnectedFixture, legacy.ClipFixture):
         finally:
             bpy.ops.object.mode_set(mode='OBJECT')
         self.check_external_carrier(self.arm.pose.bones['Mover'])
+
+
+class SingleSpacerTravel(BoundParentTravel):
+    spacers = ('Spacer',)
+
+    def test_stationary_keys_allow_reuse(self):
+        self.key_location(self.arm.pose.bones['Spacer'], end=0)
+        self.check_independent_travel('AUTO')
+
+    def test_moving_spacer_blocks_even_with_armature_travel(self):
+        self.key_location(self.arm.pose.bones['Spacer'], end=.1)
+        for mode in ('AUTO', 'DEPSGRAPH', 'FCURVE'):
+            self.assert_blocked(mode)
+        self.key_location(self.arm, end=-.25)
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            self.assert_blocked(mode)
+
+    def test_between_key_motion_blocks_overwrite(self):
+        spacer = self.arm.pose.bones['Spacer']
+        self.key_location(spacer, end=0)
+        path = spacer.path_from_id('location')
+        curve = next(c for c in iter_slot_fcurves(self.action, self.slot) if c.data_path == path)
+        key = curve.keyframe_points[0]
+        key.interpolation = 'BEZIER'
+        key.handle_right_type = 'FREE'
+        key.handle_right.y = .25
+        curve.update()
+        self.assertGreater(curve.evaluate(2), .01)
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            self.assert_blocked(mode)
+
+    def test_rest_offset_blocks_overwrite(self):
+        self.arm.pose.bones['Spacer'].location.x = .1
+        bpy.context.view_layer.update()
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            self.assert_blocked(mode)
+
+    def test_nested_mover_above_source(self):
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            bones = self.arm.data.edit_bones
+            child = bones['Carrier']
+            for name in ('UpperSpacer', 'Mover', 'Top'):
+                parent = bones.new(name)
+                parent.head, parent.tail = (0, 0, 0), (0, 1, 0)
+                child.parent = parent
+                child = parent
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        self.edit_hips()
+        self.check_external_carrier(self.arm.pose.bones['Mover'])
+
+    def test_constrained_spacer_blocks_overwrite(self):
+        target = self.object('Target', None)
+        self.key_location(target, end=.1)
+        constraint = self.arm.pose.bones['Spacer'].constraints.new('COPY_LOCATION')
+        constraint.target = target
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            self.assert_blocked(mode)
+
+    def test_driven_spacer_blocks_overwrite(self):
+        self.arm.pose.bones['Spacer'].driver_add('location', 2).driver.expression = 'frame * .01'
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            self.assert_blocked(mode)
+
+    def test_ambiguous_owners_block_overwrite(self):
+        set_clip_property(self.action, self.slot, CONFLICTING_BONE_PATHS, '{"Carrier":"Missing"}')
+        for mode in ('AUTO', 'DEPSGRAPH', 'FCURVE'):
+            self.assert_blocked(mode)
+
+
+class StackedSpacerTravel(BoundParentTravel):
+    spacers = ('SpacerA', 'SpacerB')
+
+    def test_upper_spacer_motion_blocks_overwrite(self):
+        self.key_location(self.arm.pose.bones['SpacerA'], end=.1)
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            self.assert_blocked(mode)
+
+
+class MultipleSourceTravel(StackedSpacerTravel):
+    spacers = ('SpacerA', 'Lower', 'SpacerB')
+    bound_spacer = True
