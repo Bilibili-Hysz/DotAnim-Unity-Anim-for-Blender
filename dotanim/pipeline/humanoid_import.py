@@ -8,6 +8,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import pairwise
+import json
 from math import isfinite
 
 import bpy
@@ -47,6 +48,7 @@ from ..platform.action_io import (
 )
 from ..platform.clip_properties import (
     EXTRA_MAPPED,
+    IMPORTED_TRANSFORM_BONES,
     TRANSLATED_BONES,
     set_clip_property,
 )
@@ -712,6 +714,8 @@ def _import_clip(clip: AnimClipIR, armature_obj: bpy.types.Object, request: Huma
                 include_integer_ticks=not request.exact_source,
                 linear_samples=request.linear_samples,
             )
+            # An empty list proves that no Transform was bound, even after the export link changes.
+            set_clip_property(action, slot, IMPORTED_TRANSFORM_BONES, json.dumps(sorted(extra)))
             if mapped_extras := extra.intersection(calibration.rig_to_human):
                 set_clip_property(action, slot, EXTRA_MAPPED, dict.fromkeys(mapped_extras, True))
             parent = top_hips_parent(hips, calibration) if hips.bone.use_connect else None

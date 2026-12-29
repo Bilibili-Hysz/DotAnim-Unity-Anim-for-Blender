@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Connected Hips travel must survive visual evaluation of a serial twist."""
 
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 from .helpers import bpy
 from . import test_free_precision_wave2 as precision
 import blender_dotanim_e2e_test as legacy
@@ -11,8 +15,10 @@ from dotanim.pipeline.humanoid_pipeline import export_humanoid_clip
 from dotanim.pipeline.options import ExportOptions
 from dotanim.pipeline.service import export_anim_file
 from dotanim.pipeline.source_fidelity import clear_source_fidelity
-from dotanim.platform.action_io import active_action_slot, iter_slot_fcurves
-from dotanim.platform.clip_properties import CLIP_FRAME_START_KEY, CONFLICTING_BONE_PATHS, set_clip_property
+from dotanim.platform.action_io import active_action_slot, ensure_slot_channelbag, iter_slot_fcurves
+from dotanim.platform.clip_properties import (
+    CLIP_FRAME_START_KEY, CONFLICTING_BONE_PATHS, IMPORTED_TRANSFORM_BONES, get_clip_property, set_clip_property,
+)
 from dotanim.state.rig_profile import set_stored_bone_map
 
 
@@ -79,8 +85,8 @@ class ConnectedFixture:
             self.assertAlmostEqual(first.value, start if track.attribute == 'RootT.x' else 0, places=6)
             self.assertAlmostEqual(last.value, end if track.attribute == 'RootT.x' else 0, places=6)
 
-    def assert_blocked(self, mode):
-        options = ExportOptions(evaluation_mode=mode, include_ik_goals=False)
+    def assert_blocked(self, mode, **kwargs):
+        options = ExportOptions(evaluation_mode=mode, include_ik_goals=False, **kwargs)
         plan = inspect_export_plan(self.action, self.arm, self.source, options=options)
         self.assertFalse(plan.can_overwrite)
         self.assertNotIn('root_t', {entry.group for entry in plan.reused_groups})
@@ -192,16 +198,39 @@ class BoundParentTravel(ConnectedFixture, legacy.ClipFixture):
             self.assertAlmostEqual(keys[0].value, 0, places=6)
             self.assertAlmostEqual(keys[-1].value, end, places=6)
 
-    def check_independent_travel(self, mode):
-        options = ExportOptions(evaluation_mode=mode, include_ik_goals=False)
+    def check_independent_travel(self, mode, *, extras=True):
+        options = ExportOptions(evaluation_mode=mode, include_ik_goals=False, include_extra_transforms=extras)
         plan = inspect_export_plan(self.action, self.arm, self.source, options=options)
         self.assertEqual(plan.evaluation_mode, 'VISUAL')
         self.assertTrue(plan.can_overwrite, plan.all_blocked_sections)
         self.assertIn('root_t', {entry.group for entry in plan.reused_groups})
         export_anim_file(self.action, self.arm, self.source, options=options)
         clip = parse_anim_file(self.source)
-        self.check_parent(clip)
         self.check_travel(clip, 0, .5, 1)
+        if extras:
+            self.check_parent(clip)
+        else:
+            self.assertFalse(clip.transform_tracks)
+            self.assertIsNone(get_clip_property(self.action, self.slot, CONFLICTING_BONE_PATHS))
+
+    def test_consecutive_exports_with_extras(self):
+        self.check_independent_travel('AUTO')
+        self.check_independent_travel('AUTO')
+
+    def test_consecutive_exports_without_extras(self):
+        self.check_independent_travel('AUTO', extras=False)
+        self.check_independent_travel('AUTO', extras=False)
+
+    def test_toggle_extras_between_exports(self):
+        self.check_independent_travel('AUTO')
+        self.check_independent_travel('AUTO', extras=False)
+        self.check_independent_travel('AUTO')
+
+    def test_edited_hips_after_omitting_extras(self):
+        self.check_independent_travel('AUTO', extras=False)
+        self.original = self.source.read_bytes()
+        self.edit_hips()
+        self.assert_blocked('AUTO', include_extra_transforms=False)
 
     def test_auto_keeps_both_tracks(self):
         self.check_independent_travel('AUTO')
@@ -243,6 +272,40 @@ class BoundParentTravel(ConnectedFixture, legacy.ClipFixture):
 
 class SingleSpacerTravel(BoundParentTravel):
     spacers = ('Spacer',)
+
+    def test_imported_owners_are_scoped_to_the_rig(self):
+        if hasattr(self.action, 'slots'):
+            other, _ = ensure_slot_channelbag(self.action, 'OBJECT', 'Other')
+            self.assertIsNone(get_clip_property(self.action, other, IMPORTED_TRANSFORM_BONES))
+            set_clip_property(self.action, other, IMPORTED_TRANSFORM_BONES, '[]')
+        owners = get_clip_property(self.action, self.slot, IMPORTED_TRANSFORM_BONES)
+        self.assertEqual(json.loads(owners), ['Carrier'])
+
+    def test_legacy_unknown_ancestor_blocks_overwrite(self):
+        set_clip_property(self.action, self.slot, IMPORTED_TRANSFORM_BONES, None)
+        set_clip_property(self.action, self.slot, CONFLICTING_BONE_PATHS, None)
+        for mode in ('AUTO', 'DEPSGRAPH', 'FCURVE'):
+            self.assert_blocked(mode)
+
+    def test_reload_after_omitting_extras(self):
+        with TemporaryDirectory() as directory:
+            self.source = Path(directory) / 'linked.anim'
+            self.check_independent_travel('AUTO', extras=False)
+            owners = get_clip_property(self.action, self.slot, IMPORTED_TRANSFORM_BONES)
+            self.assertEqual(json.loads(owners), ['Carrier'])
+            name = self.arm.name
+            blend = str(Path(directory) / 'travel.blend')
+            self.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True), {'FINISHED'})
+            # Release the fixture's Blender IDs before opening the new file invalidates them.
+            self.doCleanups()
+            self.assertEqual(bpy.ops.wm.open_mainfile(filepath=blend), {'FINISHED'})
+            self.arm = bpy.data.objects[name]
+            self.addCleanup(bpy.data.armatures.remove, self.arm.data)
+            self.addCleanup(bpy.data.objects.remove, self.arm, do_unlink=True)
+            self.action = self.arm.animation_data.action
+            self.slot = active_action_slot(self.arm)
+            self.assertEqual(get_clip_property(self.action, self.slot, IMPORTED_TRANSFORM_BONES), owners)
+            self.check_independent_travel('AUTO', extras=False)
 
     def test_stationary_keys_allow_reuse(self):
         self.key_location(self.arm.pose.bones['Spacer'], end=0)

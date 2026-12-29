@@ -28,6 +28,7 @@ SLOT_METADATA = "dotanim_slot_clip_metadata"
 LEGACY_OBJECT_ACTIONS = "dotanim_child_actions"
 HIERARCHY_SLOTS = "dotanim_hierarchy_slots"
 UNBOUND_HIPS_PARENT = "dotanim_unbound_hips_parent"
+IMPORTED_TRANSFORM_BONES = "dotanim_imported_transform_bones"
 SIZE_KEY = "dotanim_source_fidelity_sizes"
 COMPANION_BACKUP = "dotanim_studio_is_backup"
 COMPANION_PREVIEW = "dotanim_studio_is_preview"
@@ -98,6 +99,7 @@ BLEND_PROPERTY_SPECS: tuple[BlendPropertySpec, ...] = (
     BlendPropertySpec(LEGACY_OBJECT_ACTIONS, "Action", 0, "metadata_json", True, "Child Actions for flat hierarchies"),
     BlendPropertySpec(HIERARCHY_SLOTS, "Action", 0, "metadata_json", True, "Original hierarchy paths by slot"),
     BlendPropertySpec(UNBOUND_HIPS_PARENT, "Action/Slot", 0, "scalar_flag", True, "Unanimated parent of connected hips"),
+    BlendPropertySpec(IMPORTED_TRANSFORM_BONES, "Action/Slot", 1, "metadata_json", False, "Transform owners at Humanoid import"),
     BlendPropertySpec(SIZE_KEY, "Action", 0, "metadata_json", True, "Encoded snapshot lengths by slot"),
     BlendPropertySpec(COMPANION_BACKUP, "Action", 0, "scalar_flag", True, "Companion backup marker"),
     BlendPropertySpec(COMPANION_PREVIEW, "Action", 0, "scalar_flag", True, "Companion preview marker"),

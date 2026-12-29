@@ -63,6 +63,7 @@ from ..platform.clip_properties import (
     BINDING_METADATA,
     CLIP_TYPE_KEY,
     CONFLICTING_BONE_PATHS,
+    IMPORTED_TRANSFORM_BONES,
     EXTRA_MAPPED,
     SETTINGS,
     TRANSLATED_BONES,
@@ -473,8 +474,8 @@ def _translation_only_basis(basis):
     )
 
 
-def _source_bones(rig, action, slot) -> set[str] | None:
-    """Return explicit Transform owners, or None for ambiguous bindings."""
+def _source_bones(rig, action, slot, imported) -> set[str] | None:
+    """Validate published paths, using them for ownership only on legacy imports."""
     bindings = get_clip_property(action, slot, CONFLICTING_BONE_PATHS)
     owners = set()
     if bindings is not None:
@@ -489,33 +490,43 @@ def _source_bones(rig, action, slot) -> set[str] | None:
             if not target or not isinstance(path, str) or resolve_bone_name(rig, path) != target:
                 return None
             owners.add(target)
-    return owners
+    if imported is None:
+        return owners
+    try:
+        names = json.loads(imported)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(names, list) or not all(isinstance(name, str) and name in rig.bones for name in names):
+        return None
+    return set(names)
 
 
-def _has_source_parent(parent, owners, action, slot):
-    """Older imports can omit nonconflicting paths. Only a known unbound parent is new travel."""
-    if parent.name in owners:
-        return True
-    unbound = get_clip_property(action, slot, _UNBOUND_HIPS_PARENT)
-    if unbound is not None:
-        return unbound != parent.name
+def _has_import_evidence(action, slot):
     return (
         get_clip_property(action, slot, CLIP_TYPE_KEY) is not None
         or get_clip_property(action, slot, BINDING_METADATA) is not None
         or (SOURCE_FIDELITY_KEY in action and inspect_source_fidelity(action, slot).state != "NONE")
+        or get_source_path(action, slot) is not None
     )
 
 
 def _connected_parents(hips, calibration, rig, action, slot, visual):
     """Split the full Hips ancestry at its highest imported Transform."""
     chain = hips.parent_recursive
-    owners = _source_bones(rig, action, slot)
+    imported = get_clip_property(action, slot, IMPORTED_TRANSFORM_BONES)
+    owners = _source_bones(rig, action, slot, imported)
     if owners is None:
         return None
-    # Only a direct top parent has the legacy unbound marker.
     parent = top_hips_parent(hips, calibration)
-    if parent and _has_source_parent(parent, owners, action, slot):
-        owners.add(parent.name)
+    if imported is None:
+        # Older imports can omit nonconflicting paths. The unbound marker proves
+        # ownership for a direct top parent only, never for a longer chain.
+        unbound = get_clip_property(action, slot, _UNBOUND_HIPS_PARENT)
+        if unbound is not None or _has_import_evidence(action, slot):
+            if parent and parent.name != unbound:
+                owners.add(parent.name)
+            elif len(chain) > 1 and not owners:
+                return None
     for index in reversed(range(len(chain))):
         if chain[index].name in owners:
             below = tuple(b.name for b in chain[:index] if b.name not in owners)
