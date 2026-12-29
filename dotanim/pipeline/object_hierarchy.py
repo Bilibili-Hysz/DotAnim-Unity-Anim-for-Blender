@@ -42,12 +42,14 @@ from .track_codec import (
     export_blendshapes,
     export_object_transform,
     has_curve_modifiers,
+    has_linear_transform,
     import_blendshapes,
     import_hierarchy_transforms,
     object_camera_axes,
     object_rotation_channels,
     polar_rotation_scale,
     shape_key_binding,
+    shear_reporter,
 )
 from .visual_binding import active_driver_channels, slot_fcurves, visual_evaluation
 
@@ -137,7 +139,7 @@ def import_hierarchy_clip(
     return action
 
 
-def _visual_objects(rig, bindings, curves, mode):
+def _visual_objects(root, rig, bindings, curves, mode):
     result = {}
     for path, obj in rig.objects.items():
         drivers = active_driver_channels(obj.animation_data)
@@ -160,6 +162,15 @@ def _visual_objects(rig, bindings, curves, mode):
         }
         fields = {field: [] for field, names in properties.items() if constrained or paths.intersection(names)}
         if fields:
+            # The root excludes its parent inverse. A translation alone shifts
+            # keyed positions, while a linear inverse requires the full TRS.
+            if (
+                obj != root and obj.parent and obj.parent_type == "OBJECT"
+                and has_linear_transform(obj.matrix_parent_inverse)
+            ):
+                fields = {field: [] for field in properties}
+                coupled = (*properties["rotation"], *properties["scale"])
+                properties["rotation"] = properties["scale"] = coupled
             cycles = {}
             for field in fields:
                 group = [curve for (name, _), curve in curves.get(obj, {}).items() if name in properties[field]]
@@ -202,7 +213,7 @@ def _signed_scale(evaluated, matrix, is_root):
 
 def _sample_hierarchy(
     clip, root, rig, bindings, curves, objects, shapes, scene, start, fps, frame_range,
-    preserve_imported_paths, original_paths,
+    preserve_imported_paths, original_paths, on_shear,
 ):
     grid = visual_grid(
         [curve for group in curves.values() for curve in group.values()],
@@ -227,7 +238,9 @@ def _sample_hierarchy(
                 else:
                     if obj in rotations:
                         channels["rotation"] = rotations.pop(obj)
-                    quat, scale = polar_rotation_scale(matrix, evaluated.scale * evaluated.delta_scale)
+                    quat, scale = polar_rotation_scale(
+                        matrix, evaluated.scale * evaluated.delta_scale, on_shear=on_shear,
+                    )
                 sample = blender_local_trs_to_unity(
                     tuple(matrix.translation), quat, scale, **object_camera_axes(obj, root)
                 )
@@ -272,7 +285,7 @@ def hierarchy_export_channels(
     active = is_active_action(root, action, slot)
     bindings = hierarchy_bindings(action, rig.objects, slot, include_live=active)
     curves = {obj: slot_fcurves(*binding) for obj, binding in bindings.items()}
-    objects = _visual_objects(rig, bindings, curves, evaluation_mode) if include_extra_transforms else {}
+    objects = _visual_objects(root, rig, bindings, curves, evaluation_mode) if include_extra_transforms else {}
     shapes = {}
     if include_blendshapes:
         for mesh in rig.meshes.values():
@@ -308,10 +321,12 @@ def export_hierarchy_clip(
     visual_frame_range,
     scene,
     context: ExportBuildContext | None = None,
+    warn=None,
     include_activation_tracks=False,
 ):
     """Collect relative transforms and Shape Keys across the selected clip and live child bindings."""
     clip = AnimClipIR(action.name, clip_type, rate)
+    on_shear = shear_reporter(clip, warn)
     active, bindings, curves, objects, shapes = hierarchy_export_channels(
         action, root, rig, slot, evaluation_mode, include_extra_transforms, include_blendshapes, include_live_shapekeys,
     )
@@ -319,7 +334,7 @@ def export_hierarchy_clip(
     if objects or shapes:
         _sample_hierarchy(
             clip, root, rig, bindings, curves, objects, shapes, scene, frame_start, fps, visual_frame_range,
-            preserve_imported_paths, original_paths,
+            preserve_imported_paths, original_paths, on_shear,
         )
     if include_extra_transforms:
         for path, obj in rig.objects.items():
@@ -329,10 +344,12 @@ def export_hierarchy_clip(
             track = export_object_transform(
                 obj,
                 curves[obj],
-                rate,
+                fps,
                 frame_start,
                 is_active=is_active_action(obj, *bindings[obj]),
                 hierarchy_root=root,
+                sample_rate=rate,
+                on_shear=on_shear,
                 frame_range=bounds,
                 sample_cycles=visual_frame_range is not None,
             )
@@ -344,7 +361,7 @@ def export_hierarchy_clip(
             export_blendshapes(
                 rig,
                 action,
-                rate,
+                fps,
                 frame_start,
                 sampled_shapes=shapes,
                 preserve_imported_paths=preserve_imported_paths,
@@ -367,7 +384,7 @@ def export_hierarchy_clip(
         context=context,
     )
     activation, editable, blockers = export_activation_tracks(
-        action, root, rig, slot, rate=rate, frame_start=frame_start,
+        action, root, rig, slot, rate=fps, frame_start=frame_start,
         include_activation_tracks=include_activation_tracks, scene=scene,
     )
     clip.float_tracks.extend(activation)

@@ -666,6 +666,7 @@ def restore_clip_metadata(
     encoded_motion: Iterable[str] = (),
     include_tdof: bool = True,
     goal_source_rate: float | None = None,
+    source_fps: float | None = None,
     context: ExportBuildContext | None = None,
 ) -> None:
     clip.events = list(_inspector_events(action, slot, clip=clip))
@@ -686,6 +687,7 @@ def restore_clip_metadata(
         set(solved_ik_goals),
         include_tdof,
         goal_source_rate,
+        source_fps if source_fps is not None else clip.sample_rate,
         context,
     )
     _restore_settings(action, clip, set(encoded_motion), slot)
@@ -947,6 +949,7 @@ def _restore_floats(
     solved_ik_goals,
     include_tdof,
     goal_source_rate,
+    source_fps,
     context: ExportBuildContext | None = None,
 ):
     existing = {_float_binding(t) for t in clip.float_tracks}
@@ -970,8 +973,8 @@ def _restore_floats(
             if track.attribute in IK_GOAL_ATTRS:
                 if not include_ik_goals or track.attribute[:-3] in solved_ik_goals:
                     continue
-                if goal_source_rate and goal_source_rate != clip.sample_rate:
-                    factor = goal_source_rate / clip.sample_rate
+                if goal_source_rate and goal_source_rate != source_fps:
+                    factor = goal_source_rate / source_fps
                     for point in track.keyframes:
                         point.time *= factor
                         point.in_slope /= factor

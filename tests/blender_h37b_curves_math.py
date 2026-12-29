@@ -91,8 +91,9 @@ class BlenderCurves(unittest.TestCase):
             root = next(t for t in clip.float_tracks if t.attribute == 'RootT.x')
             if bounds is None:
                 self.assertEqual(root.post_infinity, 1)
-            service._sample_crop_clip_range(clip, 0, 6 / 30, zero_origin=True)
-            self.assertAlmostEqual(evaluate_curve(root.keyframes, 4 / 30), -1, places=5)
+            fps = bpy.context.scene.render.fps / bpy.context.scene.render.fps_base
+            service._sample_crop_clip_range(clip, 0, 6 / fps, zero_origin=True)
+            self.assertAlmostEqual(evaluate_curve(root.keyframes, 4 / fps), -1, places=5)
 
 
 if __name__ == '__main__':

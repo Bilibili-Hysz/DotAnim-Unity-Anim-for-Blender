@@ -353,7 +353,7 @@ def _is_non_identity(mat: Mat4) -> bool:
     return any(abs(mat[r][c] - float(r == c)) > 1e-7 for r in range(4) for c in range(4))
 
 
-def _has_linear_transform(mat: Mat4) -> bool:
+def has_linear_transform(mat: Mat4 | Matrix) -> bool:
     return any(abs(mat[r][c] - float(r == c)) > 1e-7 for r in range(3) for c in range(3))
 
 
@@ -439,8 +439,11 @@ def _parent_scale_factors(matrix, rotation, animated_rotation):
             abs(gram[i][j] - (gram[0][0] if i == j else 0.0)) > 1e-7 * gram[0][0] for i in range(3) for j in range(3)
         ):
             return None
-    _, _, factors = decompose_trs(mat4_mul(matrix, compose_trs((0.0, 0.0, 0.0), rotation, _UNIT_SCALE)))
-    return factors
+    basis = mat4_mul(matrix, compose_trs((0.0, 0.0, 0.0), rotation, _UNIT_SCALE))
+    # Under shear, the polar factor itself depends on the animated scale.
+    axes = mat3_polar_rotation(basis)
+    factors = _project_scale(basis, axes)
+    return None if _has_shear(basis, axes, factors) else factors
 
 
 def _import_transform(
@@ -584,16 +587,13 @@ def _object_import_rotation(obj, assign, has_rot, rotation_mode):
     return mode, delta_rotation
 
 
-def _apply_parent_matrix(matrix, has_linear, position, rotation, scale):
+def _apply_parent_matrix(matrix, has_linear, position, rotation, scale, *, on_shear=None):
     if not has_linear:
         translated = tuple(value + row[3] for value, row in zip(position, matrix[:3], strict=True))
         return translated, rotation, scale
-    # Factor the parent and rotation before applying the signed local scale.
-    # Otherwise decomposition moves reflections to X and adds a half-turn
-    # which cannot be written when the source has no rotation channel.
-    basis = mat4_mul(matrix, compose_trs(position, rotation, _UNIT_SCALE))
-    position, rotation, factors = decompose_trs(basis)
-    return position, rotation, tuple(a * b for a, b in zip(scale, factors, strict=True))
+    basis = mat4_mul(matrix, compose_trs(position, rotation, scale))
+    rotation, scale = polar_rotation_scale(basis, scale, on_shear=on_shear)
+    return tuple(row[3] for row in basis[:3]), rotation, scale
 
 
 def _object_import_defaults(obj, delta_rotation, parent_inv, has_linear, euler, euler_order, camera):
@@ -626,6 +626,7 @@ def _object_transform_sampler(
     enabled,
     axis_modes,
     editable_rate,
+    on_shear,
 ):
     default_pos, default_rot, default_euler, default_scale = defaults
     delta_location, delta_scale, base_scale = offsets
@@ -645,7 +646,9 @@ def _object_transform_sampler(
             quat = default_rot
         b_pos, b_rot, b_scl = unity_local_trs_to_blender(pos, quat, scale, **camera)
         if has_parent_inv:
-            b_pos, b_rot, b_scl = _apply_parent_matrix(inv_parent_inv, has_linear_inverse, b_pos, b_rot, b_scl)
+            b_pos, b_rot, b_scl = _apply_parent_matrix(
+                inv_parent_inv, has_linear_inverse, b_pos, b_rot, b_scl, on_shear=on_shear
+            )
         channels: PoseChannels = {}
         if has_linear_inverse or has_pos:
             channels["location"] = tuple(value - delta for value, delta in zip(b_pos, delta_location, strict=True))
@@ -722,6 +725,7 @@ def _import_object_transform(
     include_integer_ticks: bool,
     linear_samples: bool,
     hierarchy_root=None,
+    on_shear=None,
 ) -> None:
     rotation = _aligned_rotation(track, axis_modes)
     has_pos = bool(track.position and any(track.position))
@@ -736,7 +740,7 @@ def _import_object_transform(
     camera = object_camera_axes(obj, hierarchy_root) if hierarchy_root is not None else {}
     parent_inv = _object_parent_inverse(obj, hierarchy_root)
     has_parent_inv = _is_non_identity(parent_inv)
-    has_linear_inverse = _has_linear_transform(parent_inv)
+    has_linear_inverse = has_linear_transform(parent_inv)
     inv_parent_inv = mat4_from_bpy(obj.matrix_parent_inverse.inverted()) if has_parent_inv else IDENTITY_MAT4
 
     parent_inverse = inv_parent_inv, has_parent_inv, has_linear_inverse
@@ -759,6 +763,7 @@ def _import_object_transform(
         enabled=enabled,
         axis_modes=axis_modes,
         editable_rate=rate if linear_samples else None,
+        on_shear=on_shear,
     )
 
     if assign and has_rot:
@@ -959,7 +964,7 @@ def _extra_transform_bounds(clip, differing_modes):
 
 def _write_extra_transforms(
     by_bone, armature_obj, rig, bag, rate, frame_start, clip_bounds, differing_modes, mixed_sources,
-    *, bind_compensation: BindCompensation, **options,
+    *, bind_compensation: BindCompensation, on_shear, **options,
 ):
     for name, track in by_bone.items():
         axis_modes = differing_modes.get(name, {})
@@ -971,6 +976,7 @@ def _write_extra_transforms(
                 rate,
                 frame_start,
                 clip_bounds,
+                on_shear=on_shear,
                 mixed_source=mixed_sources.get(name),
                 axis_modes=axis_modes,
                 **options,
@@ -1105,6 +1111,7 @@ def import_extra_transforms(
         differing_modes,
         mixed_sources,
         bind_compensation=applied,
+        on_shear=shear_reporter(clip, warnings.warn),
         assign=assign,
         rotation_mode=rotation_mode,
         dense_rate=dense_rate,
@@ -1138,6 +1145,7 @@ def import_hierarchy_transforms(
             _import_object_transform(
                 tracks[path], obj, bag, rate, frame_start, bounds, axis_modes=modes.get(path, {}),
                 mixed_source=mixed.get(path),
+                on_shear=shear_reporter(clip, warnings.warn),
                 assign=assign, rotation_mode=rotation_mode, dense_rate=dense_rate,
                 include_integer_ticks=not exact_source, linear_samples=linear_samples, hierarchy_root=root,
             )
@@ -1296,6 +1304,7 @@ def _encode_transform_fields(
     *,
     frame_range: tuple[float, float] | None,
     sample_cycles: bool,
+    sample_rate: float | None,
 ) -> TransformTrack:
     track = TransformTrack(path)
     shared_grid = None
@@ -1306,7 +1315,8 @@ def _encode_transform_fields(
         ):
             # A single Unity section cannot describe different axis modes or periods.
             grid = sampled_range_grid(
-                curves, *frame_range, rate, rate, start=start, eval_quat=evaluate if field == "rotation" else None
+                curves, *frame_range, rate, sample_rate if sample_rate is not None else rate,
+                start=start, eval_quat=evaluate if field == "rotation" else None,
             )
         elif infinity == CLAMPED:
             if shared_grid is None:
@@ -1346,6 +1356,7 @@ def _export_transform(
     bind_rot_offset: Quat | None = None,
     is_active: bool,
     sample_cycles: bool,
+    sample_rate: float | None,
 ) -> TransformTrack | None:
     rotation = rotation_channel(pose_bone)
     groups = {
@@ -1386,22 +1397,51 @@ def _export_transform(
     }
     if not fields:
         return None
-    track = _encode_transform_fields(path, fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles)
-    if has_rot and not sample_cycles:
+    track = _encode_transform_fields(
+        path, fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles, sample_rate=sample_rate,
+    )
+    if has_rot and not sample_cycles and sample_rate in (None, rate):
         rot_basis = (relative_rest, bind_rot_offset) if bind_rot_offset else relative_rest
         _restore_rotation(track, groups[rotation], pose_bone.rotation_mode, rot_basis, rate, start)
     return track
 
 
-def polar_rotation_scale(matrix: Matrix | Mat4, authored_scale: Vec3 | None = None) -> tuple[Quat, Vec3]:
+def shear_reporter(clip: AnimClipIR, warn=None) -> Callable[[], None]:
+    """Disclose the projection once and route it through the source overwrite guard."""
+    message = "Object transform contains shear. Rotation and scale approximate it because TRS cannot store shear."
+
+    def report():
+        if message not in clip.unsupported_sections:
+            clip.unsupported_sections += (message,)
+            if warn is not None:
+                warn(message)
+
+    return report
+
+
+def _project_scale(matrix, rotation) -> Vec3:
+    # Project the original columns onto R so the diagonal of R^T M retains the signs.
+    return tuple(sum(rotation[i][j] * matrix[i][j] for i in range(3)) for j in range(3))
+
+
+def _has_shear(matrix, rotation, scale) -> bool:
+    # Squared Frobenius residual relative to magnitude, with a float32 noise floor.
+    residual = sum((matrix[i][j] - rotation[i][j] * scale[j]) ** 2 for i in range(3) for j in range(3))
+    return residual > 1e-10 * max(1.0, sum(s * s for s in scale))
+
+
+def polar_rotation_scale(
+    matrix: Matrix | Mat4, authored_scale: Vec3 | None = None, *, on_shear: Callable[[], None] | None = None,
+) -> tuple[Quat, Vec3]:
     """Remove shear in Blender axes, undoing authored reflections before finding the rotation."""
     linear = matrix
     if authored_scale is not None and min(authored_scale) < 0:
         signs = tuple(-1 if value < 0 else 1 for value in authored_scale)
         linear = tuple(tuple(matrix[i][j] * signs[j] for j in range(3)) for i in range(3))
     rotation = mat3_polar_rotation(linear)
-    # Project the original columns onto R so the diagonal of RᵀM retains the signs.
-    scale = tuple(sum(rotation[i][j] * matrix[i][j] for i in range(3)) for j in range(3))
+    scale = _project_scale(matrix, rotation)
+    if on_shear is not None and _has_shear(matrix, rotation, scale):
+        on_shear()
     return mat3_to_quat(rotation), scale
 
 
@@ -1415,6 +1455,8 @@ def export_object_transform(
     frame_range: tuple[float, float] | None = None,
     sample_cycles: bool = False,
     hierarchy_root=None,
+    sample_rate: float | None = None,
+    on_shear: Callable[[], None] | None = None,
 ) -> TransformTrack | None:
     rot_channel = rotation_channel(obj)
     active_names = ("location", rot_channel, "scale")
@@ -1427,7 +1469,7 @@ def export_object_transform(
 
     camera = object_camera_axes(obj, hierarchy_root) if hierarchy_root is not None else {}
     parent_inv = _object_parent_inverse(obj, hierarchy_root)
-    write_all = _has_linear_transform(parent_inv)
+    write_all = has_linear_transform(parent_inv)
     position_matrix = mat4_mul(CAMERA_LOCAL_OFFSET_MAT4, parent_inv) if camera.get("parent_is_camera") else parent_inv
     if hierarchy_root is not None:
         offsets = object_delta_channels(obj, is_active=is_active)
@@ -1455,10 +1497,7 @@ def export_object_transform(
             scale = tuple(a * b for a, b in zip(scale, delta_scale, strict=True))
         if write_all:
             local = mat4_mul(parent_inv, compose_trs((0.0, 0.0, 0.0), quat, scale))
-            if hierarchy_root is not None:
-                quat, scale = polar_rotation_scale(local, scale)
-            else:
-                _, quat, scale = decompose_trs(local)
+            quat, scale = polar_rotation_scale(local, scale, on_shear=on_shear)
         return blender_local_trs_to_unity((0.0, 0.0, 0.0), quat, scale, **camera)[1:]
 
     def eval_rotation(frame: float, overrides=None) -> Quat:
@@ -1480,9 +1519,9 @@ def export_object_transform(
         if enabled
     }
     track = _encode_transform_fields(
-        "", fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles
+        "", fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles, sample_rate=sample_rate,
     )
-    if has_rot and not write_all and not sample_cycles and _mixed_rotations:
+    if has_rot and not write_all and not sample_cycles and sample_rate in (None, rate) and _mixed_rotations:
         # Match the import basis even when inactive playback filters outgoing delta channels.
         basis = camera, _object_delta_rotation(obj, obj.rotation_mode)
         _restore_rotation(track, groups[rot_channel], obj.rotation_mode, basis, rate, start)
@@ -1505,6 +1544,7 @@ def export_extra_transforms(
     exclude: set[str] | None = None,
     frame_range: tuple[float, float] | None = None,
     sample_cycles: bool = False,
+    sample_rate: float | None = None,
 ) -> list[TransformTrack]:
     if bind_compensation is None:
         bind_compensation = resolve_bind_compensation(armature_obj, bind_scales, bind_rot_offsets)
@@ -1525,6 +1565,7 @@ def export_extra_transforms(
             bind_rot_offset=bind_compensation.rot_offsets.get(bone.name),
             is_active=is_active,
             sample_cycles=sample_cycles,
+            sample_rate=sample_rate,
         )
         if track is not None:
             if track.scale and (bind := bind_compensation.scales.get(bone.name)):

@@ -130,7 +130,7 @@ from .export_planner import (
     resolve_export_slot,
     resolve_export_type,
 )
-from .generic_pipeline import export_generic_clip, import_generic_clip
+from .generic_pipeline import action_rate, export_generic_clip, import_generic_clip
 from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
 from .options import (
     BatchExportResult,
@@ -871,10 +871,11 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
         clip.settings.loop_time = options.loop_mode == "ON"
     if frame_range is not None:
         origin = export_origin(action, 1.0, slot)
+        source_fps = action_rate(action, None, slot=slot, scene=clip_options["scene"])
         _sample_crop_clip_range(
             clip,
-            (first - origin) / clip.sample_rate,
-            (last - origin) / clip.sample_rate,
+            (first - origin) / source_fps,
+            (last - origin) / source_fps,
             zero_origin=options.zero_origin,
             warn=None if overwrites_source else warnings.append,
             context=context,

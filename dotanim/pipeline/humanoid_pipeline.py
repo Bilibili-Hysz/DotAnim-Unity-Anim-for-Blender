@@ -402,6 +402,7 @@ def _export_keyed_extras(
             track_owners=track_owners,
             bind_compensation=bind_compensation,
             exclude=pose.human_transforms,
+            sample_rate=clip.sample_rate,
             is_active=pose.is_active,
             frame_range=bounds,
             sample_cycles=sample_cycles,
@@ -612,6 +613,8 @@ def export_humanoid_clip(
         raise ValueError("Decoded Humanoid root level requires the matching Action slot")
     if root_level and armature_obj.pose.bones[calibration.bone_map["Hips"]].bone.use_connect:
         raise ValueError("Decoded Humanoid root level requires disconnected Hips")
+    source_fps = action_rate(action, None, slot=metadata_slot, scene=scene)
+    validate_rate(source_fps)
     rate = action_rate(action, sample_rate, slot=metadata_slot, scene=scene)
     validate_rate(rate)
     frame_start = export_origin(action, frame_start, metadata_slot)
@@ -666,15 +669,13 @@ def export_humanoid_clip(
     grid = None
     visual_motion: _VisualMotion = {}
     if visual:
-        rate = action_rate(action, None, slot=metadata_slot, scene=scene)
-        validate_rate(rate)
         grid, samples, visual_motion = _sample_visual_humanoid(
             clip,
             action,
             armature_obj,
             rig,
             pose,
-            rate,
+            source_fps,
             frame_start,
             fold_limb_twist=fold_limb_twist,
             rebalance_parallel_twist=rebalance_parallel_twist,
@@ -683,11 +684,11 @@ def export_humanoid_clip(
             relevant_bones=relevant_bones,
             **extra_options,
         )
-        human_tracks = encode_humanoid_curves(samples, pose.names, pose.locations, grid, rate, frame_start)
+        human_tracks = encode_humanoid_curves(samples, pose.names, pose.locations, grid, source_fps, frame_start)
         _restore_solved_root_level(human_tracks, root_level)
     else:
         warn_fcurve(armature_obj, action, warn, relevant_bones=relevant_bones)
-        if snapshot and all(snapshot_timing_matches(snapshot, rate, frame_start)):
+        if snapshot and rate == source_fps and all(snapshot_timing_matches(snapshot, source_fps, frame_start)):
             source_groups = snapshot["groups"]
         human_tracks, suppressed_goals = _sample_keyed_humanoid(
             armature_obj,
@@ -696,7 +697,7 @@ def export_humanoid_clip(
             local_rest,
             fcurves,
             source_groups,
-            rate,
+            source_fps,
             frame_start,
             original_groups=snapshot["groups"] if snapshot else {},
             root_level=root_level,
@@ -715,7 +716,7 @@ def export_humanoid_clip(
             rig,
             pose,
             fcurves,
-            rate,
+            source_fps,
             frame_start,
             bounds,
             sample_cycles=visual_frame_range is not None,
@@ -727,7 +728,7 @@ def export_humanoid_clip(
         visual_motion,
         fcurves,
         grid,
-        rate,
+        source_fps,
         frame_start,
         frame_range=visual_frame_range if visual else None,
         modifier_frame_range=bounds,
@@ -749,10 +750,11 @@ def export_humanoid_clip(
         encoded_motion=encoded_motion,
         include_tdof=use_tdof,
         goal_source_rate=snapshot["rate"] if snapshot else read_clip_sample_rate(action, metadata_slot),
+        source_fps=source_fps,
         context=context,
     )
     activation, editable, blockers = export_activation_tracks(
-        action, armature_obj, rig, metadata_slot, rate=rate, frame_start=frame_start,
+        action, armature_obj, rig, metadata_slot, rate=source_fps, frame_start=frame_start,
         include_activation_tracks=include_activation_tracks, scene=scene,
     )
     clip.float_tracks.extend(activation)

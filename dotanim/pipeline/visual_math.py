@@ -86,7 +86,9 @@ def orthogonal_quaternion(linear: Matrix, scale: float, axes: tuple[Vector, Vect
     return cast(Quat, tuple(-v for v in q)) if dominant < 0.0 else q
 
 
-def visual_trs(matrix: Matrix, *, bone: bool = False, authored_scale: Vec3 | None = None) -> _TRS:
+def visual_trs(
+    matrix: Matrix, *, bone: bool = False, authored_scale: Vec3 | None = None, on_shear=None,
+) -> _TRS:
     if bone:
         to_pos, to_quat, to_scale = blender_bone_pos_to_unity, blender_bone_quat_to_unity, blender_bone_scale_to_unity
     else:
@@ -100,7 +102,7 @@ def visual_trs(matrix: Matrix, *, bone: bool = False, authored_scale: Vec3 | Non
         )
     # Materialize each row once for polar iteration and column projection.
     rows = tuple(tuple(row) for row in matrix)
-    rotation, scale = polar_rotation_scale(rows, authored_scale)
+    rotation, scale = polar_rotation_scale(rows, authored_scale, on_shear=on_shear)
     return position, to_quat(rotation), to_scale(scale)
 
 
@@ -143,7 +145,7 @@ class VisualTransforms:
     bones: dict[str, VisualTrack]
     root: VisualTrack
 
-    def append(self, evaluated: bpy.types.Object, index: int, *, include_root: bool) -> None:
+    def append(self, evaluated: bpy.types.Object, index: int, *, include_root: bool, on_shear=None) -> None:
         if include_root:
             authored_scale = tuple(evaluated.scale * evaluated.delta_scale)
             # Use the initial object placement as rest. A constant constraint offset
@@ -153,7 +155,7 @@ class VisualTransforms:
                 if evaluated.parent:
                     basis = evaluated.matrix_parent_inverse @ basis
                 self.root.rest = visual_trs(basis, authored_scale=authored_scale)
-            self.root.append(visual_trs(evaluated.matrix_local, authored_scale=authored_scale), index)
+            self.root.append(visual_trs(evaluated.matrix_local, authored_scale=authored_scale, on_shear=on_shear), index)
         for name, track in self.bones.items():
             pb = evaluated.pose.bones[name]
             parent = pb.parent

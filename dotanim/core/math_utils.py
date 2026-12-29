@@ -2,7 +2,7 @@
 """Unity and Blender coordinate, rotation, and curve conversion math."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import atan2, cos, degrees, hypot, inf, isfinite, isinf, radians, sin, sqrt
 from struct import pack, unpack
 
@@ -535,25 +535,90 @@ def unity_keyframes_to_blender_bezier(
     return points
 
 
+def _correct_handle(dx: float, dy: float, span: float) -> _Point:
+    # Blender correct_bezpart shortens each overlong vector proportionally.
+    # Crossing handles inside the segment are valid, even with two unit weights.
+    if dx > span:
+        return span, dy * (span / dx)
+    return max(0.0, dx), dy
+
+
+def _split_at_frame(controls: _Controls, frame: float) -> tuple[_Controls, _Controls]:
+    # With an inverted handle the outer loop lies outside the key interval.
+    # Each interior frame still has a unique parameter on the visible branch.
+    low, high = 0.0, 1.0
+    for _ in range(52):
+        middle = (low + high) / 2
+        before, after = split_bezier(controls, middle)
+        if before[-1][0] < frame:
+            low = middle
+        else:
+            high = middle
+    return before, after
+
+
+def _visible_bezier_points(points: list[BezierPoint], origin: float) -> list[BezierPoint]:
+    """Retain endpoint jumps for raw inverted FREE handles before FCurve.update()."""
+    result = []
+    for right in points:
+        if not result or result[-1].interpolation != "BEZIER":
+            result.append(right)
+            continue
+        left = result[-1]
+        invert_left = left.handle_right[0] < left.frame
+        invert_right = right.handle_left[0] > right.frame
+        if not (invert_left or invert_right):
+            result.append(right)
+            continue
+
+        # Trim just inside the keys so both endpoint values survive conversion
+        # to float32 timestamps alongside the visible cubic.
+        span = right.frame - left.frame
+        gap = max(span * 1e-6, 2 * float32_ulp(max(abs(left.frame - origin), abs(right.frame - origin))))
+        if gap * 2 >= span:
+            result.append(right)
+            continue
+        a, d = (left.frame, left.value), (right.frame, right.value)
+        b, c = left.handle_right, right.handle_left
+        if b[0] > d[0]:
+            b = d[0], a[1] + (b[1] - a[1]) * span / (b[0] - a[0])
+        if c[0] < a[0]:
+            c = a[0], d[1] + (c[1] - d[1]) * span / (d[0] - c[0])
+        controls = a, b, c, d
+        if invert_left:
+            _, controls = _split_at_frame(controls, left.frame + gap)
+            result[-1] = replace(left, interpolation="LINEAR")
+            result.append(BezierPoint(*controls[0], controls[0], controls[1]))
+        if invert_right:
+            controls, _ = _split_at_frame(controls, right.frame - gap)
+            result[-1] = replace(result[-1], handle_right=controls[1])
+            result.append(BezierPoint(*controls[3], controls[2], controls[3], "LINEAR"))
+        else:
+            right = replace(right, handle_left=controls[2])
+        result.append(right)
+    return result
+
+
 def blender_bezier_to_unity_keyframes(
     points: list[BezierPoint], fps: float, frame_start: float = 1.0, value_scale: float = 1.0
 ) -> list[Keyframe]:
     """Recover sorted Unity keys, inferring active weights from handle widths."""
     _validate_curve_units(fps, value_scale)
+    points = _visible_bezier_points(points, frame_start)
     frames = [point.frame for point in points]
     keys = []
     for index, point in enumerate(points):
         previous = points[index - 1] if index else None
         following = points[index + 1] if index + 1 < len(points) else None
         before, after = _neighbor_spans(frames, index, 1.0)
-        left_width = point.frame - point.handle_left[0]
-        right_width = point.handle_right[0] - point.frame
-        left_weight, in_slope = unity_handle(
-            left_width / fps, (point.value - point.handle_left[1]) / value_scale, before / fps
+        left_width, left_height = _correct_handle(
+            point.frame - point.handle_left[0], point.value - point.handle_left[1], before
         )
-        right_weight, out_slope = unity_handle(
-            right_width / fps, (point.handle_right[1] - point.value) / value_scale, after / fps
+        right_width, right_height = _correct_handle(
+            point.handle_right[0] - point.frame, point.handle_right[1] - point.value, after
         )
+        left_weight, in_slope = unity_handle(left_width / fps, left_height / value_scale, before / fps)
+        right_weight, out_slope = unity_handle(right_width / fps, right_height / value_scale, after / fps)
         if previous is not None:
             if previous.interpolation == "CONSTANT":
                 in_slope = inf
