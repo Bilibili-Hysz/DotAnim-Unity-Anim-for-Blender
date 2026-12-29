@@ -485,6 +485,7 @@ def write_transform(
     include_integer_ticks: bool = True,
     linear_samples: bool = False,
     coupled: bool = False,
+    sample_path: Callable[[float, str], PoseChannels] | None = None,
     source_euler: KeyframeChannels | None = None,
     axis_modes: dict[str, tuple[Infinity | None, ...]] | None = None,
 ) -> None:
@@ -530,7 +531,7 @@ def write_transform(
             channels,
             rate,
             start,
-            lambda time, path=path: {path: sample(time)[path]},
+            lambda time, path=path: sample_path(time, path) if sample_path else {path: sample(time)[path]},
             euler_orders=orders,
             infinity=infinity,
             extra_times=times,

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from array import array
 from collections import defaultdict
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
@@ -390,6 +391,39 @@ def _ground_meshes(rig_info: RigInfo, armature_obj: bpy.types.Object) -> list[bp
     return skinned or parented
 
 
+def _ground_box_above(mesh, matrix, up, lowest, coordinates):
+    # Bound each transformed component separately. Taking its extreme in the
+    # up direction is conservative even with float32 cancellation in dot().
+    box = tuple(tuple(point) for point in mesh.bound_box)
+    corners = [matrix @ Vector(point) for point in box]
+    if up is None:
+        lower = min(point.z for point in corners)
+    else:
+        extreme = Vector(tuple(
+            (min if weight >= 0 else max)(axis) for weight, axis in zip(up, zip(*corners), strict=True)
+        ))
+        lower = up.dot(extreme)
+    if not lower >= lowest:
+        return False
+    # Object bounds may describe evaluated geometry or lag rest-mesh edits.
+    for index, axis in enumerate(zip(*box)):
+        values = coordinates[index::3]
+        if min(values) < min(axis) or max(values) > max(axis):
+            return False
+    return True
+
+
+def _ground_heights(coordinates, matrix, up):
+    if up is None and tuple(matrix[2]) == (0.0, 0.0, 1.0, 0.0):
+        return coordinates[2::3]
+    # Retain mathutils' rounding at both the affine transform and projection.
+    values = iter(coordinates)
+    points = (matrix @ Vector(xyz) for xyz in zip(values, values, values, strict=True))
+    if up is None:
+        return (point.z for point in points)
+    return map(up.dot, points)
+
+
 def estimate_rig_ground_y_unity(
     rig_info: RigInfo,
     armature_obj: bpy.types.Object,
@@ -409,14 +443,26 @@ def estimate_rig_ground_y_unity(
             continue
         to_humanoid = to_rig @ mesh.matrix_world
         foot_groups = {group.index for group in mesh.vertex_groups if group.name in foot_set} if foot_set else set()
-        for vertex in mesh.data.vertices:
-            point = to_humanoid @ vertex.co
-            height = point.z if up is None else up.dot(point)
+        if foot_lowest is not None and not foot_groups:
+            continue
+        vertices = mesh.data.vertices
+        coordinates = array("f", [0.0]) * (3 * len(vertices))
+        vertices.foreach_get("co", coordinates)
+        threshold = foot_lowest if foot_groups else all_lowest
+        if threshold is not None and _ground_box_above(mesh, to_humanoid, up, threshold, coordinates):
+            continue
+        heights = _ground_heights(coordinates, to_humanoid, up)
+        if not foot_groups:
+            lowest = min(heights)
+            if all_lowest is None or lowest < all_lowest:
+                all_lowest = lowest
+            continue
+        for index, height in enumerate(heights):
+            if foot_lowest is not None and height >= foot_lowest:
+                continue
             if all_lowest is None or height < all_lowest:
                 all_lowest = height
-            if not foot_groups or (foot_lowest is not None and height >= foot_lowest):
-                continue
-            if any(item.group in foot_groups and item.weight > 0.0 for item in vertex.groups):
+            if any(item.group in foot_groups and item.weight > 0.0 for item in vertices[index].groups):
                 foot_lowest = height
     return foot_lowest if foot_lowest is not None else all_lowest
 

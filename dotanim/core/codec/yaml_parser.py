@@ -9,7 +9,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterable, Iterator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BufferedReader, BytesIO, RawIOBase, TextIOWrapper
@@ -507,6 +507,7 @@ def _read_tracks(
     transforms: dict[str, TransformTrack],
     budget: _DecodeBudget,
     unsupported: dict[str, None],
+    preview,
 ) -> None:
     attribute, axes = TRANSFORM_SECTIONS.get(section, ("", ""))
     for item_indent, first in sequence(lines, indent):
@@ -526,8 +527,15 @@ def _read_tracks(
                 if is_multiline_scalar(value, lines, item_indent):
                     unsupported[section] = None
                     valid_binding = False
+                    if preview is not None and key in ("path", "attribute"):
+                        setattr(track, key, parse_string(value))
                     continue
                 _assign(track, _TRACK_FIELDS.get(key, key), value, lines, item_indent)
+        if preview is not None:
+            if isinstance(track, FloatTrack):
+                preview.observe_float(track)
+            elif track.path:
+                preview.bone_transforms = True
         # An undecoded path must not redirect a child curve to the root.
         if not valid_binding:
             continue
@@ -994,7 +1002,7 @@ def _read_clip_binding_constant(value, lines, indent, unsupported, bindings):
     bindings.extend(_read_bindings(lines, lines.current[0], unsupported))
 
 
-def _read_bounds_or_settings(key, value, lines, indent, clip, unsupported):
+def _read_bounds_or_settings(key, value, lines, indent, clip, unsupported, preview):
     if plain_scalar(value):
         if _populated_section(value, lines, indent):
             unsupported[key] = None
@@ -1010,6 +1018,15 @@ def _read_bounds_or_settings(key, value, lines, indent, clip, unsupported):
             setattr(clip.bounds, field[2:].lower(), vector)
         elif key == "m_AnimationClipSettings" and field in SETTINGS_FIELDS:
             _assign(clip.settings, SETTINGS_FIELDS[field], scalar, lines, field_indent)
+            if preview is not None:
+                start, stop, loop = preview.timing
+                if field == "m_StartTime":
+                    start = clip.settings.start_time
+                elif field == "m_StopTime":
+                    stop = clip.settings.stop_time
+                elif field == "m_LoopTime":
+                    loop = clip.settings.loop_time
+                preview.timing = start, stop, loop
             if field == "m_StopTime":
                 clip.settings.explicit_zero_stop = clip.settings.stop_time == 0.0
 
@@ -1035,9 +1052,9 @@ def _read_events(key, value, lines, indent, clip, budget, unsupported):
         clip.events.append(event)
 
 
-def _read_runtime_section(key, value, lines, indent, clip, transforms, budget, unsupported):
+def _read_runtime_section(key, value, lines, indent, clip, transforms, budget, unsupported, preview):
     if not plain_scalar(value):
-        _read_tracks(lines, indent, key, clip, transforms, budget, unsupported)
+        _read_tracks(lines, indent, key, clip, transforms, budget, unsupported, preview)
     elif "".join(plain_scalar(value).split()) != "[]":
         unsupported[key] = None
 
@@ -1121,7 +1138,7 @@ def _finish_clip(clip, transforms, bindings, mirrors, unsupported, legacy):
     return clip
 
 
-def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
+def _read_clip(lines: Lines, indent: int, *, serialized: bool, preview=None) -> AnimClipIR:
     clip = AnimClipIR("")
     transforms: dict[str, TransformTrack] = {}
     unsupported: dict[str, None] = {}
@@ -1135,6 +1152,13 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
             if _unsupported_flow_row(flow):
                 unsupported[key] = None
             continue
+        if preview is not None:
+            if key == "m_Name":
+                preview.name = parse_string(value)
+            elif key == "m_SampleRate":
+                preview.rate = _sample_rate(value)
+            elif key in TRANSFORM_SECTIONS:
+                preview.transforms |= _populated_section(value, lines, indent)
         if key in CLIP_FIELDS:
             if is_multiline_scalar(value, lines, indent):
                 unsupported[key] = None
@@ -1148,7 +1172,7 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
         elif key == "m_Legacy":
             legacy = parse_bool(value)
         elif key in TRANSFORM_SECTIONS or key == "m_FloatCurves":
-            _read_runtime_section(key, value, lines, indent, clip, transforms, budget, unsupported)
+            _read_runtime_section(key, value, lines, indent, clip, transforms, budget, unsupported, preview)
         elif key == "m_ClipBindingConstant":
             _read_clip_binding_constant(value, lines, indent, unsupported, bindings)
         elif key in _UNSUPPORTED_SECTIONS:
@@ -1158,16 +1182,19 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool) -> AnimClipIR:
             entries = _read_editor_bindings(value, lines, indent, budget)
             mirrors.record(key, entries, clip.float_tracks, unsupported)
         elif key in ("m_Bounds", "m_AnimationClipSettings"):
-            _read_bounds_or_settings(key, value, lines, indent, clip, unsupported)
+            _read_bounds_or_settings(key, value, lines, indent, clip, unsupported, preview)
         elif key == "m_Events":
             _read_events(key, value, lines, indent, clip, budget, unsupported)
+    if preview is not None:
+        preview.event_count = budget.events
+        preview.legacy = legacy
     # Minimal clips can use the default rate. A serialized clip may have been cut after its curves.
     clip.missing_sample_rate = serialized and not has_sample_rate
     clip.has_unicode_infinity = budget.has_unicode_infinity
     return _finish_clip(clip, transforms, bindings, mirrors, unsupported, legacy)
 
 
-def _parse_lines(source: str | TextIO) -> AnimClipIR:
+def _parse_lines(source: str | TextIO, *, preview=None) -> AnimClipIR:
     if isinstance(source, str):
         lines = Lines((source,))
     else:
@@ -1192,7 +1219,7 @@ def _parse_lines(source: str | TextIO) -> AnimClipIR:
         raise ValueError(_NO_CLIP_ERROR)
 
     if lines.current and lines.current[0]:
-        clip = _read_clip(lines, lines.current[0], serialized=serialized)
+        clip = _read_clip(lines, lines.current[0], serialized=serialized, preview=preview)
     else:
         clip = AnimClipIR("", missing_sample_rate=serialized)
     if anchor is not None:
@@ -1217,9 +1244,13 @@ def parse_anim_text(text: str) -> AnimClipIR:
     return _parse_lines(text)
 
 
+class _StreamError(ValueError):
+    """An input byte or size violation takes precedence over serialization."""
+
+
 def _check_size(size: int, limit: int | None) -> None:
     if limit is not None and size > limit:
-        raise ValueError(f"AnimationClip file exceeds the size limit ({size} > {limit} bytes)")
+        raise _StreamError(f"AnimationClip file exceeds the size limit ({size} > {limit} bytes)")
 
 
 class _SizeLimitedReader(RawIOBase):
@@ -1240,24 +1271,31 @@ class _SizeLimitedReader(RawIOBase):
         _check_size(self.size + count, self.limit)
         chunk = view[:count]
         if b"\x00" in chunk.tobytes():
-            raise ValueError(_BINARY_ANIM_ERROR)
+            raise _StreamError(_BINARY_ANIM_ERROR)
         if self.digest is not None:
             self.digest.update(chunk)
         self.size += count
         return count
 
 
+@contextmanager
+def _bounded_stream(path, max_bytes, digest):
+    with path.open("rb", buffering=0) as source:
+        info = fstat(source.fileno())
+        if not S_ISREG(info.st_mode):
+            raise ValueError(_REGULAR_FILE_ERROR)
+        reader = _SizeLimitedReader(source, max_bytes, digest=digest)
+        with BufferedReader(reader) as content:
+            yield content, reader, info
+
+
 def read_anim_bytes(path: Path, *, max_bytes: int | None):
     """Read a bounded snapshot and metadata from the same file descriptor."""
     validate_byte_limit(max_bytes)
     regular_file_size(path, error=_REGULAR_FILE_ERROR)
-    with path.open("rb", buffering=0) as stream:
-        info = fstat(stream.fileno())
-        if not S_ISREG(info.st_mode):
-            raise ValueError(_REGULAR_FILE_ERROR)
+    with _bounded_stream(path, max_bytes, None) as (content, _, info):
         _check_size(info.st_size, max_bytes)
-        with BufferedReader(_SizeLimitedReader(stream, max_bytes)) as bounded:
-            return bounded.read(), info
+        return content.read(), info
 
 
 def parse_anim_bytes(raw: bytes) -> AnimClipIR:
@@ -1289,12 +1327,7 @@ def parse_anim_snapshot(path: Path, *, max_bytes: int | None):
 
 
 def _parse_file_stream(path, max_bytes, *, digest=None):
-    with path.open("rb", buffering=0) as source:
-        info = fstat(source.fileno())
-        if not S_ISREG(info.st_mode):
-            raise ValueError(_REGULAR_FILE_ERROR)
-        reader = _SizeLimitedReader(source, max_bytes, digest=digest)
-        content = BufferedReader(reader)
+    with _bounded_stream(path, max_bytes, digest) as (content, reader, info):
         try:
             with TextIOWrapper(content, encoding="utf-8-sig") as text:
                 clip = _parse_lines(text)
@@ -1303,6 +1336,42 @@ def _parse_file_stream(path, max_bytes, *, digest=None):
                 return clip, info, reader.size
         except UnicodeDecodeError as error:
             raise ValueError(_BINARY_ANIM_ERROR) from error
+
+
+def review_anim_destination(path: Path, *, max_bytes: int | None, digest_only: bool):
+    """Hash the reviewed stream to EOF, deferring YAML errors until after serialization."""
+    validate_byte_limit(max_bytes)
+    _check_size(regular_file_size(path, error=_REGULAR_FILE_ERROR), max_bytes)
+    digest = sha256()
+    error = None
+    with _bounded_stream(path, max_bytes, digest) as (content, reader, info):
+        _check_size(info.st_size, max_bytes)
+        with TextIOWrapper(content, encoding="utf-8-sig") as text:
+            if not digest_only:
+                try:
+                    skipped = _parse_lines(text).overwrite_blockers
+                except _StreamError:
+                    raise
+                except UnicodeDecodeError:
+                    error = ValueError(_BINARY_ANIM_ERROR)
+                except ValueError as failure:
+                    # Avoid retaining the parsed tree through the traceback.
+                    error = ValueError(str(failure))
+                else:
+                    if skipped:
+                        error = ValueError(f"Cannot overwrite a clip with skipped sections ({', '.join(skipped)})")
+            # TextIOWrapper may have read ahead. Those bytes already passed through the digest.
+            while content.read(64 * 1024):
+                pass
+            if reader.size != info.st_size or not _same_file_state(info, fstat(reader.source.fileno())):
+                raise ValueError("Animation destination changed during verification")
+    return info, digest.digest(), error
+
+
+def _same_file_state(before, after):
+    return all(getattr(before, field) == getattr(after, field) for field in (
+        "st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns",
+    ))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1523,17 +1592,8 @@ class _PreviewState:
             self.blendshapes = True
 
 
-def _preview_windows(source: BinaryIO):
-    chunk = source.read(_HEADER_SCAN_LIMIT + 1)
-    if b"\x00" in chunk:
-        raise ValueError(_BINARY_ANIM_ERROR)
-    complete = len(chunk) <= _HEADER_SCAN_LIMIT
-    if complete:
-        try:
-            chunk.decode("utf-8-sig")
-        except UnicodeDecodeError as error:
-            raise ValueError(_BINARY_ANIM_ERROR) from error
-    else:
+def _preview_windows(source: BinaryIO, chunk: bytes, complete: bool):
+    if not complete:
         boundary = chunk.rfind(b"\n")
         preview = chunk[:boundary] if boundary != -1 else chunk[: -min(3, len(chunk))]
         try:
@@ -1567,7 +1627,7 @@ def _preview_windows(source: BinaryIO):
     else:
         raise ValueError(_NO_CLIP_ERROR)
     head.advance()
-    return chunk, complete, head, size, tail
+    return head, size, tail
 
 
 def _read_preview_field(
@@ -1658,11 +1718,7 @@ def _scan_preview_middle(
         _read_preview_field(state, key, value, lines, indent, False, unsupported)
 
 
-def _finish_preview(
-    state: _PreviewState,
-    chunk: bytes,
-    unsupported: dict[str, None],
-) -> AnimHeaderPreview:
+def _finish_preview(state: _PreviewState, sections: tuple[str, ...]) -> AnimHeaderPreview:
     complete = state.complete
     has_skeleton = state.bone_transforms if complete else state.transforms
     if state.legacy:
@@ -1671,12 +1727,6 @@ def _finish_preview(
         kind = "Humanoid"
     else:
         kind = "Generic" if complete or state.float_curves_empty else "Type pending import"
-    sections = tuple(unsupported)
-    if complete:
-        # Complete previews are bounded by _HEADER_SCAN_LIMIT. Retain the
-        # header scan's findings if malformed runtime data prevents decoding.
-        with suppress(ValueError):
-            sections = parse_anim_bytes(chunk).unsupported_sections
     return AnimHeaderPreview(
         state.name,
         kind,
@@ -1691,7 +1741,21 @@ def _finish_preview(
 
 
 def _read_anim_preview(source: BinaryIO, name: str) -> AnimHeaderPreview:
-    chunk, complete, head, size, tail = _preview_windows(source)
+    chunk = source.read(_HEADER_SCAN_LIMIT + 1)
+    if b"\x00" in chunk:
+        raise ValueError(_BINARY_ANIM_ERROR)
+    complete = len(chunk) <= _HEADER_SCAN_LIMIT
+    if complete:
+        try:
+            text = chunk.decode("utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ValueError(_BINARY_ANIM_ERROR) from error
+        state = _PreviewState(name, True)
+        # A malformed runtime curve may still have a readable header.
+        with suppress(ValueError):
+            clip = _parse_lines(text.replace("\r\n", "\n").replace("\r", "\n"), preview=state)
+            return _finish_preview(state, clip.unsupported_sections)
+    head, size, tail = _preview_windows(source, chunk, complete)
     state = _PreviewState(name, complete)
     unsupported: dict[str, None] = {}
     if head.current is not None and head.current[0] > 0:
@@ -1704,7 +1768,7 @@ def _read_anim_preview(source: BinaryIO, name: str) -> AnimHeaderPreview:
             for key, value in mapping(lines, indent):
                 _read_preview_field(state, key, value, lines, indent, True, unsupported)
         _scan_preview_middle(state, source, chunk, size, indent, seen_in_head, head, unsupported)
-    return _finish_preview(state, chunk, unsupported)
+    return _finish_preview(state, tuple(unsupported))
 
 
 def inspect_anim_header(path: str | PathLike[str]) -> tuple[str, str, float | None]:

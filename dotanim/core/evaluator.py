@@ -193,9 +193,10 @@ def prepare_curve_evaluator(
         value = keys[-1].value
         return lambda time: value
     index = 1
+    left, right = keys[0], keys[1]
 
     def sample(time: float) -> float:
-        nonlocal index
+        nonlocal index, left, right
         if time < first:
             time = _wrap_time(time, first, last, pre_infinity)
         elif time > last:
@@ -204,14 +205,19 @@ def prepare_curve_evaluator(
             return keys[-1].value
         # Adaptive probes revisit the preceding interval. Large backwards
         # jumps (including loop boundaries) can seek directly to a new run.
-        if time < keys[index - 1].time:
+        if time < left.time:
             index -= 1
             if time < keys[index - 1].time:
                 index = bisect_right(keys, time, hi=index, key=_key_time)
-        else:
+            left, right = keys[index - 1], keys[index]
+        elif time >= right.time:
+            index += 1
             while keys[index].time <= time:
                 index += 1
-        return _interval_value(keys[index - 1], keys[index], time)
+            left, right = keys[index - 1], keys[index]
+        if time == left.time:
+            return left.value
+        return _interval_value(left, right, time)
 
     return sample
 
@@ -535,19 +541,29 @@ def _periodic_quaternion_axis(keys, times, pre, post, flips):
     return aligned, signs
 
 
-def align_quaternion_keys(channels, infinity=None):
-    """Choose signs at authored knots before interpolating the component curves."""
-    modes = infinity or [(CONSTANT_INFINITY, CONSTANT_INFINITY)] * 4
-    times = sorted({key.time for keys in channels for key in keys})
-    flips = set()
-    zero_knots = set()
-    previous = None
+def _quaternion_knots(channels, modes, times):
     samplers = [
         prepare_curve_evaluator(keys, pre, post) if keys else None
         for keys, (pre, post) in zip(channels, modes, strict=True)
     ]
     for time in times:
-        values = tuple(sample(time) if sample else float(i == 3) for i, sample in enumerate(samplers))
+        yield time, tuple(sample(time) if sample else float(i == 3) for i, sample in enumerate(samplers))
+
+
+def align_quaternion_keys(channels, infinity=None):
+    """Choose signs at authored knots before interpolating the component curves."""
+    modes = infinity or [(CONSTANT_INFINITY, CONSTANT_INFINITY)] * 4
+    # Duplicate knots need the ordinary right-biased sampler, even on identical axes.
+    common = _packed_rotation_knots(channels) and all(a.time < b.time for a, b in pairwise(channels[0]))
+    if common:
+        knots = ((x.time, (x.value, y.value, z.value, w.value)) for x, y, z, w in zip(*channels, strict=True))
+    else:
+        times = sorted({key.time for keys in channels for key in keys})
+        knots = _quaternion_knots(channels, modes, times)
+    flips = set()
+    zero_knots = set()
+    previous = None
+    for time, values in knots:
         # Staggered components can give a zero vector between antipodal source
         # keys. Only an actual orientation can establish a hemisphere.
         if not any(values):
@@ -561,13 +577,15 @@ def align_quaternion_keys(channels, infinity=None):
         return channels
     aligned = []
     for i, (keys, (pre, post)) in enumerate(zip(channels, modes, strict=True)):
-        target_times = times
-        if zero_knots:
+        target_times = None if common else times
+        if zero_knots and not common:
             # Keep authored zero keys but do not introduce an artificial zero quaternion.
             authored = {key.time for key in keys}
             target_times = [time for time in times if time not in zero_knots or time in authored]
         signs = flips
-        if not keys:
+        if common:
+            subdivided = keys
+        elif not keys:
             subdivided = [Keyframe(time, float(i == 3)) for time in target_times]
         elif len(keys) > 1 and (pre in _PERIODIC or post in _PERIODIC):
             subdivided, signs = _periodic_quaternion_axis(keys, target_times, pre, post, flips)

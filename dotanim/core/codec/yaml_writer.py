@@ -7,7 +7,6 @@ from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import replace
 from functools import lru_cache
-from hashlib import sha256
 from io import StringIO
 from itertools import chain
 from pathlib import Path
@@ -43,8 +42,7 @@ from .yaml_bindings import (
 )
 from .yaml_parser import (
     DEFAULT_MAX_ANIM_BYTES,
-    parse_anim_bytes,
-    read_anim_bytes,
+    review_anim_destination,
     validate_key_numbers,
     validate_key_time,
 )
@@ -347,22 +345,20 @@ def _file_signature(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
 
 
-def _destination_snapshot(path: Path, max_bytes: int | None):
-    """Return the file identity and digest alongside the exact bytes to review."""
+def _destination_snapshot(path: Path, max_bytes: int | None, *, digest_only=False):
     try:
         before = _file_signature(os.lstat(path))
     except FileNotFoundError:
-        return None, b""
+        return None, None
     if path.suffix.casefold() != ".anim":
         raise ValueError("Expected a regular .anim destination")
     try:
-        raw, info = read_anim_bytes(path, max_bytes=max_bytes)
-        digest = sha256(raw).digest()
+        info, digest, error = review_anim_destination(path, max_bytes=max_bytes, digest_only=digest_only)
         if before != _file_signature(info) or before != _file_signature(os.lstat(path)):
             raise ValueError("Animation destination changed during verification")
-    except FileNotFoundError as error:
-        raise ValueError("Animation destination disappeared during verification") from error
-    return (before, digest), raw
+    except FileNotFoundError as missing:
+        raise ValueError("Animation destination disappeared during verification") from missing
+    return (before, digest), error
 
 
 def _publish_new(temporary: Path, destination: Path) -> None:
@@ -394,7 +390,7 @@ def write_anim_file(
     """Create exclusively or replace a reviewed .anim file with a UTF-8, LF-terminated clip."""
     validate_byte_limit(max_bytes)
     destination = Path(os.path.abspath(path))
-    baseline, original = _destination_snapshot(destination, max_bytes)
+    baseline, review_error = _destination_snapshot(destination, max_bytes)
     temporary = None
     try:
         with NamedTemporaryFile(
@@ -409,12 +405,10 @@ def write_anim_file(
         if baseline is None:
             _publish_new(temporary, destination)
         else:
-            # Preserve serialization error precedence while reviewing the pre-serialization bytes.
-            if skipped := parse_anim_bytes(original).overwrite_blockers:
-                raise ValueError(f"Cannot overwrite a clip with skipped sections ({', '.join(skipped)})")
-            del original
+            if review_error is not None:
+                raise review_error
             # Standard replace has no compare-and-swap. Keep verification adjacent to the rename.
-            current, _ = _destination_snapshot(destination, max_bytes)
+            current, _ = _destination_snapshot(destination, max_bytes, digest_only=True)
             if current != baseline:
                 raise ValueError("Animation destination changed before replacement")
             os.replace(temporary, destination)

@@ -329,6 +329,26 @@ def _needs_cubic_split(
     return eval_quat is not None and _needs_quat_split(eval_quat, a, right_end, eff_dt)
 
 
+def _exact_cubic_curve(curve, knots):
+    """Skip scalar probes only for a complete grid of polynomial segments."""
+    if curve.modifiers or curve.sampled_points or not curve.keyframe_points:
+        return False
+    for left, right in pairwise(curve.keyframe_points):
+        a, b = left.co.x, right.co.x
+        if a not in knots or b not in knots or b <= a:
+            return False
+        if left.interpolation == "LINEAR":
+            continue
+        if left.interpolation != "BEZIER":
+            return False
+        # Only linear time handles make the cubic in parameter a cubic in
+        # frame. Reject even slightly weighted handles and collapsed thirds.
+        third = (b - a) / 3
+        if left.handle_right.x != a + third or right.handle_left.x != b - third:
+            return False
+    return True
+
+
 def _refine_cubic_frames(
     curves: list[bpy.types.FCurve],
     frames: list[float],
@@ -339,6 +359,11 @@ def _refine_cubic_frames(
 ) -> list[float]:
     if len(frames) < 2:
         return frames
+    if not jumps:
+        knots = set(frames)
+        curves = [curve for curve in curves if not _exact_cubic_curve(curve, knots)]
+        if not curves and eval_quat is None:
+            return frames
     refined = [frames[0]]
 
     def visit(a: float, b: float, depth: int) -> None:

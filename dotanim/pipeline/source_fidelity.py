@@ -15,6 +15,7 @@ from hashlib import sha256
 from math import isfinite
 from operator import attrgetter
 from struct import pack
+from types import MappingProxyType
 
 from ..core.codec.yaml_bindings import is_humanoid_float_track
 from ..core.humanoid import (
@@ -316,8 +317,18 @@ class SourceFidelityStatus:
 
 
 _SIZE_KEY = schema.SIZE_KEY
-# A fresh capture has a validated digest but no live inspection status yet.
-_snapshot_validation: OrderedDict[tuple[int, str], tuple[bytes | None, SourceFidelityStatus | None]] = OrderedDict()
+
+
+@dataclass(frozen=True, slots=True)
+class _Validation:
+    """Fresh captures have a validated digest but no live inspection status yet."""
+
+    digest: bytes | None
+    status: SourceFidelityStatus | None
+    metadata: MappingProxyType | None
+
+
+_snapshot_validation: OrderedDict[tuple[int, str], _Validation] = OrderedDict()
 
 
 def clear_snapshot_validation_cache() -> None:
@@ -336,8 +347,22 @@ def _snapshot_encoded(action, slot):
     return None if has_multiple_object_slots(action) else encoded
 
 
-def _remember_validation(key, digest, status):
-    _snapshot_validation[key] = digest, status
+def _snapshot_metadata(data):
+    groups = {}
+    for name, record in data["groups"].items():
+        fields = {key: record[key] for key in ("present", "cal_digest", "fc_digest")}
+        if "location_digest" in record:
+            # An invalid digest must still fail the connected-travel comparison.
+            digest = record["location_digest"]
+            fields["location_digest"] = digest if isinstance(digest, str) else None
+        groups[name] = MappingProxyType(fields)
+    return MappingProxyType({
+        "rate": data["rate"], "frame_start": data["frame_start"], "groups": MappingProxyType(groups),
+    })
+
+
+def _remember_validation(key, digest, status, metadata):
+    _snapshot_validation[key] = _Validation(digest, status, metadata)
     _snapshot_validation.move_to_end(key)
     if len(_snapshot_validation) > 128:
         _snapshot_validation.popitem(last=False)
@@ -349,25 +374,34 @@ def inspect_source_fidelity(action, slot, *, is_dirty=False, cached_only: bool =
     if cached_only:
         if SOURCE_FIDELITY_KEY not in action:
             return SourceFidelityStatus("NONE")
-        status = entry[1] if entry and entry[1] else SourceFidelityStatus("UNCHECKED")
+        status = entry.status if entry and entry.status else SourceFidelityStatus("UNCHECKED")
     else:
         encoded = _snapshot_encoded(action, slot)
         live = encoded if isinstance(encoded, str) else ""
         size = len(live)
-        digest = None
+        digest = metadata = None
         if encoded is None:
             status = SourceFidelityStatus("NONE")
         elif not isinstance(encoded, str) or size > (_MAX_SOURCE_FIDELITY_BYTES * 5 + 3) // 4:
             status = SourceFidelityStatus("INVALID", size)
         else:
             digest = sha256(live.encode("utf-8", errors="surrogatepass")).digest()
-            if entry is not None and entry[0] == digest:
-                status = entry[1] or SourceFidelityStatus("ACTIVE", size)
+            if entry is not None and entry.digest == digest:
+                metadata = entry.metadata
             else:
-                state = "ACTIVE" if _load_snapshot(encoded) is not None else "INVALID"
-                status = SourceFidelityStatus(state, size)
-        _remember_validation(key, digest, status)
+                data = _load_snapshot(encoded, metadata_only=True)
+                if data is not None:
+                    metadata = _snapshot_metadata(data)
+            status = SourceFidelityStatus("ACTIVE" if metadata is not None else "INVALID", size)
+        _remember_validation(key, digest, status, metadata)
     return SourceFidelityStatus("PARTIAL", status.size_bytes) if status.state == "ACTIVE" and is_dirty else status
+
+
+def humanoid_snapshot_metadata(action, slot):
+    """Recheck live storage before sharing immutable, key-free planning records."""
+    if inspect_source_fidelity(action, slot).state == "ACTIVE":
+        return _snapshot_validation[action.session_uid, slot_binding_key(action, slot)].metadata
+    return None
 
 
 def _prune_snapshots(owner, slots):
@@ -470,11 +504,11 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
         owner[SOURCE_FIDELITY_KEY] = encoded
     # Validate the records before discarding them. The next live inspection
     # checks the stored bytes against this digest, so edits still force a full
-    # decode. Loading a snapshot for export always verifies the payload.
+    # decode. Keyed export independently verifies and reconstructs the tracks.
     key = action.session_uid, handle
     _snapshot_validation.pop(key, None)
     if _snapshot_records(data, captured=True) is not None:
-        _remember_validation(key, sha256(encoded_bytes).digest(), None)
+        _remember_validation(key, sha256(encoded_bytes).digest(), None, _snapshot_metadata(data))
 
 
 def _verified_payload(payload):
@@ -498,16 +532,17 @@ def _verified_payload(payload):
     return raw
 
 
-def _decode_snapshot(raw):
+def _decode_snapshot(raw, *, metadata_only):
     try:
         data = json.loads(raw)
     except RecursionError as error:
         raise ValueError("Invalid snapshot nesting") from error
-    return _snapshot_records(data, captured=False)
+    return _snapshot_records(data, captured=False, metadata_only=metadata_only)
 
 
-def _snapshot_records(data, *, captured):
+def _snapshot_records(data, *, captured, metadata_only=False):
     row_type = tuple if captured else list
+    unpack = not captured and not metadata_only
     if (
         not isinstance(data, dict)
         or data.get("version") != SNAPSHOT_VERSION
@@ -550,10 +585,10 @@ def _snapshot_records(data, *, captured):
                 for value in key:
                     if not isinstance(value, (float, int)):
                         return None
-            if not captured:
+            if unpack:
                 track.keyframes = [Keyframe(*k) for k in track.keyframes]
                 tracks.append(track)
-        if not captured:
+        if unpack:
             group["tracks"] = tracks
     return data
 
@@ -562,12 +597,12 @@ def load_humanoid_source_fidelity(action, slot) -> dict | None:
     return _load_snapshot(_snapshot_encoded(action, slot))
 
 
-def _load_snapshot(encoded) -> dict | None:
+def _load_snapshot(encoded, *, metadata_only=False) -> dict | None:
     if not isinstance(encoded, str) or len(encoded) > (_MAX_SOURCE_FIDELITY_BYTES * 5 + 3) // 4:
         return None
     try:
         payload = base64.b85decode(encoded)
         raw = _verified_payload(payload)
-        return _decode_snapshot(raw) if raw is not None else None
+        return _decode_snapshot(raw, metadata_only=metadata_only) if raw is not None else None
     except (KeyError, TypeError, ValueError, zlib.error):
         return None

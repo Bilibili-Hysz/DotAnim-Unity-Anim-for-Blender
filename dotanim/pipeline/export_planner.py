@@ -66,7 +66,7 @@ from .humanoid_pipeline import (
     snapshot_timing_matches,
 )
 from .options import ExportBuildContext, ExportOptions
-from .source_fidelity import inspect_source_fidelity, load_humanoid_source_fidelity
+from .source_fidelity import humanoid_snapshot_metadata, inspect_source_fidelity
 from .track_codec import blendshape_export_path, blendshape_paths, shape_key_binding
 from .visual_binding import slot_fcurves, visual_channels
 
@@ -228,7 +228,7 @@ def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, f
     channels.extend(planned_bone_channels(
         target, rig, curves, options, visual=visual, human_transforms=pose.human_transforms,
     ))
-    snapshot = load_humanoid_source_fidelity(action, slot)
+    snapshot = humanoid_snapshot_metadata(action, slot)
     if snapshot is None:
         return inputs
     start = export_origin(action, 1.0, slot)

@@ -29,6 +29,7 @@ _KEY_FIELDS = (
     "time", "value", "in_slope", "out_slope", "tangent_mode", "weighted_mode", "in_weight", "out_weight",
 )
 _key_tuple = attrgetter(*_KEY_FIELDS)
+_POSITIONAL_KEYS = tuple(field.name for field in fields(Keyframe)) == _KEY_FIELDS
 
 
 def metadata_row(record):
@@ -106,7 +107,7 @@ def _stored_keys(rows):
     keys = []
     for row in rows:
         if isinstance(row, list) and len(row) == 8:
-            key = Keyframe(**dict(zip(_KEY_FIELDS, row, strict=True)))
+            key = Keyframe(*row) if _POSITIONAL_KEYS else Keyframe(**dict(zip(_KEY_FIELDS, row, strict=True)))
         elif isinstance(row, dict):
             key = Keyframe(**row)
         else:

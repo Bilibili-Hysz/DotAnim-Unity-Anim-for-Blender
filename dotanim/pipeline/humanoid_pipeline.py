@@ -124,6 +124,7 @@ from .source_fidelity import (
     SOURCE_FIDELITY_KEY,
     group_fingerprints,
     humanoid_dependencies,
+    humanoid_snapshot_metadata,
     inspect_source_fidelity,
     load_humanoid_source_fidelity,
     location_digest,
@@ -695,7 +696,8 @@ def export_humanoid_clip(
     )
     source_groups = {}
     suppressed_goals = set()
-    snapshot = load_humanoid_source_fidelity(action, metadata_slot)
+    load_snapshot = humanoid_snapshot_metadata if visual else load_humanoid_source_fidelity
+    snapshot = load_snapshot(action, metadata_slot)
     if snapshot:
         removed = removed_mappings(snapshot["groups"], calibration)
         if removed:

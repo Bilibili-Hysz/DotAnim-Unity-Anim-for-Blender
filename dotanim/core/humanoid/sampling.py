@@ -54,7 +54,8 @@ def prepare_human_track(track: FloatTrack, dense_rate: float | None = None) -> C
     jumps = [right.time for left, right in pairwise(keys) if stepped_interval(left, right)]
     cell = None
     stepped = False
-    first = last = 0.0
+    first = 0.0
+    last = None
 
     def sample(time: float) -> float:
         nonlocal cell, stepped, first, last
@@ -65,12 +66,17 @@ def prepare_human_track(track: FloatTrack, dense_rate: float | None = None) -> C
             index = bisect_right(jumps, left) if jumps else 0
             stepped = index < len(jumps) and jumps[index] <= right
             if not stepped:
-                first, last = at(left), at(right)
+                first = last if last is not None and cell == start - 1 else at(left)
+            last = None
             cell = start
         if stepped:
             return at(time)
         fraction = frame - start
-        return first + fraction * (last - first) if fraction else first
+        if not fraction:
+            return first
+        if last is None:
+            last = at((start + 1) / dense_rate)
+        return first + fraction * (last - first)
 
     return sample
 

@@ -21,7 +21,7 @@ from ..core.bind_scale import (
     BindCompensation, apply_bind_rot_offset, denormalize_scale_channels, normalize_scale_channels, remove_bind_rot_offset,
 )
 from ..core.codec.yaml_bindings import is_blendshape_float_track
-from ..core.evaluator import align_quaternion_keys, curve_value_range, evaluate_curve, packed_rotation_samples
+from ..core.evaluator import align_quaternion_keys, curve_value_range, packed_rotation_samples, prepare_curve_evaluator
 from ..core.hierarchy import normalize_unity_path
 from ..core.humanoid.visual_pose import mat3_polar_rotation
 from ..core.ir import (
@@ -52,6 +52,7 @@ from ..core.math_utils import (
     quat_conjugate,
     quat_mul,
     quat_normalize,
+    quat_to_mat3,
     quat_to_unity_euler,
     unity_bone_pos_to_blender,
     unity_bone_quat_to_blender,
@@ -311,30 +312,83 @@ def _aligned_rotation(track, axis_modes):
     return align_rotation_keys(track.rotation, [mode or track.curve_meta("rotation")[:2] for mode in modes])
 
 
-def _sample_channels(
-    channels: KeyframeChannels | None,
-    time: float,
-    defaults: tuple[float, ...],
-    field: str,
-    *,
-    track: TransformTrack,
-    editable_rate: float | None = None,
-    axis_modes: dict[str, tuple[Infinity | None, ...]],
-) -> tuple[float, ...]:
-    if channels is None:
-        return defaults
-    pre, post, _ = track.curve_meta(field) if field else (track.pre_infinity, track.post_infinity, track.rotation_order)
+def _prepare_channels(track, channels, defaults, field, axis_modes, editable_rate):
+    if not channels:
+        return lambda time: defaults
+    pre, post, _ = track.curve_meta(field)
     modes = axis_modes.get(field, (None,) * len(channels))
-    values = []
-    for keys, default, mode in zip(channels, defaults, modes, strict=True):
-        pre_axis, post_axis = mode or (pre, post)
+    samplers = []
+    for keys, mode in zip(channels, modes, strict=True):
+        before, after = mode or (pre, post)
         if not keys:
-            values.append(default)
+            samplers.append(None)
         elif editable_rate is not None:
-            values.append(editable_value(keys, time, pre_axis, post_axis, editable_rate))
+            samplers.append(partial(editable_value, keys, pre=before, post=after, rate=editable_rate))
         else:
-            values.append(evaluate_curve(keys, time, pre_axis, post_axis))
-    return tuple(values)
+            samplers.append(prepare_curve_evaluator(keys, before, after))
+    axes = tuple(zip(samplers, defaults, strict=True))
+    return lambda time: tuple(at(time) if at else default for at, default in axes)
+
+
+def _prepare_transform_inputs(track, rotation, euler, order, defaults, axis_modes, editable_rate):
+    pos, rot, angles, scale = defaults
+    prepare = partial(_prepare_channels, track, axis_modes=axis_modes, editable_rate=editable_rate)
+    if rotation is not None:
+        read = prepare(rotation, quat_to_xyzw(rot), "rotation")
+
+        def orientation(time):
+            return _wxyz(read(time))
+    elif euler is not None:
+        read = prepare(euler, angles, "euler")
+
+        def orientation(time):
+            return unity_euler_to_quat(*read(time), rotation_order=order)
+    else:
+        def orientation(time):
+            return rot
+    return prepare(track.position, pos, "position"), orientation, prepare(track.scale, scale, "scale")
+
+
+def _rigid_basis(matrix):
+    """Accept only a positive similarity transform, within double arithmetic roundoff."""
+    _, rotation, scales = decompose_trs(matrix)
+    factor = scales[0]
+    if not isfinite(factor) or factor <= 0.0:
+        return None
+    axes = quat_to_mat3(rotation)
+    if not all(
+        abs(matrix[i][j] - factor * axes[i][j]) <= 2e-14 * factor for i in range(3) for j in range(3)
+    ):
+        return None
+    return rotation, factor
+
+
+def _basis_rotation(basis, rotation):
+    result = quat_normalize(quat_mul(basis, quat_normalize(rotation)))
+    # Match the hemisphere chosen by mat3_to_quat: positive W for positive
+    # trace, otherwise the largest diagonal's quaternion component is positive.
+    w, x, y, z = result
+    # At a trace or diagonal tie even a rounding bit can change the sign.
+    if abs(abs(w) - 0.5) <= 1e-13:
+        return None
+    pivot = w
+    if abs(w) < 0.5:
+        pivot, second, _ = sorted((x, y, z), key=abs, reverse=True)
+        if abs(pivot) - abs(second) <= 1e-13:
+            return None
+    return tuple(-v for v in result) if pivot < 0 else result
+
+
+def _transform_position(matrix, pos):
+    x, y, z = pos
+    return tuple(sum((a * x, b * y, c * z, d)) for a, b, c, d in matrix[:3])
+
+
+def _bone_rotation(matrix, rigid, quat):
+    if rigid is not None and (result := _basis_rotation(rigid[0], quat)) is not None:
+        return result
+    local = compose_trs((0.0, 0.0, 0.0), quat, _UNIT_SCALE)
+    return decompose_trs(mat4_mul(matrix, local))[1]
 
 
 def _section_axis_modes(axis_modes, location_path, rotation_path, scale_path, *, euler):
@@ -486,29 +540,24 @@ def _import_transform(
         pose_bone.path_from_id(prop) for prop in ("location", rot_channel, "scale")
     )
 
-    read = partial(_sample_channels, track=track, axis_modes=axis_modes, editable_rate=rate if linear_samples else None)
+    position_at, rotation_at, scale_at = _prepare_transform_inputs(
+        track, rotation, euler, euler_order, (default_pos, default_rot, default_euler, default_scale),
+        axis_modes, rate if linear_samples else None,
+    )
+    rigid = _rigid_basis(inverse_rest) if has_rotation else None
 
-    def sample(time: float) -> PoseChannels:
-        pos = cast(Vec3, read(track.position, time, default_pos, "position"))
-        scale = cast(Vec3, read(track.scale, time, default_scale, "scale"))
-        if rotation is not None:
-            quat = _wxyz(cast(Quat, read(rotation, time, quat_to_xyzw(default_rot), "rotation")))
-        elif euler is not None:
-            quat = unity_euler_to_quat(*read(euler, time, default_euler, "euler"), rotation_order=euler_order)
-        else:
-            quat = default_rot
-        rot_bl = unity_bone_quat_to_blender(quat)
-        if bind_rot_offset is not None:
-            rot_bl = apply_bind_rot_offset(rot_bl, bind_rot_offset)
-        local = compose_trs(unity_bone_pos_to_blender(pos), rot_bl, _UNIT_SCALE)
-        location, orientation, _ = decompose_trs(mat4_mul(inverse_rest, local))
+    def sample(time: float, path=None) -> PoseChannels:
         channels: PoseChannels = {}
-        if has_position:
-            channels[location_path] = location
-        if has_rotation:
+        if has_position and path in (None, location_path):
+            channels[location_path] = _transform_position(inverse_rest, unity_bone_pos_to_blender(position_at(time)))
+        if has_rotation and path in (None, rotation_path):
+            rot_bl = unity_bone_quat_to_blender(rotation_at(time))
+            if bind_rot_offset is not None:
+                rot_bl = apply_bind_rot_offset(rot_bl, bind_rot_offset)
+            orientation = _bone_rotation(inverse_rest, rigid, rot_bl)
             channels[rotation_path] = rotation_from_quat(orientation, rot_channel, blender_euler)
-        if has_scale:
-            channels[scale_path] = unity_bone_scale_to_blender(scale)
+        if has_scale and path in (None, scale_path):
+            channels[scale_path] = unity_bone_scale_to_blender(scale_at(time))
         return channels
 
     if assign and has_rotation:
@@ -529,6 +578,7 @@ def _import_transform(
         sample,
         TransformRotation(rotation_path, blender_euler if rot_channel == "rotation_euler" else None),
         clip_bounds,
+        sample_path=sample,
         source_euler=euler,
         dense_rate=dense_rate,
         include_integer_ticks=include_integer_ticks,
@@ -587,10 +637,15 @@ def _object_import_rotation(obj, assign, has_rot, rotation_mode):
     return mode, delta_rotation
 
 
-def _apply_parent_matrix(matrix, has_linear, position, rotation, scale, *, on_shear=None):
+def _apply_parent_matrix(matrix, has_linear, position, rotation, scale, *, rigid=None, on_shear=None):
     if not has_linear:
         translated = tuple(value + row[3] for value, row in zip(position, matrix[:3], strict=True))
         return translated, rotation, scale
+    if rigid is not None and scale[0] == scale[1] == scale[2] and scale[0] > 0:
+        quat, factor = rigid
+        result = _basis_rotation(quat, rotation)
+        if result is not None:
+            return _transform_position(matrix, position), result, (scale[0] * factor,) * 3
     basis = mat4_mul(matrix, compose_trs(position, rotation, scale))
     rotation, scale = polar_rotation_scale(basis, scale, on_shear=on_shear)
     return tuple(row[3] for row in basis[:3]), rotation, scale
@@ -628,35 +683,37 @@ def _object_transform_sampler(
     editable_rate,
     on_shear,
 ):
-    default_pos, default_rot, default_euler, default_scale = defaults
+    default_pos, default_rot, _, default_scale = defaults
     delta_location, delta_scale, base_scale = offsets
     inv_parent_inv, has_parent_inv, has_linear_inverse = parent_inverse
     has_pos, has_rot, has_scale = enabled
     inverse_delta_rotation = quat_conjugate(delta_rotation)
-    read = partial(_sample_channels, track=track, axis_modes=axis_modes, editable_rate=editable_rate)
+    position_at, rotation_at, scale_at = _prepare_transform_inputs(
+        track, rotation, euler, euler_order, defaults, axis_modes, editable_rate,
+    )
+    rigid = _rigid_basis(inv_parent_inv) if has_linear_inverse else None
 
-    def sample(time: float) -> PoseChannels:
-        pos = cast(Vec3, read(track.position, time, default_pos, "position"))
-        scale = cast(Vec3, read(track.scale, time, default_scale, "scale"))
-        if rotation is not None:
-            quat = _wxyz(cast(Quat, read(rotation, time, quat_to_xyzw(default_rot), "rotation")))
-        elif euler is not None:
-            quat = unity_euler_to_quat(*read(euler, time, default_euler, "euler"), rotation_order=euler_order)
-        else:
-            quat = default_rot
+    def sample(time: float, path=None) -> PoseChannels:
+        pos = position_at(time) if path in (None, "location") else default_pos
+        # Polar projection couples rotation and scale, but never translation.
+        coupled = has_linear_inverse and path != "location"
+        quat = rotation_at(time) if coupled or path in (None, rot_channel) else default_rot
+        scale = scale_at(time) if coupled or path in (None, "scale") else default_scale
         b_pos, b_rot, b_scl = unity_local_trs_to_blender(pos, quat, scale, **camera)
-        if has_parent_inv:
+        if path == "location" and has_linear_inverse:
+            b_pos = _transform_position(inv_parent_inv, b_pos)
+        elif has_parent_inv:
             b_pos, b_rot, b_scl = _apply_parent_matrix(
-                inv_parent_inv, has_linear_inverse, b_pos, b_rot, b_scl, on_shear=on_shear
+                inv_parent_inv, has_linear_inverse, b_pos, b_rot, b_scl, rigid=rigid, on_shear=on_shear
             )
         channels: PoseChannels = {}
-        if has_linear_inverse or has_pos:
+        if (has_linear_inverse or has_pos) and path in (None, "location"):
             channels["location"] = tuple(value - delta for value, delta in zip(b_pos, delta_location, strict=True))
-        if has_rot:
+        if has_rot and path in (None, rot_channel):
             channels[rot_channel] = rotation_from_quat(
                 quat_mul(inverse_delta_rotation, b_rot), rot_channel, blender_euler
             )
-        if has_linear_inverse or has_scale:
+        if (has_linear_inverse or has_scale) and path in (None, "scale"):
             channels["scale"] = tuple(
                 value / delta if delta else original
                 for value, delta, original in zip(b_scl, delta_scale, base_scale, strict=True)
@@ -796,6 +853,7 @@ def _import_object_transform(
         sample,
         TransformRotation(rot_channel, blender_euler_order),
         clip_bounds,
+        sample_path=sample,
         source_euler=euler,
         dense_rate=dense_rate,
         include_integer_ticks=include_integer_ticks,
@@ -1305,10 +1363,13 @@ def _encode_transform_fields(
     frame_range: tuple[float, float] | None,
     sample_cycles: bool,
     sample_rate: float | None,
+    rotation_scale=None,
 ) -> TransformTrack:
     track = TransformTrack(path)
     shared_grid = None
     for field, (curves, evaluate) in fields.items():
+        if field == "scale" and track.scale is not None:
+            continue  # Already encoded alongside rotation on the shared grid.
         infinity = shared_curve_infinity(curves, for_sampling=sample_cycles)
         if sample_cycles and frame_range is not None and infinity == CLAMPED and any(
             curve_infinity(curve, for_sampling=True) not in (None, CLAMPED) for curve in curves
@@ -1337,7 +1398,17 @@ def _encode_transform_fields(
                 frame_range=frame_range,
             )
             track.section_meta[field] = (*infinity, track.rotation_order)
-        samples = [evaluate(frame, grid.held_values.get(i)) for i, frame in enumerate(grid.probes)]
+        # Cyclic sections can have different refinement knots even when their
+        # contributing F-Curves match. Pair only the same grid and held probes.
+        if field == "rotation" and rotation_scale is not None and grid is shared_grid:
+            samples, scales = [], []
+            for i, frame in enumerate(grid.probes):
+                quat, scale = rotation_scale(frame, grid.held_values.get(i))
+                samples.append(quat)
+                scales.append(scale)
+            track.scale = encode_curve(grid, scales, rate, start)
+        else:
+            samples = [evaluate(frame, grid.held_values.get(i)) for i, frame in enumerate(grid.probes)]
         keys = encode_curve(grid, samples, rate, start, quaternion=field == "rotation")
         setattr(track, field, keys)
     return track
@@ -1373,12 +1444,13 @@ def _export_transform(
 
     def eval_position(frame: float, overrides=None) -> Vec3:
         pos = cast(Vec3, evaluate("location", frame, overrides))
-        local = mat4_mul(relative_rest, compose_trs(pos, (1.0, 0.0, 0.0, 0.0), _UNIT_SCALE))
-        return blender_bone_pos_to_unity((local[0][3], local[1][3], local[2][3]))
+        return blender_bone_pos_to_unity(_transform_position(relative_rest, pos))
+
+    rigid = _rigid_basis(relative_rest) if has_rot else None
 
     def eval_rotation(frame: float, overrides=None) -> Quat:
         quat = basis_rotation(pose_bone, rotation, evaluate(rotation, frame, overrides))
-        _, local_rot, _ = decompose_trs(mat4_mul(relative_rest, compose_trs((0.0, 0.0, 0.0), quat, _UNIT_SCALE)))
+        local_rot = _bone_rotation(relative_rest, rigid, quat)
         if bind_rot_offset is not None:
             local_rot = remove_bind_rot_offset(local_rot, bind_rot_offset)
         return blender_bone_quat_to_unity(local_rot)
@@ -1470,6 +1542,7 @@ def export_object_transform(
     camera = object_camera_axes(obj, hierarchy_root) if hierarchy_root is not None else {}
     parent_inv = _object_parent_inverse(obj, hierarchy_root)
     write_all = has_linear_transform(parent_inv)
+    rigid = _rigid_basis(parent_inv) if write_all else None
     position_matrix = mat4_mul(CAMERA_LOCAL_OFFSET_MAT4, parent_inv) if camera.get("parent_is_camera") else parent_inv
     if hierarchy_root is not None:
         offsets = object_delta_channels(obj, is_active=is_active)
@@ -1489,22 +1562,34 @@ def export_object_transform(
         local = tuple(sum(row[i] * pos[i] for i in range(3)) + row[3] for row in position_matrix[:3])
         return blender_pos_to_unity(cast(Vec3, local))
 
-    def eval_rotation_scale(frame: float, overrides) -> tuple[Quat, Vec3]:
+    def object_rotation(frame, overrides):
         quat = basis_rotation(obj, rot_channel, evaluate(rot_channel, frame, overrides))
-        scale = cast(Vec3, evaluate("scale", frame, overrides))
+        return quat_mul(delta_rotation, quat) if hierarchy_root is not None else quat
+
+    def object_scale(frame, overrides):
+        scale = evaluate("scale", frame, overrides)
         if hierarchy_root is not None:
-            quat = quat_mul(delta_rotation, quat)
             scale = tuple(a * b for a, b in zip(scale, delta_scale, strict=True))
-        if write_all:
-            local = mat4_mul(parent_inv, compose_trs((0.0, 0.0, 0.0), quat, scale))
-            quat, scale = polar_rotation_scale(local, scale, on_shear=on_shear)
+        return scale
+
+    def eval_rotation_scale(frame: float, overrides) -> tuple[Quat, Vec3]:
+        _, quat, scale = _apply_parent_matrix(
+            parent_inv, True, (0.0, 0.0, 0.0), object_rotation(frame, overrides), object_scale(frame, overrides),
+            rigid=rigid, on_shear=on_shear,
+        )
         return blender_local_trs_to_unity((0.0, 0.0, 0.0), quat, scale, **camera)[1:]
 
     def eval_rotation(frame: float, overrides=None) -> Quat:
-        return eval_rotation_scale(frame, overrides)[0]
+        if write_all:
+            return eval_rotation_scale(frame, overrides)[0]
+        quat = object_rotation(frame, overrides)
+        return blender_local_trs_to_unity((0.0, 0.0, 0.0), quat, _UNIT_SCALE, **camera)[1]
 
     def eval_scale(frame: float, overrides=None) -> Vec3:
-        return eval_rotation_scale(frame, overrides)[1]
+        if write_all:
+            return eval_rotation_scale(frame, overrides)[1]
+        scale = object_scale(frame, overrides)
+        return scale if camera.get("is_camera") else blender_scale_to_unity(scale)
 
     fields = {
         field: (
@@ -1520,6 +1605,7 @@ def export_object_transform(
     }
     track = _encode_transform_fields(
         "", fields, rate, start, frame_range=frame_range, sample_cycles=sample_cycles, sample_rate=sample_rate,
+        rotation_scale=eval_rotation_scale if write_all else None,
     )
     if has_rot and not write_all and not sample_cycles and sample_rate in (None, rate) and _mixed_rotations:
         # Match the import basis even when inactive playback filters outgoing delta channels.
