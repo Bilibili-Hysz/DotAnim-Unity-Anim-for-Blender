@@ -2,6 +2,7 @@
 """Connected Hips travel must survive visual evaluation of a serial twist."""
 
 import json
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -10,22 +11,25 @@ from . import test_free_precision_wave2 as precision
 import blender_dotanim_e2e_test as legacy
 from dotanim.core.codec import parse_anim_file
 from dotanim.core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
+from dotanim.pipeline.clip_metadata import get_source_path
 from dotanim.pipeline.export_planner import ExportBlockedError, inspect_export_plan
 from dotanim.pipeline.humanoid_pipeline import export_humanoid_clip
 from dotanim.pipeline.options import ExportOptions
 from dotanim.pipeline.service import export_anim_file
-from dotanim.pipeline.source_fidelity import clear_source_fidelity
-from dotanim.platform.action_io import active_action_slot, ensure_slot_channelbag, iter_slot_fcurves
+from dotanim.pipeline.source_fidelity import clear_source_fidelity, inspect_source_fidelity
+from dotanim.platform.action_io import active_action_slot, assign_action_slot, ensure_slot_channelbag, iter_slot_fcurves
+from dotanim.platform.blend_schema import UNBOUND_HIPS_PARENT
 from dotanim.platform.clip_properties import (
-    CLIP_FRAME_START_KEY, CONFLICTING_BONE_PATHS, IMPORTED_TRANSFORM_BONES, get_clip_property, set_clip_property,
+    BINDING_METADATA, CLIP_FRAME_START_KEY, CLIP_TYPE_KEY, CONFLICTING_BONE_PATHS, IMPORTED_TRANSFORM_BONES,
+    NATIVE_ORIGIN, get_clip_property, set_clip_property,
 )
 from dotanim.state.rig_profile import set_stored_bone_map
 
+setUpModule = legacy.setUpModule
 
-class ConnectedFixture:
-    bound_parent = False
+
+class ConnectedRig:
     spacers = ()
-    bound_spacer = False
 
     def setUp(self):
         super().setUp()
@@ -45,6 +49,99 @@ class ConnectedFixture:
         finally:
             bpy.ops.object.mode_set(mode='OBJECT')
         set_stored_bone_map(self.arm, self.mapping)
+
+    def add_control(self):
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            control = self.arm.data.edit_bones.new('Control')
+            control.head, control.tail = (0, 0, 0), (0, 1, 0)
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+    def reload_rig(self, directory):
+        name = self.arm.name
+        blend = str(Path(directory) / 'travel.blend')
+        self.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True), {'FINISHED'})
+        # Release the fixture's Blender IDs before opening the new file invalidates them.
+        self.doCleanups()
+        self.assertEqual(bpy.ops.wm.open_mainfile(filepath=blend), {'FINISHED'})
+        self.arm = bpy.data.objects[name]
+        self.addCleanup(bpy.data.armatures.remove, self.arm.data)
+        self.addCleanup(bpy.data.objects.remove, self.arm, do_unlink=True)
+        self.action = self.arm.animation_data.action
+        self.slot = active_action_slot(self.arm)
+
+
+class NativeLinkedTravel(ConnectedRig, legacy.ClipFixture):
+    spacers = ('Spacer',)
+
+    def setUp(self):
+        super().setUp()
+        self.add_control()
+
+    def author_action(self, delta, control):
+        self.arm.animation_data_clear()
+        precision.Precision.animate_helper(self, 60)
+        self.action = self.arm.animation_data.action
+        self.addCleanup(bpy.data.actions.remove, self.action)
+        self.slot = active_action_slot(self.arm)
+        self.assertIsNone(get_source_path(self.action, self.slot))
+        self.assertIsNone(get_clip_property(self.action, self.slot, NATIVE_ORIGIN))
+        self.key_location(self.arm.pose.bones['Carrier'], end=-delta * precision.Precision.calibrate(self).human_scale)
+        if control:
+            self.key_location(self.arm.pose.bones['Control'], end=.1)
+
+    def check_linked_export(self, mode, extras, control, delta):
+        options = ExportOptions(clip_type='HUMANOID', evaluation_mode=mode, include_ik_goals=False,
+                                include_extra_transforms=extras)
+        plan = inspect_export_plan(self.action, self.arm, self.source, options=options)
+        self.assertEqual(plan.evaluation_mode, 'VISUAL')
+        self.assertTrue(plan.can_overwrite, plan.all_blocked_sections)
+        result = export_anim_file(self.action, self.arm, self.source, options=options, update_source_link=True)
+        self.assertNotIn('connected Hips travel', str(result.warnings))
+        self.assertEqual(get_source_path(self.action, self.slot), self.source.resolve())
+        self.assertEqual(get_clip_property(self.action, self.slot, NATIVE_ORIGIN), 'native')
+        clip = parse_anim_file(self.source)
+        precision.Precision.check_roll(self, clip, 60)
+        bones = {track.path.split('/')[-1] for track in clip.transform_tracks}
+        self.assertEqual('Control' in bones, control and extras)
+        roots = [track.keyframes for track in clip.float_tracks if track.attribute == 'RootT.x']
+        if delta or roots:
+            keys, = roots
+            self.assertAlmostEqual(keys[-1].value - keys[0].value, delta, places=5)
+
+    def check_consecutive_exports(self, delta):
+        sequences = ((True, True), (False, False), (True, False, True))
+        for mode, control, sequence in product(('AUTO', 'DEPSGRAPH'), (False, True), sequences):
+            with self.subTest(mode=mode, control=control, sequence=sequence):
+                self.author_action(delta, control)
+                self.source = self.directory / f'{self.action.name}.anim'
+                for extras in sequence:
+                    self.check_linked_export(mode, extras, control, delta)
+
+    def test_moving_carrier(self):
+        self.check_consecutive_exports(.25)
+
+    def test_idle(self):
+        self.check_consecutive_exports(0.)
+
+    def test_reload_native_link(self):
+        with TemporaryDirectory() as directory:
+            self.source = Path(directory) / 'linked.anim'
+            self.author_action(.25, True)
+            self.check_linked_export('AUTO', True, True, .25)
+            self.reload_rig(directory)
+            self.assertEqual(get_clip_property(self.action, self.slot, NATIVE_ORIGIN), 'native')
+            self.assertEqual(get_source_path(self.action, self.slot), self.source.resolve())
+            self.check_linked_export('AUTO', True, True, .25)
+
+
+class ConnectedFixture(ConnectedRig):
+    bound_parent = False
+    bound_spacer = False
+
+    def setUp(self):
+        super().setUp()
         tracks = [FloatTrack('', 'RootT.' + axis, 95, [Keyframe(0, 0), Keyframe(1, value)])
                   for axis, value in zip('xyz', (.5, 0., 0.), strict=True)]
         clip = AnimClipIR('Travel', ClipType.HUMANOID, 24, float_tracks=tracks)
@@ -202,13 +299,54 @@ class ConnectedVisualTravel(ConnectedFixture, legacy.ClipFixture):
 class UnboundSpacerTravel(ConnectedFixture, legacy.ClipFixture):
     spacers = ('Spacer',)
 
+    def test_imports_never_marked_native(self):
+        for legacy_import in (False, True):
+            with self.subTest(legacy_import=legacy_import):
+                if legacy_import:
+                    self.use_legacy_control()
+                export_anim_file(self.action, self.arm, self.source, options=ExportOptions(include_ik_goals=False))
+                self.assertIsNone(get_clip_property(self.action, self.slot, NATIVE_ORIGIN))
+                self.check_travel(parse_anim_file(self.source), 0, .5, 1)
+
+    def test_native_slot_isolated_from_import(self):
+        if not hasattr(self.action, 'slots'):
+            self.skipTest('Requires Action slots')
+        native, _ = ensure_slot_channelbag(self.action, 'OBJECT', 'Native')
+        assign_action_slot(self.arm, self.action, native)
+        precision.Precision.animate_helper(self, 60)
+        target = self.directory / 'native.anim'
+        options = ExportOptions(clip_type='HUMANOID', include_ik_goals=False)
+        export_anim_file(self.action, self.arm, target, options=options)
+        self.assertEqual(get_clip_property(self.action, native, NATIVE_ORIGIN), 'native')
+        self.assertIsNone(get_clip_property(self.action, self.slot, NATIVE_ORIGIN))
+        assign_action_slot(self.arm, self.action, self.slot)
+        self.assertEqual(get_source_path(self.action, self.slot), self.source.resolve())
+        self.edit_hips()
+        self.assert_blocked('AUTO')
+
+    def test_forged_native_marker_with_missing_snapshot(self):
+        self.assertTrue(clear_source_fidelity(self.action, self.slot))
+        set_clip_property(self.action, self.slot, NATIVE_ORIGIN, 'native')
+        for key in (BINDING_METADATA, UNBOUND_HIPS_PARENT, CLIP_TYPE_KEY, IMPORTED_TRANSFORM_BONES):
+            set_clip_property(self.action, self.slot, key, None)
+        for key, value in ((CLIP_TYPE_KEY, 'HUMANOID'), (IMPORTED_TRANSFORM_BONES, '[]'),
+                           (BINDING_METADATA, '[]'), (UNBOUND_HIPS_PARENT, 'Spacer')):
+            with self.subTest(evidence=key):
+                set_clip_property(self.action, self.slot, key, value)
+                self.assert_blocked('AUTO', clip_type='HUMANOID')
+            set_clip_property(self.action, self.slot, key, None)
+
+    def test_forged_native_marker_with_snapshot_only(self):
+        self.use_legacy_control()
+        for key in (BINDING_METADATA, UNBOUND_HIPS_PARENT, CLIP_TYPE_KEY):
+            set_clip_property(self.action, self.slot, key, None)
+        self.assertNotEqual(inspect_source_fidelity(self.action, self.slot).state, 'NONE')
+        set_clip_property(self.action, self.slot, NATIVE_ORIGIN, 'native')
+        self.key_location(self.arm.pose.bones['Carrier'], end=-.25)
+        self.assert_blocked('AUTO', clip_type='HUMANOID')
+
     def use_legacy_control(self):
-        bpy.ops.object.mode_set(mode='EDIT')
-        try:
-            control = self.arm.data.edit_bones.new('Control')
-            control.head, control.tail = (0, 0, 0), (0, 1, 0)
-        finally:
-            bpy.ops.object.mode_set(mode='OBJECT')
+        self.add_control()
         self.legacy_binding('Control', 'Rig/Control')
 
     def test_legacy_control_only_moving_carrier(self):
@@ -373,17 +511,7 @@ class SingleSpacerTravel(BoundParentTravel):
             self.check_independent_travel('AUTO', extras=False)
             owners = get_clip_property(self.action, self.slot, IMPORTED_TRANSFORM_BONES)
             self.assertEqual(json.loads(owners), ['Carrier'])
-            name = self.arm.name
-            blend = str(Path(directory) / 'travel.blend')
-            self.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True), {'FINISHED'})
-            # Release the fixture's Blender IDs before opening the new file invalidates them.
-            self.doCleanups()
-            self.assertEqual(bpy.ops.wm.open_mainfile(filepath=blend), {'FINISHED'})
-            self.arm = bpy.data.objects[name]
-            self.addCleanup(bpy.data.armatures.remove, self.arm.data)
-            self.addCleanup(bpy.data.objects.remove, self.arm, do_unlink=True)
-            self.action = self.arm.animation_data.action
-            self.slot = active_action_slot(self.arm)
+            self.reload_rig(directory)
             self.assertEqual(get_clip_property(self.action, self.slot, IMPORTED_TRANSFORM_BONES), owners)
             self.check_independent_travel('AUTO', extras=False)
 

@@ -64,12 +64,14 @@ from ..platform.clip_properties import (
     CLIP_TYPE_KEY,
     CONFLICTING_BONE_PATHS,
     IMPORTED_TRANSFORM_BONES,
+    NATIVE_ORIGIN,
     EXTRA_MAPPED,
     SETTINGS,
     TRANSLATED_BONES,
     as_mapping,
     clip_metadata_record,
     get_clip_property,
+    set_clip_property,
 )
 from ..platform.rig_inspector import RigInfo, inspect_armature, resolve_bone_name
 from ..state import rig_profile
@@ -501,23 +503,45 @@ def _source_bones(rig, action, slot, imported) -> set[str] | None:
     return set(names)
 
 
-def _has_import_evidence(action, slot):
+def _has_non_path_import_evidence(action, slot):
     return (
         get_clip_property(action, slot, CLIP_TYPE_KEY) is not None
         or get_clip_property(action, slot, BINDING_METADATA) is not None
+        or get_clip_property(action, slot, IMPORTED_TRANSFORM_BONES) is not None
+        or get_clip_property(action, slot, _UNBOUND_HIPS_PARENT) is not None
         or (SOURCE_FIDELITY_KEY in action and inspect_source_fidelity(action, slot).state != "NONE")
-        or get_source_path(action, slot) is not None
     )
+
+
+def _is_native_origin(action, slot):
+    return (
+        get_clip_property(action, slot, NATIVE_ORIGIN) == "native"
+        and not _has_non_path_import_evidence(action, slot)
+    )
+
+
+def _has_import_evidence(action, slot):
+    if _is_native_origin(action, slot):
+        return False
+    return _has_non_path_import_evidence(action, slot) or get_source_path(action, slot) is not None
+
+
+def mark_native_export_origin(action, slot):
+    """Record native authoring before the first linked export writes a source path."""
+    if not _has_non_path_import_evidence(action, slot) and get_source_path(action, slot) is None:
+        set_clip_property(action, slot, NATIVE_ORIGIN, "native")
 
 
 def _connected_parents(hips, calibration, rig, action, slot, visual):
     """Split the full Hips ancestry at its highest imported Transform."""
     chain = hips.parent_recursive
+    parent = top_hips_parent(hips, calibration)
+    if _is_native_origin(action, slot):
+        return (chain if visual else ((parent,) if parent else ())), None, ()
     imported = get_clip_property(action, slot, IMPORTED_TRANSFORM_BONES)
     owners = _source_bones(rig, action, slot, imported)
     if owners is None:
         return None
-    parent = top_hips_parent(hips, calibration)
     if imported is None:
         # Older imports can omit nonconflicting paths. The unbound marker proves
         # ownership for a direct top parent only, never for a longer chain.
@@ -1451,10 +1475,7 @@ def verify_connected_travel(
     if record is None:
         # A native Action has no imported travel to protect. An import with
         # missing evidence cannot establish that its hidden channels are safe.
-        if (
-            snapshot or get_clip_property(action, slot, CLIP_TYPE_KEY)
-            or get_clip_property(action, slot, _UNBOUND_HIPS_PARENT) or get_source_path(action, slot)
-        ):
+        if snapshot or _has_import_evidence(action, slot):
             pose.travel_blocker = _TRAVEL_BLOCKER
         return False
     if not record["present"]:

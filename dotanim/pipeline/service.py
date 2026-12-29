@@ -131,7 +131,7 @@ from .export_planner import (
     resolve_export_type,
 )
 from .generic_pipeline import action_rate, export_generic_clip, import_generic_clip
-from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip
+from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip, mark_native_export_origin
 from .options import (
     BatchExportResult,
     BindScaleWarning,
@@ -886,6 +886,7 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
 def _update_export_link(action, slot, target, stamp, clip, rig, *, include_armature_prefix, context):
     ensure_clip_metadata_version(action, slot)
     set_clip_yaml_version(action, clip.yaml_version, slot)
+    mark_native_export_origin(action, slot)
     store_exported_transform_bindings(
         action, slot, clip, rig, include_armature_prefix=include_armature_prefix, context=context
     )
