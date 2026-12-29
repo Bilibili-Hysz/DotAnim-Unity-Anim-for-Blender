@@ -101,7 +101,7 @@ BLEND_PROPERTY_SPECS: tuple[BlendPropertySpec, ...] = (
     BlendPropertySpec(HIERARCHY_SLOTS, "Action", 0, "metadata_json", True, "Original hierarchy paths by slot"),
     BlendPropertySpec(UNBOUND_HIPS_PARENT, "Action/Slot", 0, "scalar_flag", True, "Unanimated parent of connected hips"),
     BlendPropertySpec(IMPORTED_TRANSFORM_BONES, "Action/Slot", 1, "metadata_json", False, "Transform owners at Humanoid import"),
-    BlendPropertySpec(NATIVE_ORIGIN, "Action/Slot", 1, "scalar_flag", True, "Native Blender Action linked without import"),
+    BlendPropertySpec(NATIVE_ORIGIN, "Action/Slot", 1, "metadata_json", True, "Native Blender Action linked without import"),
     BlendPropertySpec(SIZE_KEY, "Action", 0, "metadata_json", True, "Encoded snapshot lengths by slot"),
     BlendPropertySpec(COMPANION_BACKUP, "Action", 0, "scalar_flag", True, "Companion backup marker"),
     BlendPropertySpec(COMPANION_PREVIEW, "Action", 0, "scalar_flag", True, "Companion preview marker"),

@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from functools import cache
+from hashlib import sha256
 from itertools import pairwise
 from math import ceil, pi
+from pathlib import Path
 
 import bpy
 from mathutils import Matrix, Vector
@@ -513,10 +516,27 @@ def _has_non_path_import_evidence(action, slot):
     )
 
 
+def _native_origin_digest(path: Path) -> str:
+    return sha256(os.path.normcase(str(path.resolve())).encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
 def _is_native_origin(action, slot):
+    if _has_non_path_import_evidence(action, slot):
+        return False
+    source = get_source_path(action, slot)
+    if source is None:
+        return False
+    raw = get_clip_property(action, slot, NATIVE_ORIGIN)
+    if not isinstance(raw, str):
+        return False
+    try:
+        record = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return False
     return (
-        get_clip_property(action, slot, NATIVE_ORIGIN) == "native"
-        and not _has_non_path_import_evidence(action, slot)
+        isinstance(record, dict)
+        and record.get("origin") == "native"
+        and record.get("path_sha256") == _native_origin_digest(source)
     )
 
 
@@ -526,10 +546,17 @@ def _has_import_evidence(action, slot):
     return _has_non_path_import_evidence(action, slot) or get_source_path(action, slot) is not None
 
 
-def mark_native_export_origin(action, slot):
-    """Record native authoring before the first linked export writes a source path."""
-    if not _has_non_path_import_evidence(action, slot) and get_source_path(action, slot) is None:
-        set_clip_property(action, slot, NATIVE_ORIGIN, "native")
+def mark_native_export_origin(action, slot, target: Path):
+    """Bind native authoring to the linked export target before updating the source path."""
+    if _has_non_path_import_evidence(action, slot):
+        return
+    if get_source_path(action, slot) is not None and not _is_native_origin(action, slot):
+        return
+    payload = json.dumps(
+        {"origin": "native", "path_sha256": _native_origin_digest(target)},
+        separators=(",", ":"),
+    )
+    set_clip_property(action, slot, NATIVE_ORIGIN, payload)
 
 
 def _connected_parents(hips, calibration, rig, action, slot, visual):

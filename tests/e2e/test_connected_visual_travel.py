@@ -2,6 +2,8 @@
 """Connected Hips travel must survive visual evaluation of a serial twist."""
 
 import json
+import os
+from hashlib import sha256
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,14 +13,14 @@ from . import test_free_precision_wave2 as precision
 import blender_dotanim_e2e_test as legacy
 from dotanim.core.codec import parse_anim_file
 from dotanim.core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
-from dotanim.pipeline.clip_metadata import get_source_path
+from dotanim.pipeline.clip_metadata import get_source_path, get_sync_stamp
 from dotanim.pipeline.export_planner import ExportBlockedError, inspect_export_plan
 from dotanim.pipeline.humanoid_pipeline import export_humanoid_clip
 from dotanim.pipeline.options import ExportOptions
 from dotanim.pipeline.service import export_anim_file
 from dotanim.pipeline.source_fidelity import clear_source_fidelity, inspect_source_fidelity
 from dotanim.platform.action_io import active_action_slot, assign_action_slot, ensure_slot_channelbag, iter_slot_fcurves
-from dotanim.platform.blend_schema import UNBOUND_HIPS_PARENT
+from dotanim.platform.blend_schema import SOURCE_PATH_KEY, SYNC_STAMP_KEY, UNBOUND_HIPS_PARENT
 from dotanim.platform.clip_properties import (
     BINDING_METADATA, CLIP_FRAME_START_KEY, CLIP_TYPE_KEY, CONFLICTING_BONE_PATHS, IMPORTED_TRANSFORM_BONES,
     NATIVE_ORIGIN, get_clip_property, set_clip_property,
@@ -26,6 +28,11 @@ from dotanim.platform.clip_properties import (
 from dotanim.state.rig_profile import set_stored_bone_map
 
 setUpModule = legacy.setUpModule
+
+
+def native_record(target):
+    path = os.path.normcase(str(target.resolve())).encode('utf-8', errors='surrogatepass')
+    return {'origin': 'native', 'path_sha256': sha256(path).hexdigest()}
 
 
 class ConnectedRig:
@@ -100,7 +107,7 @@ class NativeLinkedTravel(ConnectedRig, legacy.ClipFixture):
         result = export_anim_file(self.action, self.arm, self.source, options=options, update_source_link=True)
         self.assertNotIn('connected Hips travel', str(result.warnings))
         self.assertEqual(get_source_path(self.action, self.slot), self.source.resolve())
-        self.assertEqual(get_clip_property(self.action, self.slot, NATIVE_ORIGIN), 'native')
+        self.assertEqual(json.loads(get_clip_property(self.action, self.slot, NATIVE_ORIGIN)), native_record(self.source))
         clip = parse_anim_file(self.source)
         precision.Precision.check_roll(self, clip, 60)
         bones = {track.path.split('/')[-1] for track in clip.transform_tracks}
@@ -109,6 +116,7 @@ class NativeLinkedTravel(ConnectedRig, legacy.ClipFixture):
         if delta or roots:
             keys, = roots
             self.assertAlmostEqual(keys[-1].value - keys[0].value, delta, places=5)
+        return [track for track in clip.float_tracks if track.attribute.startswith('RootT.')]
 
     def check_consecutive_exports(self, delta):
         sequences = ((True, True), (False, False), (True, False, True))
@@ -125,13 +133,22 @@ class NativeLinkedTravel(ConnectedRig, legacy.ClipFixture):
     def test_idle(self):
         self.check_consecutive_exports(0.)
 
+    def test_relink_native_action(self):
+        self.author_action(.25, True)
+        self.source = self.directory / 'path_a.anim'
+        roots = self.check_linked_export('AUTO', True, True, .25)
+        self.source = self.directory / 'path_b.anim'
+        self.assertEqual(self.check_linked_export('AUTO', True, True, .25), roots)
+        self.assertEqual(self.check_linked_export('AUTO', True, True, .25), roots)
+
     def test_reload_native_link(self):
         with TemporaryDirectory() as directory:
             self.source = Path(directory) / 'linked.anim'
             self.author_action(.25, True)
             self.check_linked_export('AUTO', True, True, .25)
             self.reload_rig(directory)
-            self.assertEqual(get_clip_property(self.action, self.slot, NATIVE_ORIGIN), 'native')
+            self.assertEqual(json.loads(get_clip_property(self.action, self.slot, NATIVE_ORIGIN)),
+                             native_record(self.source))
             self.assertEqual(get_source_path(self.action, self.slot), self.source.resolve())
             self.check_linked_export('AUTO', True, True, .25)
 
@@ -317,16 +334,34 @@ class UnboundSpacerTravel(ConnectedFixture, legacy.ClipFixture):
         target = self.directory / 'native.anim'
         options = ExportOptions(clip_type='HUMANOID', include_ik_goals=False)
         export_anim_file(self.action, self.arm, target, options=options)
-        self.assertEqual(get_clip_property(self.action, native, NATIVE_ORIGIN), 'native')
+        self.assertEqual(json.loads(get_clip_property(self.action, native, NATIVE_ORIGIN)), native_record(target))
         self.assertIsNone(get_clip_property(self.action, self.slot, NATIVE_ORIGIN))
         assign_action_slot(self.arm, self.action, self.slot)
         self.assertEqual(get_source_path(self.action, self.slot), self.source.resolve())
         self.edit_hips()
         self.assert_blocked('AUTO')
 
+    def test_forged_native_marker_with_path_only(self):
+        stamp = get_sync_stamp(self.action, self.slot)
+        self.assertIsNotNone(stamp)
+        for key in list(self.action.keys()):
+            if key not in (SOURCE_PATH_KEY, SYNC_STAMP_KEY):
+                del self.action[key]
+        self.assertEqual(get_source_path(self.action, self.slot), self.source.resolve())
+        self.assertEqual(get_sync_stamp(self.action, self.slot), stamp)
+        markers = ('native', '{"origin":"native"}', '{"origin":"native","path_sha256":"0000"}',
+                   json.dumps(native_record(self.directory / 'other.anim')))
+        for end in (0., -.25):
+            self.key_location(self.arm.pose.bones['Carrier'], end=end)
+            for marker in markers:
+                with self.subTest(end=end, marker=marker):
+                    self.action[NATIVE_ORIGIN] = marker
+                    self.assertEqual(get_clip_property(self.action, self.slot, NATIVE_ORIGIN), marker)
+                    self.assert_blocked('AUTO', clip_type='HUMANOID')
+
     def test_forged_native_marker_with_missing_snapshot(self):
         self.assertTrue(clear_source_fidelity(self.action, self.slot))
-        set_clip_property(self.action, self.slot, NATIVE_ORIGIN, 'native')
+        set_clip_property(self.action, self.slot, NATIVE_ORIGIN, json.dumps(native_record(self.source)))
         for key in (BINDING_METADATA, UNBOUND_HIPS_PARENT, CLIP_TYPE_KEY, IMPORTED_TRANSFORM_BONES):
             set_clip_property(self.action, self.slot, key, None)
         for key, value in ((CLIP_TYPE_KEY, 'HUMANOID'), (IMPORTED_TRANSFORM_BONES, '[]'),
@@ -341,7 +376,7 @@ class UnboundSpacerTravel(ConnectedFixture, legacy.ClipFixture):
         for key in (BINDING_METADATA, UNBOUND_HIPS_PARENT, CLIP_TYPE_KEY):
             set_clip_property(self.action, self.slot, key, None)
         self.assertNotEqual(inspect_source_fidelity(self.action, self.slot).state, 'NONE')
-        set_clip_property(self.action, self.slot, NATIVE_ORIGIN, 'native')
+        set_clip_property(self.action, self.slot, NATIVE_ORIGIN, json.dumps(native_record(self.source)))
         self.key_location(self.arm.pose.bones['Carrier'], end=-.25)
         self.assert_blocked('AUTO', clip_type='HUMANOID')
 
