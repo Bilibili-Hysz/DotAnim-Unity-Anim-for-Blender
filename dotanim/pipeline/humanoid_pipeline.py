@@ -472,22 +472,29 @@ def _translation_only_basis(basis):
     )
 
 
-def _has_source_parent(parent, rig, action, slot):
-    """Older imports can omit nonconflicting paths. Only a known unbound parent is new travel."""
+def _source_bones(rig, action, slot) -> set[str] | None:
+    """Return explicit Transform owners, or None for ambiguous bindings."""
     bindings = get_clip_property(action, slot, CONFLICTING_BONE_PATHS)
+    owners = set()
     if bindings is not None:
         try:
             paths = json.loads(bindings, object_pairs_hook=tuple)
         except (ValueError, TypeError, RecursionError):
-            return True
+            return None
         if not isinstance(paths, tuple) or len(dict(paths)) != len(paths):
-            return True
+            return None
         for key, path in paths:
             target = key if key in rig.bones else resolve_bone_name(rig, key)
-            if not target or target == parent.name or not isinstance(path, str):
-                return True
-            if resolve_bone_name(rig, path) != target:
-                return True
+            if not target or not isinstance(path, str) or resolve_bone_name(rig, path) != target:
+                return None
+            owners.add(target)
+    return owners
+
+
+def _has_source_parent(parent, owners, action, slot):
+    """Older imports can omit nonconflicting paths. Only a known unbound parent is new travel."""
+    if owners is None or parent.name in owners:
+        return True
     unbound = get_clip_property(action, slot, _UNBOUND_HIPS_PARENT)
     if unbound is not None:
         return unbound != parent.name
@@ -496,6 +503,28 @@ def _has_source_parent(parent, rig, action, slot):
         or get_clip_property(action, slot, BINDING_METADATA) is not None
         or (SOURCE_FIDELITY_KEY in action and inspect_source_fidelity(action, slot).state != "NONE")
     )
+
+
+def _connected_parents(hips, calibration, rig, action, slot, visual):
+    """Find a candidate travel root and the highest bound parent below it."""
+    parent = top_hips_parent(hips, calibration)
+    owners = _source_bones(rig, action, slot)
+    if parent:
+        if _has_source_parent(parent, owners, action, slot):
+            return None, parent.name
+        return parent, None
+    # Only a direct top parent has the legacy unbound marker. For a longer
+    # visual chain, skip the contiguous imported Transform tracks.
+    if not visual or not owners:
+        return None, None
+    ancestor = hips.parent
+    source_parent = None
+    while ancestor and ancestor.name in owners:
+        source_parent = ancestor.name
+        ancestor = ancestor.parent
+    if source_parent and ancestor and not ancestor.parent and ancestor.name not in calibration.rig_to_human:
+        return ancestor, source_parent
+    return None, source_parent
 
 
 def _travel_root(root, rig, fcurves, is_active):
@@ -534,23 +563,23 @@ def _translation_changes(curves, frames):
     return False
 
 
-def _has_direct_travel_carrier(armature, hips, curves, frames):
+def _has_direct_travel_carrier(armature, hips, curves, frames, source_parent):
     """Prove simple translation in preflight without binding or sampling the scene."""
     if armature.parent or armature.constraints or hips.constraints:
         return False
-    parent = hips.parent
-    if not parent or parent.parent or parent.constraints or parent.is_in_ik_chain:
+    parent = armature.pose.bones[source_parent].parent if source_parent else hips.parent
+    if parent and (parent.parent or parent.constraints or parent.is_in_ik_chain):
         return False
-    parent_path = parent.path_from_id("location")
-    if any(
-        path in BONE_CHANNELS or path in OBJECT_DELTA_CHANNELS or pose_bone_from_path(path) == parent.name
-        for path, _ in active_driver_channels(armature.animation_data)
-    ):
+    parent_path = parent.path_from_id("location") if parent else None
+
+    def carrier_path(path):
+        return path in BONE_CHANNELS or path in OBJECT_DELTA_CHANNELS or (
+            parent is not None and pose_bone_from_path(path) == parent.name
+        )
+
+    if any(carrier_path(path) for path, _ in active_driver_channels(armature.animation_data)):
         return False
-    paths = {
-        path for path, _ in curves
-        if pose_bone_from_path(path) == parent.name or path in BONE_CHANNELS or path in OBJECT_DELTA_CHANNELS
-    }
+    paths = {path for path, _ in curves if carrier_path(path)}
     if len(paths) != 1 or not paths <= {parent_path, "location", "delta_location"}:
         return False
     return _translation_changes((curve for (path, _), curve in curves.items() if path in paths), frames)
@@ -602,17 +631,13 @@ def prepare_humanoid_export_pose(
     motion = human_motion(armature_obj, calibration, fcurves, extra, translated, keyed_export=not visual)
     hips = armature_obj.pose.bones[calibration.bone_map["Hips"]]
     root = None
+    source_parent = None
     if hips.bone.use_connect and hips.name not in extra and evaluation_mode != "FCURVE":
-        parent = top_hips_parent(hips, calibration)
+        parent, source_parent = _connected_parents(hips, calibration, rig, action, slot, visual)
         unbound = get_clip_property(action, slot, _UNBOUND_HIPS_PARENT)
-        bound = False
-        if parent and (evaluation_mode == "AUTO" or unbound == parent.name):
+        if parent and (evaluation_mode == "AUTO" or unbound == parent.name or source_parent):
             channels = bone_channels(parent, "location", 3, fcurves)
-        else:
-            channels = ()
-        if any(channels):
-            bound = _has_source_parent(parent, rig, action, slot)
-            if not bound and (visual or not unbound or _translation_changes(channels, None)):
+            if any(channels) and (visual or not unbound or _translation_changes(channels, None)):
                 root = _travel_root(parent, rig, fcurves, is_active)
         if root and not visual:
             motion[hips.name].location = channels
@@ -620,7 +645,7 @@ def prepare_humanoid_export_pose(
             local_rest[hips.name] = compose_trs(
                 calibration.bones["Hips"].rest_local_pos, _IDENTITY, (rig.humanoid_unit_scale,) * 3
             )
-        elif evaluation_mode == "AUTO" and not bound and hips.name in motion:
+        elif evaluation_mode == "AUTO" and not source_parent and hips.name in motion:
             motion[hips.name].location = (None,) * 3
             motion[hips.name].location_default = (0.0, 0.0, 0.0)
     locations = {name for name, moved in motion.items() if any(moved.location)}
@@ -634,6 +659,7 @@ def prepare_humanoid_export_pose(
     pose = _HumanoidExportPose(
         calibration, extra, translated, names, locations, include_ik_goals, use_tdof, bool(scaled), is_active,
         travel_root=root.name if root else None,
+        source_parent=source_parent,
     )
     return pose, motion, visual, relevant_bones
 
@@ -907,6 +933,7 @@ class _HumanoidExportPose:
     scaled: bool
     is_active: bool
     travel_root: str | None
+    source_parent: str | None = None
     review_limbs: bool = False
     travel_blocker: str | None = None
     hips_moved: bool = False
@@ -987,13 +1014,24 @@ def _sample_visual_humanoid(
     hips_name = calibration.bone_map["Hips"]
     hips_reference = None
 
+    def travel_head(hips):
+        if not pose.source_parent:
+            return hips.head
+        # The source parent exports its own Transform. Probe the rest head
+        # under the remaining ancestor and Armature motion only.
+        head = hips.bone.head_local
+        ancestor = hips.id_data.pose.bones[pose.source_parent].parent
+        if ancestor:
+            head = ancestor.matrix @ (ancestor.bone.matrix_local.inverted_safe() @ head)
+        return head
+
     def set_reference(evaluated: bpy.types.Object) -> None:
         nonlocal reference, reference_inverse, hips_reference
         reference = mat4_from_bpy(evaluated.matrix_world)
         reference_inverse = evaluated.matrix_world.inverted_safe()
         hips = evaluated.pose.bones[hips_name]
         if hips.bone.use_connect and hips_name not in pose.extra:
-            hips_reference = evaluated.matrix_world @ hips.head
+            hips_reference = evaluated.matrix_world @ travel_head(hips)
 
     def sample(evaluated: bpy.types.Object) -> None:
         world = mat4_from_bpy(evaluated.matrix_world)
@@ -1001,12 +1039,17 @@ def _sample_visual_humanoid(
             set_reference(evaluated)
         # A keyed parent can be stationary or constrained. Only actual world
         # displacement supersedes the independent travel hidden by use_connect.
-        if hips_reference is not None and not pose.hips_moved:
-            position = evaluated.matrix_world @ evaluated.pose.bones[hips_name].head
-            if (position - hips_reference).length > 1e-6:
+        delta = None if world == reference else reference_inverse @ evaluated.matrix_world
+        if hips_reference is not None:
+            hips = evaluated.pose.bones[hips_name]
+            head = travel_head(hips)
+            if not pose.hips_moved and (evaluated.matrix_world @ head - hips_reference).length > 1e-6:
                 pose.hips_moved = True
                 pose.locations.add(hips_name)
-        delta = None if world == reference else reference_inverse @ evaluated.matrix_world
+            if pose.source_parent:
+                # Shift the whole solve, including IK goals, into the same frame.
+                shift = Matrix.Translation(head - hips.head)
+                delta = delta @ shift if delta is not None else shift
         if rig.humanoid_basis is not None:
             delta = rig.humanoid_basis @ delta if delta is not None else rig.humanoid_basis
         local, goals = _visual_local_pose(
@@ -1304,7 +1347,9 @@ def verify_connected_travel(
     if not hips.bone.use_connect or name in pose.extra:
         return False
     if visual and preflight:
-        carrier = not action_has_multiple_layers(action) and _has_direct_travel_carrier(armature, hips, fcurves, frames)
+        carrier = not action_has_multiple_layers(action) and _has_direct_travel_carrier(
+            armature, hips, fcurves, frames, pose.source_parent,
+        )
     else:
         carrier = pose.hips_moved if visual else pose.travel_root
     if carrier:

@@ -5,7 +5,7 @@ from .helpers import bpy
 from . import test_free_precision_wave2 as precision
 import blender_dotanim_e2e_test as legacy
 from dotanim.core.codec import parse_anim_file
-from dotanim.core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe
+from dotanim.core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
 from dotanim.pipeline.export_planner import ExportBlockedError, inspect_export_plan
 from dotanim.pipeline.humanoid_pipeline import export_humanoid_clip
 from dotanim.pipeline.options import ExportOptions
@@ -16,7 +16,9 @@ from dotanim.platform.clip_properties import CLIP_FRAME_START_KEY, set_clip_prop
 from dotanim.state.rig_profile import set_stored_bone_map
 
 
-class ConnectedVisualTravel(legacy.ClipFixture):
+class ConnectedFixture:
+    bound_parent = False
+
     def setUp(self):
         super().setUp()
         precision.Precision.make_rig(self, serial=True)
@@ -32,7 +34,12 @@ class ConnectedVisualTravel(legacy.ClipFixture):
         set_stored_bone_map(self.arm, self.mapping)
         tracks = [FloatTrack('', 'RootT.' + axis, 95, [Keyframe(0, 0), Keyframe(1, value)])
                   for axis, value in zip('xyz', (.5, 0., 0.), strict=True)]
-        self.import_clip(AnimClipIR('Travel', ClipType.HUMANOID, 24, float_tracks=tracks))
+        clip = AnimClipIR('Travel', ClipType.HUMANOID, 24, float_tracks=tracks)
+        if self.bound_parent:
+            position = tuple([Keyframe(0, 0), Keyframe(1, end)] for end in (0, 0, .125))
+            clip.transform_tracks.append(TransformTrack('Rig/Carrier', position=position))
+            tracks.append(FloatTrack('', 'Spine Front-Back', 95, [Keyframe(0, 0), Keyframe(1, 0)]))
+        self.import_clip(clip)
         self.action = self.arm.animation_data.action
         self.slot = active_action_slot(self.arm)
         self.source = self.directory / 'input.anim'
@@ -77,16 +84,37 @@ class ConnectedVisualTravel(legacy.ClipFixture):
         curve.keyframe_points[0].co.y += .3
         curve.update()
 
-    def test_preserve_imported_travel(self):
-        for mode in ('AUTO', 'DEPSGRAPH'):
-            with self.subTest(mode=mode):
-                self.check_travel(self.export_copy(mode), 0, .5, 1)
-
     def test_edited_location_blocks_overwrite(self):
         self.edit_hips()
         for mode in ('AUTO', 'DEPSGRAPH', 'FCURVE'):
             with self.subTest(mode=mode):
                 self.assert_blocked(mode)
+
+    def test_missing_snapshot(self):
+        self.assertTrue(clear_source_fidelity(self.action, self.slot))
+        for mode in ('AUTO', 'DEPSGRAPH', 'FCURVE'):
+            self.assert_blocked(mode)
+
+    def test_changed_source_timing(self):
+        set_clip_property(self.action, self.slot, CLIP_FRAME_START_KEY, 12.)
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            self.assert_blocked(mode)
+
+    def test_changed_calibration(self):
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            self.arm.data.edit_bones['Spine'].roll += .1
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            self.assert_blocked(mode)
+
+
+class ConnectedVisualTravel(ConnectedFixture, legacy.ClipFixture):
+    def test_preserve_imported_travel(self):
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            with self.subTest(mode=mode):
+                self.check_travel(self.export_copy(mode), 0, .5, 1)
 
     def test_rate_override_keeps_source_seconds(self):
         for mode in ('AUTO', 'DEPSGRAPH'):
@@ -122,16 +150,6 @@ class ConnectedVisualTravel(legacy.ClipFixture):
         self.edit_hips()
         self.assert_blocked('AUTO')
 
-    def test_missing_snapshot(self):
-        self.assertTrue(clear_source_fidelity(self.action, self.slot))
-        for mode in ('AUTO', 'DEPSGRAPH', 'FCURVE'):
-            self.assert_blocked(mode)
-
-    def test_changed_source_timing(self):
-        set_clip_property(self.action, self.slot, CLIP_FRAME_START_KEY, 12.)
-        for mode in ('AUTO', 'DEPSGRAPH'):
-            self.assert_blocked(mode)
-
     def test_carrier_supersedes_hidden_edits(self):
         self.edit_hips()
         self.check_carrier(self.arm.pose.bones['Carrier'])
@@ -148,11 +166,60 @@ class ConnectedVisualTravel(legacy.ClipFixture):
         self.edit_hips()
         self.assert_blocked('AUTO')
 
-    def test_changed_calibration(self):
+
+class BoundParentTravel(ConnectedFixture, legacy.ClipFixture):
+    bound_parent = True
+
+    def check_parent(self, clip):
+        parent, = [t for t in clip.transform_tracks if t.path == 'Rig/Carrier']
+        for keys, end in zip(parent.position, (0, 0, .125), strict=True):
+            self.assertAlmostEqual(keys[0].value, 0, places=6)
+            self.assertAlmostEqual(keys[-1].value, end, places=6)
+
+    def check_independent_travel(self, mode):
+        options = ExportOptions(evaluation_mode=mode, include_ik_goals=False)
+        plan = inspect_export_plan(self.action, self.arm, self.source, options=options)
+        self.assertEqual(plan.evaluation_mode, 'VISUAL')
+        self.assertTrue(plan.can_overwrite, plan.all_blocked_sections)
+        self.assertIn('root_t', {entry.group for entry in plan.reused_groups})
+        export_anim_file(self.action, self.arm, self.source, options=options)
+        clip = parse_anim_file(self.source)
+        self.check_parent(clip)
+        self.check_travel(clip, 0, .5, 1)
+
+    def test_auto_keeps_both_tracks(self):
+        self.check_independent_travel('AUTO')
+
+    def test_depsgraph_keeps_both_tracks(self):
+        self.check_independent_travel('DEPSGRAPH')
+
+    def check_external_carrier(self, owner):
+        self.key_location(owner, end=-.25 * precision.Precision.calibrate(self).human_scale)
+        for mode in ('AUTO', 'DEPSGRAPH'):
+            with self.subTest(mode=mode):
+                clip = self.export_copy(mode)
+                self.check_parent(clip)
+                self.assertFalse(any(t.path.split('/')[-1] == 'Mover' for t in clip.transform_tracks))
+                precision.Precision.check_roll(self, clip, 60)
+                for axis, amount in zip('xyz', (.25, 0, 0), strict=True):
+                    keys, = [t.keyframes for t in clip.float_tracks if t.attribute == 'RootT.' + axis]
+                    self.assertAlmostEqual(keys[-1].value - keys[0].value, amount, places=5)
+
+    def test_armature_alone_supplies_travel(self):
+        self.check_external_carrier(self.arm)
+
+    def test_armature_supersedes_hidden_edits(self):
+        self.edit_hips()
+        self.check_external_carrier(self.arm)
+
+    def test_unbound_ancestor_supplies_travel(self):
         bpy.ops.object.mode_set(mode='EDIT')
         try:
-            self.arm.data.edit_bones['Spine'].roll += .1
+            bones = self.arm.data.edit_bones
+            mover = bones.new('Mover')
+            # Identity rest frame keeps the imported Carrier axes and origin.
+            mover.head, mover.tail = (0, 0, 0), (0, 1, 0)
+            bones['Carrier'].parent = mover
         finally:
             bpy.ops.object.mode_set(mode='OBJECT')
-        for mode in ('AUTO', 'DEPSGRAPH'):
-            self.assert_blocked(mode)
+        self.check_external_carrier(self.arm.pose.bones['Mover'])
