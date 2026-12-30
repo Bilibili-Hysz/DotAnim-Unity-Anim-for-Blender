@@ -21,6 +21,7 @@ from ..core.humanoid import (
     silhouette_edges,
     silhouette_nodes,
 )
+from .blend_schema import HUD_ACTIVE_PACKAGES, HUD_STATUS_OWNER
 from .i18n_catalog import CONTEXT
 
 
@@ -145,15 +146,39 @@ def _current_snapshot(context: bpy.types.Context) -> HudRenderSnapshot | None:
 
 def set_status_hint(workspace, hint):
     global _hint_workspace, _hint
-    if _hint_workspace == workspace and _hint == hint:
-        return
-    if _hint_workspace is not None:
-        # Blender may have already freed a deleted workspace.
-        with suppress(ReferenceError):
-            _hint_workspace.status_text_set(None)
+    # The workspace or manager may already be gone during file replacement.
+    with suppress(ReferenceError, RuntimeError):
+        manager = bpy.context.window_manager
+        if manager is not None:
+            owner = manager.get(HUD_STATUS_OWNER)
+            if _hint_workspace == workspace and _hint == hint and (owner or not hint):
+                return
+            if owner == __package__:
+                del manager[HUD_STATUS_OWNER]
+                if _hint_workspace is not None:
+                    with suppress(ReferenceError):
+                        _hint_workspace.status_text_set(None)
+            if hint and workspace is not None:
+                workspace.status_text_set(hint)
+                manager[HUD_STATUS_OWNER] = __package__
     _hint_workspace, _hint = (workspace, hint) if hint else (None, "")
-    if _hint_workspace is not None:
-        workspace.status_text_set(hint)
+
+
+def _register_hud(active):
+    """Keep the two package slots in activation order, compacting on close."""
+    with suppress(ReferenceError, RuntimeError):
+        manager = bpy.context.window_manager
+        if manager is None:
+            return
+        first, _, second = manager.get(HUD_ACTIVE_PACKAGES, "").partition("|")
+        if active and __package__ not in (first, second):
+            manager[HUD_ACTIVE_PACKAGES] = f"{first}|{__package__}" if first else __package__
+        elif not active and __package__ in (first, second):
+            remaining = second if first == __package__ else first
+            if remaining:
+                manager[HUD_ACTIVE_PACKAGES] = remaining
+            else:
+                del manager[HUD_ACTIVE_PACKAGES]
 
 
 def interactive_region(context):
@@ -189,6 +214,7 @@ def enable_overlay(context, modal_owner, rig_uid: int, snapshot_provider: _Provi
     _draw_handle = handle
     _owner = _owner_key(context.window, context.area)
     _rig_uid, _snapshot_provider, _tab = rig_uid, snapshot_provider, tab
+    _register_hud(True)
     redraw_viewports()
     return handle
 
@@ -204,8 +230,10 @@ def disable_overlay() -> None:
     finally:
         _cache.clear()
         set_status_hint(None, "")
+        _register_hud(False)
         if handle is not None:
-            redraw_viewports()
+            with suppress(ReferenceError):
+                redraw_viewports()
 
 
 def viewport_inner_rect(region, area, *, overlap: bool) -> _Rect:
@@ -231,9 +259,25 @@ def viewport_inner_rect(region, area, *, overlap: bool) -> _Rect:
     return left, bottom, max(0, right - left), max(0, top - bottom)
 
 
+def _hud_column(x, width, height, corner):
+    """Use the same horizontal bounds for drawing and hit testing."""
+    with suppress(ReferenceError):
+        manager = bpy.context.window_manager
+        if manager is not None:
+            first, _, second = manager.get(HUD_ACTIVE_PACKAGES, "").partition("|")
+            if second and __package__ in (first, second):
+                # Leave both outer corners available to the first card if its dock changes.
+                column = min(width / 3, height * HUD_ASPECT_RATIO + 24)
+                if __package__ == second:
+                    return x + column, width - 2 * column
+                return (x + width - column if corner.endswith("RIGHT") else x), column
+    return x, width
+
+
 def hud_rect(region: bpy.types.Region, scale: float, corner: str, *, area=None, overlap=False) -> _Rect:
     """Fit a 4:5 card into the unobscured viewport at the chosen corner."""
     x, y, available_width, available_height = viewport_inner_rect(region, area, overlap=overlap)
+    x, available_width = _hud_column(x, available_width, available_height, corner)
     margin = min(12.0, max(0.0, (min(available_width, available_height) - 1) / 2))
     height = min(300 * scale, available_height - 2 * margin, (available_width - 2 * margin) / HUD_ASPECT_RATIO)
     width = height * HUD_ASPECT_RATIO

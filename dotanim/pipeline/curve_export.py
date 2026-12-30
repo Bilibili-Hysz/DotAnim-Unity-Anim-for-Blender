@@ -612,7 +612,7 @@ def encode_vector(
 
 
 def direct_frame_range(action, slot, scene, explicit=None) -> tuple[float, float]:
-    """Choose bounds for modifier-only channels in direct export."""
+    """Choose bounds for channels that need modifier sampling in direct export."""
     if explicit is not None:
         return explicit
     if action.use_frame_range:
@@ -634,6 +634,7 @@ def encode_scalar_fcurve(
     bake_modifiers: bool = False,
     humanoid_motion: bool = False,
     modifier_frame_range: tuple[float, float] | None = None,
+    modifier_limits: tuple[float, float] | None = None,
 ) -> list[Keyframe]:
     """Transfer scalar handles, or bake evaluated samples for other Blender representations."""
     transfer = (
@@ -653,7 +654,8 @@ def encode_scalar_fcurve(
     ):
         return blender_bezier_to_unity_keyframes(read_fcurve_bezier(curve), rate, start, scale)
     knots = curve_frames(curve)
-    if frame_range is None and is_modifier_only(curve):
+    sample_modifier = not bake_modifiers and not transfer
+    if frame_range is None and (sample_modifier or is_modifier_only(curve)):
         frame_range = modifier_frame_range
     if frame_range is not None:
         first, last = frame_range
@@ -672,7 +674,12 @@ def encode_scalar_fcurve(
     if seams and grid.probes is grid.frames:
         grid.probes = grid.frames.copy()
     _set_jump_probes(grid, seams, reflections)
-    return encode_scalar(grid, [curve.evaluate(frame) / scale for frame in grid.probes], rate, start)
+    values = (curve.evaluate(frame) for frame in grid.probes)
+    if sample_modifier and modifier_limits is not None:
+        # The depsgraph applies the ShapeKey slider bounds after evaluating the F-Curve.
+        low, high = modifier_limits
+        values = (min(high, max(low, value)) for value in values)
+    return encode_scalar(grid, [value / scale for value in values], rate, start)
 
 
 def warn_fcurve(

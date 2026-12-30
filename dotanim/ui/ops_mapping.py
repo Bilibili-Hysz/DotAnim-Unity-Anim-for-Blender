@@ -698,10 +698,11 @@ def load_avatar_mapping(
                     ),
                 )
             )
-        with mapping_transaction(armature, AVATAR_DESCRIPTION_KEY):
+        avatar_keys = (AVATAR_DESCRIPTION_KEY, FOOT_LENGTHS_KEY, LEG_STRETCH_KEY, ARM_STRETCH_KEY)
+        with mapping_transaction(armature, *avatar_keys):
             set_stored_bone_map(armature, mapping)
-            if AVATAR_DESCRIPTION_KEY in armature:
-                del armature[AVATAR_DESCRIPTION_KEY]
+            for key in avatar_keys:
+                armature.pop(key, None)
             settings = rig_options(armature)
             if settings.calibration_source == "EXTERNAL_AVATAR":
                 settings.calibration_source = "AUTO_VIRTUAL"

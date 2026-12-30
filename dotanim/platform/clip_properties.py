@@ -176,6 +176,16 @@ def _plain_property(value):
     return value
 
 
+def _snapshot_size(action, slot):
+    """Zero means absent, -1 means a legacy capture without a recorded size."""
+    if schema.SOURCE_FIDELITY_KEY not in action:
+        return 0
+    sizes = as_mapping(action.get(schema.SIZE_KEY))
+    handle = slot_binding_key(action, slot)
+    size = sizes.get(handle, sizes.get(ACTION_WIDE_BINDING, 0 if sizes else -1))
+    return size if isinstance(size, int) else -1
+
+
 def clip_metadata_digest(action, slot=None) -> bytes:
     """Fingerprint the metadata that can change the published clip."""
     try:
@@ -184,4 +194,6 @@ def clip_metadata_digest(action, slot=None) -> bytes:
         payload = json.dumps(values, sort_keys=True, separators=(",", ":"), default=repr)
     except (ValueError, RecursionError):
         payload = "<malformed clip properties>"
-    return sha256(payload.encode("utf-8", errors="surrogatepass")).digest()
+    digest = sha256(payload.encode("utf-8", errors="surrogatepass"))
+    digest.update(str(_snapshot_size(action, slot)).encode("ascii"))
+    return digest.digest()

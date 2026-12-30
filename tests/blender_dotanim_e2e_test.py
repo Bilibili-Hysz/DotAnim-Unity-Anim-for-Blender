@@ -8146,14 +8146,21 @@ class SnapshotUndo(unittest.TestCase):
         assign_action_slot(rig, action, slot)
         owner, handle = slot_metadata_owner(action, slot)
         owner[SOURCE_FIDELITY_KEY] = {handle: 'saved payload'} if handle else 'saved payload'
+        session_state.mark_action_synced(action, slot)
         bpy.ops.ed.undo_push(message='Before clearing')
         self.assertEqual(bpy.ops.dotanim.clear_source_snapshot(), {'FINISHED'})
         self.assertEqual(inspect_source_fidelity(action, slot).state, 'NONE')
+        self.assertEqual(session_state.refresh_action_sync_status(action, slot), 'DIRTY')
         bpy.ops.ed.undo_push(message='After clearing')
         self.assertEqual(bpy.ops.ed.undo(), {'FINISHED'})
         rig = context.active_object
         action = rig.animation_data.action
         self.assertEqual(inspect_source_fidelity(action, active_action_slot(rig)).size_bytes, len('saved payload'))
+        self.assertEqual(session_state.refresh_action_sync_status(action, active_action_slot(rig)), 'SYNCED')
+        self.assertEqual(bpy.ops.ed.redo(), {'FINISHED'})
+        rig = context.active_object
+        action = rig.animation_data.action
+        self.assertEqual(session_state.refresh_action_sync_status(action, active_action_slot(rig)), 'DIRTY')
 
 
     def test_undo_restores_inspector_shapekey_mute_without_handler(self):

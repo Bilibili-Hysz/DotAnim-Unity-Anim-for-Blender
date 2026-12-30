@@ -145,7 +145,8 @@ def _visual_objects(root, rig, bindings, curves, mode):
         drivers = active_driver_channels(obj.animation_data)
         paths = {name for name, _ in drivers.union(curves.get(obj, {}))}
         constrained = mode != "FCURVE" and any(not c.mute for c in obj.constraints)
-        visual = mode == "DEPSGRAPH" or not paths.isdisjoint(OBJECT_DELTA_CHANNELS)
+        reparented = obj != root and obj.parent != rig.objects.get(rig.nodes[path].parent_path)
+        visual = reparented or mode == "DEPSGRAPH" or not paths.isdisjoint(OBJECT_DELTA_CHANNELS)
         if mode == "AUTO":
             visual = visual or constrained or drivers or (obj.parent and obj.parent_type != "OBJECT") or (
                 obj in bindings and (
@@ -160,6 +161,10 @@ def _visual_objects(root, rig, bindings, curves, mode):
             "rotation": object_rotation_channels(obj),
             "scale": ("scale", "delta_scale"),
         }
+        if reparented:
+            # A skipped parent can animate any channel, independently of the child's keys or cycles.
+            result[obj] = path, {field: [] for field in properties}, {}
+            continue
         fields = {field: [] for field, names in properties.items() if constrained or paths.intersection(names)}
         if fields:
             # The root excludes its parent inverse. A translation alone shifts
@@ -180,7 +185,16 @@ def _visual_objects(root, rig, bindings, curves, mode):
     return result
 
 
-def _hierarchy_matrix(evaluated, is_root):
+def _hierarchy_matrix(evaluated, is_root, unity_parent):
+    parent = evaluated.parent
+    if parent and parent.type == "ARMATURE" and evaluated.parent_type == "BONE":
+        bone = parent.pose.bones.get(evaluated.parent_bone)
+        if bone is not None:
+            return (parent.matrix_world @ bone.matrix).inverted_safe() @ evaluated.matrix_world
+    if not is_root and parent != unity_parent:
+        if unity_parent is None:
+            return evaluated.matrix_world
+        return unity_parent.matrix_world.inverted_safe() @ evaluated.matrix_world
     if not evaluated.parent or evaluated.parent_type != "OBJECT":
         return evaluated.matrix_local
     inverse = evaluated.matrix_parent_inverse
@@ -230,9 +244,11 @@ def _sample_hierarchy(
         for frame in grid.probes:
             whole = floor(frame)
             scene.frame_set(whole, subframe=frame - whole)
-            for obj, (_, channels, _) in objects.items():
+            for obj, (path, channels, _) in objects.items():
                 evaluated = obj.evaluated_get(depsgraph)
-                matrix = _hierarchy_matrix(evaluated, obj == root)
+                parent = rig.objects.get(rig.nodes[path].parent_path)
+                parent_eval = parent.evaluated_get(depsgraph) if parent is not None else None
+                matrix = _hierarchy_matrix(evaluated, obj == root, parent_eval)
                 if obj in rotations and (signed := _signed_scale(evaluated, matrix, obj == root)):
                     quat, scale = signed
                 else:

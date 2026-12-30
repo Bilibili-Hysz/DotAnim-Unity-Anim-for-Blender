@@ -31,6 +31,8 @@ UNBOUND_HIPS_PARENT = "dotanim_unbound_hips_parent"
 IMPORTED_TRANSFORM_BONES = "dotanim_imported_transform_bones"
 NATIVE_ORIGIN = "dotanim_native_origin"
 SIZE_KEY = "dotanim_source_fidelity_sizes"
+HUD_STATUS_OWNER = "_dotanim_hud_status_owner"
+HUD_ACTIVE_PACKAGES = "_dotanim_hud_active_packages"
 COMPANION_BACKUP = "dotanim_studio_is_backup"
 COMPANION_PREVIEW = "dotanim_studio_is_preview"
 SOURCE_FIDELITY_KEY = "dotanim_source_fidelity"
@@ -103,6 +105,8 @@ BLEND_PROPERTY_SPECS: tuple[BlendPropertySpec, ...] = (
     BlendPropertySpec(IMPORTED_TRANSFORM_BONES, "Action/Slot", 1, "metadata_json", False, "Transform owners at Humanoid import"),
     BlendPropertySpec(NATIVE_ORIGIN, "Action/Slot", 1, "metadata_json", True, "Native Blender Action linked without import"),
     BlendPropertySpec(SIZE_KEY, "Action", 0, "metadata_json", True, "Encoded snapshot lengths by slot"),
+    BlendPropertySpec(HUD_STATUS_OWNER, "WindowManager", 0, "scalar_flag", True, "Package owning the HUD status hint"),
+    BlendPropertySpec(HUD_ACTIVE_PACKAGES, "WindowManager", 0, "scalar_flag", True, "Active HUD packages in display order"),
     BlendPropertySpec(COMPANION_BACKUP, "Action", 0, "scalar_flag", True, "Companion backup marker"),
     BlendPropertySpec(COMPANION_PREVIEW, "Action", 0, "scalar_flag", True, "Companion preview marker"),
     BlendPropertySpec(SOURCE_FIDELITY_KEY, "Action/Slot", 1, "payload_blob", False, "Exact source tracks and fingerprints"),

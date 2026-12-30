@@ -38,6 +38,7 @@ from ..platform.action_io import (
     slot_binding_key,
     slot_metadata_owner,
 )
+from ..platform.clip_properties import ACTION_WIDE_BINDING, as_mapping
 from ..platform.session_state import has_multiple_object_slots
 from .clip_metadata import IK_GOAL_ATTRS, MOTION_CHANNELS
 from .track_codec import parent_rest, rotation_channel
@@ -410,6 +411,14 @@ def _prune_snapshots(owner, slots):
         del slots[key]
 
 
+def _record_snapshot_sizes(owner, slots, handle, size):
+    # Migrate legacy entries with unknown lengths without reading their payloads.
+    previous = as_mapping(owner.get(_SIZE_KEY))
+    owner[_SIZE_KEY] = {
+        key: size if key == handle else previous.get(key, -1) for key in slots.keys()
+    }
+
+
 def clear_source_fidelity(action, slot=None, *, clear_all=False) -> bool:
     clear_snapshot_validation_cache()
     owner, handle = _storage(action, slot)
@@ -424,6 +433,7 @@ def clear_source_fidelity(action, slot=None, *, clear_all=False) -> bool:
         if removed:
             del payload[handle]
         if len(payload):
+            _record_snapshot_sizes(owner, payload, handle, 0)
             owner.update_tag()
             return removed
     elif isinstance(payload, str) and has_multiple_object_slots(action) and not clear_all:
@@ -500,8 +510,10 @@ def capture_humanoid_source_fidelity(action, slot, armature, clip, calibration, 
         slots = owner[SOURCE_FIDELITY_KEY]
         _prune_snapshots(owner, slots)
         slots[handle] = encoded
+        _record_snapshot_sizes(owner, slots, handle, len(encoded_bytes))
     else:
         owner[SOURCE_FIDELITY_KEY] = encoded
+        owner[_SIZE_KEY] = {ACTION_WIDE_BINDING: len(encoded_bytes)}
     # Validate the records before discarding them. The next live inspection
     # checks the stored bytes against this digest, so edits still force a full
     # decode. Keyed export independently verifies and reconstructs the tracks.

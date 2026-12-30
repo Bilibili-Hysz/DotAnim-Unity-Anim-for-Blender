@@ -54,14 +54,14 @@ ACTIVATION_INTERPOLATION_ERROR = "Activation track '{path}' must use CONSTANT in
 ACTIVATION_WRITE_ERROR = "Activation track {path!r} could not be written as CONSTANT keys"
 
 
-def _relative_path(obj: bpy.types.Object, ancestor: bpy.types.Object, leaf: str) -> str:
+def _relative_path(obj: bpy.types.Object, ancestor: bpy.types.Object, leaf: str) -> str | None:
     names = [leaf]
     current = obj.parent
     while current is not None and current != ancestor:
         if name := object_unity_name(current):
             names.append(name)
         current = current.parent
-    return "/".join(reversed(names)) if current == ancestor else leaf
+    return "/".join(reversed(names)) if current == ancestor else None
 
 
 def activation_target_objects(
@@ -70,19 +70,20 @@ def activation_target_objects(
     if rig.objects:
         return dict(rig.objects)
     candidates: dict[str, bpy.types.Object] = {"": root}
+    leaves = {name: path.rsplit("/", 1)[-1] for name, path in rig.mesh_paths.items()}
     pending = [(root, "")]
     while pending:
         obj, path = pending.pop()
         children = obj.children
-        segments = sibling_unity_names(children, resolved=rig.mesh_paths)
+        segments = sibling_unity_names(children, resolved=leaves)
         for child in children:
             child_path = normalize_unity_path(f"{path}/{segments[child.name]}")
             candidates[child_path] = child
             pending.append((child, child_path))
     for mesh in rig.meshes.values():
-        leaf = rig.mesh_paths[mesh.name]
-        path = _relative_path(mesh, root.parent, leaf) if root.parent is not None else leaf
-        candidates.setdefault(normalize_unity_path(path), mesh)
+        candidates.setdefault(rig.mesh_paths[mesh.name], mesh)
+        if root.parent is not None and (path := _relative_path(mesh, root.parent, leaves[mesh.name])):
+            candidates.setdefault(normalize_unity_path(path), mesh)
     return candidates
 
 

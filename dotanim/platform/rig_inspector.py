@@ -171,7 +171,7 @@ class RigInfo:
     def __post_init__(self):
         if self.unity_armature_name is None:
             self.unity_armature_name = self.armature_name
-        self.mesh_paths = sibling_unity_names(self.meshes.values())
+        self.mesh_paths = _armature_mesh_paths(self)
         self.bone_index = _BonePaths(
             self.path_to_bone, {name: bone.parent_name for name, bone in self.bones.items()},
             self.ancestor_aliases or tuple((name,) for name in self.ancestor_names),
@@ -232,15 +232,51 @@ def mesh_armatures(obj: bpy.types.Object) -> set[bpy.types.Object]:
     return rigs
 
 
-def _hierarchy_children(obj, rig, scene):
+def _bone_parent_path(obj, armature_paths):
+    parent = obj.parent
+    if parent is None or obj.parent_type != "BONE" or parent.type != "ARMATURE":
+        return ""
+    if parent.name not in armature_paths:
+        armature_paths[parent.name] = bone_unity_paths(parent.data.bones)
+    return armature_paths[parent.name].get(obj.parent_bone, "")
+
+
+def _armature_mesh_paths(rig: RigInfo) -> dict[str, str]:
+    """Resolve segments once per sibling group, including ancestors of external skins."""
+    siblings = defaultdict(dict)
+    chains = {}
+    armature_paths = {}
+    for mesh in rig.meshes.values():
+        chain = []
+        current = mesh
+        while current is not None and current.name != rig.armature_name:
+            parent = current.parent
+            bone = _bone_parent_path(current, armature_paths)
+            parent_name = parent.name if parent is not None and parent.name != rig.armature_name else None
+            siblings[parent_name, bone][current.name] = current
+            chain.append((bone, current.name))
+            current = parent
+        chains[mesh.name] = chain
+    segments = {}
+    for group in siblings.values():
+        segments.update(sibling_unity_names(group.values()))
+    paths = {}
+    for name, chain in chains.items():
+        parts = (part for bone, item in reversed(chain) for part in (bone, segments[item]) if part)
+        paths[name] = normalize_unity_path("/".join(parts))
+    return paths
+
+
+def _hierarchy_children(obj, rig, scene, armature_paths):
     """Promote synthetic wrappers' children before disambiguating siblings."""
-    children = []
+    children = defaultdict(list)
     pending = list(obj.children)
     for child in pending:
         if scene.objects.get(child.name) != child:
             continue
         if child.type == "ARMATURE":
             paths = bone_unity_paths(child.data.bones)
+            armature_paths[child.name] = paths
             rig.descendant_bones.append(_BonePaths(
                 {paths[bone.name]: bone.name for bone in child.data.bones if bone.length > 0},
                 {bone.name: bone.parent.name if bone.parent else None for bone in child.data.bones},
@@ -249,7 +285,7 @@ def _hierarchy_children(obj, rig, scene):
             if not object_unity_name(child):
                 pending.extend(child.children)
                 continue
-        children.append(child)
+        children[_bone_parent_path(child, armature_paths)].append(child)
     return children
 
 
@@ -262,6 +298,7 @@ def inspect_anim_target(root: bpy.types.Object, *, scene: bpy.types.Scene | None
     scene = scene or bpy.context.scene
     rig = RigInfo(root.name, {}, {}, {}, unity_armature_name=object_unity_name(root))
     nodes = []
+    armature_paths = {}
     pending = [(root, "", None)]
     while pending:
         obj, path, parent_path = pending.pop()
@@ -276,11 +313,12 @@ def inspect_anim_target(root: bpy.types.Object, *, scene: bpy.types.Scene | None
             path.rsplit("/", 1)[-1] or object_unity_name(obj) or obj.name, path, parent_path,
             obj.type == "CAMERA", is_mesh, is_mesh and obj.data.shape_keys is not None,
         ))
-        children = _hierarchy_children(obj, rig, scene)
-        segments = sibling_unity_names(children)
-        for child in reversed(children):
-            segment = segments[child.name]
-            pending.append((child, f"{path}/{segment}" if path else segment, path))
+        for bone, children in _hierarchy_children(obj, rig, scene, armature_paths).items():
+            prefix = normalize_unity_path(f"{path}/{bone}")
+            segments = sibling_unity_names(children)
+            for child in reversed(children):
+                segment = segments[child.name]
+                pending.append((child, f"{prefix}/{segment}" if prefix else segment, prefix))
     rig.nodes, rig.leaves = build_hierarchy_index(nodes)
     if "" not in rig.objects:
         raise ValueError("Select an animation target")
@@ -609,19 +647,21 @@ def resolve_mesh_object(rig_info: RigInfo, unity_path: str, *, shape_key: str | 
     if rig_info.objects:
         obj = rig_info.objects.get(rig_info.object_path(unity_path))
         return obj if obj is not None and obj.type == "MESH" else None
+    unity_path = normalize_unity_path(unity_path)
     leaf = unity_path.rsplit("/", 1)[-1]
     if unity_path:
-        meshes = rig_info.meshes.values()
-        exact = [obj for obj in meshes if rig_info.mesh_paths[obj.name] in (unity_path, leaf)]
-        if len(exact) == 1:
-            return exact[0]
-        if not exact:
-            if direct := rig_info.meshes.get(unity_path) or rig_info.meshes.get(leaf):
-                return direct
-            folded = leaf.casefold()
-            exact = [obj for obj in meshes if folded in (obj.name.casefold(), rig_info.mesh_paths[obj.name].casefold())]
-            if len(exact) == 1:
-                return exact[0]
+        paths = rig_info.mesh_paths
+        folded = leaf.casefold()
+        folded_path = unity_path.casefold()
+        # Never let a Blender name break a tie between identical Unity leaves.
+        matches = (
+            [name for name, path in paths.items() if path == unity_path]
+            or [name for name, path in paths.items() if path.casefold() == folded_path]
+            or [name for name, path in paths.items() if path.rsplit("/", 1)[-1].casefold() == folded]
+            or [name for name in paths if name.casefold() == folded]
+        )
+        if matches:
+            return rig_info.meshes[matches[0]] if len(matches) == 1 else None
         if shape_key is None:
             return None
     matches = [
@@ -631,7 +671,8 @@ def resolve_mesh_object(rig_info: RigInfo, unity_path: str, *, shape_key: str | 
     ]
     if len(matches) > 1 and leaf:
         folded = leaf.casefold()
-        matches = [obj for obj in matches if folded in (obj.name.casefold(), rig_info.mesh_paths[obj.name].casefold())] or [
-            obj for obj in matches if folded in obj.name.casefold() or folded in rig_info.mesh_paths[obj.name].casefold()
+        matches = [
+            obj for obj in matches if folded in obj.name.casefold()
+            or folded in rig_info.mesh_paths[obj.name].rsplit("/", 1)[-1].casefold()
         ]
     return matches[0] if len(matches) == 1 else None

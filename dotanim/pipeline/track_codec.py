@@ -1224,7 +1224,7 @@ def _blendshape_targets(clip, rig):
             continue
         name = track.attribute.removeprefix("blendShape.")
         path = normalize_unity_path(track.path)
-        mesh = exact.get(path) or rig.meshes.get(path)
+        mesh = exact.get(path)
         if mesh is not None:
             yield track, name, mesh
         else:
@@ -1714,6 +1714,7 @@ def export_blendshapes(
                     BLENDSHAPE_FROM_UNITY,
                     frame_range,
                     modifier_frame_range=modifier_frame_range,
+                    modifier_limits=(block.slider_min, block.slider_max),
                 )
                 if keyframes:
                     unity_path = blendshape_export_path(

@@ -136,9 +136,9 @@ def calibrate_rig(
         snapshot = {
             name: world_matrix(tuple(matrix[i : i + 4] for i in range(0, 16, 4)))
             for name, matrix in (matrices or {}).items()
-        }
+        } or None
     auto_virtual = auto_tpose and mode in (None, "AUTO_VIRTUAL")
-    if description is None:
+    if description is None and mode != "AUTO_VIRTUAL":
         description = _avatar_description(armature_obj)
         if auto_virtual and description == HumanDescription():
             description = None
