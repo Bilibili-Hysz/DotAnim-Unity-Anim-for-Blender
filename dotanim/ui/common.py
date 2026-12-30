@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import Counter, OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from textwrap import wrap
@@ -322,11 +323,43 @@ def label_joined(layout: bpy.types.UILayout, parts: Iterable[str], *, translate:
     layout.label(text=" · ".join(parts), translate=False)
 
 
-_mapping_status = {}
+_mapping_status = OrderedDict()
 
 
 def clear_mapping_cache() -> None:
     _mapping_status.clear()
+
+
+def _mapping_key(rig, rows):
+    edit = rig.mode == "EDIT"
+    bones = rig.data.edit_bones if edit else rig.data.bones
+    bindings = tuple((row.human_bone, row.rig_bone) for row in rows)
+    present = frozenset(name for _, name in bindings if name and name in bones)
+    key = (cache_revision(), rig.data.session_uid, edit, bpy.app.translations.locale,
+           bpy.context.preferences.view.use_translate_interface, bindings, present)
+    return key, bones
+
+
+def _cache_mapping(rig, key, parents, status):
+    _mapping_status[rig.session_uid] = key, parents, status
+    _mapping_status.move_to_end(rig.session_uid)
+    if len(_mapping_status) > 128:
+        _mapping_status.popitem(last=False)
+    return status
+
+
+def mapping_status_cached(rig, rows):
+    """Limit redraws to the fixed 55 Humanoid slots, independent of rig depth and size."""
+    if not rows:
+        return {}, {}
+    key, _ = _mapping_key(rig, rows)
+    cached = _mapping_status.get(rig.session_uid)
+    if cached is not None and cached[0] == key:
+        return cached[2]
+    bindings, present = key[-2:]
+    counts = Counter(name for _, name in bindings if name in present)
+    duplicates = (DuplicateBoneBinding(human, name) for human, name in bindings if counts[name] > 1)
+    return _cache_mapping(rig, key, None, _binding_status(bindings, present, duplicates))
 
 
 def mapping_status(
@@ -338,34 +371,24 @@ def mapping_status(
     """Validate bindings and retain each invalid row's diagnostic messages."""
     if not rows:
         return {}, {}
-    bindings = tuple((row.human_bone, row.rig_bone) for row in rows)
-    edit = rig.mode == "EDIT"
-    bones = rig.data.edit_bones if edit else rig.data.bones
     if not use_cache:
+        bindings = tuple((row.human_bone, row.rig_bone) for row in rows)
+        bones = rig.data.edit_bones if rig.mode == "EDIT" else rig.data.bones
         return _validate_bindings(bindings, _mapped_bone_parents(bones, bindings))
 
-    status_key = (
-        cache_revision(),
-        rig.session_uid,
-        edit,
-        bindings,
-        bpy.app.translations.locale,
-        bpy.context.preferences.view.use_translate_interface,
-    )
-    if cached := _mapping_status.get(status_key):
-        parents, missing, status = cached
+    key, bones = _mapping_key(rig, rows)
+    cached = _mapping_status.get(rig.session_uid)
+    if cached is not None and cached[0] == key and cached[1] is not None:
+        _, parents, status = cached
         # Renaming or reparenting a bone need not advance the add-on revision.
         if all(
             (bone := bones.get(name)) is not None and (bone.parent.name if bone.parent else None) == parent
             for name, parent in parents.items()
-        ) and not any(bones.get(name) for name in missing):
+        ):
             return status
+    bindings = key[-2]
     parents = _mapped_bone_parents(bones, bindings)
-    missing = {name for _, name in bindings if name and name not in parents}
-    status = _validate_bindings(bindings, parents)
-    _mapping_status.clear()
-    _mapping_status[status_key] = parents, missing, status
-    return status
+    return _cache_mapping(rig, key, parents, _validate_bindings(bindings, parents))
 
 
 def _mapped_bone_parents(bones, bindings) -> dict[str, str | None]:
@@ -383,6 +406,10 @@ def _mapped_bone_parents(bones, bindings) -> dict[str, str | None]:
 def _validate_bindings(bindings, parents):
     mapping = {human: bone for human, bone in bindings if bone in parents}
     _, hierarchy = validate_bone_map(mapping, parents, parent_map=parents)
+    return _binding_status(bindings, parents, hierarchy)
+
+
+def _binding_status(bindings, parents, hierarchy):
     invalid = {}
     for issue in hierarchy:
         if isinstance(issue, BoneHierarchyIssue):

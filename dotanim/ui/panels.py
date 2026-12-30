@@ -29,7 +29,7 @@ from .common import (
     bone_in_region,
     label_joined,
     label_multiline,
-    mapping_status,
+    mapping_status_cached,
     rig_action,
     scene_fps,
     transform_export_label,
@@ -65,7 +65,7 @@ class DOTANIM_UL_humanoid_bones(bpy.types.UIList):
         propname: str,
     ) -> tuple[list[int], list[int]]:
         rows = getattr(data, propname)
-        states, _ = mapping_status(data.id_data, rows)
+        states, _ = mapping_status_cached(data.id_data, rows)
         query = self.filter_name.casefold()
         mode = data.bone_mapping_filter
         flags = []
@@ -129,7 +129,7 @@ def _draw_hud_controls(layout, context, rig, settings):
 
 
 def _draw_mapping(layout, context, rig, settings):
-    states, reasons = mapping_status(rig, settings.bone_mappings)
+    states, reasons = mapping_status_cached(rig, settings.bone_mappings)
     health = layout.box()
     health.label(
         text=bpy.app.translations.pgettext_iface(

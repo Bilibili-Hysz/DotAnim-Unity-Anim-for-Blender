@@ -23,6 +23,7 @@ class ExportBuildContext:
     removed_humanoid_mappings: tuple[str, ...] = ()
     missing_hierarchy_paths: tuple[str, ...] = ()
     bridged_activation_paths: set[str] = field(default_factory=set)
+    limited_copy: bool = False
 
     def add_blocker(self, blocker: str) -> None:
         if blocker not in self.export_blockers:

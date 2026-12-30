@@ -352,6 +352,7 @@ def _snapshot_metadata(data):
     groups = {}
     for name, record in data["groups"].items():
         fields = {key: record[key] for key in ("present", "cal_digest", "fc_digest")}
+        fields["attributes"] = tuple(row["attribute"] for row in record["tracks"])
         if "location_digest" in record:
             # An invalid digest must still fail the connected-travel comparison.
             digest = record["location_digest"]

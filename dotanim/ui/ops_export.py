@@ -568,10 +568,12 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
             target = service.resolve_linked_export_path(action, slot)
             self._selected = latest_backup(target)
             self._reviewed_stamp = capture_sync_stamp(target, max_bytes=configured_max_anim_bytes())
-            if self._reviewed_stamp is None:
+            if self._reviewed_stamp is None and target.exists():
                 raise ValueError("The linked file has changed or has no verified baseline")
             baseline = get_sync_stamp(action, slot)
-            self._changed = baseline is None or baseline.sha256 != self._reviewed_stamp.sha256
+            self._changed = self._reviewed_stamp is not None and (
+                baseline is None or baseline.sha256 != self._reviewed_stamp.sha256
+            )
         except (OSError, ValueError, RuntimeError) as error:
             report_export_messages(self, (), error=error)
             return {"CANCELLED"}
@@ -598,7 +600,8 @@ class DOTANIM_OT_restore_previous_export(bpy.types.Operator):
         label_path(self.layout, self._reviewed_binding[-1])
         if getattr(self, "_changed", False):
             self.layout.label(text="The linked file has changed or has no verified baseline", text_ctxt=CONTEXT)
-        self.layout.label(text="Current disk contents are saved as a recoverable backup", text_ctxt=CONTEXT)
+        if getattr(self, "_reviewed_stamp", ...) is not None:
+            self.layout.label(text="Current disk contents are saved as a recoverable backup", text_ctxt=CONTEXT)
         self.layout.label(text="The Blender Action keeps its current curves", text_ctxt=CONTEXT)
 
     def execute(self, context):

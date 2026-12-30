@@ -29,6 +29,7 @@ from ..platform.rig_inspector import (
 )
 from .bind_scale_io import export_bind_compensation, read_rig_bind_compensation, resolve_bind_compensation
 from .clip_metadata import (
+    append_activation_tracks,
     BLENDSHAPE_TO_UNITY,
     export_origin,
     read_clip_sample_rate,
@@ -735,7 +736,7 @@ def export_generic_clip(
         action, armature_obj, rig, metadata_slot, rate=source_fps, frame_start=frame_start,
         include_activation_tracks=include_activation_tracks, scene=scene,
     )
-    clip.float_tracks.extend(activation)
+    append_activation_tracks(action, metadata_slot, clip, activation)
     if context is not None:
         context.bridged_activation_paths.update(editable)
         for blocker in blockers:

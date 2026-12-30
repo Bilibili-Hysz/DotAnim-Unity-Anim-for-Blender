@@ -112,9 +112,29 @@ namespace HyszStudio.DotAnim
                 ? (Path.GetDirectoryName(assetPath) ?? "Assets").Replace('\\', '/')
                 : outputDirectory.Replace('\\', '/').TrimEnd('/');
 
-            if (!Directory.Exists(targetDir))
+            try
             {
-                Directory.CreateDirectory(targetDir);
+                if (targetDir.StartsWith("Packages/", StringComparison.Ordinal))
+                {
+                    targetDir = "Assets/DotAnim_Extracted";
+                    if (!AssetDatabase.IsValidFolder(targetDir))
+                    {
+                        AssetDatabase.CreateFolder("Assets", "DotAnim_Extracted");
+                        if (!AssetDatabase.IsValidFolder(targetDir))
+                        {
+                            throw new IOException("Could not create " + targetDir);
+                        }
+                    }
+                }
+                else if (!Directory.Exists(targetDir))
+                {
+                    Directory.CreateDirectory(targetDir);
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is UnityException)
+            {
+                ReportExtractionError(targetDir, ex);
+                return Array.Empty<string>();
             }
 
             var outputs = new List<string>();
@@ -125,13 +145,32 @@ namespace HyszStudio.DotAnim
                 copy.name = cleanName + "_Editable";
                 string candidate = targetDir + "/" + copy.name + ".anim";
                 string uniquePath = AssetDatabase.GenerateUniqueAssetPath(candidate);
-                AssetDatabase.CreateAsset(copy, uniquePath);
-                outputs.Add(uniquePath);
+                try
+                {
+                    AssetDatabase.CreateAsset(copy, uniquePath);
+                    if (!AssetDatabase.Contains(copy))
+                    {
+                        throw new IOException("Unity did not create the asset.");
+                    }
+                    outputs.Add(uniquePath);
+                }
+                catch (Exception ex) when (ex is UnityException || ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    if (!AssetDatabase.Contains(copy)) UnityEngine.Object.DestroyImmediate(copy);
+                    ReportExtractionError(uniquePath, ex);
+                }
             }
 
             AssetDatabase.SaveAssets();
             AssetDatabase.Refresh();
             return outputs.ToArray();
+        }
+
+        private static void ReportExtractionError(string path, Exception error)
+        {
+            string message = "Could not write " + path + ". Check folder permissions.\n" + error.Message;
+            Debug.LogError("[DotAnim] " + message);
+            if (!Application.isBatchMode) EditorUtility.DisplayDialog("DotAnim Extraction Failed", message, "OK");
         }
 
         // ---------------------------------------------------------------------
@@ -272,9 +311,18 @@ namespace HyszStudio.DotAnim
                 {
                     continue;
                 }
-                var report = InspectAnimFile(Path.GetFullPath(assetPath));
-                Debug.Log("[DotAnim Preflight] " + assetPath + ": " + report.Summary);
-                summaries.Add(Path.GetFileName(assetPath) + "\n  " + report.Summary);
+                try
+                {
+                    var report = InspectAnimFile(ResolveAssetPath(assetPath));
+                    Debug.Log("[DotAnim Preflight] " + assetPath + ": " + report.Summary);
+                    summaries.Add(Path.GetFileName(assetPath) + "\n  " + report.Summary);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    string message = "Cannot read " + assetPath + ". Check the file and its permissions.\n" + ex.Message;
+                    Debug.LogError("[DotAnim Preflight] " + message);
+                    summaries.Add(message);
+                }
             }
 
             if (summaries.Count == 0)
@@ -284,6 +332,23 @@ namespace HyszStudio.DotAnim
             }
 
             Notify(string.Join("\n\n", summaries), false);
+        }
+
+        private static string ResolveAssetPath(string assetPath)
+        {
+            if (assetPath.StartsWith("Packages/", StringComparison.Ordinal))
+            {
+                var package = UnityEditor.PackageManager.PackageInfo.FindForAssetPath(assetPath);
+                if (package != null && !string.IsNullOrEmpty(package.resolvedPath))
+                {
+                    string prefix = package.assetPath + "/";
+                    if (assetPath.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        return Path.Combine(package.resolvedPath, assetPath.Substring(prefix.Length));
+                    }
+                }
+            }
+            return Path.GetFullPath(assetPath);
         }
 
         public static PreflightReport InspectAnimFile(string filePath)
@@ -765,6 +830,7 @@ namespace HyszStudio.DotAnim
                         if (!string.IsNullOrEmpty(selected))
                         {
                             if (_useStandaloneExe) _pythonPath = selected; else _cliEntry = selected;
+                            GUI.changed = true;
                         }
                     }
                 }
@@ -792,12 +858,20 @@ namespace HyszStudio.DotAnim
                     if (GUILayout.Button("File…", GUILayout.Width(58f)))
                     {
                         string selected = EditorUtility.OpenFilePanel("Select CLI input file", "", "");
-                        if (!string.IsNullOrEmpty(selected)) _inputPath = selected;
+                        if (!string.IsNullOrEmpty(selected))
+                        {
+                            _inputPath = selected;
+                            GUI.changed = true;
+                        }
                     }
                     if (GUILayout.Button("Folder…", GUILayout.Width(70f)))
                     {
                         string selected = EditorUtility.OpenFolderPanel("Select CLI input folder", "", "");
-                        if (!string.IsNullOrEmpty(selected)) _inputPath = selected;
+                        if (!string.IsNullOrEmpty(selected))
+                        {
+                            _inputPath = selected;
+                            GUI.changed = true;
+                        }
                     }
                 }
                 using (new EditorGUI.DisabledScope(Subcommands[_subcommandIndex] == "inspect"))
@@ -807,7 +881,11 @@ namespace HyszStudio.DotAnim
                     if (GUILayout.Button("Browse…", GUILayout.Width(76f)))
                     {
                         string selected = EditorUtility.OpenFolderPanel("Select CLI output directory", "", "");
-                        if (!string.IsNullOrEmpty(selected)) _outputPath = selected;
+                        if (!string.IsNullOrEmpty(selected))
+                        {
+                            _outputPath = selected;
+                            GUI.changed = true;
+                        }
                     }
                 }
                 _extraArgs = EditorGUILayout.TextField("Extra Arguments", _extraArgs);

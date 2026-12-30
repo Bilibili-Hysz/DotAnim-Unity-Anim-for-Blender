@@ -3,7 +3,7 @@
 
 from pathlib import Path
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -24,6 +24,20 @@ def load_common():
 
 
 common = load_common()
+
+
+class MappingRedrawTests(unittest.TestCase):
+    def test_revision_miss_and_hit_skip_hierarchy_validation(self):
+        self.addCleanup(common.clear_mapping_cache)
+        rig = SimpleNamespace(session_uid=3, mode='OBJECT', data=SimpleNamespace(session_uid=9, bones={'Hip': object()}))
+        rows = [SimpleNamespace(human_bone='Hips', rig_bone='Hip')]
+        with (patch.object(common, '_mapped_bone_parents', side_effect=AssertionError),
+              patch.object(common, 'validate_bone_map', side_effect=AssertionError),
+              patch.object(common, 'cache_revision', side_effect=[1, 1, 2])):
+            cold = common.mapping_status_cached(rig, rows)
+            self.assertEqual(cold[0], {'Hips': 'MAPPED'})
+            self.assertIs(common.mapping_status_cached(rig, rows), cold)
+            self.assertIsNot(common.mapping_status_cached(rig, rows), cold)
 
 
 class LabelWrappingTests(unittest.TestCase):

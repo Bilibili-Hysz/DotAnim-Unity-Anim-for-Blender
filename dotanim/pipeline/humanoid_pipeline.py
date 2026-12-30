@@ -80,6 +80,7 @@ from ..platform.rig_inspector import RigInfo, inspect_armature, resolve_bone_nam
 from ..state import rig_profile
 from .bind_scale_io import export_bind_compensation
 from .clip_metadata import (
+    append_activation_tracks,
     IK_GOAL_ATTRS,
     MOTION_CHANNELS,
     export_origin,
@@ -1023,7 +1024,7 @@ def export_humanoid_clip(
         action, armature_obj, rig, metadata_slot, rate=source_fps, frame_start=frame_start,
         include_activation_tracks=include_activation_tracks, scene=scene,
     )
-    clip.float_tracks.extend(activation)
+    append_activation_tracks(action, metadata_slot, clip, activation)
     if context is not None:
         context.bridged_activation_paths.update(editable)
         for blocker in blockers:

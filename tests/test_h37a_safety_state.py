@@ -50,6 +50,7 @@ class SourceSafety(unittest.TestCase):
         warnings = []
         service._sample_crop_clip_range(clip, .002, .020, zero_origin=True, context=self.context, warn=warnings.append)
         self.assertIn('Prop/position', warnings[0])
+        self.assertTrue(self.context.limited_copy)
         self.assertIn('material._Glow', warnings[0])
 
     def test_rebase_weights_constants_and_cycles(self):
@@ -221,11 +222,11 @@ class SourceSafety(unittest.TestCase):
               patch.object(io, '_companion_items', return_value=[('Old', companion)]),
               patch.object(io, '_recorded_key_owner', return_value=None),
               patch.object(io, 'iter_slot_fcurves', return_value=[curve]),
-              patch.object(safety.service, 'companion_actions', return_value=(companion,)),
-              patch.object(safety.service, 'iter_slot_fcurves', return_value=[curve])):
+              patch.object(safety.planner, 'companion_actions', return_value=(companion,)),
+              patch.object(safety.planner, 'iter_slot_fcurves', return_value=[curve])):
             for owner in (first, second):
                 self.assertIsNone(io.find_key_action_slot(action, owner)[1])
-            self.assertIn('Smile', safety.service._detached_shape_channels(action, None, None)[0])
+            self.assertIn('Smile', safety.planner.shape_limitation(action, None, None, None))
             owners.__iter__.return_value = [first]
             self.assertEqual(io.find_key_action_slot(action, first), (companion, slot))
 

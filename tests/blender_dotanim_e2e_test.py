@@ -2824,7 +2824,7 @@ class ClipOperators(ClipFixture):
         self.assertEqual(session_state.action_sync_status(action, slots[0]), 'SYNCED')
         self.assertEqual(session_state.action_sync_status(action, slots[1]), 'DIRTY')
 
-    def test_export_clears_skipped_sections_only_for_the_exported_slot(self):
+    def test_limited_export_preserves_skipped_sections_on_both_slots(self):
         from dotanim.pipeline import clip_metadata as meta, service
         from dotanim.platform import action_io
 
@@ -2856,7 +2856,7 @@ class ClipOperators(ClipFixture):
         target = self.directory / 'Clean.anim'
         service.export_anim_file(action, other, target, options=options)
         self.assertTrue(target.is_file())
-        self.assertEqual(meta.get_skipped_sections(action, slot_b), ())
+        self.assertEqual(meta.get_skipped_sections(action, slot_b), ('m_PPtrCurves',))
         self.assertEqual(meta.get_skipped_sections(action, slot_a), skipped)
         with self.assertRaisesRegex(ValueError, 'skipped sections'):
             service.quick_reexport_action(action, self.arm, options=options)
@@ -3011,8 +3011,8 @@ class ClipOperators(ClipFixture):
         )
         self.assertEqual(target.read_bytes(), b'external')
 
-    def test_export_clean_copy_clears_skipped_sections_and_relinks(self):
-        from dotanim.pipeline.clip_metadata import SKIPPED_SECTIONS_KEY, set_skipped_sections
+    def test_limited_copy_keeps_source_until_clean_export(self):
+        from dotanim.pipeline.clip_metadata import get_source_path, get_skipped_sections, set_skipped_sections
         from dotanim.pipeline.service import quick_reexport_action
 
         self.import_clip(AnimClipIR('Skipped source', events=[AnimEvent(function_name='Notify')]))
@@ -3023,7 +3023,12 @@ class ClipOperators(ClipFixture):
         target = self.directory / 'Clean.anim'
         options = ExportOptions()
         self.assertEqual(export_anim_file(action, self.arm, target, options=options).path, target)
-        self.assertNotIn(SKIPPED_SECTIONS_KEY, action)
+        self.assertEqual(get_source_path(action), original)
+        self.assertEqual(get_skipped_sections(action), ('m_EditorCurves',))
+        with self.assertRaisesRegex(ValueError, 'skipped sections'):
+            quick_reexport_action(action, self.arm, options=options)
+        set_skipped_sections(action, ())
+        export_anim_file(action, self.arm, target, options=options)
         self.assertEqual(quick_reexport_action(action, self.arm, options=options).path, target)
         self.assertEqual(parse_anim_file(target).events[0].function_name, 'Notify')
         self.assertEqual(original.read_bytes(), original_bytes)
@@ -3065,6 +3070,9 @@ class ClipOperators(ClipFixture):
         target.write_bytes(original)
         seeded = backup_store.commit_file_with_backup(target, clean)
         self.assertEqual(seeded.backup.path.read_bytes(), original)
+        self.assertEqual(meta.get_skipped_sections(action, slot), ('m_EditorCurves',))
+        meta.set_source_path(action, target, slot)
+        meta.set_skipped_sections(action, (), slot)
         meta.set_sync_stamp(action, seeded.stamp, slot)
         self.assertEqual(meta.get_skipped_sections(action, slot), ())
         self.assertEqual(parse_anim_file(target).unsupported_sections, ())
@@ -7353,6 +7361,9 @@ class ClipOperators(ClipFixture):
         self.assertEqual(parse_anim_file(target).events[0].function_name, 'Notify')
         target.write_bytes(b'invalid original')
         seeded = commit_file_with_backup(target, original)
+        self.assertEqual(meta.get_source_path(action, slot), source)
+        meta.set_source_path(action, target, slot)
+        meta.set_skipped_sections(action, (), slot)
         meta.set_sync_stamp(action, seeded.stamp, slot)
         service.restore_previous_export(action, slot)
         self.assertIn('unverified_backup', meta.get_skipped_sections(action, slot))

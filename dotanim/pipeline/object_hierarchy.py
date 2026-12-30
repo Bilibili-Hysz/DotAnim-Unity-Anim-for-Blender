@@ -21,6 +21,7 @@ from ..platform.action_io import (
 )
 from ..platform.rig_inspector import SUPPORTED_OBJECT_TYPES, inspect_anim_target
 from .clip_metadata import (
+    append_activation_tracks,
     BLENDSHAPE_TO_UNITY,
     get_skipped_sections,
     is_component_track,
@@ -403,7 +404,7 @@ def export_hierarchy_clip(
         action, root, rig, slot, rate=fps, frame_start=frame_start,
         include_activation_tracks=include_activation_tracks, scene=scene,
     )
-    clip.float_tracks.extend(activation)
+    append_activation_tracks(action, slot, clip, activation)
     if context is not None:
         context.bridged_activation_paths.update(editable)
         for blocker in blockers:

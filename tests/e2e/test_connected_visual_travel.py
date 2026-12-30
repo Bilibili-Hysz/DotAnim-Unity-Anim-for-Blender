@@ -259,6 +259,16 @@ class ConnectedFixture(ConnectedRig):
 
 
 class ConnectedVisualTravel(ConnectedFixture, legacy.ClipFixture):
+    def test_nonzero_decoded_level_blocks_connected_hips(self):
+        from dotanim.pipeline.clip_metadata import store_clip_metadata
+
+        store_clip_metadata(self.action, parse_anim_file(self.source), slot=self.slot, decoded_root_level=.25)
+        plan = inspect_export_plan(self.action, self.arm, self.source)
+        self.assertFalse(plan.can_overwrite)
+        self.assertIn('disconnected Hips', str(plan.all_blocked_sections))
+        with self.assertRaisesRegex(ValueError, 'disconnected Hips'):
+            export_anim_file(self.action, self.arm, self.source, options=ExportOptions())
+
     def test_preserve_imported_travel(self):
         for mode in ('AUTO', 'DEPSGRAPH'):
             with self.subTest(mode=mode):
@@ -373,12 +383,17 @@ class UnboundSpacerTravel(ConnectedFixture, legacy.ClipFixture):
         set_clip_property(self.action, self.slot, NATIVE_ORIGIN, marker, mirror=True)
         self.assertFalse(_is_native_origin(self.action, self.slot))
         result = export_anim_file(self.action, self.arm, target, options=options, update_source_link=True)
+        if clip_type == 'HUMANOID':
+            self.assertIn('connected Hips travel', str(result.warnings))
+            self.assertEqual(get_clip_property(self.action, self.slot, NATIVE_ORIGIN), marker)
+            self.assertEqual(get_source_path(self.action, self.slot), self.source.resolve())
+            self.assertEqual(self.source.read_bytes(), self.original)
+            self.assert_blocked('AUTO', clip_type='HUMANOID')
+            return
         self.assertIsNone(get_clip_property(self.action, self.slot, NATIVE_ORIGIN))
         self.assertNotIn(NATIVE_ORIGIN, self.action)
         self.assertFalse(_is_native_origin(self.action, self.slot))
         self.assertEqual(get_source_path(self.action, self.slot), target.resolve())
-        if clip_type == 'HUMANOID':
-            self.assertIn('connected Hips travel', str(result.warnings))
         self.assertEqual(self.source.read_bytes(), self.original)
         self.source = target
         self.original = target.read_bytes()
@@ -494,7 +509,13 @@ class BoundParentTravel(ConnectedFixture, legacy.ClipFixture):
             self.check_parent(clip)
         else:
             self.assertFalse(clip.transform_tracks)
-            self.assertIsNone(get_clip_property(self.action, self.slot, CONFLICTING_BONE_PATHS))
+            paths = json.loads(get_clip_property(self.action, self.slot, CONFLICTING_BONE_PATHS))
+            self.assertEqual(paths['Carrier'], 'Rig/Carrier')
+
+    def test_imported_owners_survive_manual_path_removal(self):
+        self.check_independent_travel('AUTO', extras=False)
+        set_clip_property(self.action, self.slot, CONFLICTING_BONE_PATHS, None)
+        self.check_independent_travel('AUTO')
 
     def test_consecutive_exports_with_extras(self):
         self.check_independent_travel('AUTO')

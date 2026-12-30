@@ -2,6 +2,7 @@
 """Exercise export through the real codec, slot metadata, snapshot reader and file publisher."""
 
 import base64
+import json
 import os
 import sys
 import unittest
@@ -15,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import _core_import  # noqa: F401 - load the standalone package without Blender
 from dotanim.core.codec import parse_anim_text, write_anim_file, write_anim_stream, write_anim_text
+from dotanim.core.codec.yaml_bindings import make_activation_float_track, transform_clip_bindings
 from dotanim.core.ir import AnimClipIR, AnimEvent, FloatTrack, Keyframe, TransformTrack
 from dotanim.platform import backup_store, managed_storage
 
@@ -44,11 +46,11 @@ def load_service():
     blender.data.actions = []
     stubs['bpy'] = blender
     with patch.dict(sys.modules, stubs):
-        from dotanim.pipeline import clip_metadata, service, source_fidelity
-        return service, clip_metadata, source_fidelity
+        from dotanim.pipeline import clip_metadata, export_planner, service, source_fidelity
+        return service, clip_metadata, source_fidelity, export_planner
 
 
-service, metadata, snapshots = load_service()
+service, metadata, snapshots, planner = load_service()
 
 
 class ExportSafetyTests(unittest.TestCase):
@@ -78,6 +80,70 @@ class ExportSafetyTests(unittest.TestCase):
         for name in ('store_exported_transform_bindings', 'mark_action_synced', 'approve_export_path',
                      'refresh_action_sync_status'):
             self.enterContext(patch.object(service, name))
+
+    def test_preserve_live_paths_and_replace_authored_ones(self):
+        paths = {'Hair': 'LegacyRoot/Hair', 'Hand': 'Old/Hand', 'Gone': 'Old/Gone'}
+        bones = {name: SimpleNamespace(name=name, path=name) for name in ('Hair', 'Hand')}
+        rig = SimpleNamespace(armature_name='Rig', bones=bones, path_to_bone={}, objects={})
+        metadata.set_clip_property(self.action, self.slot, metadata.CONFLICTING_BONE_PATHS, json.dumps(paths))
+        self.clip.transform_tracks = [TransformTrack('Rig/Hand')]
+        with patch.object(metadata, 'bone_export_path', side_effect=lambda rig, bone, prefix: 'Rig/' + bone.path):
+            metadata.store_exported_transform_bindings(self.action, self.slot, self.clip, rig, include_armature_prefix=True)
+        stored = metadata.get_clip_property(self.action, self.slot, metadata.CONFLICTING_BONE_PATHS)
+        self.assertEqual(json.loads(stored), {'Hair': 'LegacyRoot/Hair', 'Hand': 'Rig/Hand'})
+
+    def test_activation_honors_trim_until_extended(self):
+        self.clip.settings.stop_time = .5
+        self.clip.float_tracks = [make_activation_float_track('Face', [(0, 1), (1, 0)])]
+        metadata.store_clip_metadata(self.action, self.clip, slot=self.slot)
+        for end, expected in ((1, .5), (2, 2)):
+            track = make_activation_float_track('Face', [(0, 1), (end, 0)])
+            metadata.append_activation_tracks(self.action, self.slot, self.clip, [track])
+            self.assertEqual(self.clip.settings.stop_time, expected)
+
+    def test_downgrade_copy_preserves_link_and_version(self):
+        self.clip.float_tracks[0].is_int_curve = True
+        metadata.set_clip_yaml_version(self.action, 7, self.slot)
+        self.options = service.ExportOptions(yaml_version=6)
+        self.export(self.copy)
+        self.assertEqual(metadata.get_source_path(self.action, self.slot), self.source)
+        self.assertEqual(metadata.read_clip_yaml_version(self.action, self.slot), 7)
+        self.assert_blocked(self.export, self.source)
+
+    def test_orphan_binding_does_not_relink(self):
+        tracks = [TransformTrack(name, scale=([], [], [])) for name in ('Kept', 'Missing')]
+        self.clip.transform_tracks = tracks[:1]
+        self.clip.bindings = tuple(transform_clip_bindings(tracks))
+        self.assertEqual(planner.verified_clip_bindings(self.clip), self.clip.bindings[:1])
+        self.clip.transform_tracks.clear()
+        self.assert_blocked(self.export, self.source)
+        self.export(self.copy)
+        self.assertEqual(metadata.get_source_path(self.action, self.slot), self.source)
+
+    def test_missing_shape_does_not_relink(self):
+        with patch.object(planner, '_detached_shape_channels', return_value=['Face / Smile']):
+            self.assert_blocked(self.export, self.source)
+            self.export(self.copy)
+        self.assertEqual(metadata.get_source_path(self.action, self.slot), self.source)
+
+    def test_decoded_level_requires_disconnected_hips_in_plan(self):
+        target = MagicMock()
+        hips = target.pose.bones['Pelvis'].bone
+        calibration = SimpleNamespace(bone_map={'Hips': 'Pelvis'})
+        pose = SimpleNamespace(calibration=calibration, names=set(), locations=set(), use_tdof=False,
+                               human_transforms=set(), travel_blocker=None)
+        inputs = planner.ExportPlanInputs(planner.ClipType.HUMANOID)
+        with (patch.object(planner, 'calibrate_rig', return_value=(calibration, None)),
+              patch.object(planner, 'read_decoded_root_level', return_value=.25),
+              patch.object(planner, 'object_slot_for_export', return_value=self.slot),
+              patch.object(planner, 'slot_fcurves', return_value={}),
+              patch.object(planner, 'is_active_action', return_value=True),
+              patch.object(planner, 'prepare_humanoid_export_pose', return_value=(pose, {}, False, set()))):
+            for connected in (True, False):
+                hips.use_connect = connected
+                inspected = planner._inspect_humanoid(self.action, target, MagicMock(), self.slot, None,
+                                                      self.options, inputs, 24, None, [], self.clip)
+                self.assertEqual(planner.build_export_plan(inspected).can_overwrite, not connected)
 
     def test_size_warning_and_streaming_import(self):
         with (patch.object(service, 'configured_max_anim_bytes', return_value=64),
@@ -206,7 +272,8 @@ class ExportSafetyTests(unittest.TestCase):
             return service.restore_previous_export(self.action, self.slot, **kwargs)
 
         self.source.unlink()
-        self.assert_blocked(restore, self.source, backup_store.ExternalConflictError)
+        self.assertEqual(restore(reviewed_path=self.source, reviewed_stamp=None), self.source)
+        self.assertEqual(self.source.read_bytes(), self.original)
         self.assert_blocked(lambda: restore(reviewed_path=self.source, reviewed_stamp=None), self.source,
                             backup_store.ExternalConflictError)
         self.source.write_bytes(current)
@@ -231,7 +298,8 @@ class ExportSafetyTests(unittest.TestCase):
         result = self.export(self.assets / 'Recovered.anim')
         self.assertIn('m_SampleRate', ' '.join(result.warnings))
         self.assertEqual(self.source.read_bytes(), data)
-        self.assertEqual(self.quick().path, result.path)
+        self.assertEqual(metadata.get_source_path(self.action, self.slot), self.source)
+        self.assert_blocked(self.quick, self.source)
         self.assert_blocked(self.export, self.source)
         minimal = parse_anim_text('AnimationClip:\n  m_Legacy: 1\n  m_Name: Old\n')
         self.assertFalse(minimal.missing_sample_rate)
@@ -288,7 +356,7 @@ class ExportSafetyTests(unittest.TestCase):
         self.assertEqual(self.quick(confirmed_stamp=None, reviewed_path=self.source).path, self.source)
         self.assert_blocked(lambda: self.quick(confirmed_stamp=None, reviewed_path=self.source), self.source)
 
-    def test_skipped_original_survives_relink_and_batch(self):
+    def test_skipped_original_survives_copy_and_batch(self):
         data = self.original.replace(b'pptrCurveMapping: []', b'pptrCurveMapping:\n    - {fileID: 100}')
         self.link(data)
         metadata.set_skipped_sections(self.action, parse_anim_text(data.decode()).unsupported_sections, self.slot)
@@ -309,8 +377,8 @@ class ExportSafetyTests(unittest.TestCase):
         self.assertIn('m_ClipBindingConstant', ' '.join(result.warnings))
         self.assertEqual(reports[-1][0], result.warnings)
         self.assertNotIn(self.copy, reports[-1][1])
-        self.assertEqual(metadata.get_source_path(self.action, self.slot), self.copy)
-        self.assertEqual(self.quick().path, self.copy)
+        self.assertEqual(metadata.get_source_path(self.action, self.slot), self.source)
+        self.assert_blocked(self.quick, self.source)
         self.assert_blocked(self.export, self.source)
         self.source.write_bytes(self.original)  # Old metadata may be the only evidence of skipped data.
         self.assert_blocked(self.export, self.source)

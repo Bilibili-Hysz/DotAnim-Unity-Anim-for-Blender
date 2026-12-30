@@ -122,6 +122,8 @@ def build_export_plan(inputs: ExportPlanInputs) -> ExportPlan:
     warnings.extend(inputs.extra_warnings)
     if inputs.integer_curve_downgrade:
         warnings.append(INT_CURVE_DOWNGRADE_WARNING)
+        if inputs.overwriting_source:
+            block("INTEGER_CURVE_DOWNGRADE", ("isIntCurve",), INT_CURVE_DOWNGRADE_WARNING)
     if inputs.schema_newer:
         warnings.append("This Action uses a newer clip metadata version")
     if inputs.external_conflict:

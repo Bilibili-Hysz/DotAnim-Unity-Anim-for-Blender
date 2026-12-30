@@ -31,12 +31,9 @@ from ..core.codec import (
     write_anim_stream,
 )
 from ..core.codec.yaml_bindings import (
-    binding_key,
     crop_activation_track,
-    float_clip_binding,
     is_activation_float_track,
     is_humanoid_float_track,
-    transform_clip_bindings,
 )
 from ..core.evaluator import (
     CYCLE_INFINITY,
@@ -59,14 +56,7 @@ from ..platform.action_io import (
     active_action_slot,
     authored_key_count,
     collect_action_channel_summary,
-    companion_actions,
-    find_key_action_slot,
-    index_slot_bindings,
     iter_action_slots,
-    iter_slot_fcurves,
-    object_slot_count,
-    rig_key_action_slots,
-    supports_slotted_actions,
 )
 from ..platform.backup_store import (
     ExternalConflictError,
@@ -129,6 +119,8 @@ from .export_planner import (
     resolve_export_frame_range,
     resolve_export_slot,
     resolve_export_type,
+    shape_limitation,
+    verified_clip_bindings,
 )
 from .generic_pipeline import action_rate, export_generic_clip, import_generic_clip
 from .humanoid_pipeline import export_humanoid_clip, import_humanoid_clip, mark_native_export_origin
@@ -652,6 +644,8 @@ def _sample_crop_clip_range(
             inputs = ExportPlanInputs(clip.clip_type, overwriting_source=True, unsupported_sections=tuple(unsafe))
             raise ExportBlockedError(message, build_export_plan(inputs))
         warn(message + " The copy resamples these curves.")
+        if context is not None:
+            context.limited_copy = True
     grid = _sample_times(t_start, t_end, clip.sample_rate)
     remaining = _MAX_CROP_KEYS
 
@@ -746,13 +740,15 @@ BINDING_COPY_WARNING = "The copy omits unverified m_ClipBindingConstant rows. Un
 
 
 def check_copy_loss(action, slot, warnings, *, overwriting, skipped_template=SKIPPED_COPY_WARNING):
-    """Return whether a copy must keep the existing link for snapshot recovery."""
+    """Return whether a copy would discard source data."""
     invalid = inspect_source_fidelity(action, slot).state == "INVALID"
     if invalid:
         if overwriting:
             raise ValueError("Invalid source snapshot. Export to a new file or explicitly clear the snapshot.")
         warnings.append("Invalid source snapshot. The copy uses resampled curves and loses exact source data.")
-    if skipped := get_skipped_sections(action, slot):
+    skipped = get_skipped_sections(action, slot)
+    limited = invalid or bool(skipped)
+    if skipped:
         if overwriting:
             _require_lossless_destination(skipped, export_clip_type(action, None, slot=slot))
         if "m_ClipBindingConstant" in skipped:
@@ -763,58 +759,18 @@ def check_copy_loss(action, slot, warnings, *, overwriting, skipped_template=SKI
             skipped = tuple(section for section in skipped if section != "missing m_SampleRate")
         if skipped:
             warnings.append(skipped_template.format(sections=", ".join(skipped)))
-    return invalid
-
-
-def _detached_shape_channels(action, armature, scene, binding_slot=None):
-    slotted = supports_slotted_actions()
-    has_objects = slotted and object_slot_count(action) > 0
-    if slotted and not has_objects and binding_slot is not None and binding_slot.target_id_type == "KEY":
-        slots = [(action, binding_slot)]
-    else:
-        targets = (action, *companion_actions(action)) if has_objects else (action,)
-        slots = [
-            (target, slot) for target in targets for slot in iter_action_slots(target) if slot.target_id_type == "KEY"
-        ]
-    if not slots:
-        return []
-    bindings = index_slot_bindings(bpy.data.shape_keys)
-    meshes = inspect_anim_target(armature, scene=scene).meshes.values()
-    resolved = {}
-    for mesh in meshes:
-        keys = mesh.data.shape_keys
-        if keys is not None:
-            _, slot = find_key_action_slot(action, keys, bindings=bindings)
-            if slot is not None:
-                resolved[slot] = {block.path_from_id("value") for block in keys.key_blocks}
-    other_slots = set()
-    # A face-only rig can own KEY slots without an OBJECT slot on this clip.
-    for other in getattr(scene, "objects", ()):
-        if other != armature and other.type == "ARMATURE":
-            other_meshes = inspect_anim_target(other, scene=scene).meshes.values()
-            other_slots.update(rig_key_action_slots(action, other_meshes, bindings=bindings))
-    missing = []
-    for target, slot in slots:
-        if slot in other_slots and slot not in resolved:
-            continue
-        for curve in iter_slot_fcurves(target, slot):
-            path = curve.data_path
-            if path.startswith("key_blocks[") and path.endswith("].value") and not curve.is_empty:
-                if path not in resolved.get(slot, ()):
-                    missing.append(f"{slot.name_display} / {path}")
-    return missing
+    return limited
 
 
 def _build_export_clip(action, armature, slot, clip_type, options, clip_options, warnings, *, overwrites_source, context):
     if has_recorded_activation_tracks(action, slot) and not options.include_activation_tracks:
         warnings.append("Bridged Unity Activation Tracks were omitted because 'Unity Activation Tracks' is disabled.")
-    if options.include_blendshapes and (
-        missing := _detached_shape_channels(action, armature, clip_options["scene"], binding_slot=slot)
-    ):
-        message = f"Detached or unresolved ShapeKey curves ({', '.join(missing)})."
+        context.limited_copy = not overwrites_source
+    if options.include_blendshapes and (message := shape_limitation(action, armature, clip_options["scene"], slot)):
         if overwrites_source:
             raise ValueError(message + " Cannot overwrite the destination.")
         warnings.append(message + " The copy omits these curves.")
+        context.limited_copy = True
     frame_range = options.frame_range
     if frame_range is None:
         frame_range = resolve_export_frame_range(options.frame_range_mode, clip_options["scene"], warnings.append)
@@ -843,15 +799,14 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
     # Older Actions may still carry unmatched rows without a skipped-section
     # record. Validate after path remapping and all exported tracks are known.
     if clip.bindings:
-        keys = {binding_key(row) for row in transform_clip_bindings(clip.transform_tracks)}
-        keys.update(binding_key(float_clip_binding(track)) for track in clip.float_tracks)
-        verified = tuple(row for row in clip.bindings if binding_key(row) in keys)
+        verified = verified_clip_bindings(clip)
         if len(verified) != len(clip.bindings):
             if overwrites_source:
                 _require_lossless_destination(("m_ClipBindingConstant",), clip_type)
             if BINDING_COPY_WARNING not in warnings:
                 warnings.append(BINDING_COPY_WARNING)
             clip.bindings = verified
+            context.limited_copy = True
     blockers = tuple(dict.fromkeys((*clip.unsupported_sections, *context.export_blockers)))
     if blockers:
         if overwrites_source:
@@ -867,6 +822,7 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
                 unsupported_sections=unsupported,
             ))
         warnings.append(f"The copy has unsupported sections ({', '.join(blockers)}).")
+        context.limited_copy = True
     if options.loop_mode in {"ON", "OFF"}:
         clip.settings.loop_time = options.loop_mode == "ON"
     if frame_range is not None:
@@ -899,10 +855,12 @@ def _update_export_link(action, slot, target, stamp, clip, rig, *, include_armat
 
 
 def _check_integer_curve_downgrade(clip, yaml_version, warnings, *, overwrites_source):
-    if integer_curve_downgrade(clip, yaml_version):
+    downgrade = integer_curve_downgrade(clip, yaml_version)
+    if downgrade:
         warnings.append(INT_CURVE_DOWNGRADE_WARNING)
         if overwrites_source:
             raise ValueError("Cannot overwrite the linked source with Unity YAML v6 because it drops isIntCurve.")
+    return downgrade
 
 
 def export_anim_file(
@@ -965,7 +923,6 @@ def export_anim_file(
             )
         overwriting = overwrites_source or destination_stamp is not None
         if check_copy_loss(action, slot, warnings, overwriting=overwriting):
-            # Keep the original linked until the user repairs or explicitly clears the snapshot.
             update_source_link = False
         clip = _build_export_clip(
             action,
@@ -986,7 +943,10 @@ def export_anim_file(
             ))
         if (warning := _empty_export_warning(clip, target, new_file=_batch_names is not None)) is not None:
             warnings.append(warning)
-        _check_integer_curve_downgrade(clip, options.yaml_version, warnings, overwrites_source=overwriting)
+        if _check_integer_curve_downgrade(clip, options.yaml_version, warnings, overwrites_source=overwriting):
+            update_source_link = False
+        if context.limited_copy or context.removed_humanoid_mappings or context.missing_hierarchy_paths:
+            update_source_link = False
         rig = inspect_anim_target(armature, scene=scene)
         warnings.extend(find_blender_rename_risks(armature, rig, clip_object_paths(clip), scene=scene))
         del existing_clip
@@ -1086,8 +1046,13 @@ def restore_previous_export(
     if reviewed_path is not None and reviewed_path != target:
         raise ExternalConflictError("The linked export destination changed; review the path again")
     previous = get_sync_stamp(action, slot)
-    expected = previous if reviewed_stamp is ... else reviewed_stamp
-    if expected is None or (reviewed_stamp is not ... and reviewed_path is None):
+    if reviewed_stamp is ...:
+        expected = previous if target.exists() else None
+    elif reviewed_path is None:
+        raise ExternalConflictError("The linked export destination changed; review the path again")
+    else:
+        expected = reviewed_stamp
+    if expected is None and target.exists():
         raise ExternalConflictError("The linked file has changed or has no verified baseline")
     linked_name = get_linked_action_name(action, slot)
     max_bytes = configured_max_anim_bytes()

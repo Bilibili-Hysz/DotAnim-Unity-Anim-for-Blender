@@ -11,24 +11,29 @@ from pathlib import Path
 import bpy
 
 from ..core.codec import DEFAULT_MAX_ANIM_BYTES, parse_anim_file
-from ..core.codec.yaml_bindings import is_activation_float_track
+from ..core.codec.yaml_bindings import binding_key, float_clip_binding, is_activation_float_track, transform_clip_bindings
 from ..core.evaluator import stepped_interval
 from ..core.export_plan import ExportBlocker, ExportPlan, ExportPlanInputs, GroupPlanEntry, build_export_plan
+from ..core.humanoid import MUSCLE_BY_NAME, TDOF_CHANNELS
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
 from ..platform.action_io import (
     action_frame_range,
     active_action_slot,
+    companion_actions,
     find_action_slot,
+    find_key_action_slot,
     hierarchy_slot_paths,
     index_slot_bindings,
     is_active_action,
     iter_action_slots,
+    iter_slot_fcurves,
     object_slot_count,
     object_slot_for_export,
     rig_key_action_slots,
     supports_slotted_actions,
 )
 from ..platform.backup_store import capture_sync_stamp, configured_max_anim_bytes
+from ..platform.blend_schema import MOTION_PROPERTIES
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import stored_rig_options
 from ..platform.rig_inspector import (
@@ -36,6 +41,7 @@ from ..platform.rig_inspector import (
 )
 from .clip_metadata import (
     CLIP_METADATA_SCHEMA_VERSION,
+    MOTION_CHANNELS,
     export_clip_type,
     export_origin,
     get_skipped_sections,
@@ -46,6 +52,7 @@ from .clip_metadata import (
     lossy_sources,
     protected_components,
     read_clip_metadata_schema_version,
+    read_decoded_root_level,
     restore_clip_metadata,
     validate_target,
 )
@@ -157,6 +164,57 @@ def resolve_export_type(action, armature, slot, options):
     return clip_type
 
 
+def _detached_shape_channels(action, armature, scene, binding_slot=None):
+    slotted = supports_slotted_actions()
+    has_objects = slotted and object_slot_count(action) > 0
+    if slotted and not has_objects and binding_slot is not None and binding_slot.target_id_type == "KEY":
+        slots = [(action, binding_slot)]
+    else:
+        targets = (action, *companion_actions(action)) if has_objects else (action,)
+        slots = [
+            (target, slot) for target in targets for slot in iter_action_slots(target) if slot.target_id_type == "KEY"
+        ]
+    if not slots:
+        return []
+    bindings = index_slot_bindings(bpy.data.shape_keys)
+    meshes = inspect_anim_target(armature, scene=scene).meshes.values()
+    resolved = {}
+    for mesh in meshes:
+        keys = mesh.data.shape_keys
+        if keys is not None:
+            _, slot = find_key_action_slot(action, keys, bindings=bindings)
+            if slot is not None:
+                resolved[slot] = {block.path_from_id("value") for block in keys.key_blocks}
+    other_slots = set()
+    # A face-only rig can own KEY slots without an OBJECT slot on this clip.
+    for other in getattr(scene, "objects", ()):
+        if other != armature and other.type == "ARMATURE":
+            other_meshes = inspect_anim_target(other, scene=scene).meshes.values()
+            other_slots.update(rig_key_action_slots(action, other_meshes, bindings=bindings))
+    missing = []
+    for target, slot in slots:
+        if slot in other_slots and slot not in resolved:
+            continue
+        for curve in iter_slot_fcurves(target, slot):
+            path = curve.data_path
+            if path.startswith("key_blocks[") and path.endswith("].value") and not curve.is_empty:
+                if path not in resolved.get(slot, ()):
+                    missing.append(f"{slot.name_display} / {path}")
+    return missing
+
+
+def shape_limitation(action, armature, scene, slot):
+    if missing := _detached_shape_channels(action, armature, scene, slot):
+        return f"Detached or unresolved ShapeKey curves ({', '.join(missing)})."
+    return None
+
+
+def verified_clip_bindings(clip):
+    keys = {binding_key(row) for row in transform_clip_bindings(clip.transform_tracks)}
+    keys.update(binding_key(float_clip_binding(track)) for track in clip.float_tracks)
+    return tuple(row for row in clip.bindings if binding_key(row) in keys)
+
+
 def integer_curve_downgrade(clip, yaml_version):
     if (clip.yaml_version if yaml_version is None else yaml_version) != 6:
         return False
@@ -213,8 +271,31 @@ def _group_entry(group, record, pose, curves, fingerprints, projected):
     return GroupPlanEntry(group, "RESOLVE_CURVES", "Modified curves or calibration")
 
 
-def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, frames, channels):
+def _planned_humanoid_tracks(pose, curves, groups, entries):
+    """Describe Animator channels without sampling or unpacking source keyframes."""
+    attributes = set()
+    for entry in entries:
+        if entry.status == "REUSE_SOURCE":
+            attributes.update(groups[entry.group]["attributes"])
+    bone_map = pose.calibration.bone_map
+    attributes.update(name for name, spec in MUSCLE_BY_NAME.items() if bone_map.get(spec.bone) in pose.names)
+    if pose.use_tdof:
+        attributes.update(name for name, human in TDOF_CHANNELS.items() if bone_map.get(human) in pose.locations)
+    if bone_map["Hips"] in pose.locations:
+        attributes.update(f"RootT.{axis}" for axis in "xyz")
+    if bone_map["Hips"] in pose.names:
+        attributes.update(f"RootQ.{axis}" for axis in "xyzw")
+    for prefix, axes in MOTION_CHANNELS.items():
+        path = f'["{MOTION_PROPERTIES[prefix]}"]'
+        attributes.update(f"{prefix}.{axis}" for i, axis in enumerate(axes) if (path, i) in curves)
+    return [FloatTrack("", name, 95) for name in sorted(attributes)]
+
+
+def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, frames, channels, metadata):
     calibration, rest = calibrate_rig(rig, target, None, None, None, hydrate_profile=False)
+    if read_decoded_root_level(action, slot) and target.pose.bones[calibration.bone_map["Hips"]].bone.use_connect:
+        message = "Decoded Humanoid root level requires disconnected Hips"
+        inputs = replace(inputs, unsupported_sections=(*inputs.unsupported_sections, message))
     object_slot = object_slot_for_export(action, target, meshes=rig.meshes.values())
     curves = slot_fcurves(action, object_slot)
     active = is_active_action(target, action, object_slot)
@@ -237,6 +318,7 @@ def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, f
     if pose.travel_blocker:
         inputs = replace(inputs, unsupported_sections=(*inputs.unsupported_sections, pose.travel_blocker))
     if snapshot is None:
+        metadata.float_tracks.extend(_planned_humanoid_tracks(pose, curves, {}, ()))
         return inputs
     rate_ok, start_ok = snapshot_timing_matches(snapshot, rate, start)
     groups = snapshot["groups"]
@@ -261,6 +343,7 @@ def _inspect_humanoid(action, target, rig, slot, scene, options, inputs, rate, f
             entries = tuple(
                 GroupPlanEntry(group, "RESOLVE_CURVES", "Snapshot rate or start frame differs") for group in groups
             )
+    metadata.float_tracks.extend(_planned_humanoid_tracks(pose, curves, groups, entries))
     return replace(
         inputs, has_source_snapshot=True, snapshot_valid=True, snapshot_rate_matches=rate_ok,
         snapshot_start_matches=start_ok, group_statuses=entries,
@@ -280,6 +363,8 @@ def _inspect_destination(action, slot, target, inputs, preserved, editable_activ
     max_bytes = configured_max_anim_bytes()
     if not target.exists():
         return replace(inputs, external_conflict=linked and baseline is not None)
+    if not linked and inputs.integer_curve_downgrade:
+        inputs = replace(inputs, unsupported_sections=(*inputs.unsupported_sections, "isIntCurve"))
     if linked:
         live = capture_sync_stamp(target, max_bytes=max_bytes)
         if live is None:
@@ -414,14 +499,16 @@ def inspect_export_plan(
     metadata = AnimClipIR(action.name, clip_type, rate)
     if clip_type is ClipType.HUMANOID:
         channels = []
-        inputs = _inspect_humanoid(action, target_obj, rig, slot, scene, options, inputs, rate, frames, channels)
+        inputs = _inspect_humanoid(action, target_obj, rig, slot, scene, options, inputs, rate, frames, channels, metadata)
     else:
         visual, bindings, channels = inspect_generic_channels(action, target_obj, rig, slot, options)
         inputs = replace(inputs, evaluation_mode="VISUAL" if visual else "FCURVE")
     context = ExportBuildContext()
     planned_fields = {}
     for path, bone_name, fields in channels:
-        track = TransformTrack(path)
+        # Empty channels carry field identity through the same path remapping as real keys.
+        components = {field: tuple([] for _ in range(4 if field == "rotation" else 3)) for field in fields}
+        track = TransformTrack(path, **components)
         metadata.transform_tracks.append(track)
         planned_fields[path] = fields
         if bone_name:
@@ -455,6 +542,10 @@ def inspect_export_plan(
     for blocker in blockers:
         context.add_blocker(blocker)
     unsafe = []
+    if options.include_blendshapes and (message := shape_limitation(action, target_obj, scene, slot)):
+        context.add_blocker(message)
+    if metadata.bindings and len(verified_clip_bindings(metadata)) != len(metadata.bindings):
+        context.add_blocker("m_ClipBindingConstant")
     if frames is not None:
         origin = export_origin(action, 1.0, slot)
         start, end = ((frame - origin) / rate for frame in frames)

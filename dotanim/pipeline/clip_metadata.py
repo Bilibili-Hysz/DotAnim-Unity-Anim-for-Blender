@@ -694,6 +694,18 @@ def restore_clip_metadata(
     _apply_binding_metadata(clip, path_changes)
 
 
+def append_activation_tracks(action, slot, clip, activation):
+    """Respect intentional source trims until activation keys extend the imported extent."""
+    if not activation:
+        return
+    clip.float_tracks.extend(activation)
+    stop = clip.settings.stop_time
+    latest = max((track.keyframes[-1].time for track in activation if track.keyframes), default=stop)
+    source_max = _finite_number(clip_metadata_record(action, slot).get("source_max_time"))
+    if latest > max(stop, source_max or stop) + 1e-6:
+        clip.settings.stop_time = latest
+
+
 def stored_sampled_rotations(action, slot):
     """Read optional per-clip tangent provenance. Fall back to the sampled curves on damage."""
     metadata = clip_metadata_record(action, slot)
@@ -779,7 +791,7 @@ def store_exported_transform_bindings(
 
 
 def _exported_bone_paths(action, slot, clip, rig, include_armature_prefix):
-    previous = _resolve_imported_paths(_read_imported_paths(action, None, slot), rig)
+    previous = _resolve_imported_paths(_read_imported_paths(action, None, slot), rig, by_owner=True)
     names = {
         bone_export_path(rig, bone, include_armature_prefix): bone.name
         for bone in rig.bones.values()
@@ -787,13 +799,15 @@ def _exported_bone_paths(action, slot, clip, rig, include_armature_prefix):
     for bone in rig.bones.values():
         for alias in _bone_path_aliases(rig, bone):
             names.setdefault(alias, bone.name)
-        if binding := previous.get(bone.path):
+        if binding := previous.get(bone.name):
             names.setdefault(binding[0], bone.name)
     paths = {}
     # Authored bone tracks precede any unmatched tracks carried over from import.
     for track in clip.transform_tracks:
         if name := names.get(track.path):
             paths.setdefault(name, track.path)
+    for name, (source, _) in previous.items():
+        paths.setdefault(name, source)
     return paths
 
 
