@@ -83,7 +83,7 @@ from ..platform.session_state import (
 )
 from ..state import rig_profile
 from .clip_inspector import refresh_clip_list_cache
-from .activation_tracks import has_recorded_activation_tracks
+from .activation_tracks import ACTIVATION_OMISSION_WARNING, has_recorded_activation_tracks
 from .clip_metadata import (
     CLIP_METADATA_SCHEMA_VERSION,
     IK_GOAL_ATTRS,
@@ -764,7 +764,7 @@ def check_copy_loss(action, slot, warnings, *, overwriting, skipped_template=SKI
 
 def _build_export_clip(action, armature, slot, clip_type, options, clip_options, warnings, *, overwrites_source, context):
     if has_recorded_activation_tracks(action, slot) and not options.include_activation_tracks:
-        warnings.append("Bridged Unity Activation Tracks were omitted because 'Unity Activation Tracks' is disabled.")
+        warnings.append(ACTIVATION_OMISSION_WARNING)
         context.limited_copy = not overwrites_source
     if options.include_blendshapes and (message := shape_limitation(action, armature, clip_options["scene"], slot)):
         if overwrites_source:
@@ -864,6 +864,10 @@ def _check_integer_curve_downgrade(clip, yaml_version, warnings, *, overwrites_s
     return downgrade
 
 
+class PartialCopyConfirmationRequired(ValueError):
+    """The requested export would omit source data without confirmation."""
+
+
 def export_anim_file(
     action: bpy.types.Action,
     armature: bpy.types.Object,
@@ -877,6 +881,7 @@ def export_anim_file(
     expected_stamp: SyncStamp | None | EllipsisType = ...,
     confirm_newer_schema: bool = False,
     update_source_link: bool = True,
+    allow_partial_copy: bool = True,
     report_warnings: Callable[[tuple[str, ...]], None] | None = None,
 ) -> ExportResult:
     """Export one Action. Failures retain any prior messages in ``warnings``."""
@@ -923,8 +928,7 @@ def export_anim_file(
                 destination, expected_stamp, clip_type, max_bytes=max_bytes,
             )
         overwriting = overwrites_source or destination_stamp is not None
-        if check_copy_loss(action, slot, warnings, overwriting=overwriting):
-            update_source_link = False
+        partial_copy = check_copy_loss(action, slot, warnings, overwriting=overwriting)
         clip = _build_export_clip(
             action,
             armature,
@@ -945,9 +949,13 @@ def export_anim_file(
         if (warning := _empty_export_warning(clip, target, new_file=_batch_names is not None)) is not None:
             warnings.append(warning)
         if _check_integer_curve_downgrade(clip, options.yaml_version, warnings, overwrites_source=overwriting):
-            update_source_link = False
+            partial_copy = True
         if context.limited_copy or context.removed_humanoid_mappings or context.missing_hierarchy_paths:
+            partial_copy = True
+        if partial_copy:
             update_source_link = False
+            if not allow_partial_copy:
+                raise PartialCopyConfirmationRequired("Confirm the partial copy before saving")
         rig = inspect_anim_target(armature, scene=scene)
         warnings.extend(find_blender_rename_risks(armature, rig, clip_object_paths(clip), scene=scene))
         del existing_clip

@@ -4140,7 +4140,8 @@ class ClipOperators(ClipFixture):
         kind = DOTANIM_OT_export_anim
         picker = Mock()
         current = SimpleNamespace(active_object=self.arm, scene=self.scene, window_manager=picker)
-        op = SimpleNamespace(properties=Mock(is_property_set=Mock(return_value=False)), filepath='', report=Mock())
+        op = SimpleNamespace(properties=Mock(is_property_set=Mock(return_value=False)), filepath='', report=Mock(),
+                             allow_partial_copy=False)
         op._save_filepath = lambda path: path
         providers = SimpleNamespace(default_yaml_version='V8', default_include_armature_prefix=False)
         with patch.object(preferences, '_new_rig_preferences', return_value=providers):
@@ -8006,6 +8007,114 @@ class ClipOperators(ClipFixture):
         target = self.directory / 'compatible.anim'
         export_anim_file(action, self.arm, target, options=ExportOptions())
         self.assertEqual(parse_anim_file(target).yaml_version, 7)
+
+    def _partial_copy_source(self, *, skipped=False, activation=False, integer=False):
+        from dotanim.core.codec import write_anim_text
+        from dotanim.core.codec.yaml_bindings import make_activation_float_track
+        from dotanim.pipeline.clip_metadata import get_source_path, get_sync_stamp
+        from dotanim.platform.action_io import active_action_slot
+
+        tracks = []
+        if activation:
+            tracks.append(make_activation_float_track('', [(0, 1), (1, 0)]))
+        if integer:
+            tracks.append(FloatTrack('Renderer', 'm_Enabled', 23, [Keyframe(0, 1)], is_int_curve=True))
+        source = self.directory / 'original.anim'
+        yaml = write_anim_text(AnimClipIR('Original', float_tracks=tracks, events=[AnimEvent(function_name='Keep')]))
+        if skipped:
+            yaml = yaml.replace('m_PPtrCurves: []', 'm_PPtrCurves: [unsupported]')
+        source.write_text(yaml, encoding='utf-8')
+        action = import_anim_file(source, self.arm, scene_fps=24,
+                                  options=ImportOptions(include_activation_tracks=activation)).action
+        self.addCleanup(bpy.data.actions.remove, action)
+        slot = active_action_slot(self.arm)
+        stamp = get_sync_stamp(action, slot)
+        original = source.read_bytes()
+        self.assertIsNotNone(stamp)
+
+        def check_source():
+            self.assertEqual(get_source_path(action, slot), source.resolve())
+            self.assertEqual(get_sync_stamp(action, slot), stamp)
+            self.assertEqual(source.read_bytes(), original)
+
+        return check_source
+
+    def _check_partial_copy(self, save, check_source):
+        target = self.directory / 'copy.anim'
+        with patch('dotanim.pipeline.service.temporary_file') as temporary:
+            self.assertEqual(save(target, False), {'CANCELLED'})
+            temporary.assert_not_called()
+        self.assertFalse(target.exists())
+        self.assertEqual(list(self.directory.glob('.dotanim_*.tmp')), [])
+        check_source()
+        self.assertEqual(save(target, True), {'FINISHED'})
+        check_source()
+        copy = parse_anim_file(target)
+        self.assertEqual(copy.events[0].function_name, 'Keep')
+        return copy
+
+    def _browser_partial_copy(self, check_source, warning, **toggle):
+        from dotanim.ui.ops_export import DOTANIM_OT_export_anim as operator
+
+        execute = operator.execute
+        copies = []
+
+        def browse(owner, current):
+            picker = SimpleNamespace(active_object=self.arm, scene=self.scene, window_manager=Mock())
+            self.assertEqual(owner.invoke(picker, None), {'RUNNING_MODAL'})
+            picker.window_manager.fileselect_add.assert_called_once_with(owner)
+            for name, value in toggle.items():
+                self.assertFalse(owner._copy_warnings)
+                previous = getattr(owner, name)
+                setattr(owner, name, value)
+                self.assertTrue(owner.check(current))
+                self.assertIn(warning, ' '.join(owner._copy_warnings))
+                setattr(owner, name, previous)
+                self.assertTrue(owner.check(current))
+                self.assertFalse(owner._copy_warnings)
+                setattr(owner, name, value)
+                self.assertTrue(owner.check(current))
+            self.assertIn(warning, ' '.join(owner._copy_warnings))
+            self.assertFalse(owner.allow_partial_copy)
+
+            def save(target, allow):
+                owner.filepath = str(target)
+                owner.allow_partial_copy = allow
+                result = execute(owner, current)
+                self.assertIn(warning, ' '.join(owner._copy_warnings))
+                return result
+
+            copies.append(self._check_partial_copy(save, check_source))
+            return {'FINISHED'}
+
+        with patch.object(operator, 'execute', browse):
+            self.assertEqual(bpy.ops.dotanim.export_clip(include_activation_tracks=True, yaml_version='V7'),
+                             {'FINISHED'})
+        return copies[0]
+
+    def test_browser_partial_copy_skipped_sections(self):
+        check_source = self._partial_copy_source(skipped=True)
+        self._browser_partial_copy(check_source, 'm_PPtrCurves')
+
+    def test_browser_partial_copy_activation_toggle(self):
+        check_source = self._partial_copy_source(activation=True)
+        copy = self._browser_partial_copy(check_source, 'Bridged Unity Activation Tracks', include_activation_tracks=False)
+        self.assertFalse(copy.float_tracks)
+
+    def test_browser_partial_copy_integer_downgrade(self):
+        check_source = self._partial_copy_source(integer=True)
+        copy = self._browser_partial_copy(check_source, 'isIntCurve', yaml_version='V6')
+        self.assertEqual(copy.yaml_version, 6)
+        self.assertFalse(copy.float_tracks[0].is_int_curve)
+
+    def test_direct_partial_copy_skipped_and_activation(self):
+        check_source = self._partial_copy_source(skipped=True, activation=True)
+
+        def save(target, allow):
+            return bpy.ops.dotanim.export_clip(filepath=str(target), include_activation_tracks=False,
+                                               allow_partial_copy=allow)
+
+        self.assertFalse(self._check_partial_copy(save, check_source).float_tracks)
 
     def test_v7_custom_type_and_integer_curve_survive_linked_reexport(self):
         from dotanim.core.codec import write_anim_text

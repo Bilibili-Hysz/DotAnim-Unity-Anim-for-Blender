@@ -8,7 +8,7 @@ from pathlib import Path
 
 import bpy
 
-from ..pipeline.activation_tracks import has_recorded_activation_tracks
+from ..pipeline.activation_tracks import ACTIVATION_OMISSION_WARNING, has_recorded_activation_tracks
 from ..pipeline import service
 from ..pipeline.clip_inspector import inspect_rig_clip, refresh_clip_list_cache
 from ..pipeline.clip_metadata import (
@@ -34,7 +34,7 @@ from ..platform.backup_store import (
 )
 from ..platform.i18n_catalog import CONTEXT
 from ..platform.namespace import stored_rig_options
-from ..platform.session_state import is_export_path_approved, preferred_io_directory, remember_io_directory
+from ..platform.session_state import cache_revision, is_export_path_approved, preferred_io_directory, remember_io_directory
 from ..state.rig_settings import (
     ACTIVATION_TOOLTIP,
     BLENDSHAPE_TOOLTIP,
@@ -171,6 +171,39 @@ def report_export_messages(
         set_io_notice("WARNING", text, summary="Export warning\n{details}")
 
 
+def _refresh_copy_warnings(self, context, armature, action, slot):
+    """Preview copy loss without rebuilding the plan on filename edits."""
+    options = make_export_options(armature, self)
+    key = picker_binding(context), cache_revision(), options
+    if getattr(self, "_copy_preview_key", None) == key:
+        return False
+    warnings = []
+    service.check_copy_loss(
+        action, slot, warnings, overwriting=False,
+        skipped_template=bpy.app.translations.pgettext_iface(service.SKIPPED_COPY_WARNING, CONTEXT),
+    )
+    show_activation = has_recorded_activation_tracks(action, slot)
+    if show_activation and not self.include_activation_tracks:
+        warnings.append(ACTIVATION_OMISSION_WARNING)
+    try:
+        plan = inspect_export_plan(action, armature, options=options, scene=getattr(context, "scene", None))
+    except (OSError, ValueError, RuntimeError):
+        # Incomplete rig settings can prevent planning. Execute reports the export error.
+        pass
+    else:
+        if service.INT_CURVE_DOWNGRADE_WARNING in plan.warnings:
+            warnings.append(service.INT_CURVE_DOWNGRADE_WARNING)
+        for blocker in plan.blockers:
+            if blocker.code != "SKIPPED_SECTIONS":
+                reason = bpy.app.translations.pgettext_iface(blocker.reason, CONTEXT)
+                warnings.append(f"{reason} {', '.join(blocker.sections)}")
+    changed = warnings != getattr(self, "_copy_warnings", []) or show_activation != getattr(self, "_show_activation", False)
+    self._copy_preview_key = key
+    self._show_activation = show_activation
+    self._copy_warnings = warnings
+    return changed
+
+
 class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     """Export the active object’s Action as a Unity .anim."""
 
@@ -292,12 +325,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
                     setattr(self, name, value)
             action, slot = active_clip_binding(context, armature)
             if not explicit_path and action is not None:
-                self._show_activation = has_recorded_activation_tracks(action, slot)
-                self._copy_warnings = []
-                service.check_copy_loss(
-                    action, slot, self._copy_warnings, overwriting=False,
-                    skipped_template=bpy.app.translations.pgettext_iface(service.SKIPPED_COPY_WARNING, CONTEXT),
-                )
+                _refresh_copy_warnings(self, context, armature, action, slot)
                 filename = f"{service.action_filename_stem(action.name)}.anim"
                 source = get_source_path(action, slot)
                 folder = preferred_io_directory(source)
@@ -309,6 +337,15 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
                 context.window_manager.fileselect_add(self)
                 return {"RUNNING_MODAL"}
         return super().invoke(context, event)
+
+    def check(self, context: bpy.types.Context) -> bool:
+        """Refresh the confirmation controls as export options change."""
+        normalized = super().check(context)
+        armature = active_anim_target(context)
+        action, slot = active_clip_binding(context, armature)
+        if action is None:
+            return normalized
+        return _refresh_copy_warnings(self, context, armature, action, slot) or normalized
 
     def draw(self, context: bpy.types.Context) -> None:
         """Display per-file export options."""
@@ -339,16 +376,20 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         if not self.filepath or action is None:
             self.report({"WARNING"}, "Select an animation target and a Unity .anim export path")
             return {"CANCELLED"}
-        if getattr(self, "_copy_warnings", ()) and not self.allow_partial_copy:
-            self.report({"WARNING"}, "Confirm the partial copy before saving")
-            return {"CANCELLED"}
         target = Path(self._save_filepath(bpy.path.abspath(self.filepath))).absolute()
         try:
             result = service.export_anim_file(
                 action, armature, target, options=make_export_options(armature, self), scene=context.scene,
                 update_source_link=not getattr(self, "suggest_copy", False),
+                allow_partial_copy=self.allow_partial_copy,
                 report_warnings=partial(report_export_messages, self),
             )
+        except service.PartialCopyConfirmationRequired as error:
+            self._copy_warnings = list(error.warnings)
+            # An ERROR report turns bpy.ops cancellation into a RuntimeError.
+            self.report({"WARNING"}, str(error))
+            set_io_notice("ERROR", str(error), summary="Export failed\n{details}")
+            return {"CANCELLED"}
         except (OSError, ValueError, RuntimeError) as error:
             report_export_messages(self, (), error=error, context=context)
             return {"CANCELLED"}

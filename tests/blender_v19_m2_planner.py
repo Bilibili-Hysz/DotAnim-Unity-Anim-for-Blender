@@ -186,7 +186,9 @@ class Planner(unittest.TestCase):
         stamp = clip_metadata.get_sync_stamp(action, slot)
         self.assertIsNotNone(stamp)
         original = self.source.read_bytes()
-        self.assertEqual(bpy.ops.dotanim.export_clip(filepath=picker.filepath, suggest_copy=True), {'FINISHED'})
+        self.assertEqual(bpy.ops.dotanim.export_clip(
+            filepath=picker.filepath, suggest_copy=True, allow_partial_copy=True,
+        ), {'FINISHED'})
         self.assertTrue(Path(picker.filepath).is_file())
         self.assertEqual(self.source.read_bytes(), original)
         self.assertEqual(clip_metadata.get_source_path(action, slot), self.source)
