@@ -8,7 +8,7 @@ from pathlib import Path
 
 import bpy
 
-from ..core.ir import ClipType
+from ..pipeline.activation_tracks import has_recorded_activation_tracks
 from ..pipeline import service
 from ..pipeline.clip_inspector import inspect_rig_clip, refresh_clip_list_cache
 from ..pipeline.clip_metadata import (
@@ -60,7 +60,7 @@ from .common import (
     report_io_messages,
     scene_fps,
     set_io_notice,
-    transform_export_label,
+    draw_export_advanced,
 )
 from .file_browser import SaveFilePicker, picker_binding, revalidate_picker
 from .preferences import export_defaults, new_rig_defaults, prepare_rig
@@ -78,6 +78,7 @@ _EXPORT_OPTIONS = {
     "include_blendshapes": "export_include_blendshapes",
     "include_armature_prefix": "export_include_armature_prefix",
     "include_ik_goals": "include_ik_goals",
+    "rebalance_parallel_twist": "rebalance_parallel_twist",
     "has_translation_dof": "has_translation_dof",
     "include_activation_tracks": "include_activation_tracks",
 }
@@ -124,7 +125,8 @@ def make_export_options(armature: bpy.types.Object, operator: bpy.types.Operator
     ):
         # Leave translation inference enabled until the user chooses a value.
         values.pop("has_translation_dof")
-    return ExportOptions(**{**values, "yaml_version": int(str(values["yaml_version"])[1:])})
+    version = values.pop("yaml_version")
+    return ExportOptions(**values, yaml_version=None if version == "AUTO" else int(version[1:]))
 
 
 def _blocked_notice(plan, context, *, quick=False):
@@ -178,6 +180,15 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     bl_translation_context = CONTEXT
     bl_options = set()
     filename_ext = ".anim"
+    show_advanced_options: bpy.props.BoolProperty(
+        translation_context=CONTEXT, name="Advanced", default=False, options={"SKIP_SAVE"},
+    )
+    rebalance_parallel_twist: bpy.props.BoolProperty(
+        translation_context=CONTEXT, name="Rebalance Parallel Twist", default=True,
+    )
+    allow_partial_copy: bpy.props.BoolProperty(
+        translation_context=CONTEXT, name="Save Partial Copy (Keep Original Safe)", default=False, options={"SKIP_SAVE"},
+    )
     suggest_copy: bpy.props.BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
 
     filepath: bpy.props.StringProperty(
@@ -204,7 +215,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     )
     include_armature_prefix: bpy.props.BoolProperty(
         translation_context=CONTEXT,
-        name="Include Armature Prefix",
+        name='Include Root Path ("Armature/...")',
         default=True,
         description=PREFIX_TOOLTIP,
     )
@@ -247,19 +258,19 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
     )
     has_translation_dof: bpy.props.BoolProperty(
         translation_context=CONTEXT,
-        name="Export Bone Translation",
+        name="Bone Stretch (Translate DoF)",
         default=False,
         description=TDOF_TOOLTIP,
     )
     evaluation_mode: bpy.props.EnumProperty(
         translation_context=CONTEXT,
-        name="Evaluation",
+        name="Pose Source",
         items=EXPORT_EVALUATION_MODES,
         default=0,
     )
     yaml_version: bpy.props.EnumProperty(
         translation_context=CONTEXT,
-        name="Unity YAML Version",
+        name="Unity Format",
         items=EXPORT_YAML_VERSIONS,
         default=0,
     )
@@ -281,6 +292,7 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
                     setattr(self, name, value)
             action, slot = active_clip_binding(context, armature)
             if not explicit_path and action is not None:
+                self._show_activation = has_recorded_activation_tracks(action, slot)
                 self._copy_warnings = []
                 service.check_copy_loss(
                     action, slot, self._copy_warnings, overwriting=False,
@@ -306,20 +318,17 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         clip_type = export_clip_type(action, None, slot=slot, override=self.clip_type if is_rig else self.object_clip_type)
         for warning in getattr(self, "_copy_warnings", ()):
             label_multiline(self.layout, warning, context.region.width, icon="ERROR")
-        for name in _EXPORT_OPTIONS:
-            if not is_rig:
-                if name == "clip_type":
-                    name = "object_clip_type"
-                if name in {"include_armature_prefix", "include_ik_goals", "has_translation_dof"}:
-                    continue
-            if name == "zero_origin" and self.frame_range_mode == "ACTION":
-                continue
-            if name in {"include_ik_goals", "has_translation_dof"} and clip_type is not ClipType.HUMANOID:
-                continue
-            if name == "include_extra_transforms":
-                self.layout.prop(self, name, text=transform_export_label(clip_type), text_ctxt=CONTEXT)
-            else:
-                self.layout.prop(self, name)
+        if getattr(self, "_copy_warnings", ()):
+            self.layout.prop(self, "allow_partial_copy")
+        self.layout.prop(self, "clip_type" if is_rig else "object_clip_type")
+        self.layout.prop(self, "frame_range_mode")
+        if self.frame_range_mode != "ACTION":
+            self.layout.prop(self, "zero_origin")
+        self.layout.prop(self, "loop_mode")
+        draw_export_advanced(
+            self.layout, self, clip_type, is_rig=is_rig, browser=True,
+            show_activation=getattr(self, "_show_activation", False),
+        )
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         """Write the active Action to a Unity YAML file."""
@@ -329,6 +338,9 @@ class DOTANIM_OT_export_anim(SaveFilePicker, bpy.types.Operator):
         action, _ = active_clip_binding(context, armature)
         if not self.filepath or action is None:
             self.report({"WARNING"}, "Select an animation target and a Unity .anim export path")
+            return {"CANCELLED"}
+        if getattr(self, "_copy_warnings", ()) and not self.allow_partial_copy:
+            self.report({"WARNING"}, "Confirm the partial copy before saving")
             return {"CANCELLED"}
         target = Path(self._save_filepath(bpy.path.abspath(self.filepath))).absolute()
         try:
@@ -373,6 +385,7 @@ def _linked_options(rig, action, slot):
 
 class DOTANIM_OT_inspect_export_plan(bpy.types.Operator):
     bl_idname = "dotanim.inspect_export_plan"
+    bl_options = {"INTERNAL"}
     bl_label = "Preview Export Plan"
     bl_description = "Inspect Exact Source group reuse, re-solved curves, and overwrite blockers before exporting"
     bl_translation_context = CONTEXT

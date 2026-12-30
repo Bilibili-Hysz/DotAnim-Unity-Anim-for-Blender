@@ -117,6 +117,7 @@ class BindScale(ClipOperators):
             proxy = SimpleNamespace(data=SimpleNamespace(session_uid=self.arm.data.session_uid),
                                     is_property_set=lambda key: False, is_editable=True)
             panel = SimpleNamespace(layout=RecordingLayout())
+            panel.layout.open_panels.add('DOTANIM_PT_fbx_naming')
             with (patch.object(panels, 'active_armature', return_value=proxy),
                   patch.object(Path, 'open', side_effect=AssertionError),
                   patch('builtins.open', side_effect=AssertionError),
@@ -138,6 +139,7 @@ class BindScale(ClipOperators):
               patch.object(bind_scale_io, 'read_rig_bind_scales', side_effect=AssertionError)):
             self.assertEqual(bind_scale_io.cached_bind_scale_count(self.arm), 2)
             panel = SimpleNamespace(layout=RecordingLayout())
+            panel.layout.open_panels.add('DOTANIM_PT_fbx_naming')
             panels.DOTANIM_PT_rig_setup.draw(panel, bpy.context)
             self.assertIn('dotanim.clear_bind_scale', panel.layout.operators)
         with patch.object(bind_scale_io, '_bones', return_value=iter(self.arm.data.bones)) as bones:

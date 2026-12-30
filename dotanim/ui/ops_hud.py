@@ -201,6 +201,7 @@ class DOTANIM_OT_silhouette_tab(bpy.types.Operator):
     """Switch the 2D Humanoid map tab or hide the map."""
 
     bl_idname = "dotanim.silhouette_tab"
+    bl_options = {"INTERNAL"}
     bl_label = "DotAnim: 2D Humanoid Map Tab"
     bl_description = __doc__
     bl_translation_context = CONTEXT

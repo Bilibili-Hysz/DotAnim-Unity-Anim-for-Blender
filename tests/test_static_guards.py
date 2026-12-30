@@ -338,7 +338,7 @@ class StaticGuards(unittest.TestCase):
             ('*', 'Invalid Unity YAML flow collection'),
             ('*', 'Expected a Unity YAML mapping entry'),
             ('*', 'Exit NLA Tweak Mode before changing clips'),
-            (CONTEXT, 'Source Snapshot: Unchecked'),
+            (CONTEXT, '1:1 Passthrough: Unchecked'),
             (CONTEXT, 'Rig bone {name} does not exist'),
             (CONTEXT, 'Rig bone {name} is bound to multiple slots'),
         }
@@ -346,6 +346,59 @@ class StaticGuards(unittest.TestCase):
             for key in sorted(messages):
                 with self.subTest(locale=locale, key=key):
                     self.assertNotEqual(TRANSLATIONS_DICT[locale][key], key[1])
+
+    def test_tier_one_ui_translations(self):
+        messages = (
+            'Pose Source',
+            'Direct Keyframes',
+            'Baked Visual Pose',
+            'Unity Format',
+            'Unity 2019–2021 (v6 Legacy)',
+            'Include Root Path ("Armature/...")',
+            'Bone Stretch (Translate DoF)',
+            'Bone Stretch',
+            'Custom T-Pose',
+            'Use Custom T-Pose',
+            'Custom T-Pose: {count} bones',
+            'Capture T-Pose',
+            'Preview T-Pose',
+            'Clear T-Pose',
+            'Previewing {count} custom T-pose bones',
+            'Preview the custom T-pose on the active rig',
+            'DotAnim: Clear Original .anim Passthrough (1:1)',
+            'Discard the original keyframes and export directly from Blender curves',
+            'The Action has no original .anim data',
+            'Passthrough cleared. Export will use Blender curves',
+            '1:1 Passthrough: Active',
+            '1:1 Passthrough: Partial ({kb:.1f} KB)',
+            '1:1 Passthrough: Invalid',
+            '1:1 Passthrough: Off',
+            '1:1 Passthrough: Unchecked',
+            'Clear Passthrough',
+            'Sync',
+            'FBX & Unity Naming',
+            'Scale: {scale} · Names: {names}',
+            'Templates & Presets',
+            'Blender Action exports as Generic in Auto mode — choose Humanoid if needed',
+            'Auto (Keep Source)',
+            'Rebalance Parallel Twist',
+            'Twist Off',
+            'Auto-Map Off',
+            'Repair Off',
+            'Always Repair',
+            'Save Partial Copy (Keep Original Safe)',
+            'Confirm the partial copy before saving',
+            'DotAnim: Capture T-Pose',
+            'DotAnim: Preview T-Pose',
+            'DotAnim: Clear T-Pose',
+        )
+        for message in messages:
+            for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
+                catalog = TRANSLATIONS_DICT[locale]
+                with self.subTest(locale=locale, message=message):
+                    value = catalog.get((CONTEXT, message), catalog.get(('*', message)))
+                    self.assertTrue(value)
+                    self.assertNotEqual(value, message)
 
     def test_catalog_messages_have_source_references(self):
         from dotanim.core.humanoid import HUMAN_BONES
@@ -478,7 +531,7 @@ class StaticGuards(unittest.TestCase):
     def test_audit_messages_and_manifest(self):
         messages = ('Linked \u00b7 {name}', 'Unsynced edits \u00b7 {name}', 'Overwrite',
                     'Restore {name} from {time}?', 'Select an Action slot', 'This Action uses a newer clip metadata version',
-                    'The linked file has changed or has no verified baseline', 'Keep Action in File', 'Export Bone Translation',
+                    'The linked file has changed or has no verified baseline', 'Keep Action in File', 'Bone Stretch (Translate DoF)',
                     'Current disk contents are saved as a recoverable backup', 'The Blender Action keeps its current curves')
         for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
             entries = TRANSLATIONS_DICT[locale]

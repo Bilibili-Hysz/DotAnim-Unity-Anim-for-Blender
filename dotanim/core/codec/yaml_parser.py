@@ -71,6 +71,7 @@ from ..yaml_lexer import (
 from .yaml_bindings import (
     binding_key,
     float_clip_binding,
+    is_activation_float_track,
     is_blendshape_float_track,
     is_humanoid_exclusive_float_track,
     is_humanoid_float_track,
@@ -1389,6 +1390,7 @@ class AnimHeaderPreview:
     event_count: int
     unsupported_sections: tuple[str, ...]
     complete: bool
+    has_activation_tracks: bool = False
 
 
 def _preview_float_tracks(
@@ -1578,6 +1580,7 @@ class _PreviewState:
     transforms: bool = False
     bone_transforms: bool = False
     blendshapes: bool = False
+    activation_tracks: bool = False
     float_curves_empty: bool = False
     event_count: int = 0
 
@@ -1590,6 +1593,8 @@ class _PreviewState:
             self.transforms = self.bone_transforms = True
         elif is_blendshape_float_track(track):
             self.blendshapes = True
+        elif is_activation_float_track(track):
+            self.activation_tracks = True
 
 
 def _preview_windows(source: BinaryIO, chunk: bytes, complete: bool):
@@ -1695,7 +1700,7 @@ def _scan_preview_middle(
     if float_in_head:
         for track in _preview_chunk_tracks(chunk, indent, unsupported):
             state.observe_float(track)
-            if state.blendshapes and (state.humanoid_exclusive or state.legacy):
+            if state.activation_tracks and state.blendshapes and (state.humanoid_exclusive or state.legacy):
                 break
     markers = {
         (section + ":").encode(): _MIDDLE_SETTINGS_WINDOW
@@ -1737,6 +1742,7 @@ def _finish_preview(state: _PreviewState, sections: tuple[str, ...]) -> AnimHead
         state.event_count,
         sections,
         complete,
+        state.activation_tracks,
     )
 
 

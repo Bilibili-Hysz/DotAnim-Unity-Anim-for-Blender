@@ -316,6 +316,60 @@ def label_path(layout: bpy.types.UILayout, path, *, width: int = 34) -> None:
         column.label(text=text[start : start + width], translate=False)
 
 
+def draw_foldout(layout, settings, name, label, *, translated=False):
+    row = layout.row(align=True)
+    translation = {"translate": False} if translated else {"text_ctxt": CONTEXT}
+    row.prop(
+        settings, name, text=label, **translation, emboss=False,
+        icon="TRIA_DOWN" if getattr(settings, name) else "TRIA_RIGHT",
+    )
+    return row
+
+
+def draw_export_advanced(layout, settings, clip_type, *, is_rig, browser=False, show_activation=False):
+    toggle = "show_advanced_options" if browser else "show_export_advanced"
+    prefix = "" if browser else "export_"
+    humanoid = is_rig and clip_type is ClipType.HUMANOID
+    if show_activation:
+        layout.prop(settings, "include_activation_tracks")
+    row = draw_foldout(layout, settings, toggle, "Advanced")
+    if not getattr(settings, toggle):
+        tags = []
+        pose = getattr(settings, prefix + "evaluation_mode")
+        if pose != "AUTO":
+            tags.append("Direct Keyframes" if pose == "FCURVE" else "Baked Visual Pose")
+        version = getattr(settings, prefix + "yaml_version")
+        if version != "V7":
+            tags.append("Auto (Keep Source)" if version == "AUTO" else version.lower())
+        if settings.include_activation_tracks and not show_activation:
+            tags.append("Activation")
+        for enabled, label in (
+            (not is_rig or getattr(settings, prefix + "include_armature_prefix"), "No Prefix"),
+            (getattr(settings, prefix + "include_extra_transforms"), "No Transforms"),
+            (getattr(settings, prefix + "include_blendshapes"), "No BlendShapes"),
+            (not humanoid or settings.include_ik_goals, "No IK Goals"),
+            (not humanoid or not settings.has_translation_dof, "Bone Stretch"),
+            (not humanoid or settings.rebalance_parallel_twist, "Twist Off"),
+        ):
+            if not enabled:
+                tags.append(label)
+        if tags:
+            label_joined(row, tags)
+        return
+    box = layout.box()
+    box.prop(settings, prefix + "evaluation_mode")
+    box.prop(settings, prefix + "yaml_version")
+    if is_rig:
+        box.prop(settings, prefix + "include_armature_prefix")
+    box.prop(settings, prefix + "include_extra_transforms", text=transform_export_label(clip_type), text_ctxt=CONTEXT)
+    box.prop(settings, prefix + "include_blendshapes")
+    if humanoid:
+        for name in ("include_ik_goals", "has_translation_dof", "rebalance_parallel_twist"):
+            box.prop(settings, name)
+    if not show_activation:
+        box.prop(settings, "include_activation_tracks")
+
+
 def label_joined(layout: bpy.types.UILayout, parts: Iterable[str], *, translate: bool = True) -> None:
     """Draw a localized list of clip facts."""
     if translate:

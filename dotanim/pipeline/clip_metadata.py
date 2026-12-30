@@ -499,6 +499,13 @@ def read_clip_inspector_meta(
     )
 
 
+def cached_clip_type(action, slot):
+    """Read the slot's imported type without walking Action slots on redraw."""
+    return get_binding_property(
+        action, slot, CLIP_TYPE_KEY, cached_only=True, allow_legacy=_allow_legacy_metadata(action, slot, True),
+    )
+
+
 def export_clip_type(
     action: bpy.types.Action | None,
     settings: bpy.types.PropertyGroup | None,
@@ -513,13 +520,7 @@ def export_clip_type(
         raw_type = ClipType.GENERIC.value
         if action is not None:
             if cached_only:
-                raw_type = get_binding_property(
-                    action,
-                    slot,
-                    CLIP_TYPE_KEY,
-                    cached_only=True,
-                    allow_legacy=_allow_legacy_metadata(action, slot, True),
-                )
+                raw_type = cached_clip_type(action, slot)
             else:
                 raw_type = get_clip_property(action, slot, CLIP_TYPE_KEY, raw_type)
     else:

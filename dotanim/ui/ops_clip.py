@@ -97,6 +97,7 @@ def _mesh_keys(context, name):
 
 class DOTANIM_OT_switch_clip(_ClipRowCommand, bpy.types.Operator):
     bl_idname = "dotanim.switch_clip"
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
     bl_label = "DotAnim: Switch Clip"
     bl_description = "Assign the selected Action to the active object"
     sync_scene_range: bpy.props.BoolProperty(
@@ -139,8 +140,8 @@ def _snapshot_binding(context, rig):
 
 class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
     bl_idname = "dotanim.clear_source_snapshot"
-    bl_label = "DotAnim: Clear Source Snapshot"
-    bl_description = "Discard the saved original keyframe snapshot and export directly from Blender curves"
+    bl_label = "DotAnim: Clear Original .anim Passthrough (1:1)"
+    bl_description = "Discard the original keyframes and export directly from Blender curves"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -159,7 +160,7 @@ class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
             cls.poll_message_set("Select an Action slot")
             return False
         if SOURCE_FIDELITY_KEY not in action:
-            cls.poll_message_set("The Action has no source snapshot")
+            cls.poll_message_set("The Action has no original .anim data")
             return False
         return True
 
@@ -179,7 +180,7 @@ class DOTANIM_OT_clear_source_snapshot(_ClipCommand, bpy.types.Operator):
         notice = get_notice()
         if notice and "CLEAR_SNAPSHOT" in notice.actions and notice.binding == picker_binding(context):
             clear_notice()
-        self.report({"INFO"}, "Cleared source snapshot; export will solve directly from Blender curves")
+        self.report({"INFO"}, "Passthrough cleared. Export will use Blender curves")
 
 
 class DOTANIM_OT_delete_clip(_ClipRowCommand, bpy.types.Operator):
@@ -268,6 +269,7 @@ class DOTANIM_OT_sync_scene_range(_ClipCommand, bpy.types.Operator):
 
 class DOTANIM_OT_toggle_clip_fake_user(_ClipRowCommand, bpy.types.Operator):
     bl_idname = "dotanim.toggle_clip_fake_user"
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
     bl_label = "DotAnim: Toggle Fake User"
     bl_description = "Keep the Action in the blend file even if no object uses it"
 
@@ -278,6 +280,7 @@ class DOTANIM_OT_toggle_clip_fake_user(_ClipRowCommand, bpy.types.Operator):
 
 class DOTANIM_OT_toggle_shapekey_mute(_ClipCommand, bpy.types.Operator):
     bl_idname = "dotanim.toggle_shapekey_mute"
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
     bl_label = "DotAnim: Mute ShapeKey Animation"
     bl_description = "Mute or unmute the clip’s ShapeKey curves for the selected mesh"
     mesh_name: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
@@ -300,6 +303,7 @@ class DOTANIM_OT_toggle_shapekey_mute(_ClipCommand, bpy.types.Operator):
 
 class DOTANIM_OT_focus_shapekey(_ClipCommand, bpy.types.Operator):
     bl_idname = "dotanim.focus_shapekey"
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
     bl_label = "DotAnim: Focus ShapeKey"
     bl_description = "Select the mesh and make its specified ShapeKey active"
     mesh_name: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
@@ -316,6 +320,7 @@ class DOTANIM_OT_focus_shapekey(_ClipCommand, bpy.types.Operator):
 
 class DOTANIM_OT_focus_animated_bone(_ClipCommand, bpy.types.Operator):
     bl_idname = "dotanim.focus_animated_bone"
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
     bl_label = "DotAnim: Focus Animated Bone"
     bl_description = "Reveal and select the animated bone on the active rig"
     bone_name: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
@@ -330,6 +335,7 @@ class DOTANIM_OT_focus_animated_bone(_ClipCommand, bpy.types.Operator):
 
 class DOTANIM_OT_jump_to_event_frame(_ClipCommand, bpy.types.Operator):
     bl_idname = "dotanim.jump_to_event_frame"
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
     bl_label = "DotAnim: Jump to Event Frame"
     bl_description = "Move the scene playhead to the selected Unity animation event"
     frame: bpy.props.FloatProperty(name="Frame", translation_context=CONTEXT, options={"SKIP_SAVE"})

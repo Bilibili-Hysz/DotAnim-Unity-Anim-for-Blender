@@ -107,7 +107,7 @@ class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
         max=4096,
     )
     default_yaml_version: bpy.props.EnumProperty(
-        name="Unity YAML Version",
+        name="Unity Format",
         translation_context=CONTEXT,
         default="V7",
         items=EXPORT_YAML_VERSIONS,
@@ -121,11 +121,11 @@ class DOTANIM_AP_preferences(bpy.types.AddonPreferences):
     default_set_frame_range: bpy.props.BoolProperty(
         name="Set Scene Frame Range",
         translation_context=CONTEXT,
-        default=False,
+        default=True,
         description=FRAME_RANGE_TOOLTIP,
     )
     default_include_armature_prefix: bpy.props.BoolProperty(
-        name="Include Armature Prefix",
+        name='Include Root Path ("Armature/...")',
         translation_context=CONTEXT,
         default=True,
         description=PREFIX_TOOLTIP,

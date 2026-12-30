@@ -456,6 +456,7 @@ class DOTANIM_OT_pick_active_bone_for_slot(_EditableMappingCommand, bpy.types.Op
     """Bind the active bone, or its opposite-side counterpart with Shift."""
 
     bl_idname = "dotanim.pick_active_bone_for_slot"
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
     bl_label = "DotAnim: Pick Active Bone"
     bl_description = "Click to bind the active bone. Shift+Click to bind its mirrored bone."
     bl_translation_context = CONTEXT
@@ -495,6 +496,7 @@ class DOTANIM_OT_focus_mapped_bone(_MappingCommand, bpy.types.Operator):
     """Reveal and select the mapped bone, entering Pose Mode when needed."""
 
     bl_idname = "dotanim.focus_mapped_bone"
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
     bl_label = "DotAnim: Select Mapped Bone"
     bl_description = __doc__
     bl_translation_context = CONTEXT
@@ -536,6 +538,7 @@ class DOTANIM_OT_mirror_mapping(_EditableMappingCommand, bpy.types.Operator):
 
 class DOTANIM_OT_clear_slot(_EditableMappingCommand, bpy.types.Operator):
     bl_idname = "dotanim.clear_slot"
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
     bl_label = "DotAnim: Clear Slot"
     bl_description = "Remove the bone binding from the selected Humanoid slot"
     bl_translation_context = CONTEXT
@@ -568,15 +571,15 @@ class DOTANIM_OT_clear_invalid_mappings(_EditableMappingCommand, bpy.types.Opera
 
 class DOTANIM_OT_preview_tpose_snapshot(_MappingCommand, bpy.types.Operator):
     bl_idname = "dotanim.preview_tpose_snapshot"
-    bl_label = "DotAnim: Preview Snapshot"
-    bl_description = "Apply the saved T-pose snapshot to preview it on the active rig"
+    bl_label = "DotAnim: Preview T-Pose"
+    bl_description = "Preview the custom T-pose on the active rig"
     bl_translation_context = CONTEXT
 
     def run(self, armature, context):
         count = preview_tpose_snapshot(armature)
         self.report(
             {"INFO"},
-            bpy.app.translations.pgettext_rpt("Previewing {count} snapshot bones", CONTEXT).format(count=count),
+            bpy.app.translations.pgettext_rpt("Previewing {count} custom T-pose bones", CONTEXT).format(count=count),
         )
 
 
@@ -623,6 +626,7 @@ class DOTANIM_MT_mapping_presets(bpy.types.Menu):
 
 class DOTANIM_OT_copy_text(bpy.types.Operator):
     bl_idname = "dotanim.copy_text"
+    bl_options = {"INTERNAL"}
     bl_label = "DotAnim: Copy Name"
     bl_description = "Copy the selected name to the clipboard"
     bl_translation_context = CONTEXT
@@ -877,7 +881,7 @@ class DOTANIM_OT_freeze_tpose_snapshot(_EditableMappingCommand, bpy.types.Operat
     """Use the currently evaluated pose as the virtual T-pose."""
 
     bl_idname = "dotanim.freeze_tpose_snapshot"
-    bl_label = "DotAnim: Freeze Snapshot"
+    bl_label = "DotAnim: Capture T-Pose"
     bl_description = __doc__
     bl_translation_context = CONTEXT
 
@@ -904,7 +908,7 @@ class DOTANIM_OT_clear_tpose_snapshot(_EditableMappingCommand, bpy.types.Operato
     """Discard the saved T-pose and resume normal calibration."""
 
     bl_idname = "dotanim.clear_tpose_snapshot"
-    bl_label = "DotAnim: Clear Snapshot"
+    bl_label = "DotAnim: Clear T-Pose"
     bl_description = __doc__
     bl_translation_context = CONTEXT
 

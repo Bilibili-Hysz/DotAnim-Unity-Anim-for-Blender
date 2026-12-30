@@ -59,6 +59,7 @@ class ExportOptions:
     frame_range: tuple[float, float] | None = None
     preserve_imported_paths: bool = False
     include_activation_tracks: bool = False
+    rebalance_parallel_twist: bool = True
 
 
 class BindScaleWarning(UserWarning):

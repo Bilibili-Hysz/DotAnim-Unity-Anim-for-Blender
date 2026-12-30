@@ -36,6 +36,8 @@ from .common import (
     activate_object,
     active_anim_target,
     batch_progress,
+    draw_foldout,
+    label_joined,
     report_io_messages,
     rig_action,
     scene_fps,
@@ -202,6 +204,9 @@ def import_paths(
 
 
 class _ImportSettings:
+    show_advanced_options: bpy.props.BoolProperty(
+        translation_context=CONTEXT, name="Advanced", default=False, options={"SKIP_SAVE"},
+    )
     repair_decompiler_slopes: bpy.props.EnumProperty(
         translation_context=CONTEXT,
         name="Repair Decompiler Slopes",
@@ -230,7 +235,7 @@ class _ImportSettings:
     set_frame_range: bpy.props.BoolProperty(
         translation_context=CONTEXT,
         name="Set Scene Frame Range",
-        default=False,
+        default=True,
         description=FRAME_RANGE_TOOLTIP,
     )
     keep_action: bpy.props.BoolProperty(
@@ -262,19 +267,41 @@ class _ImportSettings:
                 self.include_activation_tracks = settings.include_activation_tracks
 
     def _draw_options(self, multiple=False, *, armature=True):
-        for name in ("use_clip_fps", "frame_start", "set_frame_range"):
+        for name in ("frame_start", "use_clip_fps", "set_frame_range"):
             self.layout.prop(self, name)
+        browser = getattr(self, "_in_file_browser", False)
+        if browser:
+            self.layout.prop(self, "save_as_rig_default")
+        activation = browser and getattr(getattr(self, "_preview_data", None), "has_activation_tracks", False)
+        if activation:
+            self.layout.prop(self, "include_activation_tracks")
+        if multiple:
+            self.layout.label(
+                text="Multiple files selected: Fake User is enabled automatically", icon="INFO", text_ctxt=CONTEXT
+            )
+        if browser:
+            header = draw_foldout(self.layout, self, "show_advanced_options", "Advanced")
+            if not self.show_advanced_options:
+                tags = []
+                if self.keep_action and not multiple:
+                    tags.append("Keep Action in File")
+                if armature and not self.auto_map_unmapped:
+                    tags.append("Auto-Map Off")
+                if self.repair_decompiler_slopes != "AUTO":
+                    tags.append("Repair Off" if self.repair_decompiler_slopes == "OFF" else "Always Repair")
+                if self.include_activation_tracks and not activation:
+                    tags.append("Activation")
+                if tags:
+                    label_joined(header, tags)
+                return
         row = self.layout.row()
         row.enabled = not multiple
         row.prop(self, "keep_action")
         if armature:
             self.layout.prop(self, "auto_map_unmapped")
         self.layout.prop(self, "repair_decompiler_slopes")
-        self.layout.prop(self, "include_activation_tracks")
-        if multiple:
-            self.layout.label(
-                text="Multiple files selected: Fake User is enabled automatically", icon="INFO", text_ctxt=CONTEXT
-            )
+        if not activation:
+            self.layout.prop(self, "include_activation_tracks")
 
 
 _BONE_AXES = tuple((axis, axis, "") for axis in ["X", "Y", "Z", "-X", "-Y", "-Z"])
@@ -530,8 +557,6 @@ class DOTANIM_OT_import_anim(_ImportSettings, ImportFilePicker, bpy.types.Operat
         else:
             _draw_import_summary(self.layout, active_anim_target(context))
         self._draw_options(len(self.files) > 1, armature=getattr(active_anim_target(context), "type", None) == "ARMATURE")
-        if self._in_file_browser:
-            self.layout.prop(self, "save_as_rig_default")
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         """Import the selected Unity clips as Actions."""
@@ -597,6 +622,7 @@ class DOTANIM_OT_select_notice_target(bpy.types.Operator):
 
 class DOTANIM_OT_dismiss_notice(bpy.types.Operator):
     bl_idname = "dotanim.dismiss_notice"
+    bl_options = {"INTERNAL"}
     bl_label = "DotAnim: Dismiss Notice"
     bl_description = "Clear the last DotAnim notice from the panel"
     bl_translation_context = CONTEXT
@@ -613,7 +639,7 @@ class DOTANIM_OT_import_drop_dispatch(_ImportSettings, ActiveTargetOperator, bpy
     bl_label = "DotAnim: Import Dropped Unity Files"
     bl_description = "Import avatar bindings before importing any clips dropped with them."
     bl_translation_context = CONTEXT
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options = {"REGISTER", "UNDO", "INTERNAL"}
 
     filepath: bpy.props.StringProperty(subtype="FILE_PATH", options={"HIDDEN", "SKIP_SAVE"})
     directory: bpy.props.StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})

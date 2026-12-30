@@ -576,7 +576,7 @@ namespace HyszStudio.DotAnim
         // 4. Optional Offline DotAnim Studio CLI Batch Runner Window
         // ---------------------------------------------------------------------
 
-        [MenuItem("Tools/DotAnim/Studio CLI Batch Runner…", false, 120)]
+        [MenuItem("Tools/DotAnim/CLI Batch Runner…", false, 120)]
         public static void OpenStudioCliRunner()
         {
             StudioCliRunnerWindow.ShowWindow();
@@ -793,7 +793,7 @@ namespace HyszStudio.DotAnim
 
             public static void ShowWindow()
             {
-                var window = GetWindow<StudioCliRunnerWindow>("DotAnim Studio CLI");
+                var window = GetWindow<StudioCliRunnerWindow>("DotAnim CLI");
                 window.minSize = new Vector2(520f, 360f);
                 window.Show();
             }
@@ -813,30 +813,38 @@ namespace HyszStudio.DotAnim
 
             private void OnGUI()
             {
-                EditorGUILayout.HelpBox(
-                    "Optional offline launcher for DotAnim Studio zero-bpy CLI. Free DotAnim users do not need this window.",
-                    MessageType.Info);
-
                 EditorGUI.BeginChangeCheck();
                 _useStandaloneExe = EditorGUILayout.Popup("Launcher Mode", _useStandaloneExe ? 0 : 1, LauncherModes) == 0;
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     _pythonPath = EditorGUILayout.TextField(_useStandaloneExe ? "CLI Executable" : "Python Executable", _pythonPath);
-                    if (GUILayout.Button(_useStandaloneExe ? "Browse…" : "Browse .pyz…", GUILayout.Width(88f)))
+                    if (GUILayout.Button("Browse…", GUILayout.Width(88f)))
                     {
                         string selected = EditorUtility.OpenFilePanel(
-                            _useStandaloneExe ? "Select dotanim-cli executable" : "Select DotAnim Studio CLI .pyz",
-                            "", _useStandaloneExe ? "exe" : "pyz");
+                            _useStandaloneExe ? "Select dotanim-cli executable" : "Select Python executable",
+                            "", Application.platform == RuntimePlatform.WindowsEditor ? "exe" : "");
                         if (!string.IsNullOrEmpty(selected))
                         {
-                            if (_useStandaloneExe) _pythonPath = selected; else _cliEntry = selected;
+                            _pythonPath = selected;
                             GUI.changed = true;
                         }
                     }
                 }
                 if (!_useStandaloneExe)
                 {
-                    _cliEntry = EditorGUILayout.TextField("CLI Entry (-m dotanim_studio.cli or .pyz)", _cliEntry);
+                    using (new EditorGUILayout.HorizontalScope())
+                    {
+                        _cliEntry = EditorGUILayout.TextField("CLI Entry (.pyz / module)", _cliEntry);
+                        if (GUILayout.Button("Browse .pyz…", GUILayout.Width(88f)))
+                        {
+                            string selected = EditorUtility.OpenFilePanel("Select CLI .pyz", "", "pyz");
+                            if (!string.IsNullOrEmpty(selected))
+                            {
+                                _cliEntry = selected;
+                                GUI.changed = true;
+                            }
+                        }
+                    }
                 }
                 _subcommandIndex = EditorGUILayout.Popup("Subcommand", _subcommandIndex, Subcommands);
                 using (new EditorGUILayout.HorizontalScope())

@@ -47,6 +47,11 @@ class RecordingLayout:
         self.lists = []
         self.operators = []
         self.operator_options = []
+        self.open_panels = set()
+
+    def panel(self, panel_id, *, default_closed):
+        opened = not default_closed or panel_id in self.open_panels
+        return self, self if opened else None
 
     def row(self, *, align=False):
         return self
@@ -2415,6 +2420,76 @@ class ClipOperators(ClipFixture):
         self.assertEqual(action_io.action_frame_range(action), (1., 4321.))
         self.assertEqual(inspect_rig_clip(self.arm, action, force=True).frame_range, (1., 25.))
 
+    def test_internal_buttons_still_registered(self):
+        for name in (
+            'switch_clip', 'focus_animated_bone', 'focus_shapekey', 'toggle_shapekey_mute',
+            'toggle_clip_fake_user', 'jump_to_event_frame', 'clear_slot', 'focus_mapped_bone',
+            'pick_active_bone_for_slot', 'copy_text', 'dismiss_notice', 'silhouette_tab',
+            'import_drop_dispatch', 'inspect_export_plan',
+        ):
+            with self.subTest(operator=name):
+                identifier = getattr(bpy.ops.dotanim, name).get_rna_type().identifier
+                self.assertIn('INTERNAL', getattr(bpy.types, identifier).bl_options)
+
+    def test_native_humanoid_hint_and_rig_foldouts(self):
+        from dotanim.ui.panels import DOTANIM_PT_main, DOTANIM_PT_rig_setup
+        from dotanim.state.session_notice import clear_notice, set_notice
+
+        clear_notice()
+        self.addCleanup(clear_notice)
+        self.key_location(self.spine)
+        self.assertEqual(bpy.ops.dotanim.auto_map_bones(), {'FINISHED'})
+        settings = self.arm.dotanim_settings
+        settings.export_evaluation_mode = 'FCURVE'
+        for mode, hips, expected in [('AUTO', 'Hips', True), ('GENERIC', 'Hips', False), ('AUTO', '', False)]:
+            settings.export_clip_type = mode
+            settings.bone_mappings['Hips'].rig_bone = hips
+            layout = RecordingLayout()
+            DOTANIM_PT_main.draw(SimpleNamespace(layout=layout), context)
+            self.assertEqual('Blender Action exports as Generic in Auto mode' in ' '.join(layout.labels), expected)
+            self.assertIn('Direct Keyframes', layout.labels)
+            self.assertNotIn('export_evaluation_mode', dict(layout.properties))
+        layout = RecordingLayout()
+        DOTANIM_PT_rig_setup.draw(SimpleNamespace(layout=layout), context)
+        self.assertIn('Scale: 0 · Names: 0', layout.labels)
+        self.assertNotIn('dotanim.capture_bind_scale', layout.operators)
+        self.assertNotIn('dotanim.save_human_template', layout.operators)
+        settings.show_templates = True
+        set_notice('WARNING', 'Bind scale', actions=('CAPTURE_BIND_SCALE',))
+        DOTANIM_PT_rig_setup.draw(SimpleNamespace(layout=layout), context)
+        self.assertIn('dotanim.capture_bind_scale', layout.operators)
+        self.assertIn('dotanim.save_human_template', layout.operators)
+
+    def test_browser_activation_visible_once_without_opt_in(self):
+        from dotanim.ui.ops_import import DOTANIM_OT_import_anim
+        from dotanim.ui.ops_export import DOTANIM_OT_export_anim
+
+        self.key_location(self.spine)
+        path = self.directory / 'activation.anim'
+        track = FloatTrack('Child', 'm_IsActive', 1, [Keyframe(0, 1)])
+        write_anim_file(AnimClipIR('Activation', float_tracks=[track]), path)
+        for cls, op in ((DOTANIM_OT_import_anim, bpy.ops.dotanim.import_clip),
+                        (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip)):
+            layout = RecordingLayout()
+
+            def draw(owner, current):
+                if cls is DOTANIM_OT_import_anim:
+                    owner._in_file_browser = True
+                    owner.check(current)
+                    self.assertTrue(owner._preview_data.has_activation_tracks)
+                else:
+                    owner._show_activation = True
+                for expanded in (False, True):
+                    layout.properties.clear()
+                    owner.show_advanced_options = expanded
+                    owner.draw(current)
+                    self.assertEqual([key for key, _ in layout.properties].count('include_activation_tracks'), 1)
+                    self.assertFalse(owner.include_activation_tracks)
+                return {'FINISHED'}
+
+            with draw_with_layout(cls, layout), patch.object(cls, 'execute', draw):
+                self.assertEqual(op(filepath=str(path), include_activation_tracks=False), {'FINISHED'})
+
     def test_file_browser_draw_uses_operator_properties_rna(self):
         from dotanim.ui.ops_export import DOTANIM_OT_export_anim
         from dotanim.ui.ops_import import DOTANIM_OT_import_anim
@@ -2427,15 +2502,16 @@ class ClipOperators(ClipFixture):
         )
         cases = (
             (DOTANIM_OT_import_anim, bpy.ops.dotanim.import_clip, {'metadata_preview': 'Clip preview'},
-             ('use_clip_fps', 'frame_start', 'set_frame_range', 'keep_action', 'auto_map_unmapped',
-              'repair_decompiler_slopes', 'include_activation_tracks', 'save_as_rig_default'), 'Clip preview'),
+             ('frame_start', 'use_clip_fps', 'set_frame_range', 'save_as_rig_default', 'show_advanced_options',
+              'keep_action', 'auto_map_unmapped', 'repair_decompiler_slopes', 'include_activation_tracks'), 'Clip preview'),
             (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {'clip_type': 'HUMANOID'},
-             ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'frame_range_mode', 'include_extra_transforms',
-              'include_blendshapes', 'include_armature_prefix', 'include_ik_goals', 'has_translation_dof',
-              'include_activation_tracks'), None),
+             ('clip_type', 'frame_range_mode', 'loop_mode', 'show_advanced_options', 'evaluation_mode', 'yaml_version',
+              'include_armature_prefix', 'include_extra_transforms', 'include_blendshapes', 'include_ik_goals',
+              'has_translation_dof', 'rebalance_parallel_twist', 'include_activation_tracks'), None),
             (DOTANIM_OT_export_anim, bpy.ops.dotanim.export_clip, {'clip_type': 'GENERIC', 'frame_range_mode': 'SCENE'},
-             ('clip_type', 'yaml_version', 'loop_mode', 'evaluation_mode', 'frame_range_mode', 'zero_origin', 'include_extra_transforms',
-              'include_blendshapes', 'include_armature_prefix', 'include_activation_tracks'), None),
+             ('clip_type', 'frame_range_mode', 'zero_origin', 'loop_mode', 'show_advanced_options', 'evaluation_mode',
+              'yaml_version', 'include_armature_prefix', 'include_extra_transforms', 'include_blendshapes',
+              'include_activation_tracks'), None),
             (DOTANIM_OT_delete_mapping_preset, bpy.ops.dotanim.delete_mapping_preset,
              {'filepath': str(self.directory / 'example.json')}, (), 'example.json'),
         )
@@ -2453,9 +2529,19 @@ class ClipOperators(ClipFixture):
                         text = ('Include Extra Transforms' if name == 'include_extra_transforms'
                                 and args.get('clip_type') == 'HUMANOID' else rna_label)
                         options = {'text': text, 'text_ctxt': 'DotAnim'} if name == 'include_extra_transforms' else {}
+                        if name == 'show_advanced_options':
+                            options = dict(text='Advanced', text_ctxt='DotAnim', icon='TRIA_DOWN', emboss=False)
                         expected.append((name, options))
                     if operator_type is DOTANIM_OT_import_anim:
                         owner._in_file_browser = True
+                    if 'show_advanced_options' in names:
+                        self.assertFalse(owner.show_advanced_options)
+                        self.assertTrue(owner.properties.bl_rna.properties['show_advanced_options'].is_skip_save)
+                        owner.draw(draw_context)
+                        visible = names[:names.index('show_advanced_options') + 1]
+                        self.assertEqual(tuple(name for name, _ in layout.properties), visible)
+                        layout.properties.clear()
+                        owner.show_advanced_options = True
                     owner.draw(draw_context)
                     self.assertEqual(layout.properties, expected)
                     return {'FINISHED'}
@@ -2565,7 +2651,11 @@ class ClipOperators(ClipFixture):
                 self.assertEqual(layout.operators, ['dotanim.import_clip', 'dotanim.export_clip', 'dotanim.quick_reexport'])
                 props = dict(layout.properties)
                 self.assertEqual(props['export_include_extra_transforms'], {'text': label, 'text_ctxt': 'DotAnim'})
-                self.assertEqual(props['use_clip_fps'], {})
+                self.assertNotIn('use_clip_fps', props)
+                self.assertNotIn('set_frame_range_on_import', props)
+                self.assertEqual([name for name, _ in layout.properties].count('include_activation_tracks'), 1)
+                sync = dict(layout.operator_options)['dotanim.quick_reexport']
+                self.assertEqual((sync['text'], sync['icon']), ('Sync', 'FILE_TICK'))
                 self.assertEqual('include_ik_goals' in props, kind == 'HUMANOID')
 
         panel.layout = layout = RecordingLayout()
@@ -3342,7 +3432,9 @@ class ClipOperators(ClipFixture):
         self.assertIn('dotanim.import_unity_fbx', layout.operators)
         settings = self.arm.dotanim_settings
         settings.show_export_advanced = True
-        panels._draw_advanced(layout, settings, ClipType.GENERIC)
+        self.assertNotIn('Unity Names', layout.labels)
+        self.assertNotIn('dotanim.capture_fbx_names', layout.operators)
+        panels.draw_export_advanced(layout, settings, ClipType.GENERIC, is_rig=True)
         self.assertIn('include_activation_tracks', [name for name, _ in layout.properties])
         owner = Mock()
         owner.properties.is_property_set.return_value = False
@@ -3532,7 +3624,9 @@ class ClipOperators(ClipFixture):
     def test_preferences_without_armature(self):
         props = preferences.DOTANIM_AP_preferences.bl_rna.properties
         self.assertEqual(props['default_yaml_version'].default, 'V7')
-        self.assertIs(props['default_set_frame_range'].default, False)
+        self.assertIs(props['default_set_frame_range'].default, True)
+        self.assertIs(preferences.DOTANIM_PG_rig_settings.bl_rna.properties['set_frame_range_on_import'].default, True)
+        self.assertIs(bpy.ops.dotanim.import_clip.get_rna_type().properties['set_frame_range'].default, True)
         empty = bpy.data.objects.new('Defaults Empty', None)
         self.addCleanup(bpy.data.objects.remove, empty)
         rig_props = preferences.DOTANIM_PG_rig_settings.bl_rna.properties
@@ -4122,7 +4216,7 @@ class ClipOperators(ClipFixture):
             self.assertIn(f"Imported '{action.name}' · {authored_key_count(action)} keys", layout.labels)
             self.assertNotIn('AnimationClip preview unavailable', layout.labels)
             self.assertEqual([name for name, _ in layout.properties],
-                             ['use_clip_fps', 'frame_start', 'set_frame_range', 'keep_action', 'auto_map_unmapped',
+                             ['frame_start', 'use_clip_fps', 'set_frame_range', 'keep_action', 'auto_map_unmapped',
                               'repair_decompiler_slopes', 'include_activation_tracks'])
         bpy.ops.dotanim.import_clip(filepath=str(path), save_as_rig_default=True, use_clip_fps=True, set_frame_range=True)
         self.assertEqual((settings.use_clip_fps, settings.set_frame_range_on_import), (True, True))
@@ -5400,6 +5494,9 @@ class ClipOperators(ClipFixture):
         self.assertAlmostEqual(blink.value, 1.)
         blink.slider_min = .25
         old_binding = keys.animation_data.action
+        # Start outside the imported range so the injected range change exercises rollback.
+        self.addCleanup(setattr, self.scene, 'frame_end', self.scene.frame_end)
+        self.scene.frame_end = 250
         old_range = self.scene.frame_start, self.scene.frame_end
         self.addCleanup(setattr, self.scene, 'frame_start', old_range[0])
         self.addCleanup(setattr, self.scene, 'frame_end', old_range[1])
@@ -7216,7 +7313,7 @@ class ClipOperators(ClipFixture):
             layout = RecordingLayout()
             panels.DOTANIM_PT_main.draw(SimpleNamespace(layout=layout), context)
             panels.DOTANIM_PT_clip_inspector.draw(SimpleNamespace(layout=layout), context)
-            self.assertIn('Source Snapshot: Unchecked', layout.labels)
+            self.assertIn('1:1 Passthrough: Unchecked', layout.labels)
         self.assertEqual(bpy.ops.dotanim.refresh_clip_summary(), {'FINISHED'})
         refreshed = clip_inspector.cached_clip_summary(self.arm, action, scene_fps=24)
         self.assertEqual(refreshed.blendshapes[0].max_value, .125)

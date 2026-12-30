@@ -27,7 +27,7 @@ _LOADED_PROFILE = schema.LOADED_PROFILE
 CALIBRATION_SOURCES = (
     ("AUTO_REST", "Rest Pose", "Use the rig rest pose as Unity T-pose"),
     ("AUTO_VIRTUAL", "Virtual T-Pose", "Estimate Unity T-pose from the rig rest pose"),
-    ("MANUAL_SNAPSHOT", "Manual Snapshot", "Use a captured armature-space T-pose"),
+    ("MANUAL_SNAPSHOT", "Custom T-Pose", "Use a captured armature-space T-pose"),
     (
         "EXTERNAL_AVATAR",
         "External Avatar",

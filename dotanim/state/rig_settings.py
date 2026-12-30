@@ -12,10 +12,10 @@ EXPORT_EVALUATION_MODES = (
         "Auto",
         "Use F-Curves on clean rigs and evaluate visual motion for constraints and drivers",
     ),
-    ("FCURVE", "F-Curve Fast Path", "Evaluate Action F-Curves directly"),
+    ("FCURVE", "Direct Keyframes", "Evaluate Action F-Curves directly"),
     (
         "DEPSGRAPH",
-        "Sample Final Pose (Rig / Constraints)",
+        "Baked Visual Pose",
         "Capture final evaluated pose including ARP, Rigify, IK constraints and drivers without modifying the rig",
     ),
 )
@@ -28,9 +28,10 @@ EXPORT_YAML_VERSIONS = (
     ("V8", "Unity 6 (v8)", "Write Unity 6 serializedVersion 8 assets with metaData fields"),
     (
         "V6",
-        "Legacy 2019-2021 (v6)",
+        "Unity 2019–2021 (v6 Legacy)",
         "Write legacy serializedVersion 6 assets for older Unity editors",
     ),
+    ("AUTO", "Auto (Keep Source)", ""),
 )
 EXPORT_CLIP_TYPES = (
     ("AUTO", "Auto", "Reuse the imported clip type, or use Generic for a Blender-authored Action"),
@@ -160,6 +161,10 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT, name="Advanced", default=False,
     )
+    show_templates: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
+        translation_context=CONTEXT, name="Templates & Presets", default=False,
+    )
     show_armature_detail: bpy.props.BoolProperty(
         override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT, name="Armature", default=False,
@@ -197,7 +202,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     use_tpose_snapshot: bpy.props.BoolProperty(
         override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
-        name="Use Snapshot",
+        name="Use Custom T-Pose",
         set=rig_profile.set_use_snapshot,
         get=lambda settings: settings.calibration_source == "MANUAL_SNAPSHOT",
         update=rig_profile.calibration_changed,
@@ -220,7 +225,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
         name="Set Scene Frame Range",
-        default=False,
+        default=True,
         description=FRAME_RANGE_TOOLTIP,
     )
     include_ik_goals: bpy.props.BoolProperty(
@@ -230,10 +235,14 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
         default=True,
         description=IK_TOOLTIP,
     )
+    rebalance_parallel_twist: bpy.props.BoolProperty(
+        override={"LIBRARY_OVERRIDABLE"},
+        translation_context=CONTEXT, name="Rebalance Parallel Twist", default=True,
+    )
     has_translation_dof: bpy.props.BoolProperty(
         override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
-        name="Export Bone Translation",
+        name="Bone Stretch (Translate DoF)",
         default=False,
         description=TDOF_TOOLTIP,
         update=rig_profile.calibration_changed,
@@ -241,14 +250,14 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     export_evaluation_mode: bpy.props.EnumProperty(
         override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
-        name="Evaluation",
+        name="Pose Source",
         items=EXPORT_EVALUATION_MODES,
         default=0,
     )
     export_yaml_version: bpy.props.EnumProperty(
         override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
-        name="Unity YAML Version",
+        name="Unity Format",
         items=EXPORT_YAML_VERSIONS,
         default=0,
     )
@@ -291,7 +300,7 @@ class DOTANIM_PG_rig_settings(bpy.types.PropertyGroup):
     export_include_armature_prefix: bpy.props.BoolProperty(
         override={"LIBRARY_OVERRIDABLE"},
         translation_context=CONTEXT,
-        name="Include Armature Prefix",
+        name='Include Root Path ("Armature/...")',
         default=True,
         description=PREFIX_TOOLTIP,
     )
