@@ -21,6 +21,7 @@ namespace HyszStudio.DotAnim
         public string ClipType;
         public int ActivationTracks;
         public string[] UnsupportedSections;
+        public string[] OpaquePassthroughSections = Array.Empty<string>();
         public string[] UnityOwnedComponents;
         public string Summary;
 
@@ -38,8 +39,12 @@ namespace HyszStudio.DotAnim
 
         private static readonly string[] UnsupportedSectionNames =
         {
-            "m_PPtrCurves",
             "m_CompressedRotationCurves",
+        };
+
+        private static readonly string[] OpaquePassthroughSectionNames =
+        {
+            "m_PPtrCurves",
             "m_IntCurves",
         };
 
@@ -393,10 +398,12 @@ namespace HyszStudio.DotAnim
             bool hasHumanoidStream = false;
             int activationTracks = 0;
             var unsupported = new List<string>();
+            var opaque = new List<string>();
             var unityOwned = new List<string>();
             var seenOwned = new HashSet<string>(StringComparer.Ordinal);
 
             string currentSection = string.Empty;
+            List<string> sectionList = null;
             string pendingAttribute = null;
             int pendingClassId = -1;
 
@@ -456,6 +463,7 @@ namespace HyszStudio.DotAnim
                     string key = trimmed.Substring(0, colon);
                     string val = trimmed.Substring(colon + 1).Trim();
                     currentSection = key;
+                    sectionList = null;
 
                     if (key == "serializedVersion" && int.TryParse(val, out int ver))
                     {
@@ -471,19 +479,24 @@ namespace HyszStudio.DotAnim
                     }
                     else if (Array.IndexOf(UnsupportedSectionNames, key) >= 0)
                     {
-                        if (!string.IsNullOrEmpty(val) && val != "[]" && val != "{}")
-                        {
-                            unsupported.Add(key);
-                        }
+                        sectionList = unsupported;
+                    }
+                    else if (Array.IndexOf(OpaquePassthroughSectionNames, key) >= 0)
+                    {
+                        sectionList = opaque;
+                    }
+                    if (sectionList != null && val.Length > 0 && val != "[]" && val != "{}" && !sectionList.Contains(key))
+                    {
+                        sectionList.Add(key);
                     }
                     continue;
                 }
 
-                if (Array.IndexOf(UnsupportedSectionNames, currentSection) >= 0)
+                if (sectionList != null)
                 {
-                    if (trimmed.StartsWith("-", StringComparison.Ordinal) && !unsupported.Contains(currentSection))
+                    if (trimmed.StartsWith("-", StringComparison.Ordinal) && !sectionList.Contains(currentSection))
                     {
-                        unsupported.Add(currentSection);
+                        sectionList.Add(currentSection);
                     }
                     continue;
                 }
@@ -517,6 +530,7 @@ namespace HyszStudio.DotAnim
                     ClipType = "Malformed",
                     ActivationTracks = activationTracks,
                     UnsupportedSections = unsupported.ToArray(),
+                    OpaquePassthroughSections = opaque.ToArray(),
                     UnityOwnedComponents = unityOwned.ToArray(),
                     Summary = "Incomplete or malformed AnimationClip YAML (missing serializedVersion or m_SampleRate).",
                 };
@@ -533,6 +547,10 @@ namespace HyszStudio.DotAnim
             {
                 notes.Add("Unsupported/protected sections: " + string.Join(", ", unsupported) + " (DotAnim blocks destructive overwrite)");
             }
+            if (opaque.Count > 0)
+            {
+                notes.Add("Opaque passthrough: " + string.Join(", ", opaque) + " (preserved on exact, unchanged exports)");
+            }
             if (activationTracks > 0)
             {
                 notes.Add("Activation tracks (m_IsActive): " + activationTracks + " (enable 'Unity Activation Tracks' in DotAnim to edit)");
@@ -541,7 +559,7 @@ namespace HyszStudio.DotAnim
             {
                 notes.Add("Unity-owned curves: " + string.Join(", ", unityOwned));
             }
-            if (unsupported.Count == 0 && activationTracks == 0 && unityOwned.Count == 0)
+            if (unsupported.Count == 0 && opaque.Count == 0 && activationTracks == 0 && unityOwned.Count == 0)
             {
                 notes.Add("Ready for direct DotAnim import & sync");
             }
@@ -553,6 +571,7 @@ namespace HyszStudio.DotAnim
                 ClipType = clipType,
                 ActivationTracks = activationTracks,
                 UnsupportedSections = unsupported.ToArray(),
+                OpaquePassthroughSections = opaque.ToArray(),
                 UnityOwnedComponents = unityOwned.ToArray(),
                 Summary = string.Join(" | ", notes),
             };

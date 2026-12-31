@@ -493,10 +493,11 @@ def _draw_activations(layout, settings, summary):
     if not settings.show_activation_detail:
         return
     box = layout.box().column(align=True)
+    key_count = bpy.app.translations.pgettext_iface("{path} ({count} keys)", CONTEXT)
     for track in summary.activations[:_DETAIL_LIMIT]:
         label_path = f"{track.path} → {track.object_name}" if track.path else track.object_name
         box.label(
-            text=f"{label_path} ({track.keyframe_count} keys)",
+            text=key_count.format(path=label_path, count=track.keyframe_count),
             translate=False,
         )
     _more_rows(box, len(summary.activations) - _DETAIL_LIMIT)

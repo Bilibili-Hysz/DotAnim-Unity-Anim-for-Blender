@@ -6,12 +6,15 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import blender_dotanim_e2e_test as legacy
-from dotanim.core.codec import parse_anim_file, parse_anim_text
+from dotanim.core.codec import parse_anim_file, parse_anim_text, write_anim_file
+from dotanim.core.ir import AnimClipIR
 from dotanim.pipeline import clip_metadata as meta, service
+from dotanim.pipeline.clip_inspector import cached_rig_action_mask
 from dotanim.pipeline.export_planner import inspect_export_plan
-from dotanim.pipeline.options import ExportOptions
+from dotanim.pipeline.options import ExportOptions, ImportOptions
 from dotanim.platform.action_io import active_action_slot
 from dotanim.platform.clip_properties import get_clip_property, set_clip_property
+from dotanim.ui.ops_batch_io import DOTANIM_OT_batch_export_clips
 from dotanim.ui.ops_export import DOTANIM_OT_export_anim
 from opaque_fixture import mixed, reference_pptr
 
@@ -85,6 +88,77 @@ class ReferenceSync(OpaqueFixture):
 
 
 class OpaqueSync(OpaqueFixture):
+    def test_batch_consent_is_per_clip(self):
+        source = self.directory / 'Clean.anim'
+        write_anim_file(AnimClipIR('Clean', transform_tracks=self.original.transform_tracks), source)
+        clean = service.import_anim_file(source, self.arm, scene_fps=24, options=ImportOptions()).action
+        self.addCleanup(bpy.data.actions.remove, clean)
+        actions = [self.action, clean]
+        before = self.source.read_bytes()
+        stamp = meta.get_sync_stamp(self.action, self.slot)
+        for name, options in (('scene', ExportOptions(frame_range_mode='SCENE')), ('v6', ExportOptions(yaml_version=6))):
+            with self.subTest(mode=name):
+                folder = self.directory / name
+                folder.mkdir()
+                count, sections = service.batch_export_limitations(actions, self.arm, options, scene=self.scene)
+                self.assertEqual(count, 1)
+                self.assertIn('m_IntCurves', sections)
+                self.assertIn('m_PPtrCurves', sections)
+                self.assertEqual(list(folder.iterdir()), [])
+                result = service.batch_export_actions(actions, self.arm, folder, options=options, allow_partial_copy=False)
+                self.assertEqual(result.failed, ((self.action.name, 'Confirm the partial copy before saving'),))
+                self.assertEqual(list(folder.iterdir()), [folder / f'{clean.name}.anim'])
+                self.assertTrue(parse_anim_file(result.exported[0]).transform_tracks)
+                result = service.batch_export_actions([self.action], self.arm, folder, options=options,
+                                                      allow_partial_copy=True)
+                self.assertFalse(result.failed)
+                self.assertIsNone(parse_anim_file(result.exported[0]).opaque_sections)
+                self.assertEqual(self.source.read_bytes(), before)
+                self.assertEqual(meta.get_source_path(self.action, self.slot), self.source.resolve())
+                self.assertEqual(meta.get_sync_stamp(self.action, self.slot), stamp)
+
+    def test_batch_picker_and_skipped_sections(self):
+        self.action.name = 'Batch Consent'
+        cached_rig_action_mask(self.arm, bpy.data.actions[:], query=self.action.name, scene=self.scene,
+                               area=bpy.context.area)
+        self.arm.dotanim_settings.export_yaml_version = 'V6'
+        before = self.source.read_bytes()
+
+        def inspect(owner, context):
+            picker = SimpleNamespace(active_object=self.arm, scene=self.scene, area=context.area,
+                                     window_manager=Mock(), region=SimpleNamespace(width=600))
+            self.assertEqual(owner.invoke(picker, None), {'RUNNING_MODAL'})
+            self.assertFalse(owner.allow_partial_copy)
+            self.assertEqual(owner._limited_count, 1)
+            layout = legacy.RecordingLayout()
+            with legacy.draw_with_layout(DOTANIM_OT_batch_export_clips, layout):
+                owner.draw(picker)
+            self.assertIn('m_IntCurves', ' '.join(layout.labels))
+            self.assertIn('m_PPtrCurves', ' '.join(layout.labels))
+            self.assertIn(('allow_partial_copy', {}), layout.properties)
+            return {'FINISHED'}
+
+        with patch.object(DOTANIM_OT_batch_export_clips, 'execute', inspect):
+            self.assertEqual(bpy.ops.dotanim.batch_export_clips(), {'FINISHED'})
+        folder = self.directory / 'batch'
+        folder.mkdir()
+        export = bpy.ops.dotanim.batch_export_clips
+        self.assertEqual(export(directory=str(folder)), {'CANCELLED'})
+        self.assertEqual(list(folder.iterdir()), [])
+        self.assertEqual(export(directory=str(folder), allow_partial_copy=True), {'FINISHED'})
+        self.assertIsNone(parse_anim_file(next(folder.iterdir())).opaque_sections)
+        self.arm.dotanim_settings.export_yaml_version = 'AUTO'
+        meta.set_skipped_sections(self.action, ('m_CompressedRotationCurves',), self.slot)
+        self.assertEqual(service.batch_export_limitations([self.action], self.arm, ExportOptions()),
+                         (1, ('m_CompressedRotationCurves',)))
+        target = self.directory / 'skipped'
+        target.mkdir()
+        self.assertEqual(export(directory=str(target)), {'CANCELLED'})
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual(export(directory=str(target), allow_partial_copy=True), {'FINISHED'})
+        self.assertEqual(parse_anim_file(next(target.iterdir())).opaque_sections, self.original.opaque_sections)
+        self.assertEqual(self.source.read_bytes(), before)
+
     def test_quick_sync_other_unity_versions(self):
         for version in (6, 8):
             with self.subTest(version=version):

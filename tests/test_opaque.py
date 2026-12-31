@@ -9,7 +9,7 @@ from unittest.mock import patch
 from test_h25_safety import Action, metadata, planner, service
 from dotanim.core.codec import inspect_anim_preview, parse_anim_text, write_anim_file, write_anim_text, yaml_parser
 from dotanim.core.codec.yaml_bindings import float_clip_binding, opaque_binding_conflicts
-from dotanim.core.ir import AnimClipIR, FloatTrack, Keyframe
+from dotanim.core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe
 from opaque_fixture import INTEGER, MAPPING, PPTR, REF, binding, mixed, reference_pptr
 
 
@@ -159,6 +159,7 @@ class OpaqueTests(unittest.TestCase):
         clip = parse_anim_text(source)
         self.assertFalse(clip.overwrite_blockers)
         self.assertEqual(parse_anim_text(write_anim_text(clip)).opaque_sections, clip.opaque_sections)
+        clip.clip_type = ClipType.LEGACY
         clip.transform_tracks = parse_anim_text(mixed()).transform_tracks
         result = parse_anim_text(write_anim_text(clip))
         self.assertFalse(result.overwrite_blockers)
@@ -167,6 +168,18 @@ class OpaqueTests(unittest.TestCase):
         clip = parse_anim_text(mixed().replace(block, '') + block)
         self.assertFalse(clip.overwrite_blockers)
         self.assertEqual(clip.opaque_sections.pptr_curves_yaml, PPTR)
+
+    def test_unbound_int_curves_cannot_drop_derived_bindings(self):
+        for clip_type in (ClipType.GENERIC, ClipType.HUMANOID):
+            for field in ('transform_tracks', 'float_tracks'):
+                with self.subTest(clip_type=clip_type, field=field):
+                    clip = parse_anim_text('AnimationClip:\n  m_IntCurves:\n' + INTEGER)
+                    clip.clip_type = clip_type
+                    setattr(clip, field, getattr(parse_anim_text(mixed()), field)[:1])
+                    self.assertFalse(clip.bindings)
+                    self.assertFalse(any(track.is_int_curve for track in clip.float_tracks))
+                    with self.assertRaisesRegex(ValueError, 'Cannot combine unbound m_IntCurves with explicit bindings'):
+                        write_anim_text(clip)
 
     def test_invalid_sections(self):
         for old, new, section in (

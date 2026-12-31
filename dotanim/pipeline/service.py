@@ -114,6 +114,7 @@ from .curve_export import cycle_boundaries, jump_guard_time, repeated_jump_times
 from .curve_infinity import CLAMPED
 from .export_planner import (
     ExportBlockedError,
+    inspect_export_plan,
     integer_curve_downgrade,
     opaque_invariance_failures,
     preserve_passthrough,
@@ -1151,6 +1152,37 @@ def action_filename_stem(name: str) -> str:
     return stem
 
 
+def batch_export_limitations(
+    actions: Iterable[bpy.types.Action],
+    armature: bpy.types.Object,
+    options: ExportOptions,
+    *,
+    scene: bpy.types.Scene | None = None,
+) -> tuple[int, tuple[str, ...]]:
+    """Preview omissions for new files using the same bundled Shape Keys as batch export."""
+    options = replace(options, include_live_shapekeys=False)
+    affected = 0
+    sections = {}
+    for action in actions:
+        try:
+            plan = inspect_export_plan(action, armature, options=options, scene=scene)
+        except (OSError, ValueError, RuntimeError):
+            # Execute reports individual planning failures without blocking the rest of the batch.
+            continue
+        limited = list(plan.all_blocked_sections)
+        # New-file plans report these losses as warnings rather than overwrite blockers.
+        if INT_CURVE_DOWNGRADE_WARNING in plan.warnings:
+            limited.append("isIntCurve")
+        if ACTIVATION_OMISSION_WARNING in plan.warnings:
+            limited.append("Unity Activation Tracks")
+        if "Invalid source snapshot. Export to a new file or explicitly clear the snapshot." in plan.warnings:
+            limited.append("Source snapshot")
+        if limited:
+            affected += 1
+            sections.update(dict.fromkeys(limited))
+    return affected, tuple(sections)
+
+
 def batch_export_actions(
     actions: Iterable[bpy.types.Action],
     armature: bpy.types.Object,
@@ -1158,6 +1190,7 @@ def batch_export_actions(
     *,
     options: ExportOptions,
     scene: bpy.types.Scene | None = None,
+    allow_partial_copy: bool | None = None,
     report_warnings: Callable[[tuple[str, ...]], None] | None = None,
     progress: Callable[[int], None] | None = None,
 ) -> BatchExportResult:
@@ -1183,7 +1216,7 @@ def batch_export_actions(
             target = target_dir / f"{action_filename_stem(name)}.anim"
             result = export_anim_file(
                 action, armature, target, options=options, scene=scene, _batch_names=used, update_source_link=False,
-                report_warnings=report_warnings,
+                allow_partial_copy=allow_partial_copy, report_warnings=report_warnings,
             )
         except (OSError, ValueError, RuntimeError) as error:
             failed.append((name, str(error)))

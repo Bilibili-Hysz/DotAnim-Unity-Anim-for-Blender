@@ -18,6 +18,7 @@ from .common import (
     ActiveTargetOperator,
     active_anim_target,
     batch_progress,
+    label_multiline,
     rig_action,
     scene_fps,
 )
@@ -37,6 +38,13 @@ class DOTANIM_OT_batch_export_clips(ActiveTargetOperator, bpy.types.Operator):
         subtype="DIR_PATH",
         options={"SKIP_SAVE"},
     )
+    allow_partial_copy: bpy.props.BoolProperty(
+        name="Save Partial Copy (Keep Original Safe)",
+        description="Save affected clips without the listed data. Leave unchecked to skip these clips",
+        translation_context=CONTEXT,
+        default=False,
+        options={"SKIP_SAVE"},
+    )
 
     def invoke(self, context, event):
         if self.properties.is_property_set("directory", ghost=False) and self.directory:
@@ -50,11 +58,24 @@ class DOTANIM_OT_batch_export_clips(ActiveTargetOperator, bpy.types.Operator):
         self._picker_binding = picker_binding(context, bind_action=False)
         candidates = bpy.data.actions[:]
         visible = cached_rig_action_mask(rig, candidates, scene=context.scene, area=context.area)
-        self._captured_action_uids = tuple(
-            action.session_uid for action, show in zip(candidates, visible, strict=True) if show
+        actions = [action for action, show in zip(candidates, visible, strict=True) if show]
+        self._captured_action_uids = tuple(action.session_uid for action in actions)
+        self._limited_count, self._limited_sections = service.batch_export_limitations(
+            actions, rig, make_export_options(rig), scene=context.scene,
         )
+        if self._limited_sections:
+            translate = bpy.app.translations.pgettext_iface
+            self._limited_warning = translate(
+                "Clips affected: {count}. Partial copies cannot preserve {sections}.", CONTEXT,
+            ).format(count=self._limited_count, sections=", ".join(translate(s, CONTEXT) for s in self._limited_sections))
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
+
+    def draw(self, context):
+        if getattr(self, "_limited_sections", ()):
+            box = self.layout.box()
+            label_multiline(box, self._limited_warning, context.region.width, icon="ERROR", translate=False)
+            box.prop(self, "allow_partial_copy")
 
     def execute(self, context):
         captured_uids = getattr(self, "_captured_action_uids", None)
@@ -80,12 +101,15 @@ class DOTANIM_OT_batch_export_clips(ActiveTargetOperator, bpy.types.Operator):
         with batch_progress(context, len(actions)) as progress:
             result = service.batch_export_actions(
                 actions, rig, target, options=options, scene=context.scene,
+                allow_partial_copy=self.allow_partial_copy,
                 report_warnings=partial(report_export_messages, self), progress=progress,
             )
         for name, error in result.failed:
             self.report(
                 {"WARNING"},
-                bpy.app.translations.pgettext_rpt("{name}: {error}", CONTEXT).format(name=name, error=str(error)),
+                bpy.app.translations.pgettext_rpt("{name}: {error}", CONTEXT).format(
+                    name=name, error=bpy.app.translations.pgettext_rpt(str(error), CONTEXT),
+                ),
             )
         self.report(
             {"INFO"},

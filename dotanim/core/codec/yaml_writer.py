@@ -214,7 +214,9 @@ def _emit_bindings(target: TextIO, clip: AnimClipIR, version: int) -> None:
     opaque_rows = opaque.opaque_bindings_yaml if opaque else ""
     # A regenerated table of only regular bindings would orphan the unbound integer curves.
     if opaque and opaque.has_int_curves and not opaque_rows:
-        if clip.bindings or any(track.is_int_curve for track in clip.float_tracks):
+        # Legacy curves can retain their original empty binding table.
+        derived = clip.clip_type is not ClipType.LEGACY and any(derived_clip_bindings(clip))
+        if clip.bindings or any(track.is_int_curve for track in clip.float_tracks) or derived:
             raise ValueError("Cannot combine unbound m_IntCurves with explicit bindings")
         target.write("    genericBindings: []\n    pptrCurveMapping: []\n")
         return

@@ -464,6 +464,19 @@ class Registration(unittest.TestCase):
                         if message.startswith('This armature has bone constraints'):
                             self.assertIn('dotanim.export_clip', layout.operators)
                 view.use_translate_reports = True
+                for message in (
+                    'Confirm the partial copy before saving', 'Choose an existing Action',
+                    INT_CURVE_DOWNGRADE_WARNING,
+                    'Cannot overwrite the linked source with Unity YAML v6 because it drops isIntCurve.',
+                    'Activation tracks require at least one keyframe',
+                    "Activation track '{path}' must use binary 0/1 keyframes", '{path} ({count} keys)',
+                ):
+                    expected = entries[CONTEXT, message]
+                    self.assertNotEqual(expected, message)
+                    for ctx in (CONTEXT, '*'):
+                        with self.subTest(message=message, context=ctx):
+                            self.assertEqual(bpy.app.translations.pgettext_iface(message, ctx), expected)
+                            self.assertEqual(bpy.app.translations.pgettext_rpt(message, ctx), expected)
                 reports = Mock()
                 report_export_messages(reports, (INT_CURVE_DOWNGRADE_WARNING,))
                 reports.report.assert_called_once_with({'WARNING'}, INT_CURVE_DOWNGRADE_WARNING)

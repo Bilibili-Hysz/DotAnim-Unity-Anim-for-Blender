@@ -24,6 +24,6 @@ clipboard = "Copy names and diagnostics on user request"
 
 [build]
 paths_exclude_pattern = [
-    "__pycache__/", "*.pyc", "/.git/", "/tests/", "/docs/", "/resources/",
+    "__pycache__/", "*.pyc", "/.git/", "/.codex-runs/", "/tests/", "/docs/", "/resources/",
     "/*.zip", "/.pytest_cache/", ".ruff_cache/", ".gitignore", "/dist/", "/scripts/", "/unity-helper/",
 ]

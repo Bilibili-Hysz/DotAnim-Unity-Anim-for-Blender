@@ -429,15 +429,18 @@ class StaticGuards(unittest.TestCase):
         path = Path('platform/i18n_catalog.py')
         source = self.sources[path].decode('utf-8', errors='strict')
         self.assertNotRegex(source, r'\?\?|\ufffd')
-        context, translations = self.trees[path].body
+        context, translations = self.trees[path].body[:2]
         self.assertEqual(ast.unparse(context), "CONTEXT = 'DotAnim'")
         self.assertIsInstance(translations, ast.AnnAssign)
-        self.assertEqual(ast.unparse(translations.target), 'TRANSLATIONS_DICT')
+        self.assertEqual(ast.unparse(translations.target), '_RAW_TRANSLATIONS')
         self.assertIsInstance(translations.value, ast.Dict)
-        self.assertEqual(ast.literal_eval(translations.value), catalog)
-        for locale_dict in translations.value.values:
+        raw = ast.literal_eval(translations.value)
+        self.assertEqual(raw.keys(), catalog.keys())
+        for key, locale_dict in zip(translations.value.keys, translations.value.values, strict=True):
             self.assertIsInstance(locale_dict, ast.Dict)
-            self.assertEqual(len(locale_dict.keys), len(catalog['ja_JP']))
+            entries = raw[ast.literal_eval(key)]
+            self.assertEqual(len(locale_dict.keys), len(entries))
+            self.assertEqual(entries.keys(), raw['ja_JP'].keys())
         formatter = Formatter()
 
         def fields(text):
@@ -446,6 +449,12 @@ class StaticGuards(unittest.TestCase):
 
         for locale, entries in catalog.items():
             with self.subTest(locale=locale):
+                expected = {
+                    (context, message): raw[locale].get((CONTEXT, message), text)
+                    for (_, message), text in raw[locale].items()
+                    for context in (CONTEXT, '*')
+                }
+                self.assertEqual(entries, expected)
                 self.assertEqual(entries.keys(), catalog['ja_JP'].keys())
                 self.assertTrue(entries)
                 for (context, message), text in entries.items():

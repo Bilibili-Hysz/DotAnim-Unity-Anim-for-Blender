@@ -1,12 +1,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Static translation dictionary registered via bpy.app.translations in __init__.py.
+# Translation dictionary registered via bpy.app.translations in __init__.py.
 # Blender uses the source message keys directly for en_US.
-# Use "DotAnim" for UI strings and "*" for default-context operator reports, descriptions, and poll messages.
+# Enter each new message once. Blender looks up UI strings and native reports independently.
 
 CONTEXT = "DotAnim"
 
-TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
+_RAW_TRANSLATIONS: dict[str, dict[tuple[str, str], str]] = {
     "zh_HANS": {
+        ("DotAnim", "Clips affected: {count}. Partial copies cannot preserve {sections}."): "受影响的剪辑数为 {count}。部分副本无法保留以下内容：{sections}。",
+        ("DotAnim", "Save affected clips without the listed data. Leave unchecked to skip these clips"): "保存受影响的剪辑时省略列出的数据。取消勾选可跳过这些剪辑",
+        ("DotAnim", "Source snapshot"): "源快照",
+        ("DotAnim", "{path} ({count} keys)"): "{path}（{count} 个关键帧）",
+        ("DotAnim", "The Action has no compatible slot for this armature"): "该动作没有与此骨架兼容的槽",
+        ("DotAnim", "The Action's ShapeKey slot is shared with another armature"): "该动作的形态键槽与另一个骨架共享",
+        ("DotAnim", "The Action has no unambiguous slot for this armature"): "无法为此骨架确定唯一的动作槽",
+        ("DotAnim", "Cannot delete a clip with an unsupported NLA control curve"): "无法删除含有不受支持的 NLA 控制曲线的剪辑",
+        ("DotAnim", "Cannot delete a clip with a sampled NLA control curve"): "无法删除含有已采样的 NLA 控制曲线的剪辑",
+        ("DotAnim", "Decoded Humanoid root level requires the matching Action slot"): "解码后的人形根节点高度需要匹配的动作槽",
+        ("DotAnim", "Decoded Humanoid root level requires disconnected Hips"): "使用解码后的人形根节点高度时，Hips 骨骼必须断开与父骨骼的连接",
+        ("DotAnim", "Missing or invalid Humanoid root level metadata"): "人形根节点高度元数据缺失或无效",
+        ("DotAnim", "The export destination must be an .anim file"): "导出目标必须是 .anim 文件",
+        ("DotAnim", "Cannot combine unbound m_IntCurves with explicit bindings"): "无法将未绑定的 m_IntCurves 与显式绑定合并",
         ("DotAnim", "Clear Passthrough"): "清除直通数据",
         ("DotAnim", "Sync"): "同步",
         ("DotAnim", "FBX & Unity Naming"): "FBX 与 Unity 命名",
@@ -968,6 +982,20 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "zh_HANT": {
+        ("DotAnim", "Clips affected: {count}. Partial copies cannot preserve {sections}."): "受影響的剪輯數為 {count}。部分副本無法保留下列內容：{sections}。",
+        ("DotAnim", "Save affected clips without the listed data. Leave unchecked to skip these clips"): "儲存受影響的剪輯時省略列出的資料。取消勾選可略過這些剪輯",
+        ("DotAnim", "Source snapshot"): "來源快照",
+        ("DotAnim", "{path} ({count} keys)"): "{path}（{count} 個關鍵影格）",
+        ("DotAnim", "The Action has no compatible slot for this armature"): "此動作沒有與此骨架相容的槽",
+        ("DotAnim", "The Action's ShapeKey slot is shared with another armature"): "此動作的形態鍵槽與另一個骨架共用",
+        ("DotAnim", "The Action has no unambiguous slot for this armature"): "無法為此骨架確定唯一的動作槽",
+        ("DotAnim", "Cannot delete a clip with an unsupported NLA control curve"): "無法刪除含有不支援的 NLA 控制曲線的剪輯",
+        ("DotAnim", "Cannot delete a clip with a sampled NLA control curve"): "無法刪除含有已取樣的 NLA 控制曲線的剪輯",
+        ("DotAnim", "Decoded Humanoid root level requires the matching Action slot"): "解碼後的人形根節點高度需要相符的動作槽",
+        ("DotAnim", "Decoded Humanoid root level requires disconnected Hips"): "使用解碼後的人形根節點高度時，Hips 骨骼必須中斷與父骨骼的連接",
+        ("DotAnim", "Missing or invalid Humanoid root level metadata"): "人形根節點高度中繼資料遺失或無效",
+        ("DotAnim", "The export destination must be an .anim file"): "匯出目標必須是 .anim 檔案",
+        ("DotAnim", "Cannot combine unbound m_IntCurves with explicit bindings"): "無法將未繫結的 m_IntCurves 與明確繫結合併",
         ("DotAnim", "Clear Passthrough"): "清除直通資料",
         ("DotAnim", "Sync"): "同步",
         ("DotAnim", "FBX & Unity Naming"): "FBX 與 Unity 命名",
@@ -1929,6 +1957,20 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
     "ja_JP": {
+        ("DotAnim", "Clips affected: {count}. Partial copies cannot preserve {sections}."): "対象クリップ数は {count} 件です。部分コピーでは次のデータを保持できません：{sections}。",
+        ("DotAnim", "Save affected clips without the listed data. Leave unchecked to skip these clips"): "一覧のデータを省いて対象クリップを保存します。オフにすると対象クリップをスキップします",
+        ("DotAnim", "Source snapshot"): "元のスナップショット",
+        ("DotAnim", "{path} ({count} keys)"): "{path}（{count} キーフレーム）",
+        ("DotAnim", "The Action has no compatible slot for this armature"): "このアクションにはこのアーマチュアと互換性のあるスロットがありません",
+        ("DotAnim", "The Action's ShapeKey slot is shared with another armature"): "このアクションのシェイプキースロットは別のアーマチュアと共有されています",
+        ("DotAnim", "The Action has no unambiguous slot for this armature"): "このアーマチュアに対応するアクションスロットを一意に特定できません",
+        ("DotAnim", "Cannot delete a clip with an unsupported NLA control curve"): "未対応の NLA 制御カーブを含むクリップは削除できません",
+        ("DotAnim", "Cannot delete a clip with a sampled NLA control curve"): "サンプリング済みの NLA 制御カーブを含むクリップは削除できません",
+        ("DotAnim", "Decoded Humanoid root level requires the matching Action slot"): "デコードしたヒューマノイドのルートの高さには対応するアクションスロットが必要です",
+        ("DotAnim", "Decoded Humanoid root level requires disconnected Hips"): "デコードしたヒューマノイドのルートの高さを使うには Hips と親ボーンの接続を解除してください",
+        ("DotAnim", "Missing or invalid Humanoid root level metadata"): "ヒューマノイドのルートの高さのメタデータがないか無効です",
+        ("DotAnim", "The export destination must be an .anim file"): "エクスポート先には .anim ファイルを指定してください",
+        ("DotAnim", "Cannot combine unbound m_IntCurves with explicit bindings"): "未バインドの m_IntCurves と明示的なバインディングは併用できません",
         ("DotAnim", "Clear Passthrough"): "パススルーを解除",
         ("DotAnim", "Sync"): "同期",
         ("DotAnim", "FBX & Unity Naming"): "FBX と Unity の命名",
@@ -3101,3 +3143,13 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
         ("DotAnim", "×"): "×",
     },
 }
+
+
+def _both_contexts(entries):
+    # Explicit DotAnim translations take precedence over default-context entries.
+    messages = {msgid: text for (ctx, msgid), text in entries.items() if ctx == "*"}
+    messages.update((msgid, text) for (ctx, msgid), text in entries.items() if ctx == CONTEXT)
+    return {(ctx, msgid): text for msgid, text in messages.items() for ctx in (CONTEXT, "*")}
+
+
+TRANSLATIONS_DICT = {locale: _both_contexts(entries) for locale, entries in _RAW_TRANSLATIONS.items()}
