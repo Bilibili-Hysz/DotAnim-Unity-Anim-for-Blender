@@ -88,11 +88,15 @@ class ReferenceSync(OpaqueFixture):
 
 
 class OpaqueSync(OpaqueFixture):
-    def test_batch_consent_is_per_clip(self):
+    def import_clean_sibling(self):
         source = self.directory / 'Clean.anim'
         write_anim_file(AnimClipIR('Clean', transform_tracks=self.original.transform_tracks), source)
         clean = service.import_anim_file(source, self.arm, scene_fps=24, options=ImportOptions()).action
         self.addCleanup(bpy.data.actions.remove, clean)
+        return clean
+
+    def test_batch_consent_is_per_clip(self):
+        clean = self.import_clean_sibling()
         actions = [self.action, clean]
         before = self.source.read_bytes()
         stamp = meta.get_sync_stamp(self.action, self.slot)
@@ -113,6 +117,60 @@ class OpaqueSync(OpaqueFixture):
                                                       allow_partial_copy=True)
                 self.assertFalse(result.failed)
                 self.assertIsNone(parse_anim_file(result.exported[0]).opaque_sections)
+                self.assertEqual(self.source.read_bytes(), before)
+                self.assertEqual(meta.get_source_path(self.action, self.slot), self.source.resolve())
+                self.assertEqual(meta.get_sync_stamp(self.action, self.slot), stamp)
+
+    def test_batch_picker_approval_covers_only_disclosed_omissions(self):
+        clean = self.import_clean_sibling()
+        self.action.name = 'Scoped Mixed'
+        clean.name = 'Scoped Sibling'
+        cached_rig_action_mask(self.arm, bpy.data.actions[:], query='Scoped ', scene=self.scene, area=bpy.context.area)
+        skipped = ('m_CompressedRotationCurves',)
+        meta.set_skipped_sections(self.action, skipped, self.slot)
+        before = self.source.read_bytes()
+        stamp = meta.get_sync_stamp(self.action, self.slot)
+        settings = self.arm.dotanim_settings
+        operator = DOTANIM_OT_batch_export_clips
+        execute = operator.execute
+        export_batch = service.batch_export_actions
+
+        def record_failures(*args, **kwargs):
+            result = export_batch(*args, **kwargs)
+            failures.extend(result.failed)
+            return result
+
+        def pick_folder(owner, context):
+            picker = SimpleNamespace(active_object=self.arm, scene=self.scene, area=context.area, window_manager=Mock())
+            self.assertEqual(owner.invoke(picker, None), {'RUNNING_MODAL'})
+            self.assertEqual(owner._limited_count, 1)
+            self.assertEqual(owner._limited_sections, skipped)
+            owner.directory = str(folder)
+            owner.allow_partial_copy = True
+            settings.export_yaml_version = version
+            return execute(owner, context)
+
+        for version in ('V6', 'AUTO'):
+            with self.subTest(version=version):
+                settings.export_yaml_version = 'AUTO'
+                folder = self.directory / version
+                folder.mkdir()
+                failures = []
+                with (
+                    patch.object(operator, 'execute', pick_folder),
+                    patch.object(service, 'batch_export_actions', record_failures),
+                ):
+                    self.assertEqual(bpy.ops.dotanim.batch_export_clips(), {'FINISHED'})
+                sibling = folder / f'{clean.name}.anim'
+                self.assertTrue(parse_anim_file(sibling).transform_tracks)
+                if version == 'V6':
+                    self.assertEqual(list(folder.iterdir()), [sibling])
+                    self.assertEqual(failures, [(self.action.name, 'Confirm the partial copy before saving')])
+                else:
+                    self.assertFalse(failures)
+                    copy = folder / f'{self.action.name}.anim'
+                    self.assertCountEqual(folder.iterdir(), [sibling, copy])
+                    self.assertEqual(parse_anim_file(copy).opaque_sections, self.original.opaque_sections)
                 self.assertEqual(self.source.read_bytes(), before)
                 self.assertEqual(meta.get_source_path(self.action, self.slot), self.source.resolve())
                 self.assertEqual(meta.get_sync_stamp(self.action, self.slot), stamp)

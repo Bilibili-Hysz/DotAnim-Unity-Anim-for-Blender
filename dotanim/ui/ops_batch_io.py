@@ -60,9 +60,10 @@ class DOTANIM_OT_batch_export_clips(ActiveTargetOperator, bpy.types.Operator):
         visible = cached_rig_action_mask(rig, candidates, scene=context.scene, area=context.area)
         actions = [action for action, show in zip(candidates, visible, strict=True) if show]
         self._captured_action_uids = tuple(action.session_uid for action in actions)
-        self._limited_count, self._limited_sections = service.batch_export_limitations(
+        self._approved_limitations = service.batch_export_action_limitations(
             actions, rig, make_export_options(rig), scene=context.scene,
         )
+        self._limited_count, self._limited_sections = service.batch_limitation_summary(self._approved_limitations)
         if self._limited_sections:
             translate = bpy.app.translations.pgettext_iface
             self._limited_warning = translate(
@@ -80,6 +81,8 @@ class DOTANIM_OT_batch_export_clips(ActiveTargetOperator, bpy.types.Operator):
     def execute(self, context):
         captured_uids = getattr(self, "_captured_action_uids", None)
         self._captured_action_uids = None
+        approved_limitations = getattr(self, "_approved_limitations", None)
+        self._approved_limitations = None
         if not revalidate_picker(self, context, bind_action=False):
             return {"CANCELLED"}
         rig = prepare_rig(active_anim_target(context))
@@ -102,6 +105,7 @@ class DOTANIM_OT_batch_export_clips(ActiveTargetOperator, bpy.types.Operator):
             result = service.batch_export_actions(
                 actions, rig, target, options=options, scene=context.scene,
                 allow_partial_copy=self.allow_partial_copy,
+                approved_limitations=approved_limitations if self.allow_partial_copy else None,
                 report_warnings=partial(report_export_messages, self), progress=progress,
             )
         for name, error in result.failed:

@@ -11,7 +11,7 @@ import re
 import warnings
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import replace
 from itertools import pairwise
@@ -57,6 +57,7 @@ from ..platform.action_io import (
     authored_key_count,
     collect_action_channel_summary,
     iter_action_slots,
+    slot_binding_key,
 )
 from ..platform.backup_store import (
     ExternalConflictError,
@@ -1152,6 +1153,50 @@ def action_filename_stem(name: str) -> str:
     return stem
 
 
+def _batch_action_limitations(action, armature, options, scene) -> tuple[tuple[int, str], tuple[str, ...]] | None:
+    try:
+        plan = inspect_export_plan(action, armature, options=options, scene=scene)
+        slot = resolve_export_slot(action, armature, scene=scene)
+        binding = action.session_uid, slot_binding_key(action, slot)
+    except (OSError, ValueError, RuntimeError, ReferenceError):
+        # Leave uninspectable clips unapproved. Export reports any failure for that clip.
+        return None
+    limited = list(plan.all_blocked_sections)
+    # New-file plans report these losses as warnings rather than overwrite blockers.
+    if INT_CURVE_DOWNGRADE_WARNING in plan.warnings:
+        limited.append("isIntCurve")
+    if ACTIVATION_OMISSION_WARNING in plan.warnings:
+        limited.append("Unity Activation Tracks")
+    if "Invalid source snapshot. Export to a new file or explicitly clear the snapshot." in plan.warnings:
+        limited.append("Source snapshot")
+    return binding, tuple(dict.fromkeys(limited))
+
+
+def batch_export_action_limitations(
+    actions: Iterable[bpy.types.Action],
+    armature: bpy.types.Object,
+    options: ExportOptions,
+    *,
+    scene: bpy.types.Scene | None = None,
+) -> dict[tuple[int, str], tuple[str, ...]]:
+    """Preview omissions by Action and export slot using only bundled Shape Keys."""
+    options = replace(options, include_live_shapekeys=False)
+    limitations = {}
+    for action in actions:
+        preview = _batch_action_limitations(action, armature, options, scene)
+        if preview is None:
+            continue
+        binding, sections = preview
+        if sections:
+            limitations[binding] = sections
+    return limitations
+
+
+def batch_limitation_summary(limitations: Mapping[tuple[int, str], Collection[str]]) -> tuple[int, tuple[str, ...]]:
+    sections = dict.fromkeys(section for clip in limitations.values() for section in clip)
+    return len(limitations), tuple(sections)
+
+
 def batch_export_limitations(
     actions: Iterable[bpy.types.Action],
     armature: bpy.types.Object,
@@ -1159,28 +1204,8 @@ def batch_export_limitations(
     *,
     scene: bpy.types.Scene | None = None,
 ) -> tuple[int, tuple[str, ...]]:
-    """Preview omissions for new files using the same bundled Shape Keys as batch export."""
-    options = replace(options, include_live_shapekeys=False)
-    affected = 0
-    sections = {}
-    for action in actions:
-        try:
-            plan = inspect_export_plan(action, armature, options=options, scene=scene)
-        except (OSError, ValueError, RuntimeError):
-            # Execute reports individual planning failures without blocking the rest of the batch.
-            continue
-        limited = list(plan.all_blocked_sections)
-        # New-file plans report these losses as warnings rather than overwrite blockers.
-        if INT_CURVE_DOWNGRADE_WARNING in plan.warnings:
-            limited.append("isIntCurve")
-        if ACTIVATION_OMISSION_WARNING in plan.warnings:
-            limited.append("Unity Activation Tracks")
-        if "Invalid source snapshot. Export to a new file or explicitly clear the snapshot." in plan.warnings:
-            limited.append("Source snapshot")
-        if limited:
-            affected += 1
-            sections.update(dict.fromkeys(limited))
-    return affected, tuple(sections)
+    limitations = batch_export_action_limitations(actions, armature, options, scene=scene)
+    return batch_limitation_summary(limitations)
 
 
 def batch_export_actions(
@@ -1191,6 +1216,7 @@ def batch_export_actions(
     options: ExportOptions,
     scene: bpy.types.Scene | None = None,
     allow_partial_copy: bool | None = None,
+    approved_limitations: Mapping[tuple[int, str], Collection[str]] | None = None,
     report_warnings: Callable[[tuple[str, ...]], None] | None = None,
     progress: Callable[[int], None] | None = None,
 ) -> BatchExportResult:
@@ -1214,9 +1240,16 @@ def batch_export_actions(
         name = action.name
         try:
             target = target_dir / f"{action_filename_stem(name)}.anim"
+            clip_approved = allow_partial_copy
+            if allow_partial_copy is True and approved_limitations is not None:
+                live = _batch_action_limitations(action, armature, options, scene)
+                clip_approved = False
+                if live is not None:
+                    binding, sections = live
+                    clip_approved = set(sections).issubset(approved_limitations.get(binding, ()))
             result = export_anim_file(
                 action, armature, target, options=options, scene=scene, _batch_names=used, update_source_link=False,
-                allow_partial_copy=allow_partial_copy, report_warnings=report_warnings,
+                allow_partial_copy=clip_approved, report_warnings=report_warnings,
             )
         except (OSError, ValueError, RuntimeError) as error:
             failed.append((name, str(error)))
