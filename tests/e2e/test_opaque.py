@@ -13,21 +13,110 @@ from dotanim.pipeline.options import ExportOptions
 from dotanim.platform.action_io import active_action_slot
 from dotanim.platform.clip_properties import get_clip_property, set_clip_property
 from dotanim.ui.ops_export import DOTANIM_OT_export_anim
-from opaque_fixture import mixed
+from opaque_fixture import mixed, reference_pptr
 
 setUpModule = legacy.setUpModule
 
 
-class OpaqueSync(legacy.ClipFixture):
+class OpaqueFixture(legacy.ClipFixture):
+    def source_text(self):
+        return mixed()
+
     def setUp(self):
         super().setUp()
-        self.make_face()
+        self.face, _ = self.make_face()
         self.source = self.directory / 'input.anim'
-        self.source.write_bytes(mixed().encode())
+        self.source.write_bytes(self.source_text().encode())
         self.assertEqual(bpy.ops.dotanim.import_clip(filepath=str(self.source), use_clip_fps=True), {'FINISHED'})
         self.action = self.arm.animation_data.action
         self.slot = active_action_slot(self.arm)
         self.original = parse_anim_file(self.source)
+
+    def confirmed_copy(self, options, sections):
+        before = self.source.read_bytes()
+        stamp = meta.get_sync_stamp(self.action, self.slot)
+        plan = inspect_export_plan(self.action, self.arm, self.source, options=options)
+        self.assertFalse(plan.can_overwrite)
+        self.assertIn('OPAQUE_OMISSIONS', [b.code for b in plan.blockers])
+        for section in sections:
+            self.assertIn(section, plan.all_blocked_sections)
+            self.assertIn(section, str(plan.warnings))
+        with self.assertRaisesRegex(service.ExportBlockedError, sections[0]):
+            service.export_anim_file(self.action, self.arm, self.source, options=options, allow_partial_copy=True)
+        target = self.directory / 'Confirmed.anim'
+        with self.assertRaises(service.PartialCopyConfirmationRequired):
+            service.export_anim_file(self.action, self.arm, target, options=options)
+        self.assertFalse(target.exists())
+        result = service.export_anim_file(self.action, self.arm, target, options=options, allow_partial_copy=True)
+        for section in sections:
+            self.assertIn(section, str(result.warnings))
+        copy = parse_anim_file(target)
+        self.assertFalse(copy.overwrite_blockers)
+        self.assertIsNone(copy.opaque_sections)
+        self.assertEqual(self.source.read_bytes(), before)
+        self.assertEqual(meta.get_sync_stamp(self.action, self.slot), stamp)
+        self.assertEqual(meta.get_source_path(self.action, self.slot), self.source.resolve())
+        return copy
+
+
+class ZeroStopSync(OpaqueFixture):
+    def source_text(self):
+        return mixed().replace('m_StopTime: 1', 'm_StopTime: 0')
+
+    def test_explicit_zero(self):
+        self.assertEqual(bpy.ops.dotanim.quick_reexport(), {'FINISHED'})
+        saved = parse_anim_file(self.source)
+        self.assertFalse(saved.overwrite_blockers)
+        self.assertTrue(saved.settings.explicit_zero_stop)
+        self.assertEqual(saved.settings.stop_time, 0.0)
+        self.assertEqual(saved.opaque_sections, self.original.opaque_sections)
+
+
+class ReferenceSync(OpaqueFixture):
+    def source_text(self):
+        return reference_pptr()
+
+    def test_pptr_reference_downgrade(self):
+        self.assertTrue(self.original.opaque_sections.has_serialize_reference_curve)
+        self.assertFalse(self.original.opaque_sections.has_int_curves)
+        self.assertTrue(inspect_export_plan(self.action, self.arm, self.source).can_overwrite)
+        copy = self.confirmed_copy(ExportOptions(yaml_version=6), ('m_PPtrCurves',))
+        self.assertEqual(copy.yaml_version, 6)
+
+
+class OpaqueSync(OpaqueFixture):
+    def test_quick_sync_other_unity_versions(self):
+        for version in (6, 8):
+            with self.subTest(version=version):
+                path = self.directory / f'Unity{version}.anim'
+                path.write_bytes(mixed(version).encode())
+                original = parse_anim_file(path)
+                self.assertEqual(bpy.ops.dotanim.import_clip(filepath=str(path), use_clip_fps=True), {'FINISHED'})
+                self.assertEqual(bpy.ops.dotanim.quick_reexport(), {'FINISHED'})
+                saved = parse_anim_file(path)
+                self.assertFalse(saved.overwrite_blockers)
+                self.assertEqual(saved.yaml_version, version)
+                self.assertEqual(saved.settings.stop_time, 1.0)
+                self.assertEqual(saved.opaque_sections, original.opaque_sections)
+
+    def test_new_key_extends_playback(self):
+        bone = self.arm.pose.bones['Hips']
+        bone.location.x = 2
+        self.assertTrue(bone.keyframe_insert(data_path='location', index=0, frame=97))
+        copy = self.confirmed_copy(ExportOptions(), ('m_PPtrCurves', 'm_IntCurves'))
+        self.assertAlmostEqual(copy.settings.stop_time, 4.0)
+
+    def test_conflicting_shape_key(self):
+        shape = self.face.shape_key_add(name='m_Materials.Array.data[0]')
+        shape.value = .75
+        self.assertTrue(shape.keyframe_insert(data_path='value', frame=3))
+        self.scene.frame_set(3)
+        before = self.source.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'm_ClipBindingConstant.*m_PPtrCurves'):
+            bpy.ops.dotanim.quick_reexport()
+        self.assertEqual(self.source.read_bytes(), before)
+        copy = self.confirmed_copy(ExportOptions(), ('m_ClipBindingConstant', 'm_PPtrCurves', 'm_IntCurves'))
+        self.assertIn('blendShape.' + shape.name, [t.attribute for t in copy.float_tracks])
 
     def test_quick_and_partial(self):
         self.key_location(self.arm.pose.bones['Hips'], 1, 2)
@@ -36,6 +125,7 @@ class OpaqueSync(legacy.ClipFixture):
         self.assertEqual(bpy.ops.dotanim.quick_reexport(), {'FINISHED'})
         saved = parse_anim_file(self.source)
         self.assertFalse(saved.overwrite_blockers)
+        self.assertEqual(saved.settings.stop_time, 1.0)
         self.assertEqual(saved.opaque_sections, self.original.opaque_sections)
         self.assertTrue(any(t.attribute == 'blendShape.Smile' for t in saved.float_tracks))
         self.assertAlmostEqual(abs(saved.transform_tracks[0].position[0][0].value), 1)

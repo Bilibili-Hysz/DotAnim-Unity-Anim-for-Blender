@@ -6,10 +6,11 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from test_h25_safety import Action, metadata
+from test_h25_safety import Action, metadata, planner, service
 from dotanim.core.codec import inspect_anim_preview, parse_anim_text, write_anim_file, write_anim_text, yaml_parser
-from dotanim.core.ir import AnimClipIR
-from opaque_fixture import INTEGER, MAPPING, PPTR, REF, binding, mixed
+from dotanim.core.codec.yaml_bindings import float_clip_binding, opaque_binding_conflicts
+from dotanim.core.ir import AnimClipIR, FloatTrack, Keyframe
+from opaque_fixture import INTEGER, MAPPING, PPTR, REF, binding, mixed, reference_pptr
 
 
 class OpaqueTests(unittest.TestCase):
@@ -18,6 +19,9 @@ class OpaqueTests(unittest.TestCase):
         for version in (6, 7, 8):
             with self.subTest(version=version):
                 text = mixed(version)
+                self.assertTrue(text.startswith('%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!74 &7400000\n'))
+                for section in ('m_Bounds:', 'm_ClipBindingConstant:', 'm_AnimationClipSettings:', 'm_EditorCurves: []'):
+                    self.assertIn(section, text)
                 path.write_bytes(text.replace('\n', '\r\n').encode())
                 self.assertFalse(inspect_anim_preview(path).unsupported_sections)
                 clip = parse_anim_text(path.read_bytes().decode())
@@ -39,7 +43,7 @@ class OpaqueTests(unittest.TestCase):
                 result = parse_anim_text(write_anim_text(clip))
                 self.assertFalse(result.overwrite_blockers)
                 self.assertEqual(result.opaque_sections, opaque)
-                self.assertEqual(result.settings.stop_time, 3.25)
+                self.assertEqual(result.settings.stop_time, 1.0)
                 self.assertEqual(result.transform_tracks, clip.transform_tracks)
                 self.assertEqual(result.float_tracks, clip.float_tracks)
                 write_anim_file(result, path)
@@ -47,6 +51,99 @@ class OpaqueTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     write_anim_file(AnimClipIR('Empty'), path)
                 self.assertEqual(path.read_bytes(), before)
+
+    def test_trimmed_zero_and_inferred_stops(self):
+        for field, explicit_zero, expected in (('    m_StopTime: 1.0\n', False, 1.0),
+                                                ('    m_StopTime: 0\n', True, 0.0), ('', False, 3.25)):
+            with self.subTest(field=field):
+                clip = parse_anim_text(mixed().replace('    m_StopTime: 1\n', field))
+                self.assertFalse(clip.overwrite_blockers)
+                self.assertEqual(clip.settings.explicit_zero_stop, explicit_zero)
+                self.assertEqual(clip.opaque_sections.max_time, 3.25)
+                result = parse_anim_text(write_anim_text(clip))
+                self.assertFalse(result.overwrite_blockers)
+                self.assertEqual(result.settings.stop_time, expected)
+                self.assertEqual(result.opaque_sections, clip.opaque_sections)
+
+    def test_imported_bounds_are_independent_of_action_settings(self):
+        action = Action()
+        clip = parse_anim_text(mixed().replace('m_StopTime: 1', 'm_StopTime: 0'))
+        metadata.store_clip_metadata(action, clip)
+        settings = action[metadata.SETTINGS]
+        for key, changed in (('start_time', .25), ('stop_time', 2.0), ('_preserve_zero_stop', False)):
+            for value in (settings[key], changed):
+                with self.subTest(key=key, value=value), patch.dict(settings, {key: value}):
+                    restored = AnimClipIR('Restored', sample_rate=clip.sample_rate)
+                    metadata.restore_clip_metadata(action, restored)
+                    failures = planner.opaque_invariance_failures(action, None, restored, service.ExportOptions(), None)
+                    self.assertEqual(failures, clip.opaque_sections.section_names if value == changed else ())
+
+    def test_opaque_bindings_require_script(self):
+        for pptr, section in ((True, 'm_PPtrCurves'), (False, 'm_IntCurves')):
+            row = binding(7, pptr)
+            without_script = ''.join(line for line in row.splitlines(keepends=True) if 'script:' not in line)
+            result = parse_anim_text(mixed().replace(row, without_script))
+            self.assertIn('m_ClipBindingConstant', result.overwrite_blockers)
+            self.assertIn(section, result.overwrite_blockers)
+            self.assertIsNone(result.opaque_sections)
+
+    def test_pptr_serialize_reference_requires_v7(self):
+        clip = parse_anim_text(reference_pptr())
+        self.assertFalse(clip.overwrite_blockers)
+        self.assertFalse(clip.opaque_sections.has_int_curves)
+        self.assertTrue(clip.opaque_sections.has_serialize_reference_curve)
+        self.assertFalse(clip.opaque_sections.supports_version(6))
+        self.assertEqual(parse_anim_text(write_anim_text(clip)).opaque_sections, clip.opaque_sections)
+        with self.assertRaisesRegex(ValueError, 'm_PPtrCurves'):
+            write_anim_text(clip, yaml_version=6)
+        ordinary = parse_anim_text(mixed(pptr_only=True))
+        self.assertFalse(parse_anim_text(write_anim_text(ordinary, yaml_version=6)).overwrite_blockers)
+
+    def test_export_binding_collision(self):
+        clip = parse_anim_text(mixed())
+        track = FloatTrack('Face', 'blendShape.m_Materials.Array.data[0]', 137, [Keyframe(0, 1)])
+        self.assertFalse(opaque_binding_conflicts(clip))
+        clip.float_tracks.append(track)
+        self.assertEqual(opaque_binding_conflicts(clip), ('m_PPtrCurves',))
+        with self.assertRaisesRegex(ValueError, 'm_ClipBindingConstant.*m_PPtrCurves'):
+            write_anim_text(clip)
+        clip.float_tracks.pop()
+        clip.bindings = (float_clip_binding(track),)
+        self.assertEqual(opaque_binding_conflicts(clip), ('m_PPtrCurves',))
+        with self.assertRaisesRegex(ValueError, 'm_ClipBindingConstant'):
+            write_anim_text(clip)
+
+    def test_numeric_opaque_identity_conflicts_with_transform(self):
+        source = 'AnimationClip:\n  m_IntCurves:\n' + INTEGER.replace('path: Face', 'path: Hips').replace(
+            'attribute: mode', 'attribute: 1').replace('classID: 114', 'classID: 4').replace('fileID: 80', 'fileID: 0')
+        clip = parse_anim_text(source)
+        self.assertFalse(clip.overwrite_blockers)
+        clip.transform_tracks = parse_anim_text(mixed()).transform_tracks
+        self.assertEqual(opaque_binding_conflicts(clip), ('m_IntCurves',))
+        with self.assertRaisesRegex(ValueError, 'm_ClipBindingConstant.*m_IntCurves'):
+            write_anim_text(clip)
+
+    def test_inline_section_continuations(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / 'Broken.anim'
+        for key in ('m_CompressedRotationCurves', 'm_PPtrCurves', 'm_IntCurves', 'genericBindings', 'pptrCurveMapping'):
+            nested = key in ('genericBindings', 'pptrCurveMapping')
+            section = 'm_ClipBindingConstant' if nested else key
+            indent = '    ' if nested else '  '
+            parent = '  m_ClipBindingConstant:\n' if nested else ''
+            body = f'{parent}{indent}{key}: [] # inline\n\n    # comment\n{indent}  - data: broken\n'
+            source = 'AnimationClip:\n  m_Name: Broken\n' + body
+            with self.subTest(key=key):
+                self.assertIn(section, parse_anim_text(source).overwrite_blockers)
+                path.write_bytes(source.encode())
+                self.assertIn(section, inspect_anim_preview(path).unsupported_sections)
+                with self.assertRaises(ValueError):
+                    write_anim_file(AnimClipIR('Replacement'), path)
+                self.assertEqual(path.read_bytes(), source.encode())
+                padding = '#' + 'x' * 300_000 + '\n'
+                path.write_bytes(source.replace(body, padding + body + padding).encode())
+                preview = inspect_anim_preview(path)
+                self.assertFalse(preview.complete)
+                self.assertIn(section, preview.unsupported_sections)
 
     def test_int_without_table_and_reordered_sections(self):
         source = 'AnimationClip:\n  m_IntCurves:\n' + INTEGER

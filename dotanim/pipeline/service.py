@@ -45,7 +45,7 @@ from ..core.evaluator import (
     sanitize_decompiler_sentinel_slopes,
     stepped_interval,
 )
-from ..core.export_plan import INT_CURVE_DOWNGRADE_WARNING, ExportPlanInputs, build_export_plan
+from ..core.export_plan import INT_CURVE_DOWNGRADE_WARNING, OPAQUE_COPY_WARNING, ExportPlanInputs, build_export_plan
 from ..core.humanoid.human_trait import IK_GOALS
 from ..core.humanoid.sampling import humanoid_duration, is_unity_dense_humanoid_track, prepare_human_track
 from ..core.math_utils import ensure_quat_continuity, float32, quat_normalize
@@ -798,8 +798,17 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
             action, armature, clip_type=clip_type, context=context,
             include_activation_tracks=options.include_activation_tracks, **clip_options
         )
-    # Older Actions may still carry unmatched rows without a skipped-section
-    # record. Validate after path remapping and all exported tracks are known.
+    # Check the final tracks and binding overrides together, before filtering unmatched rows.
+    omitted = opaque_invariance_failures(action, slot, clip, options, frame_range)
+    if omitted:
+        inputs = ExportPlanInputs(clip_type, overwriting_source=overwrites_source, opaque_omissions=omitted)
+        template = bpy.app.translations.pgettext_rpt(OPAQUE_COPY_WARNING, edition_hooks.I18N_CONTEXT)
+        warnings.extend(build_export_plan(inputs, opaque_warning_template=template).warnings)
+        if overwrites_source:
+            _require_lossless_destination(omitted, clip_type, inputs=inputs)
+        clip.opaque_sections = None
+        context.opaque_omissions = omitted
+        context.limited_copy = True
     if clip.bindings:
         verified = verified_clip_bindings(clip)
         if len(verified) != len(clip.bindings):
@@ -824,15 +833,6 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
                 unsupported_sections=unsupported,
             ))
         warnings.append(f"The copy has unsupported sections ({', '.join(blockers)}).")
-        context.limited_copy = True
-    omitted = opaque_invariance_failures(action, slot, clip, options, frame_range)
-    if omitted:
-        inputs = ExportPlanInputs(clip_type, overwriting_source=overwrites_source, opaque_omissions=omitted)
-        warnings.extend(build_export_plan(inputs).warnings)
-        if overwrites_source:
-            _require_lossless_destination(omitted, clip_type, inputs=inputs)
-        clip.opaque_sections = None
-        context.opaque_omissions = omitted
         context.limited_copy = True
     if options.loop_mode in {"ON", "OFF"}:
         clip.settings.loop_time = options.loop_mode == "ON"

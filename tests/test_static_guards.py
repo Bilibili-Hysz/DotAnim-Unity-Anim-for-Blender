@@ -400,6 +400,19 @@ class StaticGuards(unittest.TestCase):
                     self.assertTrue(value)
                     self.assertNotEqual(value, message)
 
+    def test_opaque_omission_translations(self):
+        from dotanim.core.export_plan import OPAQUE_COPY_WARNING, ExportPlanInputs, build_export_plan
+        from dotanim.core.ir import ClipType
+
+        for sections in (('m_PPtrCurves',), ('m_ClipBindingConstant', 'm_PPtrCurves')):
+            plan = build_export_plan(ExportPlanInputs(ClipType.GENERIC, opaque_omissions=sections))
+            self.assertEqual(plan.warnings, (OPAQUE_COPY_WARNING.format(sections=', '.join(sections)),))
+            for message in (plan.blockers[0].reason, OPAQUE_COPY_WARNING):
+                for locale in ('zh_HANS', 'zh_HANT', 'ja_JP'):
+                    with self.subTest(locale=locale, message=message):
+                        text = TRANSLATIONS_DICT[locale][CONTEXT, message]
+                        self.assertRegex(text, r'[\u3040-\u30ff\u3400-\u9fff]')
+
     def test_catalog_messages_have_source_references(self):
         from dotanim.core.humanoid import HUMAN_BONES
 

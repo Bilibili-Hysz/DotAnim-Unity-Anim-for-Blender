@@ -54,18 +54,24 @@ def binding(version, pptr):
     return raw
 
 
-def mixed(version=7):
+def mixed(version=7, *, pptr_only=False):
+    include_integer = version >= 7 and not pptr_only
     bone = TransformTrack('Hips', position=tuple([Keyframe(0, 0), Keyframe(1, i)] for i in range(3)))
     tracks = [FloatTrack('Face', 'blendShape.Smile', 137, [Keyframe(0, 10), Keyframe(1, 60)])]
-    if version >= 7:
+    if include_integer:
         tracks.append(FloatTrack('Item', 'toggle', 114, [Keyframe(0, 1)], is_int_curve=True))
     source = write_anim_text(AnimClipIR('Mixed', sample_rate=24, transform_tracks=[bone], float_tracks=tracks,
                                         yaml_version=version))
     curves = '  m_PPtrCurves:\n' + PPTR
     rows = binding(version, True)
-    if version >= 7:
+    if include_integer:
         curves += '  m_IntCurves:\n' + INTEGER
         rows = binding(version, False) + rows
     return source.replace('  m_PPtrCurves: []\n', curves).replace(
         '    pptrCurveMapping: []\n', rows + '    pptrCurveMapping:\n' + MAPPING,
     )
+
+
+def reference_pptr():
+    row = binding(7, True)
+    return mixed(pptr_only=True).replace(row, row.replace('isSerializeReferenceCurve: 0', 'isSerializeReferenceCurve: 1'))

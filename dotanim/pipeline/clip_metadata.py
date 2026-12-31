@@ -550,6 +550,18 @@ def export_origin(action: bpy.types.Action, frame_start: float, slot=None) -> fl
     return frame_start if origin is None else origin
 
 
+def opaque_bounds_match(action, slot, source, settings):
+    """Compare playback bounds independently of keys outside an intentional Unity trim."""
+    # Older Actions only kept the imported settings, before export extends the stop for new keys.
+    bounds = source["opaque_bounds"] if "opaque_bounds" in source else get_clip_property(action, slot, SETTINGS)
+    stored = as_mapping(bounds)
+    return (
+        settings.start_time == stored.get("start_time")
+        and settings.stop_time == stored.get("stop_time")
+        and settings.explicit_zero_stop == stored.get(_ZERO_STOP_KEY, False)
+    )
+
+
 def clip_timing_range(action: bpy.types.Action, slot=None) -> tuple[float, float] | None:
     """Recover the source time span of a keyless imported Action."""
     settings = as_mapping(get_clip_property(action, slot, SETTINGS))
@@ -600,6 +612,10 @@ def store_clip_metadata(
         clip_metadata.update(
             opaque_digest=sha256(opaque_payload.encode()).hexdigest(),
             opaque_rate=float(clip.sample_rate if rate is None else rate), opaque_origin=float(frame_start),
+            opaque_bounds={
+                "start_time": clip.settings.start_time, "stop_time": clip.settings.stop_time,
+                _ZERO_STOP_KEY: clip.settings.explicit_zero_stop,
+            },
         )
     if decoded_root_level:
         clip_metadata["decoded_root_level"] = decoded_root_level
@@ -736,16 +752,19 @@ def restore_clip_metadata(
     _apply_binding_metadata(clip, path_changes)
 
 
+def extended_stop_time(metadata, stop, latest):
+    """Respect intentional source trims until edited keys extend the imported extent."""
+    baseline = max(stop, _finite_number(metadata.get("source_max_time")) or stop)
+    return latest if latest > baseline + 1e-6 else stop
+
+
 def append_activation_tracks(action, slot, clip, activation):
-    """Respect intentional source trims until activation keys extend the imported extent."""
     if not activation:
         return
     clip.float_tracks.extend(activation)
     stop = clip.settings.stop_time
     latest = max((track.keyframes[-1].time for track in activation if track.keyframes), default=stop)
-    source_max = _finite_number(clip_metadata_record(action, slot).get("source_max_time"))
-    if latest > max(stop, source_max or stop) + 1e-6:
-        clip.settings.stop_time = latest
+    clip.settings.stop_time = extended_stop_time(clip_metadata_record(action, slot), stop, latest)
 
 
 def stored_sampled_rotations(action, slot):
@@ -1185,7 +1204,5 @@ def _restore_settings(action: bpy.types.Action, clip: AnimClipIR, encoded_motion
         (key.time for keys in iter_keyframe_channels(clip) for key in keys),
         default=values["stop_time"],
     )
-    baseline = max(values["stop_time"], _finite_number(metadata.get("source_max_time")) or values["stop_time"])
-    if "stop_time" not in stored or latest > baseline + 1e-6:
-        values["stop_time"] = latest
+    values["stop_time"] = extended_stop_time(metadata, values["stop_time"], latest) if "stop_time" in stored else latest
     clip.settings = ClipSettings(**values)

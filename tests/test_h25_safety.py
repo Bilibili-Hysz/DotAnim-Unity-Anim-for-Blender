@@ -19,6 +19,7 @@ from dotanim.core.codec import parse_anim_text, write_anim_file, write_anim_stre
 from dotanim.core.codec.yaml_bindings import make_activation_float_track, transform_clip_bindings
 from dotanim.core.ir import AnimClipIR, AnimEvent, FloatTrack, Keyframe, TransformTrack
 from dotanim.platform import backup_store, managed_storage
+from opaque_fixture import mixed
 
 
 class Action(dict):
@@ -109,6 +110,34 @@ class ExportSafetyTests(unittest.TestCase):
         self.assertEqual(metadata.get_source_path(self.action, self.slot), self.source)
         self.assertEqual(metadata.read_clip_yaml_version(self.action, self.slot), 7)
         self.assert_blocked(self.export, self.source)
+
+    def test_opaque_binding_conflict_requires_confirmed_new_file(self):
+        source = mixed(pptr_only=True)
+        clip = parse_anim_text(source)
+        metadata.store_clip_metadata(self.action, clip, slot=self.slot)
+        self.link(source.encode())
+        attribute = 'blendShape.m_Materials.Array.data[0]'
+
+        def edited(*args, **kwargs):
+            result = parse_anim_text(source)
+            result.float_tracks.append(FloatTrack('Face', attribute, 137, [Keyframe(0, 1)]))
+            return result
+
+        with (patch.object(service, 'export_generic_clip', side_effect=edited),
+              patch.object(service.bpy.app.translations, 'pgettext_rpt', return_value='Omitted {sections}')):
+            with self.assertRaisesRegex(service.ExportBlockedError, 'm_ClipBindingConstant.*m_PPtrCurves'):
+                self.export(allow_partial_copy=True)
+            with self.assertRaises(service.PartialCopyConfirmationRequired):
+                self.export(self.copy)
+            self.assertFalse(self.copy.exists())
+            result = self.export(self.copy, allow_partial_copy=True)
+        self.assertIn('Omitted m_ClipBindingConstant, m_PPtrCurves', result.warnings)
+        copy = parse_anim_text(self.copy.read_text(encoding='utf-8'))
+        self.assertFalse(copy.overwrite_blockers)
+        self.assertIsNone(copy.opaque_sections)
+        self.assertIn(attribute, [t.attribute for t in copy.float_tracks])
+        self.assertEqual(self.source.read_bytes(), source.encode())
+        self.assertEqual(metadata.get_source_path(self.action, self.slot), self.source)
 
     def test_orphan_binding_does_not_relink(self):
         tracks = [TransformTrack(name, scale=([], [], [])) for name in ('Kept', 'Missing')]

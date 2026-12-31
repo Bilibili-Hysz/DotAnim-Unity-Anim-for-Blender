@@ -7,7 +7,7 @@ from zlib import crc32
 
 from ..evaluator import stepped_interval
 from ..humanoid.human_trait import IK_GOALS, MUSCLES, TDOF_BONES
-from ..ir import ClipBinding, FloatTrack, Keyframe, NULL_OBJECT_REF, ObjectRef, TransformTrack
+from ..ir import AnimClipIR, ClipBinding, FloatTrack, Keyframe, NULL_OBJECT_REF, ObjectRef, TransformTrack
 from ..math_utils import float32
 
 _TDOF_START = dict(zip(TDOF_BONES, (140, 143, 146, 152, 164, 176, 188), strict=True))
@@ -106,6 +106,24 @@ def opaque_binding_keys(curve):
 
 def float_clip_binding(track: FloatTrack) -> ClipBinding:
     return ClipBinding(binding_hash(track.path), *float_binding(track), track.script, track.is_int_curve)
+
+
+def derived_clip_bindings(clip: AnimClipIR) -> Iterator[ClipBinding]:
+    yield from transform_clip_bindings(clip.transform_tracks)
+    yield from map(float_clip_binding, clip.float_tracks)
+
+
+def opaque_binding_conflicts(clip: AnimClipIR) -> tuple[str, ...]:
+    """Find opaque curves that would claim an outgoing regular binding."""
+    opaque = clip.opaque_sections
+    if not opaque or opaque.is_empty:
+        return ()
+    # Merging saved metadata into a derived binding never changes its identity.
+    regular = {binding_key(row) for row in derived_clip_bindings(clip)}
+    regular.update(binding_key(row) for row in clip.bindings)
+    return tuple(dict.fromkeys(
+        curve.section for curve in opaque.curves if not regular.isdisjoint(opaque_binding_keys(curve))
+    ))
 
 
 def is_activation_float_track(track: FloatTrack) -> bool:

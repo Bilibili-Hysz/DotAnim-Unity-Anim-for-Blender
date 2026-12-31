@@ -37,8 +37,8 @@ from ..yaml_lexer import (
 )
 from .yaml_bindings import (
     binding_key,
-    float_clip_binding,
-    transform_clip_bindings,
+    derived_clip_bindings,
+    opaque_binding_conflicts,
 )
 from .yaml_parser import (
     DEFAULT_MAX_ANIM_BYTES,
@@ -199,8 +199,7 @@ def _merged_bindings(clip: AnimClipIR) -> Iterator[ClipBinding]:
         _object_reference(binding.script)
         if saved.setdefault(binding_key(binding), binding) != binding:
             conflicts.append(binding)
-    derived = chain(transform_clip_bindings(clip.transform_tracks), map(float_clip_binding, clip.float_tracks))
-    for binding in derived:
+    for binding in derived_clip_bindings(clip):
         original = saved.pop(binding_key(binding), None)
         yield replace(original, is_int_curve=binding.is_int_curve or original.is_int_curve) if original else binding
     yield from saved.values()
@@ -208,6 +207,8 @@ def _merged_bindings(clip: AnimClipIR) -> Iterator[ClipBinding]:
 
 
 def _emit_bindings(target: TextIO, clip: AnimClipIR, version: int) -> None:
+    if conflicts := opaque_binding_conflicts(clip):
+        raise ValueError(f"Conflicting m_ClipBindingConstant entries for {', '.join(conflicts)}")
     target.write("  m_ClipBindingConstant:\n")
     opaque = clip.opaque_sections
     opaque_rows = opaque.opaque_bindings_yaml if opaque else ""
@@ -266,15 +267,15 @@ def write_anim_stream(clip: AnimClipIR, target: TextIO, *, yaml_version: int | N
     def emit_clip_field(field: str) -> None:
         target.write(f"  {field}: {format_scalar(getattr(clip, CLIP_FIELDS[field]))}\n")
 
-    end_time = clip.settings.stop_time
+    derive_stop = clip.settings.stop_time == 0 and not clip.settings.explicit_zero_stop
     latest_key: float | None = None
 
-    if opaque and (opaque_end := opaque.max_time) is not None:
-        latest_key = max(end_time, opaque_end)
+    if derive_stop and opaque and (opaque_end := opaque.max_time) is not None:
+        latest_key = max(0.0, opaque_end)
 
     def include_key_times(keys: list[Keyframe]) -> None:
         nonlocal latest_key
-        if end_time == 0 and not clip.settings.explicit_zero_stop and keys:
+        if derive_stop and keys:
             track_end = max(key.time for key in keys)
             latest_key = track_end if latest_key is None else max(latest_key, track_end)
 

@@ -11,9 +11,13 @@ from pathlib import Path
 import bpy
 
 from ..core.codec import DEFAULT_MAX_ANIM_BYTES, parse_anim_file
-from ..core.codec.yaml_bindings import binding_key, float_clip_binding, is_activation_float_track, transform_clip_bindings
+from ..core.codec.yaml_bindings import (
+    binding_key, derived_clip_bindings, is_activation_float_track, opaque_binding_conflicts,
+)
 from ..core.evaluator import stepped_interval
-from ..core.export_plan import ExportBlocker, ExportPlan, ExportPlanInputs, GroupPlanEntry, build_export_plan
+from ..core.export_plan import (
+    OPAQUE_COPY_WARNING, ExportBlocker, ExportPlan, ExportPlanInputs, GroupPlanEntry, build_export_plan,
+)
 from ..core.humanoid import MUSCLE_BY_NAME, TDOF_CHANNELS
 from ..core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe, TransformTrack
 from ..platform.action_io import (
@@ -45,12 +49,14 @@ from .clip_metadata import (
     clip_metadata_record,
     export_clip_type,
     export_origin,
+    extended_stop_time,
     get_skipped_sections,
     get_source_path,
     get_sync_stamp,
     is_component_track,
     is_copied_or_renamed_action,
     lossy_sources,
+    opaque_bounds_match,
     protected_components,
     read_clip_metadata_schema_version,
     read_clip_sample_rate,
@@ -212,8 +218,7 @@ def shape_limitation(action, armature, scene, slot):
 
 
 def verified_clip_bindings(clip):
-    keys = {binding_key(row) for row in transform_clip_bindings(clip.transform_tracks)}
-    keys.update(binding_key(float_clip_binding(track)) for track in clip.float_tracks)
+    keys = {binding_key(row) for row in derived_clip_bindings(clip)}
     return tuple(row for row in clip.bindings if binding_key(row) in keys)
 
 
@@ -228,6 +233,9 @@ def opaque_invariance_failures(action, slot, clip, options, frames):
     opaque = clip.opaque_sections
     if not opaque or opaque.is_empty:
         return ()
+    if opaque_binding_conflicts(clip):
+        # Both opaque sections share one raw table and must be omitted together.
+        return ("m_ClipBindingConstant", *opaque.section_names)
     source = clip_metadata_record(action, slot)
     version = clip.yaml_version if options.yaml_version is None else options.yaml_version
     if (
@@ -235,6 +243,7 @@ def opaque_invariance_failures(action, slot, clip, options, frames):
         or export_origin(action, float("nan"), slot) != source.get("opaque_origin")
         or read_clip_sample_rate(action, slot) != source.get("opaque_rate")
         or clip.sample_rate != source.get("opaque_rate")
+        or not opaque_bounds_match(action, slot, source, clip.settings)
         or not opaque.supports_version(version)
     ):
         return opaque.section_names
@@ -551,10 +560,6 @@ def inspect_export_plan(
         include_transforms=options.include_extra_transforms, include_blendshapes=options.include_blendshapes,
         include_ik_goals=options.include_ik_goals, preserve_imported_paths=options.preserve_imported_paths,
     )
-    omitted = opaque_invariance_failures(action, slot, metadata, options, frames)
-    if omitted:
-        metadata.opaque_sections = None
-        inputs = replace(inputs, opaque_omissions=omitted)
     risks = find_blender_rename_risks(target_obj, rig, clip_object_paths(metadata), scene=scene)
     inputs = replace(inputs, extra_warnings=(*inputs.extra_warnings, *risks))
     activation, editable, blockers = export_activation_tracks(
@@ -562,6 +567,21 @@ def inspect_export_plan(
         include_activation_tracks=options.include_activation_tracks, scene=scene,
     )
     metadata.float_tracks.extend(activation)
+    if metadata.opaque_sections and frames is None:
+        # Planned channels carry identities but no keys. Account for edits that extend playback.
+        key_slots = rig_key_action_slots(action, rig.meshes.values()) if options.include_blendshapes else set()
+        bounds = action_frame_range(action, key_slots=key_slots) if bindings else action_frame_range(
+            action, object_slot=slot, key_slots=key_slots,
+        )
+        if bounds:
+            latest = (bounds[1] - export_origin(action, 1.0, slot)) / rate
+            metadata.settings.stop_time = extended_stop_time(
+                clip_metadata_record(action, slot), metadata.settings.stop_time, latest,
+            )
+    omitted = opaque_invariance_failures(action, slot, metadata, options, frames)
+    if omitted:
+        metadata.opaque_sections = None
+        inputs = replace(inputs, opaque_omissions=omitted)
     context.bridged_activation_paths.update(editable)
     for blocker in blockers:
         context.add_blocker(blocker)
@@ -594,4 +614,6 @@ def inspect_export_plan(
         inputs = _inspect_destination(
             action, slot, Path(target_path).resolve(), inputs, preserved, editable
         )
-    return build_export_plan(inputs)
+    return build_export_plan(
+        inputs, opaque_warning_template=bpy.app.translations.pgettext_iface(OPAQUE_COPY_WARNING, CONTEXT),
+    )

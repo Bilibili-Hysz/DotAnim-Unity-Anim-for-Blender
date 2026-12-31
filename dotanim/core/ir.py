@@ -278,6 +278,7 @@ class OpaqueSectionPayload:
     source_yaml_version: int = 7
     raw_sha256: str = ""
     raw_bytes: int = 0
+    has_serialize_reference_curve: bool = False
 
     @property
     def has_pptr_curves(self) -> bool:
@@ -288,7 +289,9 @@ class OpaqueSectionPayload:
         return bool(self.int_curves_yaml)
 
     def supports_version(self, version: int) -> bool:
-        return (version >= 7 or not self.has_int_curves) and (version >= 8 or not self.has_v8_metadata)
+        if version < 7 and (self.has_int_curves or self.has_serialize_reference_curve):
+            return False
+        return version >= 8 or not self.has_v8_metadata
 
     @property
     def raw_blocks(self) -> tuple[str, str, str, str]:

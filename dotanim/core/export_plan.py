@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from .ir import ClipType
 
 INT_CURVE_DOWNGRADE_WARNING = "Unity YAML v6 drops integer curve flags (isIntCurve)."
+OPAQUE_COPY_WARNING = "The copy omits Unity curves ({sections})."
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +88,7 @@ class ExportPlan:
         return tuple(dict.fromkeys(section for blocker in self.blockers for section in blocker.sections))
 
 
-def build_export_plan(inputs: ExportPlanInputs) -> ExportPlan:
+def build_export_plan(inputs: ExportPlanInputs, *, opaque_warning_template: str = OPAQUE_COPY_WARNING) -> ExportPlan:
     """Describe what an overwrite would lose, even when previewing without a destination."""
     blockers = []
     covered = set()
@@ -111,10 +112,11 @@ def build_export_plan(inputs: ExportPlanInputs) -> ExportPlan:
         "MISSING_HIERARCHY_OBJECTS", inputs.missing_hierarchy_paths,
         "Animated objects from the original hierarchy are missing.",
     )
-    block(
-        "OPAQUE_OMISSIONS", inputs.opaque_omissions,
-        "The copy omits Unity curves because the time range, frame timing or YAML version changed.",
-    )
+    if "m_ClipBindingConstant" in inputs.opaque_omissions:
+        reason = "The copy omits Unity curves because their bindings conflict with exported curves."
+    else:
+        reason = "The copy omits Unity curves because the time range, frame timing or YAML version changed."
+    block("OPAQUE_OMISSIONS", inputs.opaque_omissions, reason)
     block(
         "PROTECTED_COMPONENTS", tuple(s for s in inputs.protected_components if s not in inputs.opaque_omissions),
         "Overwriting would discard Unity component curves in the destination file.",
@@ -126,7 +128,7 @@ def build_export_plan(inputs: ExportPlanInputs) -> ExportPlan:
     warnings = []
     warnings.extend(inputs.extra_warnings)
     if inputs.opaque_omissions:
-        warnings.append(f"The copy omits Unity curves ({', '.join(inputs.opaque_omissions)}).")
+        warnings.append(opaque_warning_template.format(sections=", ".join(inputs.opaque_omissions)))
     if inputs.integer_curve_downgrade:
         warnings.append(INT_CURVE_DOWNGRADE_WARNING)
         if inputs.overwriting_source:

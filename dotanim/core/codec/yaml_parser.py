@@ -71,13 +71,14 @@ from ..yaml_lexer import (
     validate_byte_limit,
 )
 from .yaml_bindings import (
-    opaque_binding_keys,
     binding_key,
+    derived_clip_bindings,
     float_clip_binding,
     is_activation_float_track,
     is_blendshape_float_track,
     is_humanoid_exclusive_float_track,
     is_humanoid_float_track,
+    opaque_binding_keys,
     script_binding_key,
     transform_clip_bindings,
 )
@@ -96,9 +97,10 @@ _MIDDLE_SCALAR_WINDOW = 256
 _MIDDLE_SETTINGS_WINDOW = 4096
 _CLIP_START = re.compile(rb"(?m)^(?:\A\xef\xbb\xbf)?AnimationClip:")
 _HARD_UNSUPPORTED_SECTIONS = ("m_CompressedRotationCurves",)
-_PREVIEW_UNSUPPORTED_SECTIONS = ("m_PPtrCurves", "m_IntCurves", *_HARD_UNSUPPORTED_SECTIONS)
+_PREVIEW_UNSUPPORTED_SECTIONS = ("m_PPtrCurves", "m_IntCurves", "m_ClipBindingConstant", *_HARD_UNSUPPORTED_SECTIONS)
 _MIDDLE_FIELD = re.compile(
-    rb"m_(?:SampleRate|AnimationClipSettings|(?:Float|Int|PPtr|CompressedRotation|Rotation|Euler|Position|Scale)Curves):"
+    rb"m_(?:SampleRate|AnimationClipSettings|ClipBindingConstant|"
+    rb"(?:Float|Int|PPtr|CompressedRotation|Rotation|Euler|Position|Scale)Curves):"
 )
 _EDITOR_SECTIONS = ("m_EditorCurves", "m_EulerEditorCurves")
 _BLOCK_SECTIONS = (
@@ -569,12 +571,17 @@ _OPAQUE_SECTIONS = ("m_PPtrCurves", "m_IntCurves")
 _BINDINGS = "m_ClipBindingConstant"
 
 
+def _sequence_continues(lines: Lines, indent: int) -> bool:
+    if not lines.current:
+        return False
+    depth, content = lines.current
+    return depth > indent or (depth == indent and content.startswith("-"))
+
+
 def _raw_entries(value, lines, indent):
     scalar = plain_scalar(value)
     if scalar:
-        if "".join(scalar.split()) != "[]" or (lines.current and (
-            lines.current[0] > indent or (lines.current[0] == indent and lines.current[1].startswith("-"))
-        )):
+        if "".join(scalar.split()) != "[]" or _sequence_continues(lines, indent):
             raise ValueError("Expected a Unity block sequence")
         return
     if flow := _next_flow_value(lines, indent):
@@ -629,13 +636,16 @@ def _binding_row(raw):
     if plain_scalar(fields.get("serializedVersion", "2")) != "2":
         raise ValueError("Unsupported binding version")
     pptr = parse_bool(fields.get("isPPtrCurve", "0"))
+    integer = parse_bool(fields.get("isIntCurve", "0"))
+    if (pptr or integer) and "script" not in fields:
+        raise ValueError("Missing Unity binding script")
     binding = ClipBinding(
         _binding_id(fields["path"]),
         _binding_id(fields["attribute"]),
         _int(fields["typeID"] if "typeID" in fields else fields["classID"]),
         _int(fields.get("customType", "0")),
         fields.get("script", "{fileID: 0}"),
-        parse_bool(fields.get("isIntCurve", "0")),
+        integer,
         parse_bool(fields.get("isSerializeReferenceCurve", "0")),
         _int(fields.get("metaData", "0")),
     )
@@ -1027,6 +1037,22 @@ def _unsupported_flow_row(value: str) -> bool:
     return scalar.startswith(("{", "[")) and "".join(scalar.split()) not in ("{}", "[]")
 
 
+def _skip_block_section(key, value, lines, indent, unsupported):
+    """Check continuations before mapping() skips nested lines in either reader."""
+    if key not in _BLOCK_SECTIONS:
+        return False
+    if plain_scalar(value):
+        if _sequence_continues(lines, indent):
+            unsupported[key] = None
+            return True
+        return False
+    if flow := _next_flow_value(lines, indent):
+        if _unsupported_flow_row(flow):
+            unsupported[key] = None
+        return True
+    return False
+
+
 def _parse_serialized_version(clip: AnimClipIR, value: str, unsupported: dict[str, None]) -> None:
     try:
         version = _int(value)
@@ -1228,8 +1254,7 @@ def _resolve_opaque(clip, blocks, rows, unsupported, budget):
         return [binding for binding, flag, _ in rows if not flag]
 
     # Match by identity, never by table position. Integer-marked float rows remain editable separately.
-    regular = {binding_key(float_clip_binding(track)) for track in clip.float_tracks}
-    regular.update(binding_key(row) for row in transform_clip_bindings(clip.transform_tracks))
+    regular = {binding_key(row) for row in derived_clip_bindings(clip)}
     by_key = {}
     for index, (binding, _, _) in enumerate(rows):
         by_key.setdefault(binding_key(binding), []).append(index)
@@ -1279,6 +1304,7 @@ def _resolve_opaque(clip, blocks, rows, unsupported, budget):
             *blocks_yaml,
             curves=tuple(replace(c, binding_index=indices.get(c)) for group in curves.values() for c in group),
             has_v8_metadata=any(rows[i][0].metadata for i in claimed), source_yaml_version=clip.yaml_version,
+            has_serialize_reference_curve=any(rows[i][0].is_serialize_reference_curve for i in claimed),
             raw_sha256=digest.hexdigest(), raw_bytes=size,
         )
     return remaining
@@ -1380,9 +1406,7 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool, preview=None) -> 
     legacy = False
     has_sample_rate = False
     for key, value in mapping(lines, indent):
-        if key in _BLOCK_SECTIONS and not plain_scalar(value) and (flow := _next_flow_value(lines, indent)):
-            if _unsupported_flow_row(flow):
-                unsupported[key] = None
+        if _skip_block_section(key, value, lines, indent, unsupported):
             continue
         if preview is not None:
             if key == "m_Name":
@@ -1667,14 +1691,16 @@ def _preview_float_tracks(
 
 def _has_compressed_data(value: str, lines: Lines, indent: int) -> bool:
     # Even a malformed nested mapping must protect the destination from replacement.
-    if plain_scalar(value) or (lines.current and lines.current[0] > indent):
-        scalar = plain_scalar(value) or _next_flow_value(lines, indent)
-        return "".join(scalar.split()) not in ("[]", "{}")
+    if not plain_scalar(value) and lines.current and lines.current[0] > indent:
+        return "".join(_next_flow_value(lines, indent).split()) not in ("[]", "{}")
     return _populated_section(value, lines, indent)
 
 
 def _populated_section(value: str, lines: Lines, indent: int) -> bool:
-    scalar = plain_scalar(value) or _next_flow_value(lines, indent)
+    scalar = plain_scalar(value)
+    if scalar and _sequence_continues(lines, indent):
+        return True
+    scalar = scalar or _next_flow_value(lines, indent)
     if scalar:
         return "".join(scalar.split()) not in ("[]", "{}")
     return bool(
@@ -1903,9 +1929,7 @@ def _read_preview_field(
     at_eof: bool,
     unsupported: dict[str, None],
 ) -> None:
-    if key in _BLOCK_SECTIONS and not plain_scalar(value) and (flow := _next_flow_value(lines, indent)):
-        if _unsupported_flow_row(flow):
-            unsupported[key] = None
+    if _skip_block_section(key, value, lines, indent, unsupported):
         return
     if key == "m_Name":
         state.name = parse_string(value)
@@ -1943,6 +1967,16 @@ def _read_preview_field(
         # A partial window cannot verify binding membership. Report only definite failures.
         if plain_scalar(value) or (lines.current and lines.current[1] == "- curve: []"):
             unsupported[key] = None
+    elif key == _BINDINGS:
+        if plain_scalar(value):
+            if _populated_section(value, lines, indent):
+                unsupported[key] = None
+        elif lines.current and lines.current[0] > indent:
+            depth = lines.current[0]
+            for name, scalar in mapping(lines, depth):
+                if name in {"genericBindings", "pptrCurveMapping"} and plain_scalar(scalar):
+                    if _populated_section(scalar, lines, depth):
+                        unsupported[key] = None
     elif key == "m_AnimationClipSettings":
         state.timing = _preview_settings(lines, indent, state.timing)
 

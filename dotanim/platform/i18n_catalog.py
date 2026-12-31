@@ -253,6 +253,15 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "DotAnim",
             "The copy omits skipped sections ({sections}).",
         ): "副本会省略已跳过的部分（{sections}）。",
+        ("DotAnim", "The copy omits Unity curves ({sections})."): "副本会省略 Unity 曲线（{sections}）。",
+        (
+            "DotAnim",
+            "The copy omits Unity curves because the time range, frame timing or YAML version changed.",
+        ): "时间范围、帧时间或 YAML 版本已更改，副本会省略相关的 Unity 曲线。",
+        (
+            "DotAnim",
+            "The copy omits Unity curves because their bindings conflict with exported curves.",
+        ): "部分 Unity 曲线的绑定与导出曲线冲突，副本会省略这些 Unity 曲线。",
         (
             "DotAnim",
             "Bones with mirrored scale ({count}) may deform if the FBX rest pose differs. Original scale retained. Use Capture Bind Scale before importing again.",
@@ -1202,6 +1211,15 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "DotAnim",
             "The copy omits skipped sections ({sections}).",
         ): "副本會省略已略過的區段（{sections}）。",
+        ("DotAnim", "The copy omits Unity curves ({sections})."): "副本會省略 Unity 曲線（{sections}）。",
+        (
+            "DotAnim",
+            "The copy omits Unity curves because the time range, frame timing or YAML version changed.",
+        ): "時間範圍、影格時間或 YAML 版本已變更，副本會省略相關的 Unity 曲線。",
+        (
+            "DotAnim",
+            "The copy omits Unity curves because their bindings conflict with exported curves.",
+        ): "部分 Unity 曲線的綁定與匯出曲線衝突，副本會省略這些 Unity 曲線。",
         (
             "DotAnim",
             "Bones with mirrored scale ({count}) may deform if the FBX rest pose differs. Original scale retained. Use Capture Bind Scale before importing again.",
@@ -2195,6 +2213,15 @@ TRANSLATIONS_DICT: dict[str, dict[tuple[str, str], str]] = {
             "DotAnim",
             "The copy omits skipped sections ({sections}).",
         ): "コピーではスキップしたセクション（{sections}）が省略されます。",
+        ("DotAnim", "The copy omits Unity curves ({sections})."): "コピーでは Unity カーブ（{sections}）が省略されます。",
+        (
+            "DotAnim",
+            "The copy omits Unity curves because the time range, frame timing or YAML version changed.",
+        ): "時間範囲、フレームのタイミング、または YAML バージョンが変更されたため、コピーでは該当する Unity カーブが省略されます。",
+        (
+            "DotAnim",
+            "The copy omits Unity curves because their bindings conflict with exported curves.",
+        ): "エクスポートするカーブとバインドが競合するため、コピーでは該当する Unity カーブが省略されます。",
         (
             "DotAnim",
             "Bones with mirrored scale ({count}) may deform if the FBX rest pose differs. Original scale retained. Use Capture Bind Scale before importing again.",
