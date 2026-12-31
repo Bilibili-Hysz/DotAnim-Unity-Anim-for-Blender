@@ -436,16 +436,20 @@ def _scalar_key(fields: dict[str, str], budget: _DecodeBudget) -> Keyframe:
     )
 
 
-def _next_flow_value(lines: Lines, indent: int) -> str:
-    if lines.current is None or lines.current[0] <= indent:
-        return ""
-    scalar = plain_scalar(lines.current[1])
-    if not scalar.startswith(("{", "[")):
-        return ""
-    if scalar in ("{", "["):
+def _read_section_value(lines: Lines, indent: int, value: str = "") -> str:
+    """Consume an inline or indented flow value, leaving any continuation visible."""
+    scalar = plain_scalar(value)
+    if not scalar:
+        if lines.current is None or lines.current[0] <= indent:
+            return ""
+        scalar = plain_scalar(lines.current[1])
+        if not scalar.startswith(("{", "[")):
+            return ""
         lines.advance()
+    if scalar in ("{", "["):
         closing = "}" if scalar == "{" else "]"
         if lines.current is not None and lines.current[0] > indent and plain_scalar(lines.current[1]) == closing:
+            lines.advance()
             return scalar + closing
     return scalar
 
@@ -454,7 +458,7 @@ def _read_track_curve(value, lines, item_indent, track, axes, components, budget
     if plain_scalar(value):
         unsupported[section] = None
         return
-    if flow := _next_flow_value(lines, item_indent):
+    if flow := _read_section_value(lines, item_indent):
         if _unsupported_flow_row(flow):
             unsupported[section] = None
         return
@@ -467,7 +471,7 @@ def _read_track_curve(value, lines, item_indent, track, axes, components, budget
                 if "".join(plain_scalar(curve_value).split()) != "[]":
                     unsupported[section] = None
                 continue
-            if flow := _next_flow_value(lines, curve_indent):
+            if flow := _read_section_value(lines, curve_indent):
                 if _unsupported_flow_row(flow):
                     unsupported[section] = None
                 continue
@@ -578,16 +582,14 @@ def _sequence_continues(lines: Lines, indent: int) -> bool:
     return depth > indent or (depth == indent and content.startswith("-"))
 
 
+def _invalid_sequence_value(value: str, lines: Lines, indent: int) -> bool:
+    scalar = _read_section_value(lines, indent, value)
+    return bool(scalar) and ("".join(scalar.split()) != "[]" or _sequence_continues(lines, indent))
+
+
 def _raw_entries(value, lines, indent):
-    scalar = plain_scalar(value)
-    if scalar:
-        if "".join(scalar.split()) != "[]" or _sequence_continues(lines, indent):
-            raise ValueError("Expected a Unity block sequence")
-        return
-    if flow := _next_flow_value(lines, indent):
-        if "".join(flow.split()) != "[]":
-            raise ValueError("Expected an empty Unity flow sequence")
-        lines.advance()
+    if _invalid_sequence_value(value, lines, indent):
+        raise ValueError("Expected a Unity block sequence or an empty flow sequence")
     while lines.current and lines.current[0] >= indent:
         depth, content = lines.current
         if depth == indent and not content.startswith("-"):
@@ -1046,8 +1048,8 @@ def _skip_block_section(key, value, lines, indent, unsupported):
             unsupported[key] = None
             return True
         return False
-    if flow := _next_flow_value(lines, indent):
-        if _unsupported_flow_row(flow):
+    if flow := _read_section_value(lines, indent):
+        if _unsupported_flow_row(flow) or _sequence_continues(lines, indent):
             unsupported[key] = None
         return True
     return False
@@ -1449,7 +1451,7 @@ def _read_clip(lines: Lines, indent: int, *, serialized: bool, preview=None) -> 
             except ValueError:
                 unsupported[key] = None
         elif key in _HARD_UNSUPPORTED_SECTIONS:
-            if _has_compressed_data(value, lines, indent):
+            if _populated_section(value, lines, indent):
                 unsupported[key] = None
         elif key in _EDITOR_SECTIONS:
             entries = _read_editor_bindings(value, lines, indent, budget)
@@ -1689,23 +1691,10 @@ def _preview_float_tracks(
             yield track
 
 
-def _has_compressed_data(value: str, lines: Lines, indent: int) -> bool:
-    # Even a malformed nested mapping must protect the destination from replacement.
-    if not plain_scalar(value) and lines.current and lines.current[0] > indent:
-        return "".join(_next_flow_value(lines, indent).split()) not in ("[]", "{}")
-    return _populated_section(value, lines, indent)
-
-
 def _populated_section(value: str, lines: Lines, indent: int) -> bool:
-    scalar = plain_scalar(value)
-    if scalar and _sequence_continues(lines, indent):
-        return True
-    scalar = scalar or _next_flow_value(lines, indent)
-    if scalar:
-        return "".join(scalar.split()) not in ("[]", "{}")
-    return bool(
-        lines.current and lines.current[0] >= indent and (lines.current[1] == "-" or lines.current[1].startswith("- "))
-    )
+    scalar = _read_section_value(lines, indent, value)
+    # Even a malformed nested mapping must protect the destination from replacement.
+    return _sequence_continues(lines, indent) or "".join(scalar.split()) not in ("", "[]", "{}")
 
 
 def _preview_tail(tail: list[str], indent: int, seen_in_head: set[str]) -> Lines | None:
@@ -1961,11 +1950,13 @@ def _read_preview_field(
             for _ in mapping(lines, depth, first):
                 pass
     elif key in _HARD_UNSUPPORTED_SECTIONS:
-        if _has_compressed_data(value, lines, indent):
+        if _populated_section(value, lines, indent):
             unsupported[key] = None
-    elif key in _OPAQUE_SECTIONS and _populated_section(value, lines, indent):
+    elif key in _OPAQUE_SECTIONS:
         # A partial window cannot verify binding membership. Report only definite failures.
-        if plain_scalar(value) or (lines.current and lines.current[1] == "- curve: []"):
+        if _invalid_sequence_value(value, lines, indent) or (
+            lines.current and lines.current[0] >= indent and lines.current[1] == "- curve: []"
+        ):
             unsupported[key] = None
     elif key == _BINDINGS:
         if plain_scalar(value):
@@ -1974,9 +1965,8 @@ def _read_preview_field(
         elif lines.current and lines.current[0] > indent:
             depth = lines.current[0]
             for name, scalar in mapping(lines, depth):
-                if name in {"genericBindings", "pptrCurveMapping"} and plain_scalar(scalar):
-                    if _populated_section(scalar, lines, depth):
-                        unsupported[key] = None
+                if name in {"genericBindings", "pptrCurveMapping"} and _invalid_sequence_value(scalar, lines, depth):
+                    unsupported[key] = None
     elif key == "m_AnimationClipSettings":
         state.timing = _preview_settings(lines, indent, state.timing)
 

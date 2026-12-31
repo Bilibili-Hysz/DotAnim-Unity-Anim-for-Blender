@@ -123,27 +123,36 @@ class OpaqueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'm_ClipBindingConstant.*m_IntCurves'):
             write_anim_text(clip)
 
-    def test_inline_section_continuations(self):
-        path = Path(self.enterContext(TemporaryDirectory())) / 'Broken.anim'
+    def test_empty_flow_section_continuations(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / 'Flow.anim'
+        head = 'AnimationClip:\n  m_Name: Flow\n'
+        tail = '  m_EulerCurves: []\n  m_SampleRate: 48\n'
+        padding = '#' + 'x' * 300_000 + '\n'
         for key in ('m_CompressedRotationCurves', 'm_PPtrCurves', 'm_IntCurves', 'genericBindings', 'pptrCurveMapping'):
             nested = key in ('genericBindings', 'pptrCurveMapping')
             section = 'm_ClipBindingConstant' if nested else key
             indent = '    ' if nested else '  '
             parent = '  m_ClipBindingConstant:\n' if nested else ''
-            body = f'{parent}{indent}{key}: [] # inline\n\n    # comment\n{indent}  - data: broken\n'
-            source = 'AnimationClip:\n  m_Name: Broken\n' + body
-            with self.subTest(key=key):
-                self.assertIn(section, parse_anim_text(source).overwrite_blockers)
-                path.write_bytes(source.encode())
-                self.assertIn(section, inspect_anim_preview(path).unsupported_sections)
-                with self.assertRaises(ValueError):
-                    write_anim_file(AnimClipIR('Replacement'), path)
-                self.assertEqual(path.read_bytes(), source.encode())
-                padding = '#' + 'x' * 300_000 + '\n'
-                path.write_bytes(source.replace(body, padding + body + padding).encode())
-                preview = inspect_anim_preview(path)
-                self.assertFalse(preview.complete)
-                self.assertIn(section, preview.unsupported_sections)
+            child = indent + '  '
+            for value in (' []', f'\n{child}[]', f'\n{child}[\n{child}]'):
+                for extra in ('', f'{child}- data: broken\n'):
+                    with self.subTest(key=key, value=value, extra=extra):
+                        body = f'{parent}{indent}{key}:{value} # empty\n\n{child}# comment\n{extra}'
+                        source = head + body + tail
+                        expected = (section,) if extra else ()
+                        clip = parse_anim_text(source)
+                        self.assertEqual(clip.overwrite_blockers, expected)
+                        self.assertEqual(clip.sample_rate, 48)
+                        path.write_bytes(source.encode())
+                        self.assertEqual(inspect_anim_preview(path).unsupported_sections, expected)
+                        if extra:
+                            with self.assertRaises(ValueError):
+                                write_anim_file(AnimClipIR('Replacement'), path)
+                            self.assertEqual(path.read_bytes(), source.encode())
+                        path.write_bytes((head + padding + body + tail + padding).encode())
+                        preview = inspect_anim_preview(path)
+                        self.assertFalse(preview.complete)
+                        self.assertEqual(preview.unsupported_sections, expected)
 
     def test_int_without_table_and_reordered_sections(self):
         source = 'AnimationClip:\n  m_IntCurves:\n' + INTEGER
