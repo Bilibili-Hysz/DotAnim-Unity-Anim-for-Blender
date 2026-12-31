@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Unity binding attribute IDs used by AnimationClip YAML."""
 
+import re
 from collections.abc import Iterable, Iterator, Sequence
 from math import inf, isfinite
 from zlib import crc32
 
 from ..evaluator import stepped_interval
 from ..humanoid.human_trait import IK_GOALS, MUSCLES, TDOF_BONES
-from ..ir import AnimClipIR, ClipBinding, FloatTrack, Keyframe, NULL_OBJECT_REF, ObjectRef, TransformTrack
+from ..ir import AnimClipIR, ClipBinding, FloatTrack, Keyframe, NULL_OBJECT_REF, ObjectRef, OpaqueCurveMeta, TransformTrack
 from ..math_utils import float32
 
 _TDOF_START = dict(zip(TDOF_BONES, (140, 143, 146, 152, 164, 176, 188), strict=True))
@@ -38,6 +39,10 @@ ACTIVATION_ATTRIBUTE = "m_IsActive"
 ACTIVATION_CLASS_ID = 1
 ACTIVATION_BINDING_HASH = 2086281974
 ACTIVATION_VALUE_EPSILON = 1e-4
+_MATERIAL_SLOT = re.compile(r"m_Materials\.Array\.data\[(0|[1-9][0-9]*)\]")
+_BIND_MATERIAL = 21
+_BIND_SPRITE = 23
+_OpaqueBindingKey = tuple[int, int, int, tuple[str, ...], int | None]
 
 
 def binding_hash(name: str) -> int:
@@ -94,14 +99,28 @@ def binding_key(binding: ClipBinding) -> tuple[int, int, int, tuple[str, ...]]:
     return binding.path, binding.attribute, binding.class_id, script_binding_key(binding.script)
 
 
-def opaque_binding_keys(curve):
-    """Unity can serialize an attribute name or a literal numeric ID."""
-    attributes = {binding_hash(curve.attribute)}
+def opaque_binding_key(binding: ClipBinding) -> _OpaqueBindingKey:
+    """Only native material and sprite rows reserve their own attribute IDs."""
+    custom_type = binding.custom_type if binding.custom_type in (_BIND_MATERIAL, _BIND_SPRITE) else None
+    return (*binding_key(binding), custom_type)
+
+
+def opaque_binding_candidates(curve: OpaqueCurveMeta) -> set[_OpaqueBindingKey]:
+    """Keep hashed and literal IDs distinct from Unity's native PPtr slot IDs."""
+    path = binding_hash(curve.path)
+    script = curve.script.binding_key()
+    keys: set[_OpaqueBindingKey] = {(path, binding_hash(curve.attribute), curve.class_id, script, None)}
     if curve.attribute.removeprefix("-").isdecimal() and len(curve.attribute) <= 11:
         number = int(curve.attribute)
         if -(1 << 31) <= number < (1 << 32):
-            attributes.add(number & 0xFFFFFFFF)
-    return {(binding_hash(curve.path), attr, curve.class_id, curve.script.binding_key()) for attr in attributes}
+            keys.add((path, number & 0xFFFFFFFF, curve.class_id, script, None))
+    if curve.section == "m_PPtrCurves" and curve.script.is_null:
+        if match := _MATERIAL_SLOT.fullmatch(curve.attribute):
+            if len(match[1]) <= 10 and (slot := int(match[1])) < (1 << 32):
+                keys.add((path, slot, curve.class_id, script, _BIND_MATERIAL))
+        elif curve.class_id == 212 and curve.attribute == "m_Sprite":
+            keys.add((path, 0, curve.class_id, script, _BIND_SPRITE))
+    return keys
 
 
 def float_clip_binding(track: FloatTrack) -> ClipBinding:
@@ -118,11 +137,10 @@ def opaque_binding_conflicts(clip: AnimClipIR) -> tuple[str, ...]:
     opaque = clip.opaque_sections
     if not opaque or opaque.is_empty:
         return ()
-    # Merging saved metadata into a derived binding never changes its identity.
-    regular = {binding_key(row) for row in derived_clip_bindings(clip)}
-    regular.update(binding_key(row) for row in clip.bindings)
+    regular = {opaque_binding_key(row) for row in derived_clip_bindings(clip)}
+    regular.update(opaque_binding_key(row) for row in clip.bindings)
     return tuple(dict.fromkeys(
-        curve.section for curve in opaque.curves if not regular.isdisjoint(opaque_binding_keys(curve))
+        curve.section for curve in opaque.curves if not regular.isdisjoint(opaque_binding_candidates(curve))
     ))
 
 

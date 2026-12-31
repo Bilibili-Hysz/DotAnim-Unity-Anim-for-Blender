@@ -78,7 +78,8 @@ from .yaml_bindings import (
     is_blendshape_float_track,
     is_humanoid_exclusive_float_track,
     is_humanoid_float_track,
-    opaque_binding_keys,
+    opaque_binding_candidates,
+    opaque_binding_key,
     script_binding_key,
     transform_clip_bindings,
 )
@@ -1256,15 +1257,15 @@ def _resolve_opaque(clip, blocks, rows, unsupported, budget):
         return [binding for binding, flag, _ in rows if not flag]
 
     # Match by identity, never by table position. Integer-marked float rows remain editable separately.
-    regular = {binding_key(row) for row in derived_clip_bindings(clip)}
+    regular = {opaque_binding_key(row) for row in derived_clip_bindings(clip)}
     by_key = {}
     for index, (binding, _, _) in enumerate(rows):
-        by_key.setdefault(binding_key(binding), []).append(index)
+        by_key.setdefault(opaque_binding_key(binding), []).append(index)
     claimed = {}
     identities = set()
     for section, entries in curves.items():
         for curve in entries:
-            keys = opaque_binding_keys(curve)
+            keys = opaque_binding_candidates(curve)
             matches = [i for key in keys for i in by_key.get(key, ())]
             if not identities.isdisjoint(keys) or not regular.isdisjoint(keys):
                 unsupported[_BINDINGS] = None
@@ -1283,12 +1284,12 @@ def _resolve_opaque(clip, blocks, rows, unsupported, budget):
     # Only ordinary runtime rows may survive a rejected opaque section in a partial copy.
     remaining = [row for i, (row, flag, _) in enumerate(rows) if not flag and i not in claimed]
     if any(flag and i not in claimed for i, (_, flag, _) in enumerate(rows)) or any(
-        binding_key(row) not in regular for row in remaining
+        opaque_binding_key(row) not in regular for row in remaining
     ):
         unsupported[_BINDINGS] = None
     if _BINDINGS in unsupported or any(section in unsupported for section in curves):
         unsupported.update(dict.fromkeys(curves))
-        remaining = [row for row in remaining if binding_key(row) in regular]
+        remaining = [row for row in remaining if opaque_binding_key(row) in regular]
     elif curves:
         indices = {claimed[i]: n for n, i in enumerate(sorted(claimed))}
         blocks_yaml = (

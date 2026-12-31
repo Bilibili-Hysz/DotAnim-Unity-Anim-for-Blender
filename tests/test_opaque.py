@@ -8,12 +8,102 @@ from unittest.mock import patch
 
 from test_h25_safety import Action, metadata, planner, service
 from dotanim.core.codec import inspect_anim_preview, parse_anim_text, write_anim_file, write_anim_text, yaml_parser
-from dotanim.core.codec.yaml_bindings import float_clip_binding, opaque_binding_conflicts
-from dotanim.core.ir import AnimClipIR, ClipType, FloatTrack, Keyframe
+from dotanim.core.codec.yaml_bindings import binding_hash, float_clip_binding, opaque_binding_conflicts
+from dotanim.core.ir import AnimClipIR, ClipBinding, ClipType, FloatTrack, Keyframe
 from opaque_fixture import INTEGER, MAPPING, PPTR, REF, binding, mixed, reference_pptr
 
 
+def native_pptr(class_id, *entries, script_id=0):
+    curves = []
+    rows = []
+    for attribute, attribute_id, custom_type in entries:
+        curves.append(f'''  - serializedVersion: 2
+    curve:
+    - time: 0
+      value: {REF}
+    attribute: '{attribute}'
+    path: Face
+    classID: {class_id}
+    script: {{fileID: {script_id}}}
+    flags: 2
+''')
+        rows.append(f'''    - serializedVersion: 2
+      path: {binding_hash('Face')}
+      attribute: {attribute_id}
+      script: {{fileID: {script_id}}}
+      typeID: {class_id}
+      customType: {custom_type}
+      isPPtrCurve: 1
+      isIntCurve: 0
+      isSerializeReferenceCurve: 0
+      metaData: 0
+''')
+    # Reverse the table so positional matching cannot pass the round-trip checks.
+    return (
+        'AnimationClip:\n  serializedVersion: 8\n  m_PPtrCurves:\n' + ''.join(curves)
+        + '  m_ClipBindingConstant:\n    genericBindings:\n' + ''.join(reversed(rows))
+        + '    pptrCurveMapping:\n' + f'    - {REF}\n' * len(entries)
+    )
+
+
 class OpaqueTests(unittest.TestCase):
+    def test_native_renderer_pptr_round_trip(self):
+        material = ('m_Materials.Array.data[0]', 0, 21)
+        for class_id, second in (
+            (137, ('m_Materials.Array.data[1]', 1, 21)),
+            (23, ('m_Materials.Array.data[1]', 1, 21)),
+            (212, ('m_Sprite', 0, 23)),
+            (120, ('m_Materials.Array.data[4294967295]', 4294967295, 21)),
+        ):
+            with self.subTest(class_id=class_id):
+                clip = parse_anim_text(native_pptr(class_id, material, second))
+                self.assertEqual(clip.unsupported_sections, ())
+                opaque = clip.opaque_sections
+                self.assertEqual(opaque.section_names, ('m_PPtrCurves',))
+                self.assertEqual([(c.attribute, c.binding_index) for c in opaque.curves],
+                                 [(material[0], 1), (second[0], 0)])
+                restored = parse_anim_text(write_anim_text(clip))
+                self.assertEqual(restored.unsupported_sections, ())
+                self.assertEqual(restored.opaque_sections, opaque)
+
+    def test_native_pptr_rejects_invalid_identities(self):
+        material = 'm_Materials.Array.data[0]'
+        sprite = ('m_Sprite', 0, 23)
+        single = native_pptr(212, sprite)
+        curve = single.split('  m_PPtrCurves:\n')[1].split('  m_ClipBindingConstant:')[0]
+        for source in (
+            single.replace(curve, curve * 2),
+            native_pptr(212, (material, 0, 23)),
+            native_pptr(212, ('m_Sprite', 0, 21)),
+            native_pptr(137, (material, 0, 0)),
+            native_pptr(137, (material, 1, 21)),
+            native_pptr(137, (material, binding_hash(material), 21)),
+            native_pptr(137, ('0', 0, 21)),
+            native_pptr(137, ('m_Materials.Array.data[00]', 0, 21)),
+            native_pptr(137, ('m_Materials.Array.data[4294967296]', 0, 21)),
+            native_pptr(137, (material, 0, 21), script_id=80),
+            native_pptr(137, sprite),
+            native_pptr(212, sprite, script_id=80),
+            native_pptr(212, sprite, sprite),
+            native_pptr(212, ('m_Sprite', 1, 23)),
+        ):
+            with self.subTest(source=source):
+                clip = parse_anim_text(source)
+                self.assertIn('m_ClipBindingConstant', clip.unsupported_sections)
+                self.assertIn('m_PPtrCurves', clip.unsupported_sections)
+                self.assertIsNone(clip.opaque_sections)
+
+    def test_native_pptr_export_conflicts(self):
+        for class_id, attribute, reserved in ((137, 'm_Materials.Array.data[0]', 21), (212, 'm_Sprite', 23)):
+            with self.subTest(attribute=attribute):
+                clip = parse_anim_text(native_pptr(class_id, (attribute, 0, reserved)))
+                for custom_type in (0, 8, 20, 21, 23, 24):
+                    clip.bindings = (ClipBinding(binding_hash('Face'), 0, class_id, custom_type),)
+                    expected = ('m_PPtrCurves',) if custom_type == reserved else ()
+                    self.assertEqual(opaque_binding_conflicts(clip), expected)
+                clip.bindings = (ClipBinding(binding_hash('Face'), binding_hash(attribute), class_id),)
+                self.assertEqual(opaque_binding_conflicts(clip), ('m_PPtrCurves',))
+
     def test_unity_versions(self):
         path = Path(self.enterContext(TemporaryDirectory())) / 'Mixed.anim'
         for version in (6, 7, 8):
