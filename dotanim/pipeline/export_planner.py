@@ -42,6 +42,7 @@ from ..platform.rig_inspector import (
 from .clip_metadata import (
     CLIP_METADATA_SCHEMA_VERSION,
     MOTION_CHANNELS,
+    clip_metadata_record,
     export_clip_type,
     export_origin,
     get_skipped_sections,
@@ -52,6 +53,7 @@ from .clip_metadata import (
     lossy_sources,
     protected_components,
     read_clip_metadata_schema_version,
+    read_clip_sample_rate,
     read_decoded_root_level,
     restore_clip_metadata,
     validate_target,
@@ -219,6 +221,24 @@ def integer_curve_downgrade(clip, yaml_version):
     if (clip.yaml_version if yaml_version is None else yaml_version) != 6:
         return False
     return any(track.is_int_curve for track in clip.float_tracks) or any(binding.is_int_curve for binding in clip.bindings)
+
+
+def opaque_invariance_failures(action, slot, clip, options, frames):
+    """Only the original frame-to-seconds conversion can reuse untouched Unity keys."""
+    opaque = clip.opaque_sections
+    if not opaque or opaque.is_empty:
+        return ()
+    source = clip_metadata_record(action, slot)
+    version = clip.yaml_version if options.yaml_version is None else options.yaml_version
+    if (
+        frames is not None
+        or export_origin(action, float("nan"), slot) != source.get("opaque_origin")
+        or read_clip_sample_rate(action, slot) != source.get("opaque_rate")
+        or clip.sample_rate != source.get("opaque_rate")
+        or not opaque.supports_version(version)
+    ):
+        return opaque.section_names
+    return ()
 
 
 def preserve_passthrough(passthrough_sections, start, end, offset):
@@ -531,6 +551,10 @@ def inspect_export_plan(
         include_transforms=options.include_extra_transforms, include_blendshapes=options.include_blendshapes,
         include_ik_goals=options.include_ik_goals, preserve_imported_paths=options.preserve_imported_paths,
     )
+    omitted = opaque_invariance_failures(action, slot, metadata, options, frames)
+    if omitted:
+        metadata.opaque_sections = None
+        inputs = replace(inputs, opaque_omissions=omitted)
     risks = find_blender_rename_risks(target_obj, rig, clip_object_paths(metadata), scene=scene)
     inputs = replace(inputs, extra_warnings=(*inputs.extra_warnings, *risks))
     activation, editable, blockers = export_activation_tracks(
@@ -563,7 +587,7 @@ def inspect_export_plan(
                     track for track in metadata.float_tracks
                     if not is_component_track(track) or (is_activation_float_track(track) and track.path in editable)
                 ])
-                if editable else None
+                if editable or metadata.opaque_sections else None
             )
         else:
             preserved = metadata

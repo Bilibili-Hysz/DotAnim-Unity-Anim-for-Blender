@@ -209,13 +209,21 @@ def _merged_bindings(clip: AnimClipIR) -> Iterator[ClipBinding]:
 
 def _emit_bindings(target: TextIO, clip: AnimClipIR, version: int) -> None:
     target.write("  m_ClipBindingConstant:\n")
+    opaque = clip.opaque_sections
+    opaque_rows = opaque.opaque_bindings_yaml if opaque else ""
+    # A regenerated table of only regular bindings would orphan the unbound integer curves.
+    if opaque and opaque.has_int_curves and not opaque_rows:
+        if clip.bindings or any(track.is_int_curve for track in clip.float_tracks):
+            raise ValueError("Cannot combine unbound m_IntCurves with explicit bindings")
+        target.write("    genericBindings: []\n    pptrCurveMapping: []\n")
+        return
     bindings = _merged_bindings(clip)
     first = next(bindings, None)
-    if first is None:
+    if first is None and not opaque_rows:
         target.write("    genericBindings: []\n")
     else:
         target.write("    genericBindings:\n")
-        for binding in chain((first,), bindings):
+        for binding in chain((first,), bindings) if first is not None else ():
             target.write(
                 f"    - serializedVersion: 2\n"
                 f"      path: {binding.path}\n"
@@ -232,7 +240,13 @@ def _emit_bindings(target: TextIO, clip: AnimClipIR, version: int) -> None:
                 )
             if version == 8:
                 target.write(f"      metaData: {binding.metadata:d}\n")
-    target.write("    pptrCurveMapping: []\n")
+        if opaque_rows:
+            target.write(opaque_rows)
+    if opaque and opaque.pptr_mapping_yaml:
+        target.write("    pptrCurveMapping:\n")
+        target.write(opaque.pptr_mapping_yaml)
+    else:
+        target.write("    pptrCurveMapping: []\n")
 
 
 def write_anim_stream(clip: AnimClipIR, target: TextIO, *, yaml_version: int | None = None) -> None:
@@ -245,12 +259,18 @@ def write_anim_stream(clip: AnimClipIR, target: TextIO, *, yaml_version: int | N
         for binding in clip.bindings
     ):
         raise ValueError(f"Unity YAML version {version} cannot preserve the clip binding metadata")
+    opaque = clip.opaque_sections
+    if opaque and not opaque.supports_version(version):
+        raise ValueError(f"Unity YAML version {version} cannot preserve {', '.join(opaque.section_names)} metadata")
 
     def emit_clip_field(field: str) -> None:
         target.write(f"  {field}: {format_scalar(getattr(clip, CLIP_FIELDS[field]))}\n")
 
     end_time = clip.settings.stop_time
     latest_key: float | None = None
+
+    if opaque and (opaque_end := opaque.max_time) is not None:
+        latest_key = max(end_time, opaque_end)
 
     def include_key_times(keys: list[Keyframe]) -> None:
         nonlocal latest_key
@@ -303,7 +323,14 @@ def write_anim_stream(clip: AnimClipIR, target: TextIO, *, yaml_version: int | N
         if version >= 7 or track.flags != 16:
             target.write(f"    flags: {track.flags}\n")
         include_key_times(track.keyframes)
-    target.write("  m_PPtrCurves: []\n")
+    if opaque is not None and opaque.pptr_curves_yaml:
+        target.write("  m_PPtrCurves:\n")
+        target.write(opaque.pptr_curves_yaml)
+    else:
+        target.write("  m_PPtrCurves: []\n")
+    if opaque is not None and opaque.int_curves_yaml:
+        target.write("  m_IntCurves:\n")
+        target.write(opaque.int_curves_yaml)
     emit_clip_field("m_SampleRate")
     emit_clip_field("m_WrapMode")
     target.write(
@@ -345,7 +372,7 @@ def _file_signature(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
 
 
-def _destination_snapshot(path: Path, max_bytes: int | None, *, digest_only=False):
+def _destination_snapshot(path: Path, max_bytes: int | None, *, digest_only=False, preserved_by=None):
     try:
         before = _file_signature(os.lstat(path))
     except FileNotFoundError:
@@ -353,7 +380,9 @@ def _destination_snapshot(path: Path, max_bytes: int | None, *, digest_only=Fals
     if path.suffix.casefold() != ".anim":
         raise ValueError("Expected a regular .anim destination")
     try:
-        info, digest, error = review_anim_destination(path, max_bytes=max_bytes, digest_only=digest_only)
+        info, digest, error = review_anim_destination(
+            path, max_bytes=max_bytes, digest_only=digest_only, preserved_by=preserved_by,
+        )
         if before != _file_signature(info) or before != _file_signature(os.lstat(path)):
             raise ValueError("Animation destination changed during verification")
     except FileNotFoundError as missing:
@@ -390,7 +419,7 @@ def write_anim_file(
     """Create exclusively or replace a reviewed .anim file with a UTF-8, LF-terminated clip."""
     validate_byte_limit(max_bytes)
     destination = Path(os.path.abspath(path))
-    baseline, review_error = _destination_snapshot(destination, max_bytes)
+    baseline, review_error = _destination_snapshot(destination, max_bytes, preserved_by=clip)
     temporary = None
     try:
         with NamedTemporaryFile(

@@ -94,6 +94,16 @@ def binding_key(binding: ClipBinding) -> tuple[int, int, int, tuple[str, ...]]:
     return binding.path, binding.attribute, binding.class_id, script_binding_key(binding.script)
 
 
+def opaque_binding_keys(curve):
+    """Unity can serialize an attribute name or a literal numeric ID."""
+    attributes = {binding_hash(curve.attribute)}
+    if curve.attribute.removeprefix("-").isdecimal() and len(curve.attribute) <= 11:
+        number = int(curve.attribute)
+        if -(1 << 31) <= number < (1 << 32):
+            attributes.add(number & 0xFFFFFFFF)
+    return {(binding_hash(curve.path), attr, curve.class_id, curve.script.binding_key()) for attr in attributes}
+
+
 def float_clip_binding(track: FloatTrack) -> ClipBinding:
     return ClipBinding(binding_hash(track.path), *float_binding(track), track.script, track.is_int_curve)
 

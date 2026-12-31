@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from math import floor
 
 from mathutils import Quaternion
@@ -134,7 +135,7 @@ def import_hierarchy_clip(
             passthrough_transforms=unmatched,
         )
         # Keep component data in passthrough metadata only. A separate transform copy must disclose omissions.
-        protected = protected_components(clip, editable_activation_paths=bridged_paths)
+        protected = protected_components(replace(clip, opaque_sections=None), editable_activation_paths=bridged_paths)
         if protected:
             set_skipped_sections(action, dict.fromkeys((*get_skipped_sections(action, slot), *protected)), slot)
     return action

@@ -11,10 +11,10 @@ from math import isfinite, nan
 from operator import attrgetter
 from sys import getsizeof
 
-from ..core.codec import DEFAULT_MAX_ANIM_BYTES
+from ..core.codec import DEFAULT_MAX_ANIM_BYTES, parse_anim_text
 from ..core.codec.yaml_parser import validate_key_numbers, validate_key_time
 from ..core.codec.yaml_writer import is_valid_object_reference
-from ..core.ir import FloatTrack, Keyframe, TransformTrack
+from ..core.ir import FloatTrack, Keyframe, OpaqueSectionPayload, TransformTrack
 from ..core.yaml_lexer import RAW_REFERENCE_FIELDS
 
 _MAX_COMPRESSED_BYTES = 4 * 1024 * 1024
@@ -44,6 +44,10 @@ def encode_passthrough(tracks, *, compact=False) -> str | None:
     """Keep legacy JSON and z85 writes by default. Compact writes explicitly opt into z64."""
     rows = [metadata_row(track) for track in tracks]
     raw = json.dumps(rows, default=_key_tuple if compact else asdict, separators=(",", ":"))
+    return _pack(raw, compact=compact)
+
+
+def _pack(raw, *, compact):
     if len(raw) > DEFAULT_MAX_ANIM_BYTES:
         return None
     if not compact and len(raw) < 4096:
@@ -54,6 +58,32 @@ def encode_passthrough(tracks, *, compact=False) -> str | None:
     if compact:
         return "z64:" + base64.b64encode(compressed).decode("ascii")
     return "z85:" + base64.b85encode(compressed).decode("ascii")
+
+
+def encode_opaque(payload: OpaqueSectionPayload) -> str | None:
+    """Store only the original blocks. Rebuild the index on read."""
+    raw = json.dumps([payload.source_yaml_version, payload.raw_sha256, *payload.raw_blocks], separators=(",", ":"))
+    return _pack(raw, compact=True)
+
+
+def decode_opaque(payload) -> OpaqueSectionPayload:
+    row = read_rows(payload)
+    if not isinstance(row, list) or len(row) != 6 or not all(isinstance(item, str) for item in row[1:]):
+        raise ValueError("Malformed opaque payload")
+    version, digest, pptr, integer, mapping, bindings = row
+    if type(version) is not int or version not in (6, 7, 8):
+        raise ValueError("Invalid opaque source version")
+    source = (
+        f"AnimationClip:\n  serializedVersion: {version}\n  m_SampleRate: 60\n"
+        f"  m_PPtrCurves:\n{pptr}  m_IntCurves:\n{integer}"
+        f"  m_ClipBindingConstant:\n    genericBindings:\n{bindings}    pptrCurveMapping:\n{mapping}"
+    )
+    clip = parse_anim_text(source)
+    opaque = clip.opaque_sections
+    if (clip.overwrite_blockers or not opaque or opaque.raw_sha256 != digest
+            or opaque.raw_blocks != (pptr, integer, mapping, bindings)):
+        raise ValueError("Invalid opaque passthrough data")
+    return opaque
 
 
 def _unpack(payload: bytes) -> bytes:

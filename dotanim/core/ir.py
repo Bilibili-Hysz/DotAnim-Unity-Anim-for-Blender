@@ -246,6 +246,78 @@ class ClipBinding:
             object.__setattr__(self, "script", ObjectRef.parse(self.script))
 
 
+@dataclass(frozen=True, slots=True)
+class OpaqueCurveMeta:
+    """Validated identity and timing information for one opaque Unity curve."""
+
+    section: str
+    path: str
+    attribute: str
+    class_id: int
+    script: ObjectRef = NULL_OBJECT_REF
+    min_time: float | None = None
+    max_time: float | None = None
+    key_count: int = 0
+    binding_index: int | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.script, str):
+            object.__setattr__(self, "script", ObjectRef.parse(self.script))
+
+
+@dataclass(frozen=True, slots=True)
+class OpaqueSectionPayload:
+    """Raw, structurally validated Unity sections preserved for lossless export."""
+
+    pptr_curves_yaml: str = ""
+    int_curves_yaml: str = ""
+    pptr_mapping_yaml: str = ""
+    opaque_bindings_yaml: str = ""
+    curves: tuple[OpaqueCurveMeta, ...] = ()
+    has_v8_metadata: bool = False
+    source_yaml_version: int = 7
+    raw_sha256: str = ""
+    raw_bytes: int = 0
+
+    @property
+    def has_pptr_curves(self) -> bool:
+        return bool(self.pptr_curves_yaml)
+
+    @property
+    def has_int_curves(self) -> bool:
+        return bool(self.int_curves_yaml)
+
+    def supports_version(self, version: int) -> bool:
+        return (version >= 7 or not self.has_int_curves) and (version >= 8 or not self.has_v8_metadata)
+
+    @property
+    def raw_blocks(self) -> tuple[str, str, str, str]:
+        return self.pptr_curves_yaml, self.int_curves_yaml, self.pptr_mapping_yaml, self.opaque_bindings_yaml
+
+    @property
+    def min_time(self) -> float | None:
+        values = [curve.min_time for curve in self.curves if curve.min_time is not None]
+        return min(values) if values else None
+
+    @property
+    def max_time(self) -> float | None:
+        values = [curve.max_time for curve in self.curves if curve.max_time is not None]
+        return max(values) if values else None
+
+    @property
+    def section_names(self) -> tuple[str, ...]:
+        return tuple(
+            name for name, present in (
+                ("m_PPtrCurves", self.has_pptr_curves),
+                ("m_IntCurves", self.has_int_curves),
+            ) if present
+        )
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.section_names
+
+
 @dataclass(slots=True)
 class AnimClipIR:
     """AnimationClip metadata and its transform and scalar tracks."""
@@ -271,6 +343,16 @@ class AnimClipIR:
     object_hide_flags: int = 0
     missing_sample_rate: bool = field(default=False, compare=False)
     has_unicode_infinity: bool = field(default=False, compare=False)
+    opaque_sections: OpaqueSectionPayload | None = None
+
+    def unpreserved_opaque(self, outgoing: "AnimClipIR | None") -> tuple[str, ...]:
+        source = self.opaque_sections
+        if not source or source.is_empty:
+            return ()
+        other = outgoing.opaque_sections if outgoing else None
+        if other and source.raw_blocks == other.raw_blocks:
+            return ()
+        return source.section_names
 
     @property
     def overwrite_blockers(self) -> tuple[str, ...]:

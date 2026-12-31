@@ -67,6 +67,7 @@ from ..platform.clip_properties import (
     LEGACY_SOURCE_PATH_KEY,
     METADATA,
     PASSTHROUGH_FLOATS,
+    PASSTHROUGH_OPAQUE,
     PASSTHROUGH_TRANSFORMS,
     SETTINGS,
     SKIPPED_SECTIONS_KEY,
@@ -175,7 +176,7 @@ def protected_components(
     outgoing = {} if preserved_by is None else {_float_binding(t): t for t in preserved_by.float_tracks}
     original_bindings = {binding_key(row): row for row in clip.bindings}
     outgoing_bindings = {} if preserved_by is None else {binding_key(row): row for row in preserved_by.bindings}
-    missing = {}
+    missing = dict.fromkeys(clip.unpreserved_opaque(preserved_by))
     for track in clip.float_tracks:
         if is_activation_float_track(track) and track.path in editable_activation_paths:
             if not is_valid_binary_activation_track(track, clip.bindings):
@@ -341,7 +342,20 @@ def get_skipped_sections(action: bpy.types.Action, slot=None) -> tuple[str, ...]
     skipped = get_binding_property(action, slot, SKIPPED_SECTIONS_KEY)
     if skipped is None and get_binding_property(action, slot, SOURCE_PATH_KEY) is None:
         skipped = get_binding_property(action, slot, LEGACY_SKIPPED_SECTIONS_KEY)
-    return _skipped_sections(skipped)
+    names = _skipped_sections(skipped)
+    _, damaged = _opaque_storage(action, slot)
+    return tuple(dict.fromkeys((*names, *damaged)))
+
+
+def _opaque_storage(action, slot):
+    payload = get_clip_property(action, slot, PASSTHROUGH_OPAQUE)
+    metadata = clip_metadata_record(action, slot)
+    expected = metadata.get("opaque_digest")
+    if payload is None and expected is None and "opaque_sections" not in metadata:
+        return None, ()
+    if isinstance(payload, str) and sha256(payload.encode("utf-8", "surrogatepass")).hexdigest() == expected:
+        return payload, ()
+    return None, _skipped_sections(metadata.get("opaque_sections")) or (PASSTHROUGH_OPAQUE,)
 
 
 def _skipped_sections(skipped) -> tuple[str, ...]:
@@ -578,6 +592,15 @@ def store_clip_metadata(
             if _is_motion_track(track)
         },
     }
+    opaque = clip.opaque_sections
+    opaque_payload = passthrough_codec.encode_opaque(opaque) if opaque and not opaque.is_empty else None
+    if opaque and not opaque.is_empty:
+        clip_metadata["opaque_sections"] = list(opaque.section_names)
+    if opaque_payload:
+        clip_metadata.update(
+            opaque_digest=sha256(opaque_payload.encode()).hexdigest(),
+            opaque_rate=float(clip.sample_rate if rate is None else rate), opaque_origin=float(frame_start),
+        )
     if decoded_root_level:
         clip_metadata["decoded_root_level"] = decoded_root_level
     if sampled_rotations:
@@ -614,7 +637,7 @@ def store_clip_metadata(
     # Unclaimed scalar transforms stay in passthrough above, retaining their original Unity binding.
     vectors = [track for track in passthrough_transforms or () if isinstance(track, TransformTrack)]
     has_passthrough = any(track.keyframes for track in passthrough) or _has_transform_keys(vectors)
-    if not (clip.events or has_passthrough) and not any(
+    if not (clip.events or has_passthrough or opaque) and not any(
         not curve.is_empty for slot in iter_action_slots(action) for curve in iter_slot_fcurves(action, slot)
     ):
         raise ValueError("The clip has no usable curves, events or passthrough tracks")
@@ -625,6 +648,13 @@ def store_clip_metadata(
             skipped.append(key)
             warnings.warn(f"Skipped {key}: passthrough metadata exceeds the storage limit", stacklevel=2)
         set_clip_property(action, slot, key, payload)
+    if opaque and not opaque.is_empty and opaque_payload is None:
+        skipped.extend(opaque.section_names)
+        warnings.warn(
+            f"Skipped {', '.join(opaque.section_names)}: opaque passthrough metadata exceeds the storage limit",
+            stacklevel=2,
+        )
+    set_clip_property(action, slot, PASSTHROUGH_OPAQUE, opaque_payload)
     set_skipped_sections(action, dict.fromkeys(skipped), slot)
     action.update_tag()
     mark_action_dirty(action, slot)
@@ -671,6 +701,17 @@ def restore_clip_metadata(
     context: ExportBuildContext | None = None,
 ) -> None:
     clip.events = list(_inspector_events(action, slot, clip=clip))
+    payload, damaged = _opaque_storage(action, slot)
+    clip.opaque_sections = None
+    if payload:
+        try:
+            clip.opaque_sections = passthrough_codec.decode_opaque(payload)
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            damaged = _skipped_sections(clip_metadata_record(action, slot).get("opaque_sections")) or (PASSTHROUGH_OPAQUE,)
+    for section in damaged:
+        _mark_malformed(clip, section)
+    if damaged and context is not None:
+        context.opaque_omissions = damaged
     stored_floats = _stored_tracks(action, PASSTHROUGH_FLOATS, slot, clip)
     if track_owners is None:
         track_owners = context.track_owners if context is not None else {}

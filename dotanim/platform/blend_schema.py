@@ -61,6 +61,7 @@ TRANSLATED_BONES = "unity_anim_clip_translated_human_bones"
 EVENTS = "unity_anim_clip_events"
 PASSTHROUGH_FLOATS = "unity_anim_clip_passthrough_floats"
 PASSTHROUGH_TRANSFORMS = "unity_anim_clip_passthrough_transforms"
+PASSTHROUGH_OPAQUE = "dotanim_passthrough_opaque"
 BINDING_METADATA = "unity_anim_clip_bindings"
 LEGACY_SOURCE_PATH_KEY = "unity_anim_source_path"
 LEGACY_SKIPPED_SECTIONS_KEY = "unity_anim_skipped_sections"
@@ -128,6 +129,7 @@ BLEND_PROPERTY_SPECS: tuple[BlendPropertySpec, ...] = (
     BlendPropertySpec(EVENTS, "Action/Slot", 0, "legacy_compat", False, "Animation events"),
     BlendPropertySpec(PASSTHROUGH_FLOATS, "Action/Slot", 0, "legacy_compat", False, "Preserved float curves"),
     BlendPropertySpec(PASSTHROUGH_TRANSFORMS, "Action/Slot", 0, "legacy_compat", False, "Preserved transform curves"),
+    BlendPropertySpec(PASSTHROUGH_OPAQUE, "Action/Slot", 1, "payload_blob", False, "Preserved Unity curve sections"),
     BlendPropertySpec(BINDING_METADATA, "Action/Slot", 0, "legacy_compat", False, "Original curve bindings"),
     BlendPropertySpec(LEGACY_SOURCE_PATH_KEY, "Action/Slot", 0, "legacy_compat", True, "Original linked clip path"),
     BlendPropertySpec(LEGACY_SKIPPED_SECTIONS_KEY, "Action/Slot", 0, "legacy_compat", True, "Original skipped sections"),

@@ -217,7 +217,7 @@ class Lines:
         self.current: tuple[int, str] | None = None
         self.advance()
 
-    def advance(self) -> None:
+    def advance(self, raw_lines: list[str] | None = None) -> None:
         """Read the next non-comment, non-blank line."""
         while True:
             while self._next >= len(self._chunk):
@@ -235,6 +235,17 @@ class Lines:
             if content and content[0] not in "#\r\n":
                 self.current = (len(raw) - len(content), content.rstrip())
                 return
+            if raw_lines is not None:
+                raw_lines.append(raw)
+
+    def take_entry(self, indent: int) -> str:
+        """Capture one sequence item, including trivia and lines crossing chunk boundaries."""
+        parts = []
+        while self.current and (not parts or self.current[0] > indent):
+            parts.append(self._chunk[self._start:self._next])
+            self.advance(parts)
+        raw = "".join(parts)
+        return raw if raw.endswith("\n") else raw + "\n"
 
     def match_rows(self, pattern: re.Pattern[str]) -> Iterator[re.Match[str]]:
         """Consume complete consecutive rows, leaving the first unmatched line current."""
@@ -256,7 +267,7 @@ def is_multiline_scalar(text: str, lines: Lines, indent: int) -> bool:
     return is_block_scalar(text) or (lines.current is not None and lines.current[0] > indent)
 
 
-def mapping(lines: Lines, indent: int, first: str = "") -> Iterator[tuple[str, str]]:
+def mapping(lines: Lines, indent: int, first: str = "", *, strict=False) -> Iterator[tuple[str, str]]:
     """Yield fields at this depth; callers may consume nested blocks."""
     while first or (lines.current is not None and lines.current[0] >= indent):
         if first:
@@ -265,7 +276,11 @@ def mapping(lines: Lines, indent: int, first: str = "") -> Iterator[tuple[str, s
             depth, content = lines.current
             lines.advance()
             if depth != indent or content.startswith("-"):
+                if strict:
+                    raise ValueError("Unexpected indentation in Unity mapping")
                 continue
+        if strict and not re.match(r"[A-Za-z0-9_]+ *:(?:\s|$)", content):
+            raise ValueError("Malformed Unity mapping field")
         if content.startswith(('"', "'")) and (quoted := _QUOTED_KEY.match(content)):
             key = parse_string(quoted[1])
             value = content[quoted.end() :]

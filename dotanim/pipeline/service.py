@@ -115,6 +115,7 @@ from .curve_infinity import CLAMPED
 from .export_planner import (
     ExportBlockedError,
     integer_curve_downgrade,
+    opaque_invariance_failures,
     preserve_passthrough,
     resolve_export_frame_range,
     resolve_export_slot,
@@ -397,7 +398,7 @@ def import_anim_file(
 
 
 def _empty_export_warning(clip: AnimClipIR, target: Path, *, new_file=False) -> str | None:
-    if clip.events or any(iter_keyframe_channels(clip)):
+    if clip.events or clip.opaque_sections or any(iter_keyframe_channels(clip)):
         return None
     try:
         has_content = not new_file and target.stat().st_size > 0
@@ -824,6 +825,15 @@ def _build_export_clip(action, armature, slot, clip_type, options, clip_options,
             ))
         warnings.append(f"The copy has unsupported sections ({', '.join(blockers)}).")
         context.limited_copy = True
+    omitted = opaque_invariance_failures(action, slot, clip, options, frame_range)
+    if omitted:
+        inputs = ExportPlanInputs(clip_type, overwriting_source=overwrites_source, opaque_omissions=omitted)
+        warnings.extend(build_export_plan(inputs).warnings)
+        if overwrites_source:
+            _require_lossless_destination(omitted, clip_type, inputs=inputs)
+        clip.opaque_sections = None
+        context.opaque_omissions = omitted
+        context.limited_copy = True
     if options.loop_mode in {"ON", "OFF"}:
         clip.settings.loop_time = options.loop_mode == "ON"
     if frame_range is not None:
@@ -881,7 +891,7 @@ def export_anim_file(
     expected_stamp: SyncStamp | None | EllipsisType = ...,
     confirm_newer_schema: bool = False,
     update_source_link: bool = True,
-    allow_partial_copy: bool = True,
+    allow_partial_copy: bool | None = None,
     report_warnings: Callable[[tuple[str, ...]], None] | None = None,
 ) -> ExportResult:
     """Export one Action. Failures retain any prior messages in ``warnings``."""
@@ -954,7 +964,8 @@ def export_anim_file(
             partial_copy = True
         if partial_copy:
             update_source_link = False
-            if not allow_partial_copy:
+            # Legacy callers implicitly allow other limited copies. Dropping stored blocks needs explicit consent.
+            if allow_partial_copy is False or (allow_partial_copy is None and context.opaque_omissions):
                 raise PartialCopyConfirmationRequired("Confirm the partial copy before saving")
         rig = inspect_anim_target(armature, scene=scene)
         warnings.extend(find_blender_rename_risks(armature, rig, clip_object_paths(clip), scene=scene))

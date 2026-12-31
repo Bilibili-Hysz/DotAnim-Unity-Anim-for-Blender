@@ -43,6 +43,7 @@ class ExportPlanInputs:
     external_conflict: bool = False
     copied_or_renamed: bool = False
     extra_warnings: tuple[str, ...] = ()
+    opaque_omissions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +112,11 @@ def build_export_plan(inputs: ExportPlanInputs) -> ExportPlan:
         "Animated objects from the original hierarchy are missing.",
     )
     block(
-        "PROTECTED_COMPONENTS", inputs.protected_components,
+        "OPAQUE_OMISSIONS", inputs.opaque_omissions,
+        "The copy omits Unity curves because the time range, frame timing or YAML version changed.",
+    )
+    block(
+        "PROTECTED_COMPONENTS", tuple(s for s in inputs.protected_components if s not in inputs.opaque_omissions),
         "Overwriting would discard Unity component curves in the destination file.",
     )
     block(
@@ -120,6 +125,8 @@ def build_export_plan(inputs: ExportPlanInputs) -> ExportPlan:
     )
     warnings = []
     warnings.extend(inputs.extra_warnings)
+    if inputs.opaque_omissions:
+        warnings.append(f"The copy omits Unity curves ({', '.join(inputs.opaque_omissions)}).")
     if inputs.integer_curve_downgrade:
         warnings.append(INT_CURVE_DOWNGRADE_WARNING)
         if inputs.overwriting_source:
