@@ -1,5 +1,12 @@
 # DotAnim changelog
 
+## [2.1.0] - 2027-01-01
+
+- Add structured-index opaque passthrough for `m_PPtrCurves` / `pptrCurveMapping` (including Unity native `customType: 21` material-slot bindings `m_Materials.Array.data[N]` and `customType: 23` `SpriteRenderer.m_Sprite` bindings, verified on Unity 6 `6000.6.11f1`) and `m_IntCurves` on exact/unchanged timelines, while keeping `m_CompressedRotationCurves` and `isSerializeReferenceCurve` hard-blocked and preserving explicit `m_StopTime` / zero-stop bounds.
+- Add pre-write limitation disclosure and per-clip scoped partial-copy confirmation (`Save Partial Copy`) to **Export All to Folder** (`dotanim.batch_export_clips`), ensuring unaffected clips continue exporting while newly introduced omissions require explicit re-confirmation.
+- Streamline 3D Viewport sidebar UX: compact single-line clip/sync header, clear **Auto** Generic-vs-Humanoid guidance for native Blender Actions, explicit `Auto-map is off` import browser guidance, and unified dual-context (`DotAnim` + `*`) four-language translations (`en_US`, `zh_HANS`, `zh_HANT`, `ja_JP`) with localized Activation Track key counts and error reports.
+- Update `unity-helper/DotAnimUnityHelper.cs` preflight classification to distinguish opaque-passthrough `m_PPtrCurves`/`m_IntCurves` from hard-blocked `m_CompressedRotationCurves`, and harden unbound `m_IntCurves` writer guards on Generic/Humanoid clips.
+
 ## [2.0.0] - 2026-12-27
 
 DotAnim 2.0.0 is the direct public upgrade from 1.8.0 and includes the hardening work from the internal 1.9.0 milestone.

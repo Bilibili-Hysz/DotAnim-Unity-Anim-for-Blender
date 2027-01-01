@@ -41,7 +41,8 @@
 
 DotAnim は、単体で完結する無料オープンソースの Blender ⇔ Unity `.anim` 双方向同期拡張です：
 
-- **正確なソース保持（1:1）双方向 `.anim` 入出力**：**Legacy**・**Generic**・**Humanoid** のテキスト `.anim` を FBX 経由なしで直接インポート＆エクスポート。ソーススナップショットによる元の Humanoid キー保持に加え、対応メタデータ（`m_WrapMode`・`m_Bounds`・`m_HasMotionFloatCurves`・イベント・整数バインディング・未割当トラック）を維持し、連続インポート時も既存アクションを保護します。
+- **正確なソース保持（1:1）双方向 `.anim` 入出力＆不透明パススルー**：**Legacy**・**Generic**・**Humanoid** のテキスト `.anim` を FBX 経由なしで直接インポート＆エクスポート。ソーススナップショットによる元の Humanoid キー保持に加え、対応メタデータ（`m_WrapMode`・`m_Bounds`・`m_HasMotionFloatCurves`・イベント・整数バインディング・未割当トラック、および未変更タイムライン上の `m_PPtrCurves` / `pptrCurveMapping` / `m_IntCurves` 不透明パススルー——Unity ネイティブのマテリアルスロットや `SpriteRenderer.m_Sprite` バインディングを含む）を維持し、連続インポート時も既存アクションを保護します。
+- **Import Unity FBX・バインドスケール保持＆Unity 補助スクリプト**：FBX インポート時に符号付きバインドスケールと元の Unity パス（`dotanim_unity_name`）を記録。任意有効化の **Unity Activation Tracks**（`GameObject.m_IsActive`）や MIT ライセンスの **Unity Editor Helper**（`unity-helper/DotAnimUnityHelper.cs`）も同梱しています。
 - **Unity YAML `v7` / `v8` / `v6` 対応**：Unity 2022.3（`serializedVersion: 7`）をデフォルトとし、Unity 6（`v8`）や旧形式（`v6`）も実機検証済みスキーマで出力可能。
 - **プレハブの階層とカメラ**：ルートを選択すると、複数階層にわたるオブジェクトのトランスフォームと子メッシュのシェイプキーを同期できます。カメラの向きを Blender と Unity の間で自動変換し、Unity 側の光学設定や画角（FOV）のカーブを上書きする場合は書き出しを中止します。
 - **BlendShape（シェイプキー）対応**：表情アニメーションを自動同期（Blender 4.4–5.3+ のネイティブ `KEY` スロット、4.2–4.3 コンパニオンアクションと旧データ互換読み込み、メッシュ側に独立設定されたシェイプキーアクションに対応）。
@@ -56,7 +57,7 @@ DotAnim は、単体で完結する無料オープンソースの Blender ⇔ Un
 ## よくあるトラブルシューティング
 
 - **Unity の Animation ウィンドウで黄色い `(Missing!)` が出る**：`Animator` ルート配下の階層パスまたは大文字・小文字が対象と一致していません（例：`Body` と `Avatar/Body`）。エクスポート設定の階層プレフィックスとメッシュパスを確認してください。
-- **未対応セクションと IK ゴール保持の仕様**：値を含む `m_PPtrCurves`（Sprite 等のオブジェクト参照）や `m_CompressedRotationCurves` はスキップされ、インポート時に警告表示されます（未対応セクションのみのクリップは既存アクションを置き換えずにキャンセルされます）。Humanoid IK ゴールカーブは再エクスポート用にそのまま保持されますが、IK ゴールのみのクリップでは Blender 側のボーンポーズカーブは生成されません。
+- **不透明パススルーと未対応セクションの仕様**：構造が有効な `m_PPtrCurves`（マテリアル切替・Sprite 参照など）と `m_IntCurves` は未変更タイムライン上でそのまま不透明パススルー保持されます（範囲クロップや YAML v6 ダウングレード時は書き出し前に明示開示・確認を行います）。値を含む `m_CompressedRotationCurves` と `isSerializeReferenceCurve` は破壊的上書きを防ぐため引き続きブロックされます。Humanoid IK ゴールカーブは再エクスポート用にそのまま保持されますが、IK ゴールのみのクリップでは Blender 側のボーンポーズカーブは生成されません。
 - **VRChat の FX / Gesture で表情が戻らない・上書きされる**：コントローラー内の Write Defaults（WD On / WD Off）方針を統一し、テストアバター上で最終的な Avatar Mask を確認してください。
 - **macOS（Apple Silicon）**：純 Python コアと `.anim` 入出力はクロスプラットフォーム動作します。macOS 特有の UI 差異があれば、診断情報を添えて Issue でご報告ください。
 

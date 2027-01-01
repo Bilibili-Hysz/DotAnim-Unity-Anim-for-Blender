@@ -41,7 +41,8 @@
 
 DotAnim 是一款完全独立、免费开源的 Blender ↔ Unity `.anim` 双向同步扩展：
 
-- **精确源保真（1:1）全类型 `.anim` 双向读写**：支持 **Legacy**、**Generic** 与 **Humanoid** 文本 `.anim` 双向导入导出，无需经由 FBX 中转，通过源快照透传保留原始 Humanoid 关键帧及受支持的剪辑元数据（`m_WrapMode`、`m_Bounds`、`m_HasMotionFloatCurves`、事件、整数绑定标志与透传轨道），并在顺序导入时自动保护原有 Action 不被清理。
+- **精确源保真（1:1）全类型 `.anim` 双向读写与不透明透传**：支持 **Legacy**、**Generic** 与 **Humanoid** 文本 `.anim` 双向导入导出，无需经由 FBX 中转，通过源快照透传保留原始 Humanoid 关键帧及受支持的剪辑元数据（`m_WrapMode`、`m_Bounds`、`m_HasMotionFloatCurves`、事件、整数绑定标志、透传轨道，以及原样时间轴下的 `m_PPtrCurves` / `pptrCurveMapping` / `m_IntCurves` 不透明透传——含 Unity 原生材质槽与 `SpriteRenderer.m_Sprite` 绑定），并在顺序导入时自动保护原有 Action 不被清理。
+- **Import Unity FBX、绑定缩放补偿与 Unity 辅助脚本**：导入 FBX 时自动采集带符号绑定缩放与原始 Unity 路径（`dotanim_unity_name`）；支持可选开启的 **Unity Activation Tracks**（`GameObject.m_IsActive`）及随附 MIT 开源 **Unity Editor Helper**（`unity-helper/DotAnimUnityHelper.cs`）。
 - **Unity YAML `v7` / `v8` / `v6` 协议兼容**：默认导出 Unity 2022.3（`serializedVersion: 7`），并可切换 Unity 6（`v8`）或旧版（`v6`），均经真实 Unity 编辑器样本校验。
 - **多层预制体与相机**：选中预制体根物体即可同步各层物体的变换和子网格的形态键。DotAnim 自动转换 Blender 与 Unity 的相机朝向，并阻止会覆盖 Unity 相机光学参数或视野角（FOV）曲线的导出。
 - **表情与 BlendShape 同步**：自动同步形态键（支持 Blender 4.4–5.3+ 原生 `KEY` 槽位、4.2–4.3 伴生动作与旧工程兼容读取，以及网格上独立动画化的形态键动作）。
@@ -56,7 +57,7 @@ DotAnim 是一款完全独立、免费开源的 Blender ↔ Unity `.anim` 双向
 ## 常见排错速查
 
 - **Unity 动画窗出现黄色 `(Missing!)`**：导出曲线的相对层级路径或大小写与 `Animator` 根节点下的物体不一致（例如 `Body` 与 `Avatar/Body`）。请核对「包含骨架前缀」选项与网格路径后重新导出。
-- **不支持的曲线段与纯 IK 目标边界**：非空的 `m_PPtrCurves`（对象/Sprite 引用）与 `m_CompressedRotationCurves`（压缩旋转）会被跳过并在导入报告中点名提示（若文件**仅含**上述不支持段，导入会自动取消而不替换当前动作）。Humanoid IK 目标曲线会作为透传数据保留以便导出往返，但仅含 IK 目标的片段不会在 Blender 中生成骨骼姿态曲线。
+- **不透明透传与不支持的曲线段**：结构合法的 `m_PPtrCurves`（材质替换、Sprite 引用等）与 `m_IntCurves` 在原样时间轴下自动不透明透传保留（遇到时间裁剪或 YAML v6 降级时会事前披露并要求显式确认部分副本）；非空的 `m_CompressedRotationCurves` 与 `isSerializeReferenceCurve` 保持硬阻断以防覆盖丢数据。Humanoid IK 目标曲线会作为透传数据保留以便导出往返，但仅含 IK 目标的片段不会在 Blender 中生成骨骼姿态曲线。
 - **VRChat FX / Gesture 表情卡住或被重置**：请确保交互状态机遵守统一的 Write Defaults（WD On / WD Off）规范，并在测试 Avatar 上检查最终合并后的 Avatar Mask。
 - **macOS Apple Silicon**：纯 Python 核心与 `.anim` 读写可跨平台运行；如遇到 macOS 专属界面差异，欢迎附带诊断信息提交 Issue。
 
